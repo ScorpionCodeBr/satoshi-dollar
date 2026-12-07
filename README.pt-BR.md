@@ -1,0 +1,91 @@
+# Satoshi Dollar (SATD)
+
+**Um dólar lastreado em bitcoin — sem banco, sem custodiante, sem BTC embrulhado e sem nenhuma empresa no controle.**
+
+1 SATD = US$ 1,00. O BTC nunca sai do Bitcoin. O hedge é peer-to-peer. As regras são código imutável.
+
+> **Status: Design v0.1 — não implantado, não auditado, nenhum token existe, nenhum fundo real.**
+> Este repositório contém um documento de design e uma simulação. Não envie fundos para nenhum endereço que afirme ser SATD.
+
+Versão em inglês: [README.md](README.md) · Design completo: [WHITEPAPER.pt-BR.md](WHITEPAPER.pt-BR.md) · [WHITEPAPER.md](WHITEPAPER.md)
+
+## O que é SATD?
+
+SATD é uma stablecoin em dólar lastreada 1:1 em valor por bitcoin. Você trava BTC, emite dólares. Você queima dólares, recebe BTC de volta. Não há reserva em fiduciário, conta em banco nem emissor detendo seus fundos.
+
+A maioria dos dólares lastreados em BTC mantém um ponto de confiança: uma federação de ponte, um custodiante ou uma corretora centralizada fazendo o hedge. SATD foi desenhado para remover os três.
+
+## Como funciona — três peças
+
+1. **Vault DLC na L1 do Bitcoin.** Você trava BTC em um endereço Taproot 2-de-2 (você + um provedor de hedge). Sem BTC embrulhado, sem ponte. Somente uma assinatura do oráculo pode liberar a divisão correta.
+2. **Um hedge via DLC, e não um perpétuo em corretora centralizada.** O provedor de hedge trava a mesma quantidade de BTC. Se o BTC cair, ele paga a você. Se o BTC subir, você paga a ele. Os dois lados são totalmente colateralizados — o provedor é, na prática, uma posição comprada 2x em BTC, emitida como o token **BULL2**.
+3. **Emissão em um ZK rollup ancorado no Bitcoin, com contratos imutáveis.** Mint, redeem, rollover e arbitragem de peg são código permissionless. Sem chave de administrador, sem proxy de upgrade, sem voto de governança que possa congelar resgates. Se o sequenciador do rollup censurar você, é possível fazer forced exit para a L1 com uma prova BitVM2 em até 7 dias.
+
+O oráculo é o último ponto de confiança, e ele é minimizado, não escondido: **5 de 7 oráculos independentes** precisam assinar o mesmo preço (Schnorr com limiar FROST), usando um TWAP de 1 hora dos preços à vista de Binance, Coinbase, Kraken e Bitstamp.
+
+## Exemplo trabalhado — verificado por simulação
+
+Emitir **US$ 10.000 em SATD com BTC a US$ 90.000**:
+
+- Você trava **0,111111 BTC**. O provedor de hedge trava **0,111111 BTC**. Total travado: 0,222222 BTC (US$ 20.000).
+- BTC cai 10% para **US$ 81.000**: você fica com **0,123457 BTC = US$ 10.000**. O provedor fica com 0,098765 BTC = US$ 8.000 (**-20%**).
+- BTC sobe 10% para **US$ 99.000**: você fica com **0,101010 BTC = US$ 10.000**. O provedor fica com 0,121212 BTC = US$ 12.000 (**+20%**).
+- BTC cai 50% para **US$ 45.000**: você fica com todos os 0,222222 BTC = US$ 10.000. O provedor fica com US$ 0.
+- BTC sobe 100% para **US$ 180.000**: você fica com 0,055556 BTC = US$ 10.000. O provedor fica com US$ 30.000 (+200%).
+
+Você permanece em US$ 10.000 dentro do intervalo do DLC de [0,5x, 2,0x] o preço de entrada. O vault faz roll a cada 7 dias, ou antecipado a ±30%, então nunca espera até a borda. Em um mercado lateral (BTC US$ 90.000 → 99.000 → 81.000 → 90.000), você permanece em US$ 10.000 sem volatility decay.
+
+## Taxas
+
+Para US$ 10.000 em 30 dias:
+
+| Taxa | Alíquota | Custo |
+|---|---|---|
+| Mint | 0,10% | US$ 10,00 |
+| Taxa de estabilidade para o provedor de hedge | 3,00% ao ano (padrão; 1–8% algorítmica) | US$ 24,66 |
+| Redeem | 0,10% | US$ 10,00 |
+| **Total** | | **US$ 44,66** |
+
+Um fundo de seguro tem como meta 5% da oferta, financiado pelas taxas, para cobrir gap crashes. Se ele se esgotar, qualquer déficit restante é dividido pro-rata pelos detentores no resgate — um haircut transparente, declarado desde o início, e não um bailout escondido.
+
+## Limites honestos
+
+SATD é **trust-minimized (confiança minimizada), e não 100% trustless**. Essa afirmação seria falsa para qualquer peg em dólar, porque o preço do dólar é um dado externo. A confiança residual é:
+
+- **Conluio de 5-de-7 oráculos** — cinco oráculos independentes assinando o mesmo preço falso poderiam roubar até o limite do intervalo do DLC.
+- **Um bug crítico** no código do DLC, do ZK rollup ou do BitVM2.
+
+Também não há implantação ativa, auditoria nem garantia de que os números se mantenham em produção. A oferta é liberada em fases com tetos imutáveis — US$ 100 mil, depois US$ 1 mi, depois US$ 10 mi — só após auditorias e histórico operacional limpo. Ver [WHITEPAPER.pt-BR.md](WHITEPAPER.pt-BR.md) §10–§12 para riscos e roadmap.
+
+## Rodar a simulação
+
+A matemática de pagamento do whitepaper (§4.3, §6.2, §6.3, §7.4) é verificada por `simulate.py`. Sem chamadas de rede, sem fundos reais.
+
+```bash
+python3 simulate.py
+```
+
+Ele imprime a tabela de liquidação (US$ 81 mil / 99 mil / 45 mil / 180 mil / 117 mil), o rollover em duas pernas (US$ 90 mil → 117 mil → 81 mil), o caminho lateral de 30 dias e o total de taxas de US$ 44,66 — todos iguais aos do whitepaper.
+
+## Repositório
+
+| Arquivo | O que é |
+|---|---|
+| [WHITEPAPER.md](WHITEPAPER.md) | Design completo, em inglês americano |
+| [WHITEPAPER.pt-BR.md](WHITEPAPER.pt-BR.md) | Design completo, em português |
+| [README.md](README.md) | Este arquivo, em inglês americano |
+| [README.pt-BR.md](README.pt-BR.md) | Este arquivo |
+| [simulate.py](simulate.py) | Simulação do vault DLC (verificada) |
+| [LICENSE](LICENSE) | MIT |
+| [CONTRIBUTING.md](CONTRIBUTING.md) | Como contribuir |
+| [SECURITY.md](SECURITY.md) | Como reportar vulnerabilidades |
+
+## Decisões em aberto
+
+- **Rollup:** Alpen Strata vs Citrea vs um rollup BitVM2 próprio (decide a prova da ponte, e não a matemática do DLC).
+- **BULL2:** token negociável ou só contabilidade interna?
+- **Ordem de construção:** primeiro o protótipo DLC na Signet, depois a testnet com oráculo de limiar, depois auditoria e mainnet guardada.
+
+## Aviso legal
+
+Este é um documento de design, e não uma oferta de investimento nem aconselhamento financeiro ou jurídico. SATD não existe como token implantado. O design não foi auditado. Os números são simulações com base nas premissas declaradas, e não garantias. Nunca envie fundos para nenhum endereço que afirme ser SATD.

@@ -1,0 +1,91 @@
+# Satoshi Dollar (SATD)
+
+**A dollar backed by bitcoin — with no bank, no custodian, no wrapped BTC, and no company in control.**
+
+1 SATD = $1.00. The BTC never leaves Bitcoin. The hedge is peer-to-peer. The rules are immutable code.
+
+> **Status: Design v0.1 — not deployed, not audited, no token exists, no real funds.**
+> This repo holds a design document and a simulation. Do not send funds to any address claiming to be SATD.
+
+Portuguese version: [README.pt-BR.md](README.pt-BR.md) · Full design: [WHITEPAPER.md](WHITEPAPER.md) · [WHITEPAPER.pt-BR.md](WHITEPAPER.pt-BR.md)
+
+## What is SATD?
+
+SATD is a dollar stablecoin backed 1:1 in value by bitcoin. You lock BTC, you mint dollars. You burn dollars, you get BTC back. There is no fiat reserve, no bank account, and no issuer holding your funds.
+
+Most BTC-backed dollars keep one trusted point: a bridge federation, a custodian, or a centralized exchange doing the hedge. SATD is designed to remove all three.
+
+## How it works — three pieces
+
+1. **DLC vault on Bitcoin L1.** You lock BTC in a Taproot 2-of-2 address (you + a hedge provider). No wrapped BTC, no bridge. Only an oracle signature can release the correct split.
+2. **A DLC hedge, not a perp on a centralized exchange.** The hedge provider locks the same amount of BTC. If BTC falls, it pays you. If BTC rises, you pay it. Both sides are fully collateralized — the provider is effectively a 2x long BTC position, issued as the **BULL2** token.
+3. **Issuance on a ZK rollup anchored to Bitcoin, with immutable contracts.** Mint, redeem, rollover, and peg arbitrage are permissionless code. No admin key, no upgrade proxy, no governance vote that can freeze redemptions. If the rollup sequencer censors you, you can force-exit to L1 via a BitVM2 proof within 7 days.
+
+The oracle is the last trust point, and it is minimized, not hidden: **5-of-7 independent oracles** must sign the same price (FROST threshold Schnorr), using a 1-hour TWAP of Binance, Coinbase, Kraken, and Bitstamp spot prices.
+
+## Worked example — verified by simulation
+
+Mint **$10,000 SATD at BTC $90,000**:
+
+- You lock **0.111111 BTC**. The hedge provider locks **0.111111 BTC**. Total locked: 0.222222 BTC ($20,000).
+- BTC falls 10% to **$81,000**: you keep **0.123457 BTC = $10,000**. The provider keeps 0.098765 BTC = $8,000 (**-20%**).
+- BTC rises 10% to **$99,000**: you keep **0.101010 BTC = $10,000**. The provider keeps 0.121212 BTC = $12,000 (**+20%**).
+- BTC falls 50% to **$45,000**: you keep all 0.222222 BTC = $10,000. The provider gets $0.
+- BTC rises 100% to **$180,000**: you keep 0.055556 BTC = $10,000. The provider gets $30,000 (+200%).
+
+You stay at $10,000 inside the DLC range of [0.5x, 2.0x] the entry price. The vault rolls every 7 days, or early at ±30%, so it never waits until the edge. In a sideways market (BTC $90,000 → $99,000 → $81,000 → $90,000), you stay at $10,000 with no volatility decay.
+
+## Fees
+
+For $10,000 over 30 days:
+
+| Fee | Rate | Cost |
+|---|---|---|
+| Mint | 0.10% | $10.00 |
+| Stability fee to the hedge provider | 3.00% APY (default; 1–8% algorithmic) | $24.66 |
+| Redeem | 0.10% | $10.00 |
+| **Total** | | **$44.66** |
+
+An insurance fund targets 5% of supply, funded from fees, to cover gap crashes. If it is ever exhausted, any remaining shortfall is shared pro-rata by holders at redemption — a transparent haircut, stated up front, not a hidden bailout.
+
+## Honest limits
+
+SATD is **trust-minimized, not 100% trustless**. That claim would be false for any dollar peg, because the dollar price is external data. The residual trust is:
+
+- **5-of-7 oracle collusion** — five independent oracles signing the same false price could steal up to the DLC range.
+- **A critical bug** in the DLC, ZK rollup, or BitVM2 code.
+
+There is also no live deployment, no audit, and no guarantee the numbers hold in production. Supply is phased in immutable caps — $100k, then $1M, then $10M — only after audits and clean operating history. See [WHITEPAPER.md](WHITEPAPER.md) §10–§12 for risks and the roadmap.
+
+## Run the simulation
+
+The payout math in the whitepaper (§4.3, §6.2, §6.3, §7.4) is verified by `simulate.py`. No network calls, no real funds.
+
+```bash
+python3 simulate.py
+```
+
+It prints the settlement table ($81k / $99k / $45k / $180k / $117k), the two-leg rollover ($90k → $117k → $81k), the sideways 30-day path, and the $44.66 fee total — all matching the whitepaper.
+
+## Repository
+
+| File | What it is |
+|---|---|
+| [WHITEPAPER.md](WHITEPAPER.md) | Full design, American English |
+| [WHITEPAPER.pt-BR.md](WHITEPAPER.pt-BR.md) | Full design, Portuguese |
+| [README.md](README.md) | This file |
+| [README.pt-BR.md](README.pt-BR.md) | This file, Portuguese |
+| [simulate.py](simulate.py) | DLC vault simulation (verified) |
+| [LICENSE](LICENSE) | MIT |
+| [CONTRIBUTING.md](CONTRIBUTING.md) | How to contribute |
+| [SECURITY.md](SECURITY.md) | How to report vulnerabilities |
+
+## Open decisions
+
+- **Rollup:** Alpen Strata vs Citrea vs a custom BitVM2 rollup (decides the bridge proof, not the DLC math).
+- **BULL2:** tradable token or internal accounting only?
+- **Build order:** DLC prototype on Signet first, then threshold-oracle testnet, then audit and guarded mainnet.
+
+## Disclaimer
+
+This is a design document, not an investment offer and not financial or legal advice. SATD does not exist as a deployed token. The design has not been audited. Numbers are simulations on stated assumptions, not guarantees. Never send funds to any address claiming to be SATD.
