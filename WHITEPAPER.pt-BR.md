@@ -186,6 +186,24 @@ BTC US$ 90.000 → 99.000 → 81.000 → 90.000 ao longo de 30 dias, sem nunca d
 
 Diferente de um token inverso com rebalanceamento diário (ver BTCDOWN), o usuário da stablecoin não tem volatility decay. O HP termina no zero a zero se o BTC terminar no zero a zero, mais a taxa de estabilidade que ele ganhou.
 
+### 6.4 Obrigação de top-up do HP entre os rolls — verificada por simulação
+
+Um roll não apenas redefine o preço — ele redefine o capital do HP. Depois de cada perna, cada lado precisa travar `M / P1` BTC no novo vault. Se o pagamento do HP for menor que o novo travamento, o HP precisa completar a diferença com fundos próprios; se for maior, ele retira o lucro. O top-up é, portanto, **ilimitado em uma tendência de baixa sustentada**: cada perna de -30% custa ao HP 60% fixos do nocional da perna, e o HP precisa continuar injetando capital novo para manter o vault vivo.
+
+Tendência de baixa sustentada, três pernas de -30% (BTC US$ 90.000 → 63.000 → 44.100 → 30.870, -65,7% no total), vault de US$ 10.000:
+
+| Perna | Preço do BTC | Pagamento ao HP | Top-up do HP | HP injetado até aqui |
+|---|---|---|---|---|
+| 1 | US$ 63.000 (-30%) | US$ 4.000 | US$ 6.000 | US$ 16.000 |
+| 2 | US$ 44.100 (-30%) | US$ 4.000 | US$ 6.000 | US$ 22.000 |
+| 3 | US$ 30.870 (-30%) | US$ 4.000 | US$ 6.000 | US$ 28.000 |
+
+O usuário permanece em US$ 10.000 nas três pernas. O HP injetou US$ 28.000 no total, detém US$ 10.000 no vault, e seu P&L líquido é **-US$ 18.000 (-180% do seu capital inicial de US$ 10.000, -64,3% do total injetado)**. Um long 2x simples de US$ 90.000 a US$ 30.870 teria sido liquidado a -50%; a estrutura de roll mantém o HP vivo, mas só enquanto ele continuar financiando os top-ups.
+
+O P&L da cadeia é a **soma dos retornos 2x por perna sobre um nocional fixo de US$ 10.000, e não 2x a variação total**. Queda e depois alta — US$ 90.000 → 63.000 → 81.900 (BTC -9,0% no total) — deixa o HP no zero a zero (P&L líquido US$ 0): ele injeta US$ 6.000 na perna de queda e retira US$ 6.000 na perna de alta. Um long 2x contínuo estaria em -18% no mesmo caminho. O roll redefine a base de alavancagem a cada perna, e é isso que torna a perda do HP por perna um valor fixo de US$ 6.000 em qualquer direção.
+
+Consequência, já na especificação de interfaces ([DLC_ORACLE_SPEC.md](DLC_ORACLE_SPEC.md) §6.2): **um roll falha de forma segura (fail closed) se o HP não puder fazer o top-up**. O vault é liquidado, não é reaberto, e o SATD do usuário fica resgatável imediatamente. A emissão de novos vaults pausa até que um hedge provider com capital suficiente apresente colateral. Isso é um limite de liveness do mint, e não um risco de solvência para os detentores atuais — o usuário continua sendo pago integralmente na liquidação.
+
 ## 7. Mint, redeem, peg e taxas
 
 ### 7.1 Mint
@@ -227,6 +245,36 @@ A taxa de estabilidade é o pagamento base do HP por fornecer o hedge mesmo quan
 
 Exemplo: oferta de US$ 10.000.000, fundo de US$ 500.000. Um gap crash deixa um déficit de US$ 200.000. O fundo paga. SATD permanece a US$ 1,00. Se o déficit fosse de US$ 700.000, o fundo pagaria US$ 500.000 e os US$ 200.000 restantes seriam um haircut de 2% no resgate até que novas taxas reconstruíssem o fundo.
 
+### Tabela de gap crash — verificada por simulação
+
+Um gap crash salta abaixo do piso do DLC antes que um roll possa ser executado, então o déficit é real: o total de BTC do vault vale menos do que o SATD emitido contra ele. Por vault de US$ 10.000 emitido a US$ 90.000:
+
+| Preço do BTC P1 | Variação | Total do vault | Déficit | Déficit, % da oferta |
+|---|---|---|---|---|
+| US$ 45.000 | -50,0% | US$ 10.000 | US$ 0 | 0,00% |
+| US$ 42.750 | -52,5% | US$ 9.500 | US$ 500 | 5,00% |
+| US$ 40.000 | -55,6% | US$ 8.889 | US$ 1.111 | 11,11% |
+| US$ 30.000 | -66,7% | US$ 6.667 | US$ 3.333 | 33,33% |
+
+O fundo de 5% cobre exatamente um gap crash até **US$ 42.750 (-52,5%)** a partir de uma entrada a US$ 90.000. Gaps mais profundos geram haircut aos detentores: em uma oferta de US$ 10.000.000, um gap até US$ 40.000 deixa um haircut de 6,11% depois que o fundo paga, e um gap até US$ 30.000 deixa um haircut de 28,33%. A fração do déficit é `1 - 2 * (P1 / P0)`, então ela cresce duas vezes mais rápido do que a queda do preço abaixo do piso — o fundo é um amortecedor para gaps moderados, não uma garantia contra um gap extremo. É por isso que o roll antecipado a ±30% e o TWAP de 1 hora importam: o vault nunca deve ficar parado no piso esperando um gap.
+
+### 8.1 Velocidade de formação e de recomposição do fundo — verificada por simulação
+
+O fundo começa em zero. Sua receita é 20% da taxa de estabilidade (padrão de 3% ao ano) mais 50% das taxas de mint e de redeem (0,10% cada) sobre o giro. Isso é dinheiro lento: em uma oferta de US$ 10.000.000, o fundo cresce **0,60% da oferta por ano sem giro, 0,70% com a oferta inteira girando uma vez por ano, 1,10% com giro anual de 5x e 1,80% com giro mensal completo (12x)**.
+
+| Giro anual (oferta emitida E resgatada) | Receita do fundo | Anos para atingir a meta de 5% a partir do zero |
+|---|---|---|
+| 0x (sem giro) | 0,60% da oferta / ano (US$ 60.000) | 8,33 |
+| 1x | 0,70% / ano (US$ 70.000) | 7,14 |
+| 5x | 1,10% / ano (US$ 110.000) | 4,55 |
+| 12x (giro mensal completo) | 1,80% / ano (US$ 180.000) | 2,78 |
+
+Um saque também é lento para recompor. Depois de um saque de US$ 200.000 (fundo de US$ 500.000 → US$ 300.000 em uma oferta de US$ 10.000.000), recompor os US$ 200.000 leva **3,33 anos sem giro, 2,86 com 1x, 1,82 com 5x e 1,11 com 12x**.
+
+Consequência para o design: **o fundo precisa ser constituído (seeded) até a sua meta de 5% antes que o teto de oferta suba acima de US$ 100.000** (ver §12, Fase 3). Lançar com o teto de US$ 100.000 e o fundo vazio deixaria os primeiros detentores sem amortecedor contra gap crash por anos. A constituição pode vir da alocação de lançamento (por exemplo, os hedge providers fundadores apresentam os primeiros 5% como parte do seu colateral) ou de manter o teto em US$ 100.000 até que a receita de taxas forme o fundo — o mecanismo é uma decisão da Fase 3, mas o requisito já está no design: nenhuma elevação de teto sem o fundo completo.
+
+Execute `python3 simulate.py` para reproduzir esta tabela, ou `python3 -m unittest discover -s tests -v` para a suíte completa de testes (`tests/test_simulate.py`, 21 testes).
+
 ## 9. Parâmetros (v0.1)
 
 | Parâmetro | Valor | Por quê |
@@ -240,6 +288,7 @@ Exemplo: oferta de US$ 10.000.000, fundo de US$ 500.000. Um gap crash deixa um d
 | Taxa de mint / redeem | 0,10% cada | Paga o fundo de seguro + HP |
 | Taxa de estabilidade | 1–8% ao ano, padrão 3% | Algorítmica conforme a liquidez de HP |
 | Meta do seguro | 5% da oferta | Cobre um gap crash de até ~5% da oferta |
+| Constituição do fundo de seguro | 5% da oferta antes de o teto subir acima de US$ 100 mil | Só a receita de taxas leva 2,8–8,3 anos para formar o fundo (ver §8.1) |
 | Janela de forced exit | 7 dias | Fuga de censura da L2 para a L1 |
 | Tetos de oferta (em fases) | US$ 100 mil → US$ 1 mi → US$ 10 mi | Ver roadmap; tetos estão em código imutável por fase |
 
@@ -250,6 +299,8 @@ Exemplo: oferta de US$ 10.000.000, fundo de US$ 500.000. Um gap crash deixa um d
 | Conluio de 5-de-7 oráculos | Baixa, mas é o principal risco residual | Oráculos independentes, chaves/fontes públicas, 6-de-7 sob estresse, pausa de disputa |
 | Flash crash >50% em <1h, antes do roll | Baixa | Roll antecipado a ±30%, TWAP de 1h, fundo de seguro de 5%, haircut pro-rata como último recurso |
 | Liquidez de HP seca (ninguém quer long 2x em bear market) | Média | Taxa de estabilidade sobe para 8% ao ano automaticamente; mint pausa, redeem continua aberto |
+| HP não consegue fazer top-up em um roll em tendência de baixa sustentada | Média | Roll falha de forma segura: vault é liquidado, usuário resgatável imediatamente; mint pausa até que um HP capitalizado apresente colateral (§6.4). Cada perna de -30% custa ao HP US$ 6.000 por vault de US$ 10.000, sem limite |
+| Fundo de seguro começa vazio no lançamento | Média | Fundo constituído até a meta de 5% antes de o teto subir acima de US$ 100.000 (§8.1); só a receita de taxas precisa de 2,8–8,3 anos |
 | Bug de implementação em DLC / Taproot | Média | Biblioteca DLC em Rust, 2 auditorias independentes, verificação formal da matemática de pagamento, bug bounty, tetos em fases |
 | Bug no ZK rollup / BitVM2 ou censura do sequenciador | Média | Forced exit para a L1 em 7 dias; o rollup não detém BTC; o DLC ainda precisa da assinatura do oráculo |
 | SATD perde o peg em mercados secundários se o redeem for lento | Baixa | Redeem on-chain e permissionless; arbitragem em §7.3; taxa de redeem de só 0,10% |
@@ -270,9 +321,9 @@ Exemplo: oferta de US$ 10.000.000, fundo de US$ 500.000. Um gap crash deixa um d
 ## 12. Roadmap (proposto)
 
 - **Fase 0 — Spec + simulação (agora):** este whitepaper + `simulate.py`. Sem fundos, sem testnet.
-- **Fase 1 — Protótipo DLC na Signet:** DLC com oráculo único, roll manual, 1 vault, sem valor real. Provar a matemática de pagamento na testnet do Bitcoin.
+- **Fase 1 — Protótipo DLC na Signet:** DLC com oráculo único, roll manual, 1 vault, sem valor real. Provar a matemática de pagamento na testnet do Bitcoin. As interfaces estão definidas em [DLC_ORACLE_SPEC.md](DLC_ORACLE_SPEC.md) (em inglês; termos do vault, CETs, formato de atestação do oráculo, motor do rollup, subconjunto da Fase 1 na §10).
 - **Fase 2 — Oráculo com limiar + testnet do rollup:** oráculo FROST 5-de-7, auto-roll, mint/redeem na testnet de um ZK rollup. Testnet pública, bug bounty.
-- **Fase 3 — Auditoria + mainnet guardada:** 2 auditorias independentes + verificação formal da fórmula de pagamento. Teto de oferta de US$ 100.000 em código imutável. BTC real, usuários reais, limitado.
+- **Fase 3 — Auditoria + mainnet guardada:** 2 auditorias independentes + verificação formal da fórmula de pagamento. Teto de oferta de US$ 100.000 em código imutável. BTC real, usuários reais, limitado. O fundo de seguro é constituído até a sua meta de 5% antes de o teto subir acima de US$ 100.000 (§8.1).
 - **Fase 4 — Escalar só com evidência:** 6 meses sem saque do fundo de seguro e sem depeg >1% por >1 hora → teto de US$ 1.000.000. Mais 6 meses limpos → teto de US$ 10.000.000. Qualquer saque do seguro pausa a escala até um post-mortem público.
 - **Fase 5 — Sem nova escala sem uma segunda auditoria** após qualquer mudança material no conjunto de oráculos, no rollup ou na biblioteca DLC.
 

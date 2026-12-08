@@ -48,6 +48,8 @@ Para US$ 10.000 em 30 dias:
 
 Um fundo de seguro tem como meta 5% da oferta, financiado pelas taxas, para cobrir gap crashes. Se ele se esgotar, qualquer déficit restante é dividido pro-rata pelos detentores no resgate — um haircut transparente, declarado desde o início, e não um bailout escondido.
 
+Dois achados da simulação de vários rolls (§6.4, §8.1 do whitepaper): em uma tendência de baixa sustentada, o hedge provider precisa injetar US$ 6.000 por perna de -30% em um vault de US$ 10.000 — sem limite, US$ 28.000 injetados após três pernas, com P&L líquido de -US$ 18.000 — e o fundo leva 2,8–8,3 anos para se formar só com a receita de taxas, então ele precisa ser constituído até a meta de 5% antes de o teto de oferta subir acima de US$ 100.000.
+
 ## Limites honestos
 
 SATD é **trust-minimized (confiança minimizada), e não 100% trustless**. Essa afirmação seria falsa para qualquer peg em dólar, porque o preço do dólar é um dado externo. A confiança residual é:
@@ -59,13 +61,14 @@ Também não há implantação ativa, auditoria nem garantia de que os números 
 
 ## Rodar a simulação
 
-A matemática de pagamento do whitepaper (§4.3, §6.2, §6.3, §7.4) é verificada por `simulate.py`. Sem chamadas de rede, sem fundos reais.
+A matemática de pagamento do whitepaper (§4.3, §6.2, §6.3, §6.4, §7.4, §8, §8.1) é verificada por `simulate.py` e coberta por uma suíte de testes em `tests/test_simulate.py` (21 testes, só biblioteca padrão). Sem chamadas de rede, sem fundos reais.
 
 ```bash
 python3 simulate.py
+python3 -m unittest discover -s tests -v
 ```
 
-Ele imprime a tabela de liquidação (US$ 81 mil / 99 mil / 45 mil / 180 mil / 117 mil), o rollover em duas pernas (US$ 90 mil → 117 mil → 81 mil), o caminho lateral de 30 dias e o total de taxas de US$ 44,66 — todos iguais aos do whitepaper.
+Ele imprime a tabela de liquidação (US$ 81 mil / 99 mil / 45 mil / 180 mil / 117 mil), o rollover em duas pernas (US$ 90 mil → 117 mil → 81 mil), o caminho lateral de 30 dias e o total de taxas de US$ 44,66 — todos iguais aos do whitepaper. Ele também imprime a tabela de gap crash da §8: o fundo de seguro de 5% cobre exatamente um gap crash até US$ 42.750 (-52,5%) a partir de uma entrada a US$ 90.000; um gap até US$ 40.000 deixa um haircut de 6,11% depois que o fundo paga, e um gap até US$ 30.000 deixa um haircut de 28,33%. A cadeia de vários rolls da §6.4 (três pernas de -30%: HP injeta US$ 28.000, P&L líquido de -US$ 18.000) e a tabela de formação/recomposição do fundo da §8.1 (meta de 5% em 2,78–8,33 anos, conforme o giro) também são impressas.
 
 ## Repositório
 
@@ -75,7 +78,9 @@ Ele imprime a tabela de liquidação (US$ 81 mil / 99 mil / 45 mil / 180 mil / 1
 | [WHITEPAPER.pt-BR.md](WHITEPAPER.pt-BR.md) | Design completo, em português |
 | [README.md](README.md) | Este arquivo, em inglês americano |
 | [README.pt-BR.md](README.pt-BR.md) | Este arquivo |
+| [DLC_ORACLE_SPEC.md](DLC_ORACLE_SPEC.md) | Especificação de interfaces DLC / oráculo (em inglês): termos do vault, CETs, formato de atestação, motor do rollup, subconjunto da Fase 1 |
 | [simulate.py](simulate.py) | Simulação do vault DLC (verificada) |
+| [tests/test_simulate.py](tests/test_simulate.py) | Suíte de testes da matemática de pagamento, cadeia de rolls, taxas e fundo de seguro (21 testes) |
 | [LICENSE](LICENSE) | MIT |
 | [CONTRIBUTING.md](CONTRIBUTING.md) | Como contribuir |
 | [SECURITY.md](SECURITY.md) | Como reportar vulnerabilidades |

@@ -48,6 +48,8 @@ For $10,000 over 30 days:
 
 An insurance fund targets 5% of supply, funded from fees, to cover gap crashes. If it is ever exhausted, any remaining shortfall is shared pro-rata by holders at redemption — a transparent haircut, stated up front, not a hidden bailout.
 
+Two findings from the multi-roll simulation (§6.4, §8.1 of the whitepaper): in a sustained downtrend the hedge provider must top up US$ 6,000 per -30% leg on a US$ 10,000 vault — uncapped, US$ 28,000 injected after three legs for a net P&L of -US$ 18,000 — and the fund takes 2.8–8.3 years to build from fee income alone, so it must be seeded to its 5% target before the supply cap rises above US$ 100,000.
+
 ## Honest limits
 
 SATD is **trust-minimized, not 100% trustless**. That claim would be false for any dollar peg, because the dollar price is external data. The residual trust is:
@@ -59,13 +61,14 @@ There is also no live deployment, no audit, and no guarantee the numbers hold in
 
 ## Run the simulation
 
-The payout math in the whitepaper (§4.3, §6.2, §6.3, §7.4) is verified by `simulate.py`. No network calls, no real funds.
+The payout math in the whitepaper (§4.3, §6.2, §6.3, §6.4, §7.4, §8, §8.1) is verified by `simulate.py` and covered by a test suite in `tests/test_simulate.py` (21 tests, standard library only). No network calls, no real funds.
 
 ```bash
 python3 simulate.py
+python3 -m unittest discover -s tests -v
 ```
 
-It prints the settlement table ($81k / $99k / $45k / $180k / $117k), the two-leg rollover ($90k → $117k → $81k), the sideways 30-day path, and the $44.66 fee total — all matching the whitepaper.
+It prints the settlement table ($81k / $99k / $45k / $180k / $117k), the two-leg rollover ($90k → $117k → $81k), the sideways 30-day path, and the $44.66 fee total — all matching the whitepaper. It also prints the gap-crash table from §8: the 5% insurance fund exactly covers a gap crash down to $42,750 (-52.5%) from a $90,000 entry; a gap to $40,000 leaves a 6.11% haircut after the fund pays, and a gap to $30,000 leaves a 28.33% haircut. The multi-roll chain from §6.4 (three -30% legs: HP injects $28,000, net P&L -$18,000) and the fund build-up/refill table from §8.1 (5% target in 2.78–8.33 years, depending on churn) are printed too.
 
 ## Repository
 
@@ -75,7 +78,9 @@ It prints the settlement table ($81k / $99k / $45k / $180k / $117k), the two-leg
 | [WHITEPAPER.pt-BR.md](WHITEPAPER.pt-BR.md) | Full design, Portuguese |
 | [README.md](README.md) | This file |
 | [README.pt-BR.md](README.pt-BR.md) | This file, Portuguese |
+| [DLC_ORACLE_SPEC.md](DLC_ORACLE_SPEC.md) | DLC / oracle interface spec: vault terms, CETs, attestation format, rollup engine, Phase 1 subset |
 | [simulate.py](simulate.py) | DLC vault simulation (verified) |
+| [tests/test_simulate.py](tests/test_simulate.py) | Test suite for the payout, roll-chain, fee, and insurance-fund math (21 tests) |
 | [LICENSE](LICENSE) | MIT |
 | [CONTRIBUTING.md](CONTRIBUTING.md) | How to contribute |
 | [SECURITY.md](SECURITY.md) | How to report vulnerabilities |
