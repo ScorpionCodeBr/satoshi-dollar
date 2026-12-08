@@ -1,0 +1,451 @@
+# DLC / Oracle Interface Specification (SATD) — v0.1
+
+**Status:** Draft interface spec for Phase 1 (Signet prototype). Not implemented, not audited.
+**Companion docs:** [WHITEPAPER.md](WHITEPAPER.md) (design), [simulate.py](simulate.py) (verified math).
+**Language:** American English.
+
+## 0. Purpose and scope
+
+This document pins down the interfaces between the three pieces of SATD so that
+each can be built and tested independently:
+
+1. **DLC vault** — Bitcoin L1, Taproot 2-of-2 (user + hedge provider).
+2. **Oracle set** — 5-of-7 FROST threshold signatures over a 1-hour TWAP.
+3. **Rollup engine** — mint / redeem / roll accounting (rollup choice still open;
+   this spec is rollup-agnostic on purpose).
+
+It deliberately does **not** decide the two open questions in the whitepaper
+(§13): the rollup choice (Alpen Strata vs Citrea vs custom BitVM2 rollup) and
+whether BULL2 is a tradable token or internal accounting only. Every interface
+below works under either answer. Where BULL2 appears, it is named as an
+accounting entry; a tradable token is a wrapper around the same entry.
+
+All payout numbers in this spec are taken from `simulate.py`, which reproduces
+them. No number here is asserted without a simulation run behind it.
+
+---
+
+## 1. Notation and units
+
+| Symbol | Meaning | Unit |
+|---|---|---|
+| `M` | SATD minted against one vault | USD (1 SATD = $1.00) |
+| `P0` | Entry price, oracle TWAP at mint | USD per BTC |
+| `P1` | Settlement / roll price, oracle TWAP | USD per BTC |
+| `C` | Collateral locked per side, `C = M / P0` | BTC (satoshis on-chain) |
+| `T` | Total locked, `T = 2C` | BTC |
+| `r` | Price ratio, `r = P1 / P0` | dimensionless |
+| `fee_mint`, `fee_redeem` | Mint / redeem fee | 0.10% of `M` each (v0.1) |
+| `apy` | Stability fee | 1–8% APY, default 3% (v0.1) |
+
+**Money on-chain is satoshis, always integers.** All BTC amounts in this spec
+are computed in satoshis with floor division toward the user on any remainder
+of 1 satoshi or less; the dust remainder stays in the vault and is swept to
+the insurance fund at settlement. No floating point on-chain, ever. The
+Python simulation uses floats for readability; an implementation must use
+integer satoshi arithmetic and reproduce the simulation rows in §8 within
+1 satoshi.
+
+**Prices are integers in USD cents** (e.g. $90,000.00 = `9000000` cents).
+TWAP values are rounded to the nearest cent.
+
+**Timestamps are Unix seconds (UTC).**
+
+---
+
+## 2. Vault lifecycle (state machine)
+
+A vault moves through exactly these states. There is no other path.
+
+```
+PROPOSED -> FUNDED -> ACTIVE -> SETTLING -> SETTLED
+                |          |          |
+                |          +-> ROLLING -> ACTIVE (new P0, new vault id)
+                |                     |
+                +-> CANCELLED         +-> DEFAULTED (gap crash, fund pays)
+```
+
+| State | Meaning | Exit condition |
+|---|---|---|
+| `PROPOSED` | Terms agreed (see §3), funding tx not yet confirmed | Funding tx confirms, or 24 h timeout -> `CANCELLED` |
+| `FUNDED` | Both sides locked `C` BTC in the Taproot address; lock proof submitted to the rollup | Rollup verifies lock proof -> `ACTIVE` |
+| `ACTIVE` | Vault live; SATD minted; roll clock running | Maturity (7 days), ±30% roll trigger, or user redeems -> `SETTLING` / `ROLLING` |
+| `SETTLING` | Oracle attestation requested for price `P1` | Valid 5-of-7 attestation -> payout CET broadcast -> `SETTLED` |
+| `ROLLING` | Settlement done; new vault opens at `P0_new = P1` | New vault `FUNDED` -> `ACTIVE`; old vault -> `SETTLED` |
+| `SETTLED` | Payout executed; vault closed | Terminal |
+| `CANCELLED` | Funding timed out or one side never locked | Terminal; any partial lock refunded by timeout path |
+| `DEFAULTED` | Gap crash: vault total < `M` at settlement | Insurance fund covers shortfall (§7); remainder is a pro-rata haircut; terminal |
+
+**Invariants (must hold in every state):**
+
+- I1. The vault address can only spend via a CET signed with a valid oracle
+  attestation, or via the refund/timeout path after its timelock.
+- I2. `user_payout + hp_payout == T` (in satoshis, minus at most 1 sat dust
+  to the insurance fund). The payout never creates or destroys BTC.
+- I3. The user payout is `M / P1` BTC for any `P1` inside `[0.5 * P0, 2.0 * P0]`.
+  Outside the range the vault must already have rolled or defaulted — it must
+  never settle a price outside the range.
+- I4. A vault in `ACTIVE` has exactly one live roll clock: maturity at
+  `created_at + 604800` s (7 days) or the ±30% trigger, whichever comes first.
+- I5. Redemption never pauses except during the automatic circuit breaker
+  (§5.4). Mint may pause when hedge-provider liquidity is exhausted.
+
+---
+
+## 3. Vault setup — `VaultTerms`
+
+The terms are agreed off-chain, then committed on-chain in the funding
+transaction. Both sides sign the terms before either locks funds.
+
+| Field | Type | Value / rule (v0.1) |
+|---|---|---|
+| `vault_id` | 32-byte hash | `sha256(user_pubkey ‖ hp_pubkey ‖ P0 ‖ M ‖ created_at)` |
+| `user_pubkey` | 32-byte x-only Taproot key | User's key |
+| `hp_pubkey` | 32-byte x-only Taproot key | Hedge provider's key |
+| `M` | uint64 | SATD minted, in USD cents (e.g. $10,000 = `1000000`) |
+| `P0` | uint64 | Entry price, USD cents (e.g. $90,000 = `9000000`) |
+| `C_sats` | uint64 | `floor(M_cents / P0_cents * 1e8)` satoshis per side |
+| `maturity_at` | uint64 Unix s | `created_at + 604800` (7 days) |
+| `roll_trigger_bps` | uint16 | `3000` (±30%) |
+| `range_low_bps` | uint16 | `5000` (0.5x floor) |
+| `range_high_bps` | uint16 | `20000` (2.0x cap) |
+| `oracle_set_id` | 32-byte hash | Identifies the 7-oracle set and its aggregate key |
+| `refund_locktime` | uint32 | Block height; refund path unlocks at `maturity_at + 48 h` if never funded |
+| `stability_fee_bps_annual` | uint16 | Default `300` (3% APY); 100–800 allowed |
+| `mint_fee_bps` | uint16 | `10` (0.10%) |
+| `redeem_fee_bps` | uint16 | `10` (0.10%) |
+
+**Setup flow:**
+
+1. User requests a mint of `M` SATD. The rollup matches the cheapest
+   available hedge provider (or the user picks one).
+2. Both sides fetch `P0` from the oracle TWAP endpoint (§5.2) and sign the
+   `VaultTerms`. Neither side may change `P0` after signing.
+3. Each side sends `C_sats` to the Taproot 2-of-2 address derived from
+   `user_pubkey` + `hp_pubkey` (MuSig2 aggregate key; see §4.1).
+4. The rollup verifies both funding transactions are confirmed (1 confirmation
+   on Signet for Phase 1; 6 on mainnet later) and mints `M` SATD minus the
+   mint fee. State: `ACTIVE`.
+
+**Failure modes at setup:** if only one side funds within 24 h, the funded
+side reclaims its lock via the refund path after `refund_locktime`; the vault
+goes to `CANCELLED`. No SATD is minted until both sides are confirmed.
+
+---
+
+## 4. DLC vault — on-chain interface
+
+### 4.1 Funding address
+
+- Taproot output with a MuSig2 aggregate key of `user_pubkey` and
+  `hp_pubkey`. Key-path spend requires both signatures; script-path spend is
+  the CET set (§4.2).
+- The aggregate key is computed with standard MuSig2 key aggregation
+  (BIP 327). Both parties verify the aggregate key matches the terms before
+  funding.
+
+### 4.2 Contract Execution Transactions (CETs)
+
+For each settlement price the oracle might attest, the parties pre-sign a
+CET **before funding**. A CET spends the vault output and pays:
+
+- `user_payout_sats = floor(M / P1 * 1e8)` to the user's address.
+- `hp_payout_sats = T_sats - user_payout_sats` to the HP's address.
+
+The payout function is the only logic the CETs encode:
+
+```
+user_payout(P1) = M / P1            (BTC)
+hp_payout(P1)   = 2C - M / P1       (BTC)
+```
+
+**CET granularity (v0.1):** prices are quantized in 0.5% steps of `P0`
+across the full range `[0.5 * P0, 2.0 * P0]`. That is 301 CETs per vault
+(0.50x, 0.505x, …, 2.00x). The oracle attestation rounds `P1` to the nearest
+quantized step; the rounding error is at most 0.25% of the payout and is
+bounded by construction. Finer granularity (0.1%, 1,501 CETs) is a Phase 2
+optimization, not a correctness requirement.
+
+**Adaptor signatures:** each CET is signed with an adaptor signature keyed to
+the oracle's aggregate public key, so a CET becomes valid only when the
+oracle reveals its signature on the attested price. This is the standard DLC
+construction (see `rust-dlc`): the oracle never holds funds and cannot move
+them; it only unlocks the one CET matching the price it signed.
+
+### 4.3 Settlement flow
+
+1. At maturity, roll trigger, or user redemption, the rollup requests an
+   attestation for the current TWAP price `P1` (§5.3).
+2. The oracle set publishes a signed attestation. The matching CET (nearest
+   0.5% step) becomes spendable.
+3. Either party (or the rollup's keeper) broadcasts the CET. The vault pays
+   out exactly as §4.2 specifies. State: `SETTLED`.
+4. On a roll, the new vault is funded from the settlement outputs in the same
+   flow (§6), and the HP withdraws or tops up the difference.
+
+**Timeout:** if no valid attestation arrives within 24 h of maturity, the
+fallback in §5.5 applies (4-of-7 after a 48-hour timelock, settlement only).
+If still no attestation after 7 days, either party may spend via the refund
+path, splitting `T` 50/50 — a last resort that bounds the damage of a dead
+oracle set to a fair split, not a theft.
+
+---
+
+## 5. Oracle interface
+
+### 5.1 Oracle set
+
+- **7 independent oracles**, different organizations, infrastructure, and
+  jurisdictions. Public identities and public keys.
+- **Threshold:** 5-of-7 FROST Schnorr signatures for a normal attestation;
+  6-of-7 in stress (§5.4). One aggregate public key per set; the DLC checks a
+  single aggregate signature, not seven individual ones.
+- **Key rotation:** a new oracle set means a new `oracle_set_id` and new
+  vaults only. Existing vaults keep the set they were created with. Rotation
+  is a material change and requires a fresh audit note (whitepaper §12,
+  Phase 5).
+
+### 5.2 Price computation (each oracle, independently)
+
+1. Fetch spot BTC/USD from **Binance, Coinbase, Kraken, Bitstamp**.
+2. Take the median of the available sources. Discard any source more than 1%
+   from the median for that round.
+3. Compute the **1-hour TWAP**: time-weighted average of the median price,
+   sampled at least once per minute (60+ samples). A 1-minute spot spike
+   cannot move the TWAP materially.
+4. Round to the nearest USD cent. That is the attested price.
+
+Each oracle publishes its four source prices and its TWAP inputs alongside
+its signature, so anyone can recompute and check it.
+
+### 5.3 Attestation message format
+
+Canonical JSON, keys sorted, no whitespace. The FROST signature covers the
+SHA-256 of this exact byte string.
+
+```json
+{
+  "version": 1,
+  "oracle_set_id": "<hex 32 bytes>",
+  "vault_id": "<hex 32 bytes>",
+  "attestation_type": "settlement | roll_check | maturity",
+  "price_usd_cents": 9000000,
+  "twap_window_seconds": 3600,
+  "twap_start": 1796000000,
+  "twap_end": 1796003600,
+  "sources": ["binance", "coinbase", "kraken", "bitstamp"],
+  "signature": "<hex FROST aggregate Schnorr signature>"
+}
+```
+
+| Field | Rule |
+|---|---|
+| `version` | `1` for v0.1. Bump on any format change; old versions are rejected. |
+| `oracle_set_id` | Must match the vault's terms (§3). |
+| `vault_id` | Must match the vault being settled. |
+| `attestation_type` | `settlement` (redeem/roll), `roll_check` (hourly trigger check), `maturity` (7-day settlement). |
+| `price_usd_cents` | TWAP price, integer cents, inside `[0.5 * P0, 2.0 * P0]` or the attestation is invalid. |
+| `twap_window_seconds` | `3600` for v0.1. |
+| `twap_start` / `twap_end` | Must span exactly the window and end no more than 10 minutes before signing. |
+| `sources` | At least 3 of the 4 sources must be present; a missing source is logged, not fatal. |
+| `signature` | FROST aggregate signature over the SHA-256 of the message with the `signature` field removed. |
+
+**Verification (rollup + any observer):** recompute the message hash, verify
+the aggregate signature against the set's aggregate public key, check the
+price is inside the vault range, check the TWAP window is fresh. All four
+checks must pass before a CET is broadcast.
+
+### 5.4 Circuit breaker (automatic, no human in the loop)
+
+| Condition | Action |
+|---|---|
+| BTC moves >20% in 1 hour (TWAP) | Minting pauses automatically for 1 hour; settlement requires 6-of-7 instead of 5-of-7 |
+| Fewer than 5 oracles sign within 24 h of maturity | Fallback (§5.5) after a 48-hour timelock, settlement only |
+| Attested price outside the vault range | Attestation rejected; vault does not settle; roll/default flow applies |
+| Two conflicting valid attestations for the same vault | Both are rejected; the conflict is published as an incident and a fresh attestation is requested. A set that keeps conflicting is treated as failed and the §5.5 fallback applies |
+
+### 5.5 Fallback settlement
+
+If fewer than 5 oracles sign within 24 h after maturity:
+
+1. A 48-hour timelock starts (publicly visible on the rollup).
+2. After the timelock, a **4-of-7** attestation is accepted — for settlement
+   only, never to mint new vaults.
+3. The fallback attestation is marked `attestation_type: settlement` with an
+   added field `"fallback": true`, and the reason is published.
+
+---
+
+## 6. Rollover interface
+
+### 6.1 Triggers
+
+| Trigger | Check | Action |
+|---|---|---|
+| Maturity | `now >= maturity_at` | Settle at `P1` = TWAP, open new vault at `P0_new = P1` |
+| Early roll | Hourly `roll_check` attestation with `|P / P0 - 1| >= 0.30` | Same as maturity, immediately |
+| User redeem | User burns SATD | Settle at `P1` = TWAP; no new vault |
+
+### 6.2 Roll execution (atomic where the rollup allows it)
+
+1. Settle the old vault at `P1` (§4.3). User keeps `M / P1` BTC; HP keeps
+   the rest.
+2. Open the new vault at `P0_new = P1`. Each side locks `M / P1` BTC.
+3. The HP's balance difference is settled in the same flow: if the HP is owed
+   more than `M / P1` it withdraws the excess; if less, it tops up from its
+   own funds. A roll fails closed if the HP cannot top up: the vault settles
+   and does not reopen, and the user's SATD is redeemable immediately. The
+   top-up is uncapped in a sustained downtrend — each -30% leg costs the HP
+   60% of the leg notional (US$ 6,000 per US$ 10,000 vault); see the
+   quantified roll chain in whitepaper §6.4 and `simulate.py` (`roll_chain`).
+4. The new vault inherits the same `M`, the same fee schedule, and a fresh
+   7-day clock. `vault_id` is new; the old vault id is recorded as
+   `rolled_from` for audit.
+
+**Verified example** (from `simulate.py`, whitepaper §6.2): mint $10,000 at
+$90,000; BTC $117,000 (+30%) on day 5 triggers a roll; user keeps 0.085470
+BTC ($10,000), HP keeps 0.136752 BTC ($16,000), HP withdraws 0.051282 BTC
+($6,000) profit; new vault at $117,000 with each side locking 0.085470 BTC.
+A second roll at $81,000 (-30.8%) leaves the user at $10,000 and the HP at
+$3,846 (-61.5% on that leg, i.e. 2x the -30.8% move).
+
+### 6.3 Auto-roll authorization
+
+At mint, the user may authorize auto-roll (a signed standing instruction to
+the rollup contract). Without it, each roll needs a fresh user signature, and
+a vault that hits maturity without authorization settles instead of rolling —
+the user is paid out and must mint again. Auto-roll never changes `M`, the
+fee schedule, or the oracle set.
+
+---
+
+## 7. Insurance fund interface
+
+- **Target:** 5% of SATD supply, held in BTC in a separate DLC vault with the
+  same oracle set and the same payout rules.
+- **Funding:** 50% of mint/redeem fees + 20% of the stability fee, until the
+  target is reached. Accounting only — the fund is a rollup ledger entry
+  backed by its own vault. Fee income alone is slow: 0.60–1.80% of supply
+  per year, so 2.8–8.3 years to build the 5% target from zero (whitepaper
+  §8.1, `fund_annual_income_frac` / `years_to_fund_target` in `simulate.py`).
+  The fund must therefore be seeded to its target before the supply cap
+  rises above US$ 100,000.
+- **Draw:** only on `DEFAULTED` (gap crash, §2). The rollup computes the
+  shortfall as `max(0, M - 2 * M * (P1 / P0))` and pays from the fund first.
+- **Exhaustion:** any remaining shortfall is a pro-rata haircut on redemption,
+  recorded as `haircut_bps` on the rollup and applied at redeem time until
+  new fees rebuild the fund.
+
+**Verified numbers** (from `simulate.py`, whitepaper §8): per $10,000 vault
+minted at $90,000, the 5% fund exactly covers a gap crash down to $42,750
+(-52.5%). On a $10,000,000 supply with a $500,000 fund, a gap to $40,000
+leaves a 6.11% haircut after the fund pays, and a gap to $30,000 leaves a
+28.33% haircut.
+
+---
+
+## 8. Test vectors (all verified by `simulate.py`)
+
+Run `python3 simulate.py` to reproduce every row. An implementation must
+reproduce these in integer satoshi arithmetic within 1 satoshi.
+
+| Case | P0 | P1 | User BTC | HP BTC | HP return |
+|---|---|---|---|---|---|
+| -10% | $90,000 | $81,000 | 0.123457 | 0.098765 | -20.0% |
+| +10% | $90,000 | $99,000 | 0.101010 | 0.121212 | +20.0% |
+| -50% (floor) | $90,000 | $45,000 | 0.222222 | 0.000000 | -100.0% |
+| +100% (cap) | $90,000 | $180,000 | 0.055556 | 0.166667 | +200.0% |
+| +30% (roll trigger) | $90,000 | $117,000 | 0.085470 | 0.136752 | +60.0% |
+
+Roll chain: $90,000 -> $117,000 -> $81,000 leaves the user at $10,000 after
+both legs; HP ends at $3,846. Sideways $90,000 -> $99,000 -> $81,000 ->
+$90,000 leaves both sides at $10,000. Fees on $10,000 / 30 days: mint $10.00
++ stability (3% APY) $24.66 + redeem $10.00 = **$44.66**.
+
+Gap crash (shortfall = `M * (1 - 2 * P1 / P0)` below the floor):
+
+| P1 | Vault total | Shortfall | % of supply |
+|---|---|---|---|
+| $45,000 | $10,000 | $0 | 0.00% |
+| $42,750 | $9,500 | $500 | 5.00% |
+| $40,000 | $8,889 | $1,111 | 11.11% |
+| $30,000 | $6,667 | $3,333 | 33.33% |
+
+---
+
+## 9. Rollup engine interface (rollup-agnostic)
+
+The rollup holds accounting only — no BTC. Its contract exposes, at minimum:
+
+| Function | Inputs | Effect |
+|---|---|---|
+| `propose_vault(terms)` | `VaultTerms` (§3) | Creates a vault in `PROPOSED` |
+| `confirm_funding(vault_id, tx_proof)` | Vault id + L1 tx proof | `FUNDED` after both sides confirmed |
+| `activate(vault_id)` | Lock proof verified | Mints `M` SATD minus mint fee; `ACTIVE` |
+| `request_attestation(vault_id, type)` | Vault id, attestation type | Asks the oracle set for a §5.3 message |
+| `settle(vault_id, attestation)` | Vault id + signed attestation | Verifies (§5.3), broadcasts CET, pays out; `SETTLED` |
+| `roll(vault_id, attestation)` | Vault id + signed attestation | `settle` + open new vault (§6.2); `ROLLING` -> `ACTIVE` |
+| `redeem(amount, vault_id)` | SATD amount, vault id | Burns SATD, settles at TWAP, pays `M / P` BTC minus redeem fee |
+| `force_exit(vault_id, proof)` | Vault id + BitVM2/ZK proof of DLC ownership | L1 escape if the sequencer censors; 7-day window |
+| `draw_insurance(vault_id, shortfall)` | Vault id, shortfall | Pays from the fund (§7); records any haircut |
+
+**What the rollup must never be able to do:** move vault BTC without a valid
+oracle attestation; change `M`, `P0`, fees, or the oracle set of a live vault;
+pause redemption outside the §5.4 circuit breaker; mint SATD without a
+verified L1 lock proof. These are enforced by making the contract immutable
+at deployment — no admin key, no upgrade proxy (whitepaper §2, principle 4).
+
+---
+
+## 10. Phase 1 subset (Signet prototype)
+
+Phase 1 builds the smallest end-to-end slice of this spec, on Bitcoin
+Signet, with no real value:
+
+1. **Single oracle** (not 5-of-7) signing §5.3 attestations with a plain
+   Schnorr signature. The message format is identical, so the threshold set
+   drops in later without changing the vault or rollup code.
+2. **One vault, manual roll.** `propose_vault` -> `confirm_funding` ->
+   `activate` -> `settle` -> `roll`, driven by a CLI, not the rollup contract.
+3. **301 CETs** at 0.5% steps, adaptor signatures via `rust-dlc` (or an
+   equivalent DLC library — library choice is an implementation decision, not
+   a design decision).
+4. **Test vectors from §8** as the acceptance test: the prototype must
+   reproduce every row on Signet before Phase 2 starts.
+5. **No rollup yet.** The rollup engine (§9) is stubbed by the CLI and a
+   local ledger; the real rollup integration is Phase 2, after the rollup
+   choice is made.
+
+**Exit criteria for Phase 1:** a full mint -> settle -> roll cycle executes on
+Signet with the §8 test vectors reproduced on-chain, and the insurance-fund
+draw path is demonstrated on a simulated gap crash.
+
+---
+
+## 11. Open questions (not decided by this spec)
+
+1. **Rollup choice** (Alpen Strata vs Citrea vs custom BitVM2 rollup) — for
+   Álesson. Decides the bridge proof and the §9 implementation, not the DLC
+   or oracle math.
+2. **BULL2 tradable vs internal accounting** — for Álesson. Either way the
+   HP's position is the §4.2 payout; a tradable token wraps it.
+3. **DLC library** (`rust-dlc` vs a new implementation) — implementation
+   decision for Phase 1; pick the one with the best-maintained adaptor
+   signature support and test it against §8.
+4. **CET granularity** — 0.5% (301 CETs) in v0.1; 0.1% (1,501 CETs) is a
+   Phase 2 optimization.
+5. **Keeper incentives** — who pays to broadcast CETs, and how much. The
+   payout math does not depend on it, but a vault with no keeper stalls.
+   Candidate: a small share of the mint fee funds a keeper bond.
+
+---
+
+## Appendix — message size and cost notes (estimates, not guarantees)
+
+- One §5.3 attestation: ~500 bytes JSON, one FROST aggregate signature.
+- One vault setup: 301 CETs pre-signed off-chain; only the funding tx and
+  the one executed CET touch the chain.
+- On-chain footprint per vault: 1 funding output + 1 CET spend. The roll
+  opens a new vault, so a vault that rolls weekly costs ~2 on-chain
+  transactions per week plus the new funding output.
+- These are design estimates for budgeting testnet work, not fee quotes.
