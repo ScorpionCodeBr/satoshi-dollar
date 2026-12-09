@@ -3,7 +3,8 @@
 
 Verifies every number in WHITEPAPER.md sections 4.3, 5.3, 6.2, 6.3, 7.4
 and 8, plus the boundary behaviour of the roll trigger, the insurance
-fund, and oracle TWAP lag / attestation staleness.
+fund, oracle TWAP lag / attestation staleness, and roll-trigger lag
+(the TWAP-based early roll vs the DLC floor).
 Standard library only; run with:
 
     python3 -m unittest discover -s tests -v
@@ -21,6 +22,9 @@ from simulate import (  # noqa: E402
     MINT,
     P0,
     apply_insurance_fund,
+    cap_crossing_hours,
+    floor_before_twap_roll,
+    floor_crossing_hours,
     fund_annual_income_frac,
     fund_break_even_price,
     hold_mean_return_closed_form,
@@ -30,8 +34,11 @@ from simulate import (  # noqa: E402
     hp_weekly_pnl,
     hp_year_paths,
     needs_roll,
+    price_at_twap_roll_crossing,
     reattest_user_frac,
     roll_chain,
+    roll_lag_path,
+    roll_twap_crossing_hours,
     settle,
     settle_at_attested,
     shortfall,
@@ -519,6 +526,138 @@ class TestStalenessMitigations(unittest.TestCase):
         self.assertAlmostEqual(loss_c, 0.1765, places=4)
         self.assertLess(loss_b, loss_a)
         self.assertLess(loss_a, baseline)
+
+
+class TestRollTriggerLag(unittest.TestCase):
+    """WHITEPAPER.md section 6.2, spec section 5.7: the TWAP-based
+    early roll fires late in a sustained move — and on the downside
+    it can never fire before the DLC floor.
+
+    The TWAP over the window starting at the move is the midpoint of
+    the move so far, so it crosses the +-30% trigger only when the
+    spot has moved +-60%. The floor (0.50x) is hit at 0.50 / |m|
+    hours, the trigger at 0.60 / |m| hours: the floor always comes
+    first in a crash, at any rate. The upside is asymmetric: the cap
+    (2.00x) is hit at 1.00 / m hours, after the trigger at 0.60 / m.
+    """
+
+    def test_twap_crossing_hours_formula(self):
+        """t = 2 * 0.30 / |m| hours of sustained linear move."""
+        cases = [(-0.30, 2.0), (-0.50, 1.2), (-0.60, 1.0),
+                 (-0.80, 0.75), (0.30, 2.0), (0.10, 6.0)]
+        for move, expected in cases:
+            self.assertAlmostEqual(
+                roll_twap_crossing_hours(move), expected, places=9)
+
+    def test_zero_move_never_crosses(self):
+        self.assertEqual(roll_twap_crossing_hours(0.0), math.inf)
+        self.assertIsNone(price_at_twap_roll_crossing(0.0))
+        self.assertEqual(floor_crossing_hours(0.0), math.inf)
+        self.assertEqual(cap_crossing_hours(0.0), math.inf)
+
+    def test_price_at_crossing_is_rate_independent(self):
+        """Any sustained linear crash fires the roll at 0.40x P0,
+        any sustained linear pump at 1.60x P0 — the rate only sets
+        how fast it gets there."""
+        for move in [-0.05, -0.10, -0.30, -0.60, -0.80, -0.95]:
+            self.assertAlmostEqual(
+                price_at_twap_roll_crossing(move), 0.40, places=9)
+        for move in [0.05, 0.10, 0.30, 0.60, 0.80]:
+            self.assertAlmostEqual(
+                price_at_twap_roll_crossing(move), 1.60, places=9)
+
+    def test_floor_always_before_roll_in_crash(self):
+        """Floor at 0.50 / |m| h, trigger at 0.60 / |m| h: the floor
+        is always first, for any crash rate."""
+        for move in [-0.05, -0.10, -0.20, -0.30, -0.50, -0.80, -0.95]:
+            self.assertLess(floor_crossing_hours(move),
+                            roll_twap_crossing_hours(move))
+            self.assertTrue(floor_before_twap_roll(move))
+        self.assertAlmostEqual(floor_crossing_hours(-0.30), 5 / 3, places=9)
+        self.assertAlmostEqual(floor_crossing_hours(-0.50), 1.0, places=9)
+        self.assertAlmostEqual(floor_crossing_hours(-0.80), 0.625, places=9)
+
+    def test_pump_rolls_before_cap(self):
+        """Cap at 1.00 / m h, trigger at 0.60 / m h: a pump always
+        rolls before the cap — the lag is a downside-only failure."""
+        for move in [0.05, 0.10, 0.30, 0.60, 0.80]:
+            self.assertLess(roll_twap_crossing_hours(move),
+                            cap_crossing_hours(move))
+            self.assertFalse(floor_before_twap_roll(move))
+        self.assertAlmostEqual(cap_crossing_hours(0.30), 10 / 3, places=9)
+
+    def test_fast_crash_path_rolls_after_floor(self):
+        """-30%/h for 2 hours: no roll at hour 1 (TWAP -15%), roll at
+        hour 2 (TWAP -40.5%) with spot at $44,100 — 0.49x P0, already
+        below the floor. User $8,235.29, HP $1,564.71 (-84.35%)."""
+        hours = roll_lag_path(MINT, P0, [-0.30, -0.30])
+        self.assertEqual(len(hours), 2)
+        self.assertFalse(hours[0]["roll_fired"])
+        self.assertAlmostEqual(hours[0]["twap"], 76_500.0)
+        self.assertTrue(hours[1]["roll_fired"])
+        self.assertAlmostEqual(hours[1]["twap"], 53_550.0)
+        self.assertAlmostEqual(hours[1]["twap_move_frac"], -0.405, places=9)
+        self.assertAlmostEqual(hours[1]["p_end"], 44_100.0)
+        self.assertLess(hours[1]["p_end"], 0.50 * P0)
+        self.assertAlmostEqual(hours[1]["user_usd"], 8_235.29, places=2)
+        self.assertAlmostEqual(hours[1]["hp_usd"], 1_564.71, places=2)
+        self.assertAlmostEqual(hours[1]["hp_return"], -0.8435, places=4)
+
+    def test_medium_crash_path(self):
+        """-15%/h: roll at hour 3 (TWAP -33.2%), spot $55,271.25
+        (0.61x P0, above the floor). User keeps 91.89% of the peg,
+        HP $3,093.31 (-69.07%)."""
+        hours = roll_lag_path(MINT, P0, [-0.15] * 4)
+        self.assertEqual(len(hours), 3)
+        self.assertTrue(hours[2]["roll_fired"])
+        self.assertAlmostEqual(hours[2]["twap"], 60_148.125, places=3)
+        self.assertAlmostEqual(hours[2]["p_end"], 55_271.25, places=2)
+        self.assertGreater(hours[2]["p_end"], 0.50 * P0)
+        self.assertAlmostEqual(hours[2]["user_usd"], 9_189.19, places=2)
+        self.assertAlmostEqual(hours[2]["hp_usd"], 3_093.31, places=2)
+
+    def test_slow_crash_path_rolls_in_time(self):
+        """-10%/h: roll at hour 4 (TWAP -30.7%), spot $59,049
+        (0.66x P0, well above the floor). Slow crashes roll in time;
+        fast ones do not — the failure mode is speed, not size."""
+        hours = roll_lag_path(MINT, P0, [-0.10] * 6)
+        self.assertEqual(len(hours), 4)
+        self.assertTrue(hours[3]["roll_fired"])
+        self.assertAlmostEqual(hours[3]["twap"], 62_329.50, places=2)
+        self.assertAlmostEqual(hours[3]["p_end"], 59_049.0)
+        self.assertAlmostEqual(hours[3]["user_usd"], 9_473.68, places=2)
+        self.assertAlmostEqual(hours[3]["hp_usd"], 3_648.32, places=2)
+
+    def test_pump_path_rolls_before_cap(self):
+        """+30%/h: roll at hour 2 (TWAP +49.5%), spot $152,100
+        (1.69x P0, below the 2.00x cap). The user gains 13.04%,
+        the HP keeps $22,495.65."""
+        hours = roll_lag_path(MINT, P0, [0.30, 0.30])
+        self.assertEqual(len(hours), 2)
+        self.assertTrue(hours[1]["roll_fired"])
+        self.assertAlmostEqual(hours[1]["twap"], 134_550.0)
+        self.assertAlmostEqual(hours[1]["p_end"], 152_100.0)
+        self.assertLess(hours[1]["p_end"], 2.00 * P0)
+        self.assertAlmostEqual(hours[1]["user_usd"], 11_304.35, places=2)
+        self.assertAlmostEqual(hours[1]["hp_usd"], 22_495.65, places=2)
+
+    def test_flat_path_never_rolls(self):
+        """Small moves around the entry never reach the trigger."""
+        hours = roll_lag_path(MINT, P0, [-0.05, 0.05, -0.05, 0.05])
+        self.assertEqual(len(hours), 4)
+        self.assertTrue(all(not h["roll_fired"] for h in hours))
+
+    def test_spot_trigger_would_fire_before_floor(self):
+        """Candidate (b) fires when the spot move reaches 18.18%
+        (spot_trigger_move at a 10% threshold) — at 0.1818 / |m|
+        hours, always before the floor at 0.50 / |m| hours. This is
+        quantified evidence for the Phase 2 decision, not the
+        decision itself."""
+        self.assertAlmostEqual(spot_trigger_move(0.10), 2 / 11, places=9)
+        for move in [-0.10, -0.30, -0.60, -0.80]:
+            t_spot = spot_trigger_move(0.10) / abs(move)
+            self.assertLess(t_spot, floor_crossing_hours(move))
+            self.assertLess(t_spot, roll_twap_crossing_hours(move))
 
 
 class TestHedgeProviderEconomics(unittest.TestCase):

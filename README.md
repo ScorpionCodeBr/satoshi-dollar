@@ -61,7 +61,7 @@ There is also no live deployment, no audit, and no guarantee the numbers hold in
 
 ## Run the simulation
 
-The payout math in the whitepaper (§4.3, §5.3, §5.4, §6.2, §6.3, §6.4, §7.4, §7.5, §8, §8.1) is verified by `simulate.py` and covered by a test suite in `tests/test_simulate.py` (51 tests, standard library only). No network calls, no real funds.
+The payout math in the whitepaper (§4.3, §5.3, §5.4, §6.2, §6.3, §6.4, §7.4, §7.5, §8, §8.1) is verified by `simulate.py` and covered by a test suite in `tests/test_simulate.py` (62 tests, standard library only). No network calls, no real funds.
 
 ```bash
 python3 simulate.py
@@ -81,7 +81,7 @@ It prints the settlement table ($81k / $99k / $45k / $180k / $117k), the two-leg
 | [DLC_ORACLE_SPEC.md](DLC_ORACLE_SPEC.md) | DLC / oracle interface spec: vault terms, CETs, attestation format, rollup engine, Phase 1 subset |
 | [PHASE1_PLAN.md](PHASE1_PLAN.md) | Phase 1 implementation plan: Signet DLC prototype, work packages WP1–WP7, acceptance tests, exit criteria |
 | [simulate.py](simulate.py) | DLC vault simulation (verified) |
-| [tests/test_simulate.py](tests/test_simulate.py) | Test suite for the payout, roll-chain, fee, insurance-fund, oracle-staleness, staleness-mitigation, and hedge-provider-economics math (51 tests) |
+| [tests/test_simulate.py](tests/test_simulate.py) | Test suite for the payout, roll-chain, fee, insurance-fund, oracle-staleness, staleness-mitigation, roll-trigger-lag, and hedge-provider-economics math (62 tests) |
 | [LICENSE](LICENSE) | MIT |
 | [CONTRIBUTING.md](CONTRIBUTING.md) | How to contribute |
 | [SECURITY.md](SECURITY.md) | How to report vulnerabilities |

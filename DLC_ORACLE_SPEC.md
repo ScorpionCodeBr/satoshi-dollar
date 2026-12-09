@@ -306,6 +306,52 @@ gap crash, and the v0.1 rule stays the 1-hour TWAP — the cost is disclosed,
 not hidden. Mitigation candidates are quantified in whitepaper §5.4 and
 open question §11.6, for Phase 2.
 
+### 5.7 Roll-trigger lag: the TWAP roll cannot fire before the floor in a fast crash
+
+The early roll (§6.1) is checked hourly against the 1-hour TWAP, not the
+spot price, and the TWAP lags the spot by half the move so far. In a
+sustained linear move at `m` per hour the TWAP crosses the ±30% trigger
+after `2 × 0.30 / |m|` hours — and the spot price at that moment is
+always 0.40 × `P0` in a crash (1.60 × `P0` in a pump), whatever the rate,
+because the TWAP is the midpoint of the move so far. The DLC floor
+(0.50 × `P0`) is hit after `0.50 / |m|` hours, always before the trigger:
+
+| Sustained move | TWAP crosses ±30% | Spot at trigger | Floor (0.50×) hit |
+|---|---|---|---|
+| -30%/h | 2.00 h | 0.40× ($36,000) | 1.67 h — floor first |
+| -50%/h | 1.20 h | 0.40× ($36,000) | 1.00 h — floor first |
+| -60%/h | 1.00 h | 0.40× ($36,000) | 0.83 h — floor first |
+| -80%/h | 0.75 h | 0.40× ($36,000) | 0.62 h — floor first |
+| +30%/h | 2.00 h | 1.60× ($144,000) | cap (2.00×) at 3.33 h — roll first |
+
+The failure mode is speed, not size: a slow crash rolls in time, a fast
+one does not. Hour-by-hour roll checks (price linear inside each hour,
+compounding across hours; settlement at the TWAP, marked at the true spot):
+
+| Move | Roll fires | TWAP at roll | Spot at roll | User | HP |
+|---|---|---|---|---|---|
+| -30%/h | Hour 2 | $53,550 (-40.5%) | $44,100 (0.49×, below floor) | $8,235.29 | $1,564.71 (-84.4%) |
+| -15%/h | Hour 3 | $60,148 (-33.2%) | $55,271 (0.61×) | $9,189.19 | $3,093.31 (-69.1%) |
+| -10%/h | Hour 4 | $62,330 (-30.7%) | $59,049 (0.66×) | $9,473.68 | $3,648.32 (-63.5%) |
+| +30%/h | Hour 2 | $134,550 (+49.5%) | $152,100 (1.69×, below cap) | $11,304.35 | $22,495.65 (+125.0%) |
+
+Two consequences. First, the whitepaper §4.4 claim that the vault
+"rolls long before the floor is reached" holds only for slow moves; in a
+sustained fast crash the roll still fires at the next hourly check, but
+settled at the TWAP while the spot is below the floor — the user's loss
+is staleness (§5.6), not a fund shortfall, because the CET payout is
+fixed by the attested TWAP, which stays inside the DLC range. Second,
+this is a second reason the spot-trigger candidate (§11.6 (b)) matters:
+it fires when the spot move reaches 18.18%, i.e. after 0.61 h of a
+-30%/h crash, before the floor at 1.67 h. That is quantified evidence
+for the Phase 2 decision, not the decision itself — the v0.1 rule stays
+the 1-hour TWAP.
+
+Verified by `simulate.py` (`roll_twap_crossing_hours`,
+`price_at_twap_roll_crossing`, `floor_crossing_hours`,
+`cap_crossing_hours`, `floor_before_twap_roll`, `roll_lag_path`) and
+covered by 11 tests in `tests/test_simulate.py`.
+
 ---
 
 ## 6. Rollover interface
@@ -315,7 +361,7 @@ open question §11.6, for Phase 2.
 | Trigger | Check | Action |
 |---|---|---|
 | Maturity | `now >= maturity_at` | Settle at `P1` = TWAP, open new vault at `P0_new = P1` |
-| Early roll | Hourly `roll_check` attestation with `|P / P0 - 1| >= 0.30` | Same as maturity, immediately |
+| Early roll | Hourly `roll_check` attestation with `|P / P0 - 1| >= 0.30` | Same as maturity, immediately — but see §5.7: in a sustained fast crash the spot price reaches the DLC floor before the TWAP trigger can fire, so the roll settles at the TWAP with the spot already below the floor |
 | User redeem | User burns SATD | Settle at `P1` = TWAP; no new vault |
 
 ### 6.2 Roll execution (atomic where the rollup allows it)
@@ -536,7 +582,12 @@ draw path is demonstrated on a simulated gap crash.
    +21.43% for (b) to be worse than the 1-hour TWAP in a -30% crash
    hour. The trigger only fires during a big move, which is exactly
    when distorting the spot is most profitable, so (b) needs a spot
-   source that cannot be moved cheaply under stress.
+   source that cannot be moved cheaply under stress. New evidence
+   (§5.7, roll-trigger lag): (b) also fixes the downside roll — it
+   fires at a 18.18% spot move, 0.61 h into a -30%/h crash, before
+   the floor at 1.67 h, while the TWAP roll fires only after the
+   floor. This strengthens (b)'s case for Phase 2; it does not
+   decide it.
    (c) refuse a stale attestation and re-attest a fresh window —
    if the crash continues at -30%/h the fresh TWAP is $53,550 and
    the user still loses 17.65%, one hour later; if the price goes
