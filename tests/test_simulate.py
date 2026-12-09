@@ -2,7 +2,7 @@
 """Tests for the SATD DLC vault math in simulate.py.
 
 Verifies every number in WHITEPAPER.md sections 4.3, 5.2, 5.3, 5.4, 5.5,
-5.6, 5.7, 6.2, 6.3, 7.4 and 8, plus the boundary behaviour of the roll
+5.6, 5.7, 6.2, 6.3, 6.5, 7.4 and 8, plus the boundary behaviour of the roll
 trigger, the insurance fund, oracle TWAP lag / attestation staleness,
 roll-trigger lag (the TWAP-based early roll vs the DLC floor), CET
 quantization error (spec section 4.2), circuit-breaker lag (spec
@@ -39,21 +39,29 @@ from simulate import (  # noqa: E402
     floor_crossing_hours,
     fund_annual_income_frac,
     fund_break_even_price,
+    fund_income_with_roll_fees,
     hold_mean_return_closed_form,
+    holding_cost_apy,
     hour_over_hour_twap_move,
     hp_breakeven_fee_closed_form,
     hp_mean_return_closed_form,
     hp_walkaway_threshold,
+    hp_walkaway_threshold_with_roll_fees,
     hp_weekly_pnl,
     hp_year_paths,
+    maturity_rolls_per_year,
     median_price,
     needs_roll,
     price_at_twap_roll_crossing,
     quantized_price,
     reattest_user_frac,
     roll_chain,
+    roll_fee_frac,
     roll_lag_path,
+    roll_onchain_cost_sats,
+    roll_onchain_cost_usd,
     roll_twap_crossing_hours,
+    rolls_per_year_mc,
     satoshi_floor_loss_frac,
     settle,
     settle_at_attested,
@@ -64,9 +72,12 @@ from simulate import (  # noqa: E402
     spot_distortion_user_frac,
     spot_trigger_move,
     stability_fee,
+    thirty_day_cost,
     twap_lag_user_frac,
     twap_of_linear_move,
     twap_window,
+    user_value_after_rolls,
+    annual_roll_cost_frac,
     years_to_fund_target,
 )
 
@@ -1136,6 +1147,164 @@ class TestMedianRobustness(unittest.TestCase):
         self.assertAlmostEqual(
             source_drag_frac([89_000, 90_000, 91_000], 1, 0.0222),
             0.0111, places=4)
+class TestRollCost(unittest.TestCase):
+    def test_roll_fee_frac_readings(self):
+        """The three readings of whether a roll charges fees: free 0,
+        mint 0.10%, both 0.20% of the notional per roll."""
+        self.assertEqual(roll_fee_frac("free"), 0.0)
+        self.assertAlmostEqual(roll_fee_frac("mint"), 0.001)
+        self.assertAlmostEqual(roll_fee_frac("both"), 0.002)
+        with self.assertRaises(ValueError):
+            roll_fee_frac("sometimes")
+
+    def test_maturity_rolls_per_year(self):
+        """7-day clock: 365 / 7 = 52.14 maturity rolls a year."""
+        self.assertAlmostEqual(maturity_rolls_per_year(), 365 / 7, places=6)
+        self.assertAlmostEqual(maturity_rolls_per_year(30), 365 / 30,
+                              places=6)
+
+    def test_rolls_mc_zero_vol_is_exactly_maturity_only(self):
+        """At zero volatility no early roll ever fires: exactly 52
+        rolls (52 weeks of 7 days inside 365 days, the last window
+        unclosed), mean = median = min = max = 52."""
+        r = rolls_per_year_mc(0.0)
+        self.assertEqual(r["mean"], 52)
+        self.assertEqual(r["median"], 52)
+        self.assertEqual(r["min"], 52)
+        self.assertEqual(r["max"], 52)
+
+    def test_rolls_mc_is_deterministic(self):
+        """Same seed twice gives the same roll-count distribution."""
+        self.assertEqual(rolls_per_year_mc(0.8),
+                         rolls_per_year_mc(0.8))
+
+    def test_rolls_mc_early_rolls_are_rare_at_btc_vol(self):
+        """At 80% annual vol (BTC-like) the maturity clock dominates:
+        mean 52.00, median 52, at most one extra roll in 2,000 paths.
+        Daily closes understate intraday crossings, so this is a
+        lower bound on the early-roll rate — and it is still ~0."""
+        r = rolls_per_year_mc(0.8)
+        self.assertAlmostEqual(r["mean"], 52.00, places=2)
+        self.assertEqual(r["median"], 52)
+        self.assertLessEqual(r["max"], 53)
+
+    def test_rolls_mc_rises_with_volatility(self):
+        """Higher volatility means more early rolls: the mean at 120%
+        vol is above the mean at 80% vol, and the max reaches 56."""
+        r80 = rolls_per_year_mc(0.8)
+        r120 = rolls_per_year_mc(1.2)
+        self.assertGreater(r120["mean"], r80["mean"])
+        self.assertAlmostEqual(r120["mean"], 52.84, places=2)
+        self.assertEqual(r120["median"], 53)
+        self.assertEqual(r120["max"], 56)
+
+    def test_annual_roll_cost_frac(self):
+        """52.14 rolls/yr: free 0%, mint 5.21%/yr, both 10.43%/yr."""
+        rolls = maturity_rolls_per_year()
+        self.assertEqual(annual_roll_cost_frac(rolls, "free"), 0.0)
+        self.assertAlmostEqual(annual_roll_cost_frac(rolls, "mint"),
+                              0.0521, places=4)
+        self.assertAlmostEqual(annual_roll_cost_frac(rolls, "both"),
+                              0.1043, places=4)
+
+    def test_thirty_day_cost_free_reproduces_section_7_4(self):
+        """Reading 'free' reproduces the whitepaper section 7.4 table
+        exactly: $10 mint + $10 redeem + $24.66 stability = $44.66."""
+        c = thirty_day_cost(MINT, "free")
+        self.assertAlmostEqual(c["rolls"], 30 / 7, places=6)
+        self.assertAlmostEqual(c["roll_fees_usd"], 0.0)
+        self.assertAlmostEqual(c["total_usd"], 44.66, places=2)
+
+    def test_thirty_day_cost_charged_readings(self):
+        """4.29 rolls in 30 days: 'mint' adds $42.86 of roll fees
+        (total $87.51), 'both' adds $85.71 (total $130.37) — 2.9x
+        the table's $44.66."""
+        c_mint = thirty_day_cost(MINT, "mint")
+        self.assertAlmostEqual(c_mint["roll_fees_usd"], 42.86, places=2)
+        self.assertAlmostEqual(c_mint["total_usd"], 87.51, places=2)
+        c_both = thirty_day_cost(MINT, "both")
+        self.assertAlmostEqual(c_both["roll_fees_usd"], 85.71, places=2)
+        self.assertAlmostEqual(c_both["total_usd"], 130.37, places=2)
+        for c in (c_mint, c_both):
+            parts = (c["mint_fee_usd"] + c["redeem_fee_usd"]
+                     + c["roll_fees_usd"] + c["stability_fee_usd"])
+            self.assertAlmostEqual(parts, c["total_usd"], places=6)
+
+    def test_user_value_after_rolls_compounds_down(self):
+        """If the user pays, the fee compounds geometrically: after
+        52 rolls $9,493.04 under 'mint' (-5.07%) and $9,011.31 under
+        'both' (-9.89%); fee-free rolls leave the peg untouched."""
+        self.assertAlmostEqual(user_value_after_rolls(MINT, 52, "free"),
+                              10_000.0)
+        self.assertAlmostEqual(user_value_after_rolls(MINT, 52, "mint"),
+                              9_493.04, places=2)
+        self.assertAlmostEqual(user_value_after_rolls(MINT, 52, "both"),
+                              9_011.31, places=2)
+
+    def test_holding_cost_apy(self):
+        """Total annual holder cost: 3.00% APY free, 8.21% 'mint',
+        13.43% 'both' — the roll fee, not the stability fee, is the
+        dominant cost of holding SATD under the charged readings."""
+        rolls = maturity_rolls_per_year()
+        self.assertAlmostEqual(holding_cost_apy(rolls, "free"), 0.03)
+        self.assertAlmostEqual(holding_cost_apy(rolls, "mint"), 0.0821,
+                              places=4)
+        self.assertAlmostEqual(holding_cost_apy(rolls, "both"), 0.1343,
+                              places=4)
+
+    def test_fund_income_with_roll_fees(self):
+        """Roll fees are the fund's main income under the charged
+        readings: at zero churn the fund grows 0.60%/yr (free, 5%
+        target in 8.33 yr), 3.21%/yr ('mint', 1.56 yr) and 5.81%/yr
+        ('both', 0.86 yr)."""
+        rolls = maturity_rolls_per_year()
+        for reading, rate, years in [("free", 0.006, 8.33),
+                                     ("mint", 0.0321, 1.56),
+                                     ("both", 0.0581, 0.86)]:
+            income = fund_income_with_roll_fees(rolls, reading)
+            self.assertAlmostEqual(income, rate, places=4)
+            self.assertAlmostEqual(
+                years_to_fund_target(0.0, 0.05, income), years, places=2)
+
+    def test_roll_onchain_cost(self):
+        """~370 vB per roll (1 CET + 1 funding tx): 7,400 sats at
+        20 sats/vB = $6.66 at $90,000, $347.27/yr at 52.14 rolls —
+        3.47% of notional a year, more than the 3% stability fee.
+        Cost scales linearly with the fee rate."""
+        self.assertEqual(roll_onchain_cost_sats(20), 7_400)
+        self.assertEqual(roll_onchain_cost_sats(5), 1_850)
+        self.assertAlmostEqual(roll_onchain_cost_usd(20, P0), 6.66,
+                              places=2)
+        self.assertAlmostEqual(roll_onchain_cost_usd(5, P0), 1.665,
+                              places=3)
+        self.assertAlmostEqual(roll_onchain_cost_usd(100, P0), 33.30,
+                              places=2)
+        self.assertAlmostEqual(
+            roll_onchain_cost_usd(20, P0) * maturity_rolls_per_year(),
+            347.27, places=2)
+
+    def test_walkaway_threshold_with_zero_roll_cost_matches_analytic(self):
+        """With no roll cost the bisection reproduces the closed-form
+        walk-away threshold (-33.5%/yr at 80% vol, 3% fee)."""
+        self.assertAlmostEqual(
+            hp_walkaway_threshold_with_roll_fees(0.80, annual_roll_cost=0.0),
+            hp_walkaway_threshold(0.80), places=3)
+
+    def test_walkaway_threshold_rises_when_hp_pays_roll_fees(self):
+        """If the HP pays, its bear tolerance shrinks by roughly the
+        annual roll cost: -33.5% (free) -> -30.9% ('mint', 5.21%/yr)
+        -> -28.3% ('both', 10.43%/yr) at 80% vol."""
+        rolls = maturity_rolls_per_year()
+        t_free = hp_walkaway_threshold_with_roll_fees(0.80)
+        t_mint = hp_walkaway_threshold_with_roll_fees(
+            0.80, annual_roll_cost=annual_roll_cost_frac(rolls, "mint"))
+        t_both = hp_walkaway_threshold_with_roll_fees(
+            0.80, annual_roll_cost=annual_roll_cost_frac(rolls, "both"))
+        self.assertAlmostEqual(t_free, -0.335, places=2)
+        self.assertAlmostEqual(t_mint, -0.309, places=2)
+        self.assertAlmostEqual(t_both, -0.283, places=2)
+        self.assertLess(t_free, t_mint)
+        self.assertLess(t_mint, t_both)
 
 
 if __name__ == "__main__":

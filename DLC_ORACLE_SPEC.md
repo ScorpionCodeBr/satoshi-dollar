@@ -438,6 +438,22 @@ covered by 11 tests in `tests/test_simulate.py`.
    7-day clock. `vault_id` is new; the old vault id is recorded as
    `rolled_from` for audit.
 
+   Whether a roll charges a fee is NOT specified here and is an open
+   question (§11.7): the fee schedule is inherited, but no rule says the
+   mint fee (0.10%) is charged again on the new vault, or the redeem fee
+   on the old one. The three readings — free, mint-only, mint+redeem —
+   are priced in whitepaper §6.5 and `simulate.py` (`roll_fee_frac`,
+   `thirty_day_cost`, `user_value_after_rolls`, `holding_cost_apy`,
+   `fund_income_with_roll_fees`, `roll_onchain_cost_usd`,
+   `hp_walkaway_threshold_with_roll_fees`; 15 tests): the §7.4 table
+   ($44.66 per 30 days) holds only under the free reading; under
+   mint+redeem the 30-day cost is $130.37 and the holder loses 9.89%
+   of the peg a year to roll fees alone. Every roll also touches L1
+   twice (one CET + one funding tx, ~370 vB at WP2 budgeting
+   estimates): $6.66 per roll at 20 sats/vB, 3.47% of notional a year
+   — more than the 3% stability fee. Phase 2 must pick a reading and
+   a payer together; the rollup engine must not assume either.
+
 **Verified example** (from `simulate.py`, whitepaper §6.2): mint $10,000 at
 $90,000; BTC $117,000 (+30%) on day 5 triggers a roll; user keeps 0.085470
 BTC ($10,000), HP keeps 0.136752 BTC ($16,000), HP withdraws 0.051282 BTC
@@ -690,6 +706,20 @@ draw path is demonstrated on a simulated gap crash.
    attestation service (PHASE1_PLAN.md WP3) must log the 15-minute
    TWAP alongside the 1-hour TWAP, so the Phase 2 decision is made
    from real attestation data, not only from this simulation.
+7. **Roll fees — reading and payer** — the spec never says whether a
+   roll charges the mint fee, the redeem fee, both, or neither, and
+   the whitepaper §7.4 table (one mint + one redeem per 30 days) is
+   only true if rolls are free. The three readings are quantified in
+   WHITEPAPER.md §6.5 and `simulate.py` (15 tests): a 7-day clock
+   means ~52 rolls a year at any volatility up to 80% (Monte Carlo,
+   2,000 paths; early rolls add <1/yr even at 120% vol), so under
+   "mint+redeem" the holder pays 10.43%/yr in roll fees and loses
+   9.89% of the peg a year, and the fund reaches its 5% target in
+   0.86 years instead of 8.33 — the same fees that bleed the holder
+   build the fund. The L1 cost is separate and undecided too: ~370
+   vB per roll (1 CET + 1 funding tx), $6.66 at 20 sats/vB, 3.47% of
+   notional a year. Phase 2 must pick a reading and a payer together
+   and state both in the token terms; not decided here.
 
 ---
 

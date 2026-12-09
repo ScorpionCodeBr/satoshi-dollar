@@ -757,6 +757,210 @@ def hp_year_paths(mu_log, sigma, fee_apy=0.03, n_paths=20000,
             - (statistics.mean(hp_rets) - fee_apy)),
     }
 
+# ---------------------------------------------------------------------------
+# Roll cost (WHITEPAPER.md section 6.5, DLC_ORACLE_SPEC.md 6.2)
+#
+# The design never states whether a roll charges fees, and the whitepaper
+# section 7.4 table assumes one mint and one redeem per 30 days — but the
+# maturity clock is 7 days, so a holder who stays 30 days goes through
+# ~4.3 rolls, and a holder who stays a year through ~52. Three readings:
+#   "free" — a roll charges nothing; the section 7.4 table stands as
+#     written and a roll is pure plumbing.
+#   "mint" — the new vault charges the 0.10% mint fee (the old vault's
+#     settlement is not a redeem, so no redeem fee).
+#   "both" — the old vault charges the 0.10% redeem fee and the new
+#     vault charges the 0.10% mint fee: 0.20% per roll.
+# The spec says the new vault "inherits the same M, the same fee
+# schedule" (section 6.2) — a schedule, not a charge. Which reading
+# holds is a Phase 2 decision; this section prices all three.
+#
+# Who pays is equally undecided. The two natural payers bound the
+# damage: if the USER pays, the fee compounds off the user's peg
+# ((1 - f)^N after N rolls); if the HP pays, it comes straight off
+# the HP's expected return in section 7.5 and moves the walk-away
+# threshold up. Either way the cost is real — the only question is
+# whose balance sheet it lands on.
+#
+# On top of the protocol fees, every roll touches L1 twice: one CET
+# broadcast settles the old vault and one funding transaction opens
+# the new one. The vsize figures below are ESTIMATES for budgeting
+# (a 2-input P2TR funding tx ~170 vB, a 1-input 2-output CET ~200 vB,
+# 370 vB per roll) — the real numbers come from WP2/WP5, when the
+# transactions are actually built. The fee rate is whatever the
+# mempool charges that day; the table prices 5/20/50/100 sats/vB.
+# ---------------------------------------------------------------------------
+
+def roll_fee_frac(reading, mint_fee_bps=10, redeem_fee_bps=10):
+    """Protocol fee per roll as a fraction of the notional M.
+
+    "free" 0; "mint" the mint fee only; "both" mint + redeem.
+    """
+    if reading == "free":
+        return 0.0
+    if reading == "mint":
+        return mint_fee_bps / 10_000
+    if reading == "both":
+        return (mint_fee_bps + redeem_fee_bps) / 10_000
+    raise ValueError("reading must be 'free', 'mint' or 'both'")
+
+def maturity_rolls_per_year(cycle_days=7):
+    """Maturity rolls per year on the 7-day clock: 365 / 7 = 52.14."""
+    return 365.0 / cycle_days
+
+def rolls_per_year_mc(sigma, seed=20261209, n_paths=2000, cycle_days=7,
+                      days=365, threshold=0.30):
+    """Monte Carlo: rolls per year at annual log volatility `sigma`.
+
+    Daily log returns N(0, sigma^2 / 365); the price walks from P0 and
+    the vault rolls when the daily close is >= 30% from the window
+    start, or at the 7-day maturity — whichever comes first. Returns
+    mean/median/p90/min/max of the roll count across paths.
+    Daily closes UNDERSTATE early rolls slightly (an intraday hourly
+    crossing inside a day is missed), so the counts are a lower bound
+    on the early-roll rate; the maturity count itself is exact.
+    Deterministic for a fixed seed (random.Random).
+    """
+    rng = random.Random(seed)
+    sig_d = sigma / math.sqrt(365)
+    counts = []
+    for _ in range(n_paths):
+        price = 1.0
+        win_start = 1.0
+        days_left = cycle_days
+        rolls = 0
+        for _ in range(days):
+            price *= math.exp(rng.gauss(0, sig_d))
+            days_left -= 1
+            if abs(price / win_start - 1) >= threshold or days_left == 0:
+                rolls += 1
+                win_start = price
+                days_left = cycle_days
+        counts.append(rolls)
+    counts.sort()
+    return {
+        "sigma": sigma,
+        "n_paths": n_paths,
+        "mean": statistics.mean(counts),
+        "median": statistics.median(counts),
+        "p90": counts[int(0.90 * n_paths)],
+        "min": counts[0],
+        "max": counts[-1],
+    }
+
+def annual_roll_cost_frac(rolls_per_year, reading,
+                          mint_fee_bps=10, redeem_fee_bps=10):
+    """Protocol roll fees per year as a fraction of the notional."""
+    return rolls_per_year * roll_fee_frac(reading, mint_fee_bps,
+                                          redeem_fee_bps)
+
+def thirty_day_cost(mint, reading, stability_apy=0.03, days=30,
+                    cycle_days=7, mint_fee_bps=10, redeem_fee_bps=10):
+    """Worked 30-day holder cost under each roll-fee reading.
+
+    One mint at the start, one redeem at the end, the stability fee
+    for `days`, and one roll fee per maturity roll inside the window
+    (days / cycle_days rolls). Returns the components and the total.
+    At reading "free" this reproduces the whitepaper section 7.4
+    table ($44.66 on $10,000); at "both" it is $130.37.
+    """
+    n_rolls = days / cycle_days
+    mint_fee = mint * mint_fee_bps / 10_000
+    redeem_fee = mint * redeem_fee_bps / 10_000
+    roll_fees = mint * n_rolls * roll_fee_frac(
+        reading, mint_fee_bps, redeem_fee_bps)
+    stab = stability_fee(mint, stability_apy, days)
+    return {
+        "mint_fee_usd": mint_fee,
+        "redeem_fee_usd": redeem_fee,
+        "rolls": n_rolls,
+        "roll_fees_usd": roll_fees,
+        "stability_fee_usd": stab,
+        "total_usd": mint_fee + redeem_fee + roll_fees + stab,
+    }
+
+def user_value_after_rolls(mint, n_rolls, reading,
+                           mint_fee_bps=10, redeem_fee_bps=10):
+    """User's USD value after `n_rolls` if the user pays the roll fee.
+
+    Each roll takes the fee fraction off the user's balance, so the
+    value compounds down geometrically: M * (1 - f)^N. At 52 rolls a
+    year the "mint" reading leaves $9,493.04 (-5.07%) and "both"
+    leaves $9,011.31 (-9.89%) — the "stable" coin bleeds up to a
+    tenth of its value a year to roll fees alone, before the 3%
+    stability fee.
+    """
+    f = roll_fee_frac(reading, mint_fee_bps, redeem_fee_bps)
+    return mint * (1 - f) ** n_rolls
+
+def holding_cost_apy(rolls_per_year, reading, stability_apy=0.03,
+                     mint_fee_bps=10, redeem_fee_bps=10):
+    """Total annual cost of holding SATD if the user pays roll fees.
+
+    Roll fees per year plus the stability fee: 3.00% APY at reading
+    "free", 8.21% at "mint", 13.43% at "both" (52.14 rolls/yr).
+    """
+    return (annual_roll_cost_frac(rolls_per_year, reading,
+                                  mint_fee_bps, redeem_fee_bps)
+            + stability_apy)
+
+def fund_income_with_roll_fees(rolls_per_year, reading,
+                               stability_apy=0.03, annual_churn=0.0,
+                               mint_fee_bps=10, redeem_fee_bps=10):
+    """Annual insurance-fund income (fraction of supply) with roll fees.
+
+    Same base as fund_annual_income_frac (20% of the stability fee +
+    50% of mint/redeem fees on churn) plus 50% of the mint fee — and
+    of the redeem fee under "both" — charged on every roll, if the
+    whole supply rolls. Roll fees are the fund's main income under
+    readings "mint" and "both": at 52.14 rolls/yr the fund grows
+    3.21%/yr ("mint", 5% target in 1.56 years) or 5.81%/yr ("both",
+    0.86 years), against 0.60%/yr and 8.33 years with fee-free rolls
+    at zero churn. The same fees that bleed the holder build the
+    fund — the trade-off is one number, not two.
+    """
+    base = fund_annual_income_frac(stability_apy, annual_churn)
+    return base + rolls_per_year * roll_fee_frac(
+        reading, mint_fee_bps, redeem_fee_bps) * 0.5
+
+def roll_onchain_cost_sats(fee_rate_sats_vb, funding_vbytes=170,
+                           cet_vbytes=200):
+    """L1 cost of one roll in satoshis at `fee_rate_sats_vb`.
+
+    One CET broadcast (settle the old vault) plus one funding
+    transaction (open the new vault): 370 vB at the default sizes.
+    """
+    return (funding_vbytes + cet_vbytes) * fee_rate_sats_vb
+
+def roll_onchain_cost_usd(fee_rate_sats_vb, btc_price,
+                          funding_vbytes=170, cet_vbytes=200):
+    """L1 cost of one roll in USD at a BTC price."""
+    return (roll_onchain_cost_sats(fee_rate_sats_vb, funding_vbytes,
+                                   cet_vbytes) / 1e8 * btc_price)
+
+def hp_walkaway_threshold_with_roll_fees(sigma, fee_apy=0.03,
+                                         annual_roll_cost=0.0, weeks=52):
+    """HP walk-away drift threshold if the HP pays the roll fees.
+
+    Same decision as hp_walkaway_threshold — the HP continues only
+    while the expected 1-year P&L of a fresh vault is positive — with
+    the annual roll cost subtracted from the expected return. Solved
+    by bisection on hp_mean_return_closed_form; with zero roll cost
+    it reproduces hp_walkaway_threshold exactly. At 80% volatility
+    the threshold moves from -33.5%/yr (fee-free rolls) to -30.9%
+    ("mint", 5.21%/yr) and -28.3% ("both", 10.43%/yr): whoever pays
+    the roll fees, the HP's bear-market tolerance shrinks by roughly
+    the annual roll cost.
+    """
+    lo, hi = -2.0, 2.0
+    for _ in range(100):
+        mid = (lo + hi) / 2
+        if (hp_mean_return_closed_form(mid, sigma, fee_apy, weeks)
+                - annual_roll_cost < 0):
+            lo = mid
+        else:
+            hi = mid
+    return (lo + hi) / 2
+
 def show(label, mint, p0, p1):
     r = settle(mint, p0, p1)
     print(f"{label}: P {p0:,.0f} -> {p1:,.0f} ({(p1/p0-1)*100:+.0f}%) | "
@@ -1105,4 +1309,55 @@ if __name__ == "__main__":
     print("  can drag it 1.00% without tripping the discard; three own it")
     print("  outright. The feed tolerates a minority of bad sources, not")
     print("  a majority — the same shape as the 5-of-7 trust assumption.")
-    print("\nAll rows match WHITEPAPER.md sections 4.3, 5.2, 5.3, 5.4, 5.5, 5.6, 5.7, 6.2, 6.3, 6.4, 7.4, 7.5, 8, 8.1.")
+    print("\n-- Roll cost: the fee the design never prices (section 6.5) --")
+    print("  (the 7-day maturity clock means ~52 rolls a year; the section")
+    print("   7.4 table assumes one mint + one redeem per 30 days, which")
+    print("   is only true if rolls are fee-free. Three readings:)")
+    rolls_yr = maturity_rolls_per_year()
+    for sigma in [0.0, 0.4, 0.8, 1.2]:
+        r = rolls_per_year_mc(sigma)
+        print(f"  Rolls/yr at {sigma:.0%} annual vol (MC, 2,000 paths): "
+              f"mean {r['mean']:.2f}, median {r['median']:.0f}, p90 "
+              f"{r['p90']}, range {r['min']}-{r['max']} — the maturity "
+              f"clock dominates; early rolls add <1/yr even at 120% vol.")
+    for reading in ["free", "mint", "both"]:
+        c30 = thirty_day_cost(MINT, reading)
+        print(f"  Reading '{reading}': fee/roll "
+              f"{roll_fee_frac(reading)*100:.2f}% | 30-day cost "
+              f"${c30['total_usd']:.2f} (mint ${c30['mint_fee_usd']:.2f} + "
+              f"rolls {c30['rolls']:.2f}x ${MINT*roll_fee_frac(reading):.2f} "
+              f"= ${c30['roll_fees_usd']:.2f} + redeem "
+              f"${c30['redeem_fee_usd']:.2f} + stability "
+              f"${c30['stability_fee_usd']:.2f}) | annual roll cost "
+              f"{annual_roll_cost_frac(rolls_yr, reading)*100:.2f}% | "
+              f"user after 52 rolls "
+              f"${user_value_after_rolls(MINT, 52, reading):,.2f} | "
+              f"holding cost "
+              f"{holding_cost_apy(rolls_yr, reading)*100:.2f}% APY | "
+              f"fund income "
+              f"{fund_income_with_roll_fees(rolls_yr, reading)*100:.2f}%/yr "
+              f"-> 5% target in "
+              f"{years_to_fund_target(0.0, 0.05, fund_income_with_roll_fees(rolls_yr, reading)):.2f} yr")
+    print("  The same fees that bleed the holder build the fund: under")
+    print("  'both' the fund reaches its 5% target in 0.86 years from")
+    print("  roll fees alone, against 8.33 years with fee-free rolls at")
+    print("  zero churn. The trade-off is one number, not two — Phase 2")
+    print("  must pick a payer and a reading together.")
+    print("  On-chain cost per roll (~370 vB: 1 CET + 1 funding tx):")
+    for rate in [5, 20, 50, 100]:
+        usd = roll_onchain_cost_usd(rate, P0)
+        print(f"    {rate} sats/vB: "
+              f"{roll_onchain_cost_sats(rate):,} sats = ${usd:.2f}/roll, "
+              f"${usd*rolls_yr:,.2f}/yr "
+              f"({usd*rolls_yr/MINT*100:.2f}% of notional/yr)")
+    print("  At 20 sats/vB the L1 cost alone is 3.47%/yr — more than the")
+    print("  3% stability fee. At 100 sats/vB it is 17.36%/yr: the roll")
+    print("  cadence, not the fee schedule, is the binding cost driver.")
+    print("  If the HP pays the protocol roll fees, its walk-away drift")
+    print("  threshold (80% vol, 3% fee) moves from "
+          f"{hp_walkaway_threshold(0.80)*100:.1f}%/yr (free rolls) to "
+          f"{hp_walkaway_threshold_with_roll_fees(0.80, annual_roll_cost=annual_roll_cost_frac(rolls_yr, 'mint'))*100:.1f}% "
+          f"('mint') and "
+          f"{hp_walkaway_threshold_with_roll_fees(0.80, annual_roll_cost=annual_roll_cost_frac(rolls_yr, 'both'))*100:.1f}% "
+          f"('both').")
+    print("\nAll rows match WHITEPAPER.md sections 4.3, 5.2, 5.3, 5.4, 5.5, 5.6, 5.7, 6.2, 6.3, 6.4, 6.5, 7.4, 7.5, 8, 8.1.")

@@ -345,6 +345,28 @@ O P&L da cadeia é a **soma dos retornos 2x por perna sobre um nocional fixo de 
 
 Consequência, já na especificação de interfaces ([DLC_ORACLE_SPEC.md](DLC_ORACLE_SPEC.md) §6.2): **um roll falha de forma segura (fail closed) se o HP não puder fazer o top-up**. O vault é liquidado, não é reaberto, e o SATD do usuário fica resgatável imediatamente. A emissão de novos vaults pausa até que um hedge provider com capital suficiente apresente colateral. Isso é um limite de liveness do mint, e não um risco de solvência para os detentores atuais — o usuário continua sendo pago integralmente na liquidação.
 
+### 6.5 Custo do roll — a taxa que o desenho nunca precifica — verificado por simulação
+
+A tabela da §7.4 precifica um mint e um redeem por 30 dias. Mas o relógio de vencimento é de 7 dias, então um detentor que fica 30 dias passa por ~4,3 rolls e um detentor que fica um ano passa por ~52 — e nem o whitepaper nem a especificação dizem se um roll cobra taxa. A especificação diz apenas que o novo vault "herda o mesmo `M`, o mesmo cronograma de taxas" (§6.2) — um cronograma, não uma cobrança. Três leituras, precificadas no mesmo vault de US$ 10.000:
+
+| Leitura | Taxa por roll | Custo em 30 dias (base §7.4) | Custo anual de rolls | Usuário após 52 rolls (se o usuário pagar) | Custo de deter / ano |
+|---|---|---|---|---|---|
+| (a) Roll gratuito | 0 | US$ 44,66 | 0,00% | US$ 10.000,00 | 3,00% ao ano |
+| (b) Taxa de mint no novo vault | 0,10% | US$ 87,51 | 5,21% | US$ 9.493,04 | 8,21% ao ano |
+| (c) Redeem + mint | 0,20% | US$ 130,37 | 10,43% | US$ 9.011,31 | 13,43% ao ano |
+
+A tabela da §7.4 só é verdadeira na leitura (a). Na leitura (c), o custo em 30 dias é 2,9x o da tabela, e um detentor que paga a taxa do roll perde 9,89% da paridade em um ano só com taxas de roll, antes da taxa de estabilidade de 3% — a "stablecoin" sangra um décimo do seu valor por ano. A contagem de rolls não é a saída: um Monte Carlo de retornos log diários (2.000 caminhos) encontra ~52 rolls por ano em qualquer volatilidade até 80% (média 52,00, máximo 53) e 52,84 a 120% de volatilidade — o relógio de vencimento domina, os rolls antecipados somam menos de um por ano mesmo num mercado selvagem. (Fechamentos diários subestimam levemente os cruzamentos intradiários, então esses são limites inferiores para a taxa de rolls antecipados.)
+
+Quem paga também não está decidido, e os dois pagadores naturais delimitam o dano. Se o **usuário** paga, a taxa compõe sobre o saldo do usuário (`M * (1 - f)^N`). Se o **HP** paga, ela sai direto do retorno esperado do HP na §7.5 e desloca o limite de saída para cima: a 80% de volatilidade, a tendência abaixo da qual um HP racional abandona o vault passa de **−33,5% ao ano** (rolls gratuitos) para **−30,9%** na leitura (b) e **−28,3%** na leitura (c). De qualquer forma, o custo é real — a única pergunta é em qual balanço ele cai.
+
+As mesmas taxas que sangram o detentor constroem o fundo de seguro, porque o fundo recebe 50% das taxas de mint/redeem. Com giro zero, o fundo cresce 0,60% da oferta por ano na leitura (a) — 8,33 anos até a meta de 5% — mas 3,21% ao ano na leitura (b) (1,56 ano) e 5,81% ao ano na leitura (c) (0,86 ano). O trade-off é um número só, não dois: cobrar taxas de roll financia o fundo de seguro em menos de um ano e cobra do detentor até 13,43% ao ano por isso; rolls gratuitos mantêm a detenção barata e deixam o fundo dependente da constituição inicial (§8.1).
+
+Além das taxas do protocolo, cada roll toca a L1 duas vezes — uma transmissão de CET liquida o vault antigo, uma transação de funding abre o novo — cerca de 370 vB por roll nas estimativas de orçamento do WP2 (uma transação de funding P2TR de 2 entradas ~170 vB, uma CET de 1 entrada e 2 saídas ~200 vB; os tamanhos reais virão do WP2/WP5). A 20 sats/vB, isso é US$ 6,66 por roll, US$ 347,27 por ano num vault de US$ 10.000 — 3,47% do nocional por ano, mais que a taxa de estabilidade de 3%. A 5 sats/vB, é 0,87% ao ano; a 100 sats/vB, é 17,36% ao ano. A cadência dos rolls, e não o cronograma de taxas, é o fator de custo dominante — e a justificativa da tabela de parâmetros da §9 para o ciclo de 7 dias ("longo o bastante para limitar as taxas") só vale na leitura (a).
+
+A Fase 2 precisa escolher uma leitura e um pagador juntos, e declarar ambos nos termos do token: um detentor não consegue precificar o SATD até que a taxa do roll seja precificada, e um HP não consegue precificar o hedge até saber se é ele quem paga. Esta seção não escolhe nenhum dos dois — ela precifica os três, para que a decisão seja tomada a partir de números.
+
+Rode `python3 simulate.py` para reproduzir esta seção, ou `python3 -m unittest discover -s tests -v` para a suíte completa de testes (`tests/test_simulate.py`, 112 testes).
+
 ## 7. Mint, redeem, peg e taxas
 
 ### 7.1 Mint
@@ -399,7 +421,7 @@ As médias de Monte Carlo concordam com as fórmulas fechadas dentro de 0,4 pont
 
 **Achado 4 — risco de caminho: o HP precisa de bolso fundo.** A média é lisonjeira; o caminho é brutal. Mesmo num ano parado, **34,9%** dos HPs em algum momento perdem mais do que seus US$ 10.000 iniciais (P&L acumulado abaixo de −US$ 10.000), o percentil 10 do ano é **−136,4%**, e os top-ups brutos são em média **430% do capital inicial** (US$ 43.000 num vault de US$ 10.000) ao longo de 52 rolls. O HP típico precisa ter cerca de **US$ 6.600 de capital de reserva** (mediana do capital extra de pico) além do lock inicial pronto para injetar no pior ponto do ano — US$ 8.600 em média. Um HP pequeno com exatamente US$ 10.000 e sem reserva é eliminado pelo caminho, não pela expectativa. O recrutamento de HPs é, portanto, um problema de *capital*, não de taxa: o design precisa de HPs com reservas, ou de um mercado BULL2 que espalhe a posição entre muitos detentores (uma decisão aberta, §13).
 
-Rode `python3 simulate.py` para reproduzir esta tabela, ou `python3 -m unittest discover -s tests -v` para a suíte completa de testes (`tests/test_simulate.py`, 97 testes).
+Rode `python3 simulate.py` para reproduzir esta tabela, ou `python3 -m unittest discover -s tests -v` para a suíte completa de testes (`tests/test_simulate.py`, 112 testes).
 
 ## 8. Fundo de seguro
 
@@ -438,7 +460,7 @@ Um saque também é lento para recompor. Depois de um saque de US$ 200.000 (fund
 
 Consequência para o design: **o fundo precisa ser constituído (seeded) até a sua meta de 5% antes que o teto de oferta suba acima de US$ 100.000** (ver §12, Fase 3). Lançar com o teto de US$ 100.000 e o fundo vazio deixaria os primeiros detentores sem amortecedor contra gap crash por anos. A constituição pode vir da alocação de lançamento (por exemplo, os hedge providers fundadores apresentam os primeiros 5% como parte do seu colateral) ou de manter o teto em US$ 100.000 até que a receita de taxas forme o fundo — o mecanismo é uma decisão da Fase 3, mas o requisito já está no design: nenhuma elevação de teto sem o fundo completo.
 
-Execute `python3 simulate.py` para reproduzir esta tabela, ou `python3 -m unittest discover -s tests -v` para a suíte completa de testes (`tests/test_simulate.py`, 97 testes).
+Execute `python3 simulate.py` para reproduzir esta tabela, ou `python3 -m unittest discover -s tests -v` para a suíte completa de testes (`tests/test_simulate.py`, 112 testes).
 
 ## 9. Parâmetros (v0.1)
 
@@ -446,7 +468,7 @@ Execute `python3 simulate.py` para reproduzir esta tabela, ou `python3 -m unitte
 |---|---|---|
 | Colateral por lado | 100% do valor emitido | Total travado de 200%, usuário eficiente em capital a 1:1 |
 | Intervalo do DLC | [0,5x, 2,0x] P0 | HP zera a -50%, usuário permanece inteiro; teto a +100% |
-| Ciclo de roll | 7 dias | Curto o bastante para limitar o drift do oráculo, longo o bastante para limitar as taxas |
+| Ciclo de roll | 7 dias | Curto o bastante para limitar o drift do oráculo; "longo o bastante para limitar as taxas" só vale se os rolls forem gratuitos — ver §6.5 |
 | Gatilho de roll antecipado | ±30% em relação a P0 | Bem dentro do intervalo, deixa 20 pontos de margem até o piso |
 | Limiar do oráculo | 5-de-7 FROST, 6-de-7 sob estresse | Nenhum oráculo sozinho pode mentir; sob estresse é preciso supermaioria |
 | TWAP do oráculo | 1 hora | Elimina manipulação por pico isolado |
