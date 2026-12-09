@@ -162,9 +162,22 @@ hp_payout(P1)   = 2C - M / P1       (BTC)
 **CET granularity (v0.1):** prices are quantized in 0.5% steps of `P0`
 across the full range `[0.5 * P0, 2.0 * P0]`. That is 301 CETs per vault
 (0.50x, 0.505x, …, 2.00x). The oracle attestation rounds `P1` to the nearest
-quantized step; the rounding error is at most 0.25% of the payout and is
-bounded by construction. Finer granularity (0.1%, 1,501 CETs) is a Phase 2
-optimization, not a correctness requirement.
+quantized step. The rounding error is bounded by construction, but the
+bound is price-dependent, not a flat 0.25% as v0.1 first stated: the
+steps are absolute fractions of `P0` (a fixed $450 at the 0.5% step),
+so the relative error is `(step / 2) / (P_q / P0)` — 0.50% at the floor
+step, 0.25% at the peg, 0.125% at the cap. The mean absolute error over
+a uniformly distributed settlement price is 0.116%. Nearest rounding is
+symmetric (zero-mean); floor rounding would be one-sided in the user's
+favour and twice as large (up to 1.00% at the floor, paid by the HP),
+so nearest rounding is the rule. The sub-satoshi `floor()` in the
+payout loses less than 0.000005% on a $10,000 mint — negligible.
+Finer granularity (0.1%, 1,501 CETs) is a Phase 2 optimization, not a
+correctness requirement; 0.25% steps (601 CETs, worst 0.25% at the
+floor) are the cheap way to buy back headroom if Phase 4's 1% depeg
+budget is measured at settlement. All bounds are verified by
+`simulate.py` (CET quantization section) and `tests/test_simulate.py`
+(`TestCETQuantization`).
 
 **Adaptor signatures:** each CET is signed with an adaptor signature keyed to
 the oracle's aggregate public key, so a CET becomes valid only when the
@@ -218,6 +231,27 @@ oracle set to a fair split, not a theft.
 Each oracle publishes its four source prices and its TWAP inputs alongside
 its signature, so anyone can recompute and check it.
 
+**Discard corner (measured, not assumed).** The discard rule can empty
+the set: when the sample splits 2-2 more than 2% apart, the median sits
+between the clusters and every source is more than 1% from it, so the
+rule as written discards all four. The simulation models the natural
+fallback — keep the unfiltered median and flag the round — and the
+Phase 1 oracle service (PHASE1_PLAN.md WP3) must define that fallback
+and log it whenever it happens, not silently assume one. The live case
+is two frozen sources in a crash: true price $63,000, two sources stuck
+at $90,000, fallback attests $76,500 (21.43% above the true price).
+One frozen source is harmless (0.00% drag). Robustness of the rule as
+specified (verified by `simulate.py`: `median_price`,
+`attested_median`, `source_drag_frac`; 12 tests): one bad source cannot
+move the median at all, for any size of push; two can drag it up to
+1.00% without tripping the discard (at exactly +2% they sit 0.99% from
+the moved median — the boundary is not symmetric, since two sources
+pushed -2% empty the set instead); three own the median outright, the
+drag is the full push, and the discard fires on the honest source
+instead. With honest sources spread $89,000 / $90,000 / $91,000, the
+discard can amplify a small push: middle source +0.56% attests +0.84%.
+See whitepaper §5.7.
+
 ### 5.3 Attestation message format
 
 Canonical JSON, keys sorted, no whitespace. The FROST signature covers the
@@ -263,6 +297,26 @@ checks must pass before a CET is broadcast.
 | Fewer than 5 oracles sign within 24 h of maturity | Fallback (§5.5) after a 48-hour timelock, settlement only |
 | Attested price outside the vault range | Attestation rejected; vault does not settle; roll/default flow applies |
 | Two conflicting valid attestations for the same vault | Both are rejected; the conflict is published as an incident and a fresh attestation is requested. A set that keeps conflicting is treated as failed and the §5.5 fallback applies |
+
+**Which "20% in 1 hour (TWAP)" means (measured, not assumed).** The
+breaker reads a TWAP, not the spot price, and this spec does not pin
+which comparison it reads. Two readings, 2x apart (verified by
+`simulate.py`: `breaker_twap_move_within_window`,
+`breaker_spot_move_needed`, `breaker_fires_within_window`,
+`hour_over_hour_twap_move`, `breaker_fires_hour_over_hour`; 8 tests):
+(a) within-window — the hour's TWAP against the window-start price;
+the TWAP moves half the spot move, so the breaker needs a sustained
+spot move beyond ±40% in the hour, and a -30%/h crash never fires it;
+(b) hour-over-hour — this hour's TWAP against the previous hour's;
+consecutive TWAPs differ by the full hourly move, so the breaker fires
+at |m| > 20%, but only at the second hourly check. The "20%" in the
+headline is reading (b); under reading (a) the breaker is a ±40%/h
+device. Firing changes nothing about the settlement itself — it pauses
+minting and raises the threshold; the user still settles at the TWAP.
+The Phase 1 oracle service (PHASE1_PLAN.md WP3) must record which
+reading it implements in its runbook so the two are never confused in
+an incident. The rule itself is unchanged in v0.1. See whitepaper
+§5.6.
 
 ### 5.5 Fallback settlement
 
@@ -487,6 +541,39 @@ beyond 18.18%; a spot distorted by +5% costs the user 4.76%, by +10%
 9.09%, and +21.43% is the break-even against the baseline. None of the
 three is decided in v0.1; the vectors are the Phase 2 decision's input.
 
+Circuit breaker (§5.4; threshold 20%, strict `>`; honest price $90,000):
+
+| Spot move in 1 hour | Within-window TWAP move | Breaker (a) | Hour-over-hour TWAP move | Breaker (b) |
+|---|---|---|---|---|
+| -30% | -15% | silent | -30% | fires (hour 2) |
+| -40% | -20% | silent | -40% | fires |
+| -41% | -20.5% | fires | -41% | fires |
+| +30% | +15% | silent | +30% | fires (hour 2) |
+| +50% | +25% | fires | +50% | fires |
+
+The within-window reading needs a spot move beyond ±40% in the hour
+(`breaker_spot_move_needed` = 2 × threshold). A -30%/h crash never
+fires it; the hour-over-hour reading fires at the second hourly check
+(TWAP $76,500 → $53,550 = -30.00%).
+
+Median of sources (§5.2; honest price $90,000; 1% discard, strict `>`):
+
+| Bad sources | Push | Attested price | Drag | Discard |
+|---|---|---|---|---|
+| 1 of 4 | +5% | $90,000 | 0.00% | pushed source discarded |
+| 2 of 4 | +2% | $90,900 | +1.00% | nothing discarded |
+| 2 of 4 | -2% | $89,100 | -1.00% | set emptied — fallback |
+| 2 of 4 | +5% | $92,250 | +2.50% | set emptied — fallback |
+| 3 of 4 | +2% | $91,800 | +2.00% | honest source discarded |
+| 3 of 4 | +5% | $94,500 | +5.00% | honest source discarded |
+
+Frozen sources, crash to a true $63,000: one frozen at $90,000 →
+attested $63,000 (0.00% drag); two frozen → 2-2 split, discard empties
+the set, fallback attests $76,500 (+21.43%). Honest spread $89,000 /
+$90,000 / $91,000, middle source pushed +0.56% → attested drag +0.84%
+(the discard removes the honest $89,000 source); pushed +2.22% →
+attested drag +1.11% (capped at the gap to the next honest source).
+
 ---
 
 ## 9. Rollup engine interface (rollup-agnostic)
@@ -550,8 +637,10 @@ draw path is demonstrated on a simulated gap crash.
 3. **DLC library** (`rust-dlc` vs a new implementation) — implementation
    decision for Phase 1; pick the one with the best-maintained adaptor
    signature support and test it against §8.
-4. **CET granularity** — 0.5% (301 CETs) in v0.1; 0.1% (1,501 CETs) is a
-   Phase 2 optimization.
+4. **CET granularity** — 0.5% (301 CETs) in v0.1, worst error 0.50% at
+   the floor step (§4.2, whitepaper §5.5); 0.25% (601 CETs, worst 0.25%)
+   or 0.1% (1,501 CETs) are Phase 2 options if the 1% depeg budget is
+   measured at settlement.
 5. **Keeper incentives** — who pays to broadcast CETs, and how much. The
    payout math does not depend on it, but a vault with no keeper stalls.
    Candidate: a small share of the mint fee funds a keeper bond.

@@ -47,7 +47,10 @@ is a recorded haircut — spec §7).
   Schnorr signature (the 5-of-7 FROST set drops in during Phase 2 without
   changing the vault or the message format).
 - 301 CETs at 0.5% steps across `[0.5x, 2.0x]` of `P0`, with adaptor
-  signatures keyed to the oracle key.
+  signatures keyed to the oracle key. Quantization bound verified:
+  worst 0.50% at the floor step, 0.25% at the peg (spec §4.2,
+  whitepaper §5.5) — the spec's old flat "at most 0.25%" claim was
+  wrong below the peg and is corrected there.
 - A local ledger stub standing in for the rollup engine (spec §9): it records
   vault state, mints/releases the notional SATD accounting, and tracks the
   insurance fund. It holds no BTC and is replaced by the real rollup in
@@ -122,6 +125,17 @@ prototype/
 
 Set up the test network plumbing and prove coins can move.
 
+**Preparation (done 2026-12-09, no Signet activity yet).** The environment
+check ran on the build machine (`python3 scripts/check_signet_env.py`,
+4 tests in `tests/test_signet_env.py`): Python 3.12.3 present;
+`bitcoind`, `bitcoin-cli`, `cargo`, and `rustc` all absent — WP1 cannot
+execute here yet. Install steps, faucet and key rules, and the
+acceptance checklist are recorded in
+[`prototype/WP1_ENVIRONMENT.md`](prototype/WP1_ENVIRONMENT.md) so the
+builder who runs WP1 does not re-discover the starting state. Re-run
+the check after installing and confirm all four tools report present
+before requesting faucet coins.
+
 1. Run `bitcoind` in Signet mode (or connect to a public Signet RPC).
 2. Generate fresh user and hedge-provider testnet keys; fund both from the
    Signet faucet.
@@ -178,7 +192,12 @@ logs the 15-minute TWAP alongside the 1-hour TWAP on every attestation
 (spec §11.6, candidate (a)) — it is not used for settlement in Phase 1,
 but the Phase 2 staleness decision must be made from real attestation
 data, not only from the simulation, so both numbers must exist in the
-Signet run's logs.
+Signet run's logs. The service logs the same evidence for the two
+measurements added in 2026-12-09: the four source prices, the attested
+median, and every discard decision (spec §5.2, whitepaper §5.7), and it
+records in the runbook which circuit-breaker reading it implements —
+within-window or hour-over-hour (spec §5.4, whitepaper §5.6) — so the
+two are never confused in an incident.
 
 ### WP4 — CLI lifecycle driver and local ledger
 
@@ -336,6 +355,18 @@ Every number in this plan was reproduced from `simulate.py` before writing:
   `shortfall(10000, 90000, 42750)` = **$500** (5.00% of supply).
 - Collateral: `10000 / 90000` = 0.111111 BTC per side, 0.222222 BTC total.
 - Roll trigger: `needs_roll(90000, 117000)` is true at +30%.
+- Circuit breaker: `breaker_twap_move_within_window(-0.30)` = -15% (the
+  within-window reading never fires in a -30%/h crash);
+  `breaker_spot_move_needed()` = 0.40; `hour_over_hour_twap_move(-0.30)`
+  = -0.30 (the hour-over-hour reading fires at the second hourly check).
+- Median of sources: `attested_median([90000, 90000, 91800, 91800])` =
+  $90,900 (+1.00%, nothing discarded); `attested_median([90000, 90000,
+  94500, 94500])` = $92,250 (+2.50%, discard emptied, fallback);
+  `attested_median([63000, 63000, 90000, 90000])` = $76,500 (two frozen
+  sources, +21.43% vs the true price).
+- WP1 environment: `python3 scripts/check_signet_env.py` reports Python
+  3.12.3 present and `bitcoind`, `bitcoin-cli`, `cargo`, `rustc` missing
+  on the build machine (see `prototype/WP1_ENVIRONMENT.md`).
 
 Re-run with `python3 simulate.py` and `python3 -m unittest discover -s tests`.
 An implementation must reproduce the §8 rows in integer satoshi arithmetic

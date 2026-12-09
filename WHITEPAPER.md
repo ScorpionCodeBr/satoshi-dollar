@@ -215,6 +215,69 @@ All numbers verified by `simulate.py` (`twap_window`, `short_twap_user_frac`, `s
 
 All numbers verified by `simulate.py` (`twap_of_linear_move`, `settle_at_attested`, `twap_lag_user_frac`) and covered by 9 tests in `tests/test_simulate.py`.
 
+### 5.5 CET quantization — a second, much smaller rounding
+
+On top of the TWAP lag, settlement rounds the attested price to the nearest CET — prices are quantized in 0.5% steps of `P0` (spec §4.2), 301 CETs per vault. The steps are absolute fractions of `P0`, so the relative error grows as the price falls: the worst-case loss is `(step / 2) / (P_q / P0)` — 0.50% at the floor step, 0.25% at the peg, 0.125% at the cap. The v0.1 spec first stated a flat "at most 0.25%"; that holds only at the peg and is corrected in spec §4.2. The mean absolute error over a uniformly distributed settlement price is 0.116%, and nearest rounding is symmetric (zero-mean). Floor rounding would be one-sided in the user's favour and twice as large (up to 1.00% at the floor, paid by the HP), so nearest rounding stays the rule. The sub-satoshi `floor()` in the payout loses less than 0.000005% on a $10,000 mint — negligible.
+
+Scale: quantization is second-order next to the 17.65% TWAP lag, but 0.50% is half of Phase 4's 1% depeg budget. If depegs are measured at settlement, 0.25% steps (601 CETs, worst 0.25% at the floor) are the cheap way to buy the headroom back — a Phase 2 option, not decided here.
+
+| Step | CETs | Worst error, floor | Worst error, peg | Worst error, cap | Mean error over range |
+|---|---|---|---|---|---|
+| 0.1% | 1,501 | 0.10% | 0.05% | 0.025% | 0.023% |
+| 0.25% | 601 | 0.25% | 0.125% | 0.0625% | 0.058% |
+| 0.5% (v0.1) | 301 | 0.50% | 0.25% | 0.125% | 0.116% |
+| 1% | 151 | 1.00% | 0.50% | 0.25% | 0.231% |
+| 2% | 76 | 2.00% | 1.00% | 0.50% | 0.462% |
+
+All numbers verified by `simulate.py` (CET quantization section: `cet_count`, `quantized_price`, `cet_user_frac`, `cet_max_error_frac`, `cet_mean_abs_error_frac`, `cet_range_mean_abs_error_frac`, `satoshi_floor_loss_frac`) and covered by 11 tests in `tests/test_simulate.py` (`TestCETQuantization`).
+
+### 5.6 Circuit-breaker lag — the 20% breaker reads a TWAP
+
+§5.2's breaker fires when "BTC moves more than 20% in 1 hour (TWAP)". The parenthetical matters, because a TWAP move is not a spot move — and the spec does not pin which comparison the breaker reads. Two readings, 2x apart:
+
+- **(a) Within-window:** the hour's TWAP against the price at the window start. For a linear move of fraction `m` the TWAP is the midpoint, so it moves `m / 2`: the breaker needs a sustained spot move beyond ±40% in the hour. A -30%/h crash moves the TWAP only -15%, so the breaker never fires during it — minting does not pause and settlement stays 5-of-7 while the user is losing 17.65%.
+- **(b) Hour-over-hour:** this hour's TWAP against the previous hour's TWAP. Under a sustained linear move both TWAPs are midpoints of adjacent legs, so consecutive TWAPs differ by the full hourly move `m`: the breaker fires at `|m| > 20%` — but only at the second hourly check, since the first hour has no previous TWAP to compare against (against a flat pre-crash TWAP it reads -15%).
+
+| Spot move in 1 hour | Within-window TWAP move | Breaker (a) | Hour-over-hour TWAP move | Breaker (b) |
+|---|---|---|---|---|
+| -30% | -15% | silent | -30% | fires (hour 2) |
+| -40% | -20% | silent (strict >) | -40% | fires |
+| -41% | -20.5% | fires | -41% | fires |
+| +30% | +15% | silent | +30% | fires (hour 2) |
+| +50% | +25% | fires | +50% | fires |
+
+Two consequences, stated plainly:
+
+1. **The "20%" in the headline is the hour-over-hour reading.** Under the within-window reading the breaker is a ±40%/h device, and the -30%/h crash hour — this paper's central stress case — never triggers it.
+2. **Firing changes nothing about the settlement.** It pauses minting for an hour and raises the threshold to 6-of-7; the user still settles at the TWAP and still loses the staleness amount. The breaker protects future minters, not the vault being settled.
+
+The rule is unchanged in v0.1 — this section is the evidence that the spec must pin which reading the breaker implements (spec §5.4).
+
+All numbers verified by `simulate.py` (`breaker_twap_move_within_window`, `breaker_spot_move_needed`, `breaker_fires_within_window`, `hour_over_hour_twap_move`, `breaker_fires_hour_over_hour`) and covered by 8 tests in `tests/test_simulate.py` (`TestCircuitBreakerLag`).
+
+### 5.7 Median robustness — what one bad price source can and cannot do
+
+Each oracle takes the median of the four spot sources and discards any source more than 1% from that median (spec §5.2). The median is robust, but how robust depends on how many sources are bad. Honest price $90,000:
+
+| Bad sources | Push | Attested price | Drag | Discard |
+|---|---|---|---|---|
+| 1 of 4 | +5% | $90,000 | 0.00% | pushed source discarded |
+| 2 of 4 | +2% | $90,900 | +1.00% | nothing discarded (0.99% from median) |
+| 2 of 4 | +5% | $92,250 | +2.50% | set emptied — fallback to unfiltered median |
+| 3 of 4 | +2% | $91,800 | +2.00% | honest source discarded instead |
+| 3 of 4 | +5% | $94,500 | +5.00% | honest source discarded instead |
+
+Why one bad source cannot move the median: with four sources the median is the mean of the middle two, and a single pushed source is an extreme, never one of the middle two — whatever the size of the push. The same holds with three sources (one missing): the median is the middle value. Two bad sources can drag the attested price by up to 1.00% without tripping the discard — at exactly +2% they sit 0.99% from the moved median and survive. The boundary is not symmetric: two sources pushed -2% put the median at $89,100, where the same $900 gap is 1.01% of the lower median, so the discard empties the set and the fallback attests the unfiltered $89,100. Three bad sources own the median outright: the drag is the full push, and the discard fires on the honest source instead.
+
+Two more cases, from the same rule:
+
+- **Frozen source in a crash.** True price $63,000, one source frozen at $90,000: attested $63,000, 0.00% drag — the median ignores it. Two frozen sources: a 2-2 split, the median ($76,500) sits between the clusters, every source is 17.65% from it, the discard empties the set and the fallback attests $76,500 — 21.43% above the true price, the same magnitude as the TWAP lag itself.
+- **Honest spread amplifies a small push.** Honest sources $89,000 / $90,000 / $91,000, middle source pushed +0.56%: attested drag +0.84% — the discard removes the honest $89,000 source (1.66% from the median) and the median of the survivors sits higher than the push. A bigger push is capped at the gap to the next honest source (+2.22% in, +1.11% attested).
+
+Headline: the price feed tolerates a minority of bad sources, not a majority — the same shape as the 5-of-7 oracle trust assumption. One bad source is free; two cost up to 1.00% (or the fallback, past the boundary); three cost whatever they claim. And the discard rule as written has an undefined corner — when it empties the set — which the Phase 1 oracle service must define and log (spec §5.2), not silently assume.
+
+All numbers verified by `simulate.py` (`median_price`, `attested_median`, `source_drag_frac`) and covered by 12 tests in `tests/test_simulate.py` (`TestMedianRobustness`).
+
 ## 6. Rollover
 
 ### 6.1 Normal roll — every 7 days
@@ -336,7 +399,7 @@ Monte Carlo means agree with the closed forms within 0.4 points (HP mean ex-fee 
 
 **Finding 4 — path risk: the HP needs deep pockets.** The mean is flattering; the path is brutal. Even in a flat year, **34.9%** of HPs at some point lose more than their entire initial US$ 10,000 (cumulative P&L below −US$ 10,000), the 10th percentile year is **−136.4%**, and gross top-ups average **430% of initial capital** (US$ 43,000 on a US$ 10,000 vault) over 52 rolls. The typical HP must have about **US$ 6,600 of spare capital** (median peak extra capital) beyond its initial lock ready to inject at the worst point of the year — US$ 8,600 on average. A small HP with exactly US$ 10,000 and no reserve gets stopped out by the path, not by the expectation. HP recruitment is therefore a *capital* problem, not a fee problem: the design needs HPs with reserves, or a BULL2 market that spreads the position across many holders (an open decision, §13).
 
-Run `python3 simulate.py` to reproduce this table, or `python3 -m unittest discover -s tests -v` for the full test suite (`tests/test_simulate.py`, 62 tests).
+Run `python3 simulate.py` to reproduce this table, or `python3 -m unittest discover -s tests -v` for the full test suite (`tests/test_simulate.py`, 97 tests).
 
 ## 8. Insurance fund
 
@@ -375,7 +438,7 @@ A draw is equally slow to refill. After a US$ 200,000 draw (fund US$ 500,000 →
 
 Design consequence: **the fund must be seeded to its 5% target before the supply cap rises above US$ 100,000** (see §12, Phase 3). Launching at the US$ 100,000 cap with an empty fund would leave the first holders with no gap-crash buffer for years. Seeding can come from the launch allocation (e.g. the founding hedge providers post the first 5% as part of their collateral) or from holding the cap at US$ 100,000 until fee income builds the fund — the mechanism is a Phase 3 decision, but the requirement is in the design now: no cap raise without a full fund.
 
-Run `python3 simulate.py` to reproduce this table, or `python3 -m unittest discover -s tests -v` for the full test suite (`tests/test_simulate.py`, 62 tests).
+Run `python3 simulate.py` to reproduce this table, or `python3 -m unittest discover -s tests -v` for the full test suite (`tests/test_simulate.py`, 97 tests).
 
 ## 9. Parameters (v0.1)
 
@@ -388,6 +451,8 @@ Run `python3 simulate.py` to reproduce this table, or `python3 -m unittest disco
 | Oracle threshold | 5-of-7 FROST, 6-of-7 in stress | No single oracle can lie; stress needs a supermajority |
 | Oracle TWAP | 1 hour | Kills single-spike manipulation |
 | Attestation freshness | TWAP window ends ≤10 min before signing | Bounds staleness; even the max costs +4.12 points of user loss in a -30%/h crash (§5.3) |
+| Circuit breaker | >20% in 1h (TWAP) | Reads the TWAP: the within-window reading needs a ±40% spot move in the hour, the hour-over-hour reading needs ±20% — the spec must pin which (§5.6) |
+| Oracle price source | Median of 4, discard >1% from median | 1 bad source: 0.00% drag; 2: up to 1.00%; 3: the full push; a 2-2 split empties the discard set (§5.7) |
 | Mint / redeem fee | 0.10% each | Pays insurance fund + HP |
 | Stability fee | 1–8% APY, default 3% | Algorithmic by HP liquidity — but §7.5 shows the band barely moves HP participation: it is unneeded in flat-to-up years and insufficient in a deep bear |
 | HP walk-away threshold | ≈ −34% BTC log drift/yr at 3% fee (−36% at 8%) | Below it a rational HP keeps the US$ 4,000 payout at a −30% roll instead of injecting US$ 6,000 (§7.5) |
@@ -401,7 +466,8 @@ Run `python3 simulate.py` to reproduce this table, or `python3 -m unittest disco
 | Risk | Likelihood | Mitigation |
 |---|---|---|
 | 5-of-7 oracle collusion | Low, but the core residual risk | Independent oracles, public keys/feeds, 6-of-7 in stress, dispute pause |
-| Oracle attestation stale / TWAP lag in a fast move | Medium | Quantified in §5.3–§5.4: -30% in 1h costs the user 17.65% even with instant settlement; a 72h fallback delay with a further -30% costs 42.35%. The insurance fund does not cover staleness. Mitigation candidates quantified in §5.4 — (a) 15-min TWAP cuts the loss to 5.08%, (b) window-end spot to 0.00% if the spot is honest, (c) re-attestation only helps if the move reverts — open for Phase 2 (spec §11.6). Roll-trigger lag (§6.2): in a sustained fast crash the TWAP roll fires only after spot passes the 0.50× floor (spot 0.40× at the trigger, any rate); slow crashes roll in time. Candidate (b) would fire first (0.61 h into a -30%/h crash vs the floor at 1.67 h) — evidence for Phase 2, not decided. |
+| Oracle attestation stale / TWAP lag in a fast move | Medium | Quantified in §5.3–§5.4: -30% in 1h costs the user 17.65% even with instant settlement; a 72h fallback delay with a further -30% costs 42.35%. The insurance fund does not cover staleness. Mitigation candidates quantified in §5.4 — (a) 15-min TWAP cuts the loss to 5.08%, (b) window-end spot to 0.00% if the spot is honest, (c) re-attestation only helps if the move reverts — open for Phase 2 (spec §11.6). Roll-trigger lag (§6.2): in a sustained fast crash the TWAP roll fires only after spot passes the 0.50× floor (spot 0.40× at the trigger, any rate); slow crashes roll in time. Candidate (b) would fire first (0.61 h into a -30%/h crash vs the floor at 1.67 h) — evidence for Phase 2, not decided. Circuit-breaker reading (§5.6): under the within-window reading a -30%/h crash never fires the breaker, so minting does not pause and settlement stays 5-of-7. |
+| Oracle source split (2-2) / median discard empties | Low | Median + 1% discard empties the set when the sample splits 2-2 more than 2% apart; the fallback attests the unfiltered median (+21.43% in the two-frozen-sources crash case, §5.7). The Phase 1 oracle service must define and log the fallback (spec §5.2). |
 | Flash crash >50% in <1h, before roll | Low | ±30% early roll, 1h TWAP, 5% insurance fund, pro-rata haircut as last resort |
 | HP liquidity dries up (no one wants 2x long in a bear market) | Medium | Quantified in §7.5: the 1–8% fee band is nearly irrelevant — the break-even fee is negative in flat-to-up years (HP beats holding at zero fee) but +18.9% APY in a −50% drift year, above the 8% cap. HPs walk away below about −34% log drift/yr (−36% at the 8% cap). The real fallback is the design's: vault settles, user made whole, mint pauses, redeem stays open |
 | HP cannot top up at a roll in a sustained downtrend | Medium | Roll fails closed: vault settles, user redeemable immediately; mint pauses until a funded HP posts collateral (§6.4). Each -30% leg costs the HP US$ 6,000 per US$ 10,000 vault, uncapped |

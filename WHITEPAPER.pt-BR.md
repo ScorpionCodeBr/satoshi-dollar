@@ -215,6 +215,69 @@ Todos os números foram verificados por `simulate.py` (`twap_window`, `short_twa
 
 Todos os números foram verificados por `simulate.py` (`twap_of_linear_move`, `settle_at_attested`, `twap_lag_user_frac`) e cobertos por 9 testes em `tests/test_simulate.py`.
 
+### 5.5 Quantização das CETs — um segundo arredondamento, bem menor
+
+Além da defasagem do TWAP, a liquidação arredonda o preço atestado para a CET mais próxima — os preços são quantizados em passos de 0,5% de `P0` (spec §4.2), 301 CETs por vault. Os passos são frações absolutas de `P0`, então o erro relativo cresce quando o preço cai: a pior perda é `(passo / 2) / (P_q / P0)` — 0,50% no passo do piso, 0,25% no peg, 0,125% no teto. A v0.1 da spec afirmava primeiro um "no máximo 0,25%" fixo; isso só vale no peg e está corrigido na spec §4.2. O erro absoluto médio sobre um preço de liquidação uniformemente distribuído é 0,116%, e o arredondamento para o mais próximo é simétrico (média zero). Arredondar para baixo seria unilateral a favor do usuário e duas vezes maior (até 1,00% no piso, pago pelo HP), então o arredondamento para o mais próximo continua sendo a regra. O `floor()` para satoshis inteiros no pagamento perde menos de 0,000005% num mint de US$ 10.000 — desprezível.
+
+Escala: a quantização é de segunda ordem ao lado da defasagem de 17,65% do TWAP, mas 0,50% é metade do orçamento de 1% de depeg da Fase 4. Se os depegs forem medidos na liquidação, passos de 0,25% (601 CETs, pior caso 0,25% no piso) são a forma barata de recuperar a margem — uma opção da Fase 2, não decidida aqui.
+
+| Passo | CETs | Pior erro, piso | Pior erro, peg | Pior erro, teto | Erro médio no intervalo |
+|---|---|---|---|---|---|
+| 0,1% | 1.501 | 0,10% | 0,05% | 0,025% | 0,023% |
+| 0,25% | 601 | 0,25% | 0,125% | 0,0625% | 0,058% |
+| 0,5% (v0.1) | 301 | 0,50% | 0,25% | 0,125% | 0,116% |
+| 1% | 151 | 1,00% | 0,50% | 0,25% | 0,231% |
+| 2% | 76 | 2,00% | 1,00% | 0,50% | 0,462% |
+
+Todos os números foram verificados por `simulate.py` (seção de quantização das CETs: `cet_count`, `quantized_price`, `cet_user_frac`, `cet_max_error_frac`, `cet_mean_abs_error_frac`, `cet_range_mean_abs_error_frac`, `satoshi_floor_loss_frac`) e cobertos por 11 testes em `tests/test_simulate.py` (`TestCETQuantization`).
+
+### 5.6 Atraso do circuit breaker — o disjuntor de 20% lê um TWAP
+
+O disjuntor de §5.2 dispara quando "o BTC se mover mais de 20% em 1 hora (TWAP)". O parêntese importa, porque um movimento de TWAP não é um movimento de spot — e a spec não define qual comparação o disjuntor lê. Duas leituras, com diferença de 2x:
+
+- **(a) Dentro da janela:** o TWAP da hora comparado com o preço do início da janela. Para um movimento linear de fração `m`, o TWAP é o ponto médio, então ele se move `m / 2`: o disjuntor precisa de um movimento sustentado do spot além de ±40% na hora. Um crash de -30%/h move o TWAP só -15%, então o disjuntor nunca dispara durante ele — o mint não pausa e a liquidação continua 5-de-7 enquanto o usuário perde 17,65%.
+- **(b) Hora contra hora:** o TWAP desta hora comparado com o TWAP da hora anterior. Num movimento linear sustentado, os dois TWAPs são pontos médios de pernas adjacentes, então TWAPs consecutivos diferem pelo movimento integral da hora `m`: o disjuntor dispara quando `|m| > 20%` — mas só na segunda verificação horária, já que a primeira hora não tem TWAP anterior para comparar (contra um TWAP pré-crash parado, ela lê -15%).
+
+| Movimento do spot em 1 hora | Movimento do TWAP dentro da janela | Disjuntor (a) | Movimento do TWAP hora contra hora | Disjuntor (b) |
+|---|---|---|---|---|
+| -30% | -15% | silencioso | -30% | dispara (hora 2) |
+| -40% | -20% | silencioso (> estrito) | -40% | dispara |
+| -41% | -20,5% | dispara | -41% | dispara |
+| +30% | +15% | silencioso | +30% | dispara (hora 2) |
+| +50% | +25% | dispara | +50% | dispara |
+
+Duas consequências, ditas claramente:
+
+1. **Os "20%" do enunciado são a leitura hora contra hora.** Na leitura dentro da janela, o disjuntor é um dispositivo de ±40%/h, e a hora de crash de -30%/h — o caso de estresse central deste documento — nunca o aciona.
+2. **O disparo não muda nada na liquidação.** Ele pausa o mint por uma hora e eleva o limiar para 6-de-7; o usuário continua liquidando pelo TWAP e continua perdendo o valor da defasagem. O disjuntor protege futuros minters, não o vault que está sendo liquidado.
+
+A regra não muda na v0.1 — esta seção é a evidência de que a spec precisa definir qual leitura o disjuntor implementa (spec §5.4).
+
+Todos os números foram verificados por `simulate.py` (`breaker_twap_move_within_window`, `breaker_spot_move_needed`, `breaker_fires_within_window`, `hour_over_hour_twap_move`, `breaker_fires_hour_over_hour`) e cobertos por 8 testes em `tests/test_simulate.py` (`TestCircuitBreakerLag`).
+
+### 5.7 Robustez da mediana — o que uma fonte de preço ruim pode e não pode fazer
+
+Cada oráculo tira a mediana das quatro fontes de spot e descarta qualquer fonte a mais de 1% dessa mediana (spec §5.2). A mediana é robusta, mas o quanto ela é robusta depende de quantas fontes estão ruins. Preço honesto de US$ 90.000:
+
+| Fontes ruins | Empurrão | Preço atestado | Distorção | Descarte |
+|---|---|---|---|---|
+| 1 de 4 | +5% | US$ 90.000 | 0,00% | fonte empurrada descartada |
+| 2 de 4 | +2% | US$ 90.900 | +1,00% | nada descartado (0,99% da mediana) |
+| 2 de 4 | +5% | US$ 92.250 | +2,50% | conjunto esvaziado — fallback para a mediana sem filtro |
+| 3 de 4 | +2% | US$ 91.800 | +2,00% | fonte honesta descartada em vez disso |
+| 3 de 4 | +5% | US$ 94.500 | +5,00% | fonte honesta descartada em vez disso |
+
+Por que uma fonte ruim não consegue mover a mediana: com quatro fontes, a mediana é a média das duas do meio, e uma única fonte empurrada é um extremo, nunca uma das duas do meio — qualquer que seja o tamanho do empurrão. O mesmo vale com três fontes (uma ausente): a mediana é o valor do meio. Duas fontes ruins podem distorcer o preço atestado em até 1,00% sem acionar o descarte — a exatamente +2%, elas ficam a 0,99% da mediana deslocada e sobrevivem. O limite não é simétrico: duas fontes empurradas -2% colocam a mediana em US$ 89.100, onde a mesma distância de US$ 900 é 1,01% da mediana mais baixa, então o descarte esvazia o conjunto e o fallback atesta os US$ 89.100 sem filtro. Três fontes ruins são donas da mediana: a distorção é o empurrão integral, e o descarte dispara na fonte honesta em vez disso.
+
+Mais dois casos, da mesma regra:
+
+- **Fonte congelada num crash.** Preço verdadeiro de US$ 63.000, uma fonte congelada em US$ 90.000: atestado US$ 63.000, distorção de 0,00% — a mediana a ignora. Duas fontes congeladas: uma divisão 2-2, a mediana (US$ 76.500) fica entre os dois grupos, todas as fontes estão a 17,65% dela, o descarte esvazia o conjunto e o fallback atesta US$ 76.500 — 21,43% acima do preço verdadeiro, a mesma magnitude do próprio atraso do TWAP.
+- **Dispersão honesta amplifica um empurrão pequeno.** Fontes honestas a US$ 89.000 / US$ 90.000 / US$ 91.000, fonte do meio empurrada +0,56%: distorção atestada de +0,84% — o descarte remove a fonte honesta de US$ 89.000 (1,66% da mediana) e a mediana das sobreviventes fica acima do empurrão. Um empurrão maior é limitado pela distância até a próxima fonte honesta (+2,22% de entrada, +1,11% atestado).
+
+Conclusão: o feed de preços tolera uma minoria de fontes ruins, não uma maioria — a mesma forma da premissa de confiança 5-de-7. Uma fonte ruim é grátis; duas custam até 1,00% (ou o fallback, além do limite); três custam o que elas afirmarem. E a regra de descarte, como escrita, tem um canto indefinido — quando ela esvazia o conjunto — que o serviço de oráculo da Fase 1 precisa definir e registrar (spec §5.2), não assumir silenciosamente.
+
+Todos os números foram verificados por `simulate.py` (`median_price`, `attested_median`, `source_drag_frac`) e cobertos por 12 testes em `tests/test_simulate.py` (`TestMedianRobustness`).
+
 ## 6. Rollover
 
 ### 6.1 Roll normal — a cada 7 dias
@@ -336,7 +399,7 @@ As médias de Monte Carlo concordam com as fórmulas fechadas dentro de 0,4 pont
 
 **Achado 4 — risco de caminho: o HP precisa de bolso fundo.** A média é lisonjeira; o caminho é brutal. Mesmo num ano parado, **34,9%** dos HPs em algum momento perdem mais do que seus US$ 10.000 iniciais (P&L acumulado abaixo de −US$ 10.000), o percentil 10 do ano é **−136,4%**, e os top-ups brutos são em média **430% do capital inicial** (US$ 43.000 num vault de US$ 10.000) ao longo de 52 rolls. O HP típico precisa ter cerca de **US$ 6.600 de capital de reserva** (mediana do capital extra de pico) além do lock inicial pronto para injetar no pior ponto do ano — US$ 8.600 em média. Um HP pequeno com exatamente US$ 10.000 e sem reserva é eliminado pelo caminho, não pela expectativa. O recrutamento de HPs é, portanto, um problema de *capital*, não de taxa: o design precisa de HPs com reservas, ou de um mercado BULL2 que espalhe a posição entre muitos detentores (uma decisão aberta, §13).
 
-Rode `python3 simulate.py` para reproduzir esta tabela, ou `python3 -m unittest discover -s tests -v` para a suíte completa de testes (`tests/test_simulate.py`, 62 testes).
+Rode `python3 simulate.py` para reproduzir esta tabela, ou `python3 -m unittest discover -s tests -v` para a suíte completa de testes (`tests/test_simulate.py`, 97 testes).
 
 ## 8. Fundo de seguro
 
@@ -375,7 +438,7 @@ Um saque também é lento para recompor. Depois de um saque de US$ 200.000 (fund
 
 Consequência para o design: **o fundo precisa ser constituído (seeded) até a sua meta de 5% antes que o teto de oferta suba acima de US$ 100.000** (ver §12, Fase 3). Lançar com o teto de US$ 100.000 e o fundo vazio deixaria os primeiros detentores sem amortecedor contra gap crash por anos. A constituição pode vir da alocação de lançamento (por exemplo, os hedge providers fundadores apresentam os primeiros 5% como parte do seu colateral) ou de manter o teto em US$ 100.000 até que a receita de taxas forme o fundo — o mecanismo é uma decisão da Fase 3, mas o requisito já está no design: nenhuma elevação de teto sem o fundo completo.
 
-Execute `python3 simulate.py` para reproduzir esta tabela, ou `python3 -m unittest discover -s tests -v` para a suíte completa de testes (`tests/test_simulate.py`, 62 testes).
+Execute `python3 simulate.py` para reproduzir esta tabela, ou `python3 -m unittest discover -s tests -v` para a suíte completa de testes (`tests/test_simulate.py`, 97 testes).
 
 ## 9. Parâmetros (v0.1)
 
@@ -388,6 +451,8 @@ Execute `python3 simulate.py` para reproduzir esta tabela, ou `python3 -m unitte
 | Limiar do oráculo | 5-de-7 FROST, 6-de-7 sob estresse | Nenhum oráculo sozinho pode mentir; sob estresse é preciso supermaioria |
 | TWAP do oráculo | 1 hora | Elimina manipulação por pico isolado |
 | Atualidade da atestação | Janela do TWAP termina no máximo 10 min antes da assinatura | Limita a defasagem; mesmo o máximo permitido custa +4,12 pontos de perda ao usuário em um crash de -30%/h (§5.3) |
+| Circuit breaker | >20% em 1h (TWAP) | Lê o TWAP: a leitura dentro da janela precisa de um movimento do spot de ±40% na hora, a leitura hora contra hora precisa de ±20% — a spec precisa definir qual (§5.6) |
+| Fonte de preço do oráculo | Mediana de 4, descarte >1% da mediana | 1 fonte ruim: distorção de 0,00%; 2: até 1,00%; 3: o empurrão integral; uma divisão 2-2 esvazia o conjunto de descarte (§5.7) |
 | Taxa de mint / redeem | 0,10% cada | Paga o fundo de seguro + HP |
 | Taxa de estabilidade | 1–8% ao ano, padrão 3% | Algorítmica conforme a liquidez de HP — mas §7.5 mostra que a banda mal move a participação de HPs: desnecessária em anos parados ou de alta, insuficiente num bear profundo |
 | Limiar de abandono do HP | ≈ −34% de deriva log do BTC/ano com taxa de 3% (−36% com 8%) | Abaixo disso, um HP racional fica com o pagamento de US$ 4.000 num roll de −30% em vez de injetar US$ 6.000 (§7.5) |
@@ -401,7 +466,8 @@ Execute `python3 simulate.py` para reproduzir esta tabela, ou `python3 -m unitte
 | Risco | Probabilidade | Mitigação |
 |---|---|---|
 | Conluio de 5-de-7 oráculos | Baixa, mas é o principal risco residual | Oráculos independentes, chaves/fontes públicas, 6-de-7 sob estresse, pausa de disputa |
-| Atestação do oráculo desatualizada / atraso do TWAP em movimento rápido | Média | Quantificado em §5.3–§5.4: -30% em 1h custa ao usuário 17,65% mesmo com liquidação imediata; um atraso de 72h no fallback com mais -30% custa 42,35%. O fundo de seguro não cobre defasagem. Candidatos a mitigação quantificados em §5.4 — (a) TWAP de 15 min reduz a perda para 5,08%, (b) spot do fim da janela para 0,00% se o spot for honesto, (c) nova atestação só ajuda se o movimento reverter — abertos para a Fase 2 (spec §11.6). Atraso do gatilho de roll (§6.2): num crash rápido e sustentado, o roll por TWAP só dispara depois que o spot passa o piso de 0,50× (spot a 0,40× no gatilho, qualquer taxa); crashes lentos fazem o roll a tempo. O candidato (b) dispararia antes (0,61 h num crash de -30%/h vs o piso a 1,67 h) — evidência para a Fase 2, não decidido. |
+| Atestação do oráculo desatualizada / atraso do TWAP em movimento rápido | Média | Quantificado em §5.3–§5.4: -30% em 1h custa ao usuário 17,65% mesmo com liquidação imediata; um atraso de 72h no fallback com mais -30% custa 42,35%. O fundo de seguro não cobre defasagem. Candidatos a mitigação quantificados em §5.4 — (a) TWAP de 15 min reduz a perda para 5,08%, (b) spot do fim da janela para 0,00% se o spot for honesto, (c) nova atestação só ajuda se o movimento reverter — abertos para a Fase 2 (spec §11.6). Atraso do gatilho de roll (§6.2): num crash rápido e sustentado, o roll por TWAP só dispara depois que o spot passa o piso de 0,50× (spot a 0,40× no gatilho, qualquer taxa); crashes lentos fazem o roll a tempo. O candidato (b) dispararia antes (0,61 h num crash de -30%/h vs o piso a 1,67 h) — evidência para a Fase 2, não decidido. Leitura do circuit breaker (§5.6): na leitura dentro da janela, um crash de -30%/h nunca dispara o disjuntor, então o mint não pausa e a liquidação continua 5-de-7. |
+| Divisão de fontes do oráculo (2-2) / descarte da mediana esvazia | Baixa | Mediana + descarte de 1% esvazia o conjunto quando a amostra se divide 2-2 com mais de 2% de distância; o fallback atesta a mediana sem filtro (+21,43% no caso de duas fontes congeladas, §5.7). O serviço de oráculo da Fase 1 precisa definir e registrar o fallback (spec §5.2). |
 | Flash crash >50% em <1h, antes do roll | Baixa | Roll antecipado a ±30%, TWAP de 1h, fundo de seguro de 5%, haircut pro-rata como último recurso |
 | Liquidez de HP seca (ninguém quer long 2x em bear market) | Média | Quantificado em §7.5: a banda de taxa de 1–8% é quase irrelevante — a taxa de equilíbrio é negativa em anos parados ou de alta (o HP supera o hold com taxa zero), mas de +18,9% ao ano num ano de deriva de −50%, acima do teto de 8%. HPs abandonam abaixo de cerca de −34% de deriva log/ano (−36% com o teto de 8%). O fallback real é o do design: vault liquida, usuário ressarcido, mint pausa, redeem continua aberto |
 | HP não consegue fazer top-up em um roll em tendência de baixa sustentada | Média | Roll falha de forma segura: vault é liquidado, usuário resgatável imediatamente; mint pausa até que um HP capitalizado apresente colateral (§6.4). Cada perna de -30% custa ao HP US$ 6.000 por vault de US$ 10.000, sem limite |
