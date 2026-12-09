@@ -274,6 +274,38 @@ If fewer than 5 oracles sign within 24 h after maturity:
 3. The fallback attestation is marked `attestation_type: settlement` with an
    added field `"fallback": true`, and the reason is published.
 
+### 5.6 TWAP lag and staleness (quantified, whitepaper §5.3)
+
+The 1-hour TWAP (§5.2) lags a genuine fast move, and the lag is a real
+loss: the CET pays at the attested TWAP while the BTC the user receives is
+worth the true price at settlement. For a linear move across the window the
+TWAP is the midpoint, so a drop of fraction `m` costs the user `m / (2 - m)`
+of the peg. Verified by `simulate.py` (`twap_of_linear_move`,
+`settle_at_attested`, `twap_lag_user_frac`):
+
+| Move in 1 hour | TWAP | User receives | Loss vs peg |
+|---|---|---|---|
+| -5% | $87,750 | $9,743.59 | 2.56% |
+| -10% | $85,500 | $9,473.68 | 5.26% |
+| -20% | $81,000 | $8,888.89 | 11.11% |
+| -30% | $76,500 | $8,235.29 | 17.65% |
+| +30% | $103,500 | $11,304.35 | -13.04% (gain; the HP pays it) |
+
+Delay after the window makes it worse: the CET payout is fixed at the
+attested price while the true price keeps moving. After a -30% crash hour
+(attested $76,500), a true price of $59,850 at settlement (the §5.3
+10-minute freshness bound, at the same -30%/h rate) costs the user 21.76%;
+$56,700 costs 25.88%; $44,100 costs 42.35%; $31,500 costs 58.82%. The
+fallback path (§5.5) can leave settlement stuck for 72 hours; a further
+-30% in that window costs the user 42.35%.
+
+The insurance fund (§7) does **not** cover staleness: at the attested
+price the vault total is worth more than the SATD minted, so the fund's
+trigger never fires. The user's staleness loss is a separate risk from a
+gap crash, and the v0.1 rule stays the 1-hour TWAP — the cost is disclosed,
+not hidden. Mitigation candidates are quantified in whitepaper §5.4 and
+open question §11.6, for Phase 2.
+
 ---
 
 ## 6. Rollover interface
@@ -298,6 +330,10 @@ If fewer than 5 oracles sign within 24 h after maturity:
    top-up is uncapped in a sustained downtrend — each -30% leg costs the HP
    60% of the leg notional (US$ 6,000 per US$ 10,000 vault); see the
    quantified roll chain in whitepaper §6.4 and `simulate.py` (`roll_chain`).
+   "Cannot top up" includes "will not": a rational HP walks away below a
+   BTC log drift of about -34%/yr (whitepaper §7.5, `hp_walkaway_threshold`),
+   keeping its US$ 4,000 payout instead of injecting US$ 6,000 — the
+   fail-closed roll is the design's answer to that, not the stability fee.
 4. The new vault inherits the same `M`, the same fee schedule, and a fresh
    7-day clock. `vault_id` is new; the old vault id is recorded as
    `rolled_from` for audit.
@@ -371,6 +407,40 @@ Gap crash (shortfall = `M * (1 - 2 * P1 / P0)` below the floor):
 | $40,000 | $8,889 | $1,111 | 11.11% |
 | $30,000 | $6,667 | $3,333 | 33.33% |
 
+Oracle staleness (§5.6; mint $10,000 at P0 $90,000, crash hour attests
+TWAP $76,500, payout fixed at the attested price):
+
+| True price at settlement | User USD | User loss vs peg |
+|---|---|---|
+| $63,000 (no further move) | $8,235.29 | 17.65% |
+| $59,850 (10-min freshness bound) | $7,823.53 | 21.76% |
+| $56,700 (-10% more) | $7,411.76 | 25.88% |
+| $44,100 (-30% more; 72h fallback path) | $5,764.71 | 42.35% |
+| $31,500 (-50% more) | $4,117.65 | 58.82% |
+
+Pump mirror: attested $103,500, true $117,000 → user $11,304.35 (gain
+13.04%), HP $14,695.65. Staleness is not a fund event: `shortfall` at the
+attested $76,500 is $0, so the insurance fund never pays for it.
+
+Staleness mitigations (§11.6; same -30% crash hour, $90,000 → $63,000):
+
+| Rule | Attested price | User USD | User loss vs peg |
+|---|---|---|---|
+| Baseline: 1-hour TWAP | $76,500 | $8,235.29 | 17.65% |
+| (a) 15-minute TWAP | $66,375 | $9,491.53 | 5.08% |
+| (b) Window-end spot | $63,000 | $10,000.00 | 0.00% |
+| (c) Re-attest, crash continues | $53,550 (fresh window) | $8,235.29 | 17.65% |
+| (c) Re-attest, price flat | $63,000 (fresh window) | $10,000.00 | 0.00% |
+| (c) Re-attest, full recovery | $76,500 (fresh window) | $11,764.71 | -17.65% (gain) |
+
+With the 10-minute freshness delay (true $59,850): baseline 21.76%,
+(a) 9.83%, (b) 5.00%, (c) continuing crash 21.76%. (a) fires only when
+the 1-hour move exceeds 20% — at exactly -20% the user keeps the baseline
+11.11% loss. (b) fires when |spot − TWAP| / TWAP > 10%, i.e. a 1-hour move
+beyond 18.18%; a spot distorted by +5% costs the user 4.76%, by +10%
+9.09%, and +21.43% is the break-even against the baseline. None of the
+three is decided in v0.1; the vectors are the Phase 2 decision's input.
+
 ---
 
 ## 9. Rollup engine interface (rollup-agnostic)
@@ -400,7 +470,9 @@ at deployment — no admin key, no upgrade proxy (whitepaper §2, principle 4).
 ## 10. Phase 1 subset (Signet prototype)
 
 Phase 1 builds the smallest end-to-end slice of this spec, on Bitcoin
-Signet, with no real value:
+Signet, with no real value. The build sequence — work packages, acceptance
+tests, risks, and measurable exit criteria — is in
+[PHASE1_PLAN.md](PHASE1_PLAN.md). The subset itself:
 
 1. **Single oracle** (not 5-of-7) signing §5.3 attestations with a plain
    Schnorr signature. The message format is identical, so the threshold set
@@ -437,6 +509,47 @@ draw path is demonstrated on a simulated gap crash.
 5. **Keeper incentives** — who pays to broadcast CETs, and how much. The
    payout math does not depend on it, but a vault with no keeper stalls.
    Candidate: a small share of the mint fee funds a keeper bond.
+6. **Oracle staleness rule** — the 1-hour TWAP lags a genuine fast move
+   (§5.6): -30% in one hour costs the user 17.65% even with instant
+   settlement, and a 72-hour fallback delay with a further -30% costs
+   42.35%. The insurance fund does not cover it. The three candidates
+   are quantified in WHITEPAPER.md §5.4 and `simulate.py`
+   (`twap_window`, `short_twap_user_frac`, `spot_trigger_move`,
+   `spot_distortion_user_frac`, `reattest_user_frac`; 13 tests), on the
+   same -30% crash hour ($90,000 → $63,000, linear; baseline loss
+   17.65%):
+   (a) a 15-minute TWAP when the 1-hour move exceeds the 20%
+   circuit-breaker threshold — the TWAP of the last 15 minutes of the
+   hour ($66,375) cuts the loss to 5.08% (-25%: 4.00%; -40%: 7.69%),
+   and to 9.83% with the maximum 10-minute freshness delay (baseline
+   21.76%). The trigger is strict: exactly -20% does not fire it.
+   The cost is manipulation resistance: a 15-minute window needs less
+   capital to move than a 1-hour window, so the rule only shortens
+   the window in stress hours.
+   (b) settle at the window-end spot when it differs from the TWAP by
+   more than 10% — the trigger fires for a 1-hour move beyond 18.18%
+   (gap `m / (2 - m)`). On a genuine move the lag is gone (user keeps
+   $10,000; 5.00% with the 10-minute delay). The cost is spot risk:
+   a spot distorted by fraction `δ` transfers `1 - 1 / (1 + δ)` of
+   value between user and HP (+5% costs 4.76%, +10% costs 9.09%,
+   -5% pays the user 5.26%); an attacker needs a distortion above
+   +21.43% for (b) to be worse than the 1-hour TWAP in a -30% crash
+   hour. The trigger only fires during a big move, which is exactly
+   when distorting the spot is most profitable, so (b) needs a spot
+   source that cannot be moved cheaply under stress.
+   (c) refuse a stale attestation and re-attest a fresh window —
+   if the crash continues at -30%/h the fresh TWAP is $53,550 and
+   the user still loses 17.65%, one hour later; if the price goes
+   flat the user is made whole; if it fully recovers the user gains
+   17.65%. (c) is a bet on mean reversion, not a fix for a sustained
+   move.
+   Ranking (instant settlement, -30% hour): (b) 0.00% < (a) 5.08% <
+   baseline 17.65% = (c) continuing crash; with the 10-minute delay:
+   (b) 5.00% < (a) 9.83% < baseline 21.76% = (c) continuing crash.
+   Not decided in v0.1; the rule stays the 1-hour TWAP. The Phase 1
+   attestation service (PHASE1_PLAN.md WP3) must log the 15-minute
+   TWAP alongside the 1-hour TWAP, so the Phase 2 decision is made
+   from real attestation data, not only from this simulation.
 
 ---
 

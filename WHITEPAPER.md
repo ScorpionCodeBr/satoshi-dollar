@@ -154,6 +154,67 @@ That is why there is an early roll at ±30% and an insurance fund (§6, §8). Th
 
 Residual risk, stated plainly: if 5 of 7 oracles collude on a false price, they can steal the difference up to the DLC range. That is the trust assumption. It is strictly weaker than trusting one custodian, one bridge federation, or one exchange, but it is not zero.
 
+### 5.3 TWAP lag and attestation staleness (quantified)
+
+The 1-hour TWAP kills single-spike manipulation, but it lags a genuine fast move — and the lag is a real loss, not a rounding error. The CET pays at the attested TWAP while the BTC the user receives is worth the true price at settlement. For a linear move across the window, the TWAP is the midpoint, so a drop of fraction `m` costs the user `m / (2 - m)` of the peg:
+
+| Move in 1 hour | TWAP | User receives | Loss vs peg |
+|---|---|---|---|
+| -5% | $87,750 | $9,743.59 | 2.56% |
+| -10% | $85,500 | $9,473.68 | 5.26% |
+| -20% | $81,000 | $8,888.89 | 11.11% |
+| -30% | $76,500 | $8,235.29 | 17.65% |
+| +30% | $103,500 | $11,304.35 | -13.04% (gain; the HP pays it) |
+
+A delay after the window makes it worse, because the CET payout is fixed at the attested price while the true price keeps moving. After a -30% crash hour (attested $76,500):
+
+| True price at settlement | User receives | Loss vs peg |
+|---|---|---|
+| $63,000 (no further move) | $8,235.29 | 17.65% |
+| $59,850 (10 min more at the same rate) | $7,823.53 | 21.76% |
+| $56,700 (-10% more) | $7,411.76 | 25.88% |
+| $44,100 (-30% more) | $5,764.71 | 42.35% |
+| $31,500 (-50% more) | $4,117.65 | 58.82% |
+
+Two consequences, stated plainly:
+
+1. **Even the spec's own freshness bound costs money.** An attestation may be signed up to 10 minutes after its TWAP window ends (spec §5.3). In a -30%/h crash that maximum allowed staleness adds 4.12 points of user loss (17.65% → 21.76%).
+2. **The insurance fund does not cover staleness.** The fund pays only when the vault total, measured at the settlement (attested) price, is worth less than the SATD minted (§8). At an attested $76,500 the vault total is worth $17,000 against $10,000 minted, so the fund's trigger never fires — the user's $4,235.29 loss at a true $44,100 is a staleness loss, not a gap loss. The worst case is the §5.2 fallback path: no 5-of-7 attestation within 24 hours, then a 48-hour timelock, means settlement can be stuck for 72 hours while the price keeps moving; a further -30% in that window costs the user 42.35%.
+
+### 5.4 Staleness mitigations — quantified, not decided
+
+The three candidates from spec §11.6, modeled on the same -30% crash hour ($90,000 → $63,000, linear). Baseline (1-hour TWAP, instant settlement): the user loses 17.65%. None of these is decided in v0.1 — the rule stays the 1-hour TWAP, and this section is the evidence the Phase 2 decision will be made from.
+
+**(a) 15-minute TWAP when the 1-hour move exceeds 20%.** The attested price is the TWAP of the last 15 minutes of the hour — the midpoint of $69,750 and $63,000, i.e. $66,375 for the -30% hour. The trigger is strict: a move of exactly -20% does *not* fire it.
+
+| Move in 1 hour | 15-min TWAP | User receives | Loss vs peg | Baseline (1h TWAP) |
+|---|---|---|---|---|
+| -20% (does not fire) | — | $8,888.89 | 11.11% | 11.11% |
+| -25% | $70,312.50 | $9,600.00 | 4.00% | 14.29% |
+| -30% | $66,375.00 | $9,491.53 | 5.08% | 17.65% |
+| -40% | $58,500.00 | $9,230.77 | 7.69% | 25.00% |
+
+With the spec's maximum 10-minute freshness delay (true price $59,850), (a) costs the user 9.83% instead of the baseline 21.76%. The trade-off is honest: a 15-minute TWAP is easier to manipulate than a 1-hour TWAP — a shorter window needs less capital to move — so the rule only shortens the window in stress hours, when the move already exceeds 20%.
+
+**(b) Window-end spot when |spot − TWAP| / TWAP > 10%.** For a linear move of fraction `m` the spot–TWAP gap is `m / (2 − m)`, so the trigger fires for a 1-hour move beyond 18.18%. On a genuine move, settling at the spot removes the lag entirely: the -30% hour settles at $63,000 and the user keeps exactly $10,000. With the 10-minute delay the user loses only 5.00% — the delay move itself, nothing more. The price of that: (b) converts TWAP-lag risk into spot-distortion risk. If the attested spot is pushed off the true price by a fraction `δ`, the user keeps `1 / (1 + δ)` of the peg — a +5% distortion costs 4.76%, +10% costs 9.09%, and a spot pushed *down* 5% pays the user 5.26% at the HP's expense. An attacker would need to distort the spot by more than +21.43% at the window end for (b) to be worse than the 1-hour TWAP baseline in a -30% crash hour. But note the asymmetry: the trigger only fires during a big move, which is exactly when distorting the spot is most profitable — (b) must be paired with a spot source the attacker cannot move cheaply, or the 21.43% headroom is the wrong number to trust.
+
+**(c) Refuse a stale attestation and re-attest a fresh window.** The cost is the delay, and the delay does not buy what it seems to. If the crash continues at -30%/h for the second hour, the fresh TWAP is $53,550 and the user loses 17.65% — the *same* loss, one hour later. If the price goes flat at $63,000 the user is made whole ($10,000); if it fully recovers to $90,000 the user gains 17.65% ($11,764.71), the mirror of the lag. With a further 10-minute delay on a continuing crash, (c) costs 21.76%, identical to the baseline. In short, (c) is a bet on mean reversion, not a fix for a sustained move: it helps only when the move was a spike.
+
+| Rule, -30% crash hour, instant settlement | User receives | Loss vs peg |
+|---|---|---|
+| Baseline: 1-hour TWAP | $8,235.29 | 17.65% |
+| (a) 15-minute TWAP | $9,491.53 | 5.08% |
+| (b) Window-end spot | $10,000.00 | 0.00% |
+| (c) Re-attest, crash continues | $8,235.29 | 17.65% |
+| (c) Re-attest, price flat | $10,000.00 | 0.00% |
+| (c) Re-attest, full recovery | $11,764.71 | -17.65% (gain) |
+
+With the maximum 10-minute freshness delay the same ranking holds: baseline 21.76%, (a) 9.83%, (b) 5.00%, (c) continuing crash 21.76%. The ranking is the Phase 2 decision's input, not the decision: (a) is the conservative improvement, (b) is the strongest if the spot source can be trusted under stress, (c) is only worth having if the design is willing to bet that fast moves revert.
+
+All numbers verified by `simulate.py` (`twap_window`, `short_twap_user_frac`, `short_twap_applies`, `spot_trigger_move`, `spot_distortion_user_frac`, `reattest_user_frac`, `settle_at_attested`) and covered by 13 tests in `tests/test_simulate.py` (plus the 9 staleness tests of §5.3).
+
+All numbers verified by `simulate.py` (`twap_of_linear_move`, `settle_at_attested`, `twap_lag_user_frac`) and covered by 9 tests in `tests/test_simulate.py`.
+
 ## 6. Rollover
 
 ### 6.1 Normal roll — every 7 days
@@ -236,6 +297,30 @@ Consequence, already in the interface spec ([DLC_ORACLE_SPEC.md](DLC_ORACLE_SPEC
 
 The stability fee is the HP's base pay for providing the hedge even when BTC is flat. It is algorithmic: if HP liquidity is scarce, it rises (up to 8% APY); if HP liquidity is abundant, it falls (floor 1% APY). It is paid in SATD from mint fees and from a small share of the HP's upside on roll, not printed from nothing.
 
+### 7.5 Hedge-provider economics — Monte Carlo, verified by simulation
+
+The fee is the HP's *stated* pay, but the HP's real return is the 2x position itself. The question the design has to answer honestly is: **does anyone want this job?** The simulation runs one HP vault for a year of weekly rolls (52 legs, each a fresh US$ 10,000 notional at 2x), with weekly log returns drawn from N(μ/52, σ²/52) at σ = 80% annual volatility, 20,000 paths, seed 20261209, in `simulate.py` (`hp_year_paths`). The HP's outside option is holding US$ 10,000 of BTC 1x for the year. The 3% APY stability fee accrues weekly on the notional. Two modelling notes: weekly steps ignore the intra-week ±30% roll trigger — a trigger only *splits* a leg, so annual totals are exact and drawdown statistics are slightly conservative; and the HP is assumed to always top up inside the year, with the walk-away decision analysed separately below.
+
+| BTC log drift / yr | HP mean | HP median | HP p10 | HP p90 | Hold mean | Hold median | Paths ever below -100% | HP beats hold | Gross top-ups / yr | Peak extra capital (mean / median) | Break-even fee |
+|---|---|---|---|---|---|---|---|---|---|---|---|
+| -50% | -32.6% | -33.6% | -234.6% | +172.8% | -16.7% | -39.3% | 55.7% | 51.4% | 478% | 133% / 115% | +18.9% APY |
+| -20% | +27.4% | +26.3% | -175.8% | +233.9% | +12.4% | -18.1% | 43.1% | 64.7% | 449% | 103% / 83% | -12.0% APY |
+| 0% | +67.6% | +66.5% | -136.4% | +274.9% | +37.3% | +0.0% | 34.9% | 72.7% | 430% | 86% / 66% | -27.3% APY |
+| +20% | +107.9% | +106.8% | -96.9% | +316.0% | +67.7% | +22.2% | 27.7% | 78.1% | 412% | 72% / 52% | -37.2% APY |
+| +50% | +168.7% | +167.6% | -37.3% | +378.0% | +126.4% | +64.9% | 18.8% | 81.6% | 386% | 55% / 36% | -39.3% APY |
+
+Monte Carlo means agree with the closed forms within 0.4 points (HP mean ex-fee = 2 × 52 × (exp(μ_w + σ_w²/2) − 1); hold mean = exp(μ + σ²/2) − 1), so the table is the analytic expectation plus the distribution around it — the distribution is the point.
+
+**Finding 1 — the HP is a volatility harvester, not a yield earner.** Each weekly roll re-opens the vault at a fixed US$ 10,000 notional: after a down leg the HP tops up (buys the dip), after an up leg it withdraws (sells the rally). That weekly buy-low-sell-high is worth about σ²/2 per year in expected log terms, doubled by the 2x leverage. In a flat year the HP expects **+67.6%** against **+37.3%** for holding BTC 1x, and beats holding on 72.7% of paths — *even at a zero stability fee*. The break-even fee is negative in every flat-to-up scenario (−27.3% in a flat year): the fee is not what makes the job pay. The job pays because the roll structure harvests volatility.
+
+**Finding 2 — the fee cannot save a bear market.** In a −50% log-drift year the fee that would equalise the HP's mean return with holding is **+18.9% APY**, above the design's 8% cap. The 1–8% band is nearly irrelevant to the HP's decision in either direction: it is unneeded in flat-to-up years and insufficient in a deep bear year. The honest statement is that HP liquidity is a *market-regime* resource, not a fee-tunable one.
+
+**Finding 3 — the walk-away threshold.** At a roll after a −30% leg, the HP keeps a US$ 4,000 payout or injects US$ 6,000 to continue. A risk-neutral HP continues only while the expected 1-year P&L of a fresh vault is positive, which holds while BTC's log drift stays above **−33.5%/yr at the 3% fee** and **−36.0%/yr at the 8% cap** (closed form μ* = 52 × (ln(1 − fee/104) − σ²/104); the Monte Carlo brackets it: mean P&L negative at −35%, positive at −30%). The fee band buys only ~2.5 points of drift tolerance. Below about −34% drift, rational HPs walk at the first −30% roll — and the design's answer is the one already in §6.4: the vault settles, the user is made whole, mint pauses, redeem stays open. That is the real fallback, not the fee.
+
+**Finding 4 — path risk: the HP needs deep pockets.** The mean is flattering; the path is brutal. Even in a flat year, **34.9%** of HPs at some point lose more than their entire initial US$ 10,000 (cumulative P&L below −US$ 10,000), the 10th percentile year is **−136.4%**, and gross top-ups average **430% of initial capital** (US$ 43,000 on a US$ 10,000 vault) over 52 rolls. The typical HP must have about **US$ 6,600 of spare capital** (median peak extra capital) beyond its initial lock ready to inject at the worst point of the year — US$ 8,600 on average. A small HP with exactly US$ 10,000 and no reserve gets stopped out by the path, not by the expectation. HP recruitment is therefore a *capital* problem, not a fee problem: the design needs HPs with reserves, or a BULL2 market that spreads the position across many holders (an open decision, §13).
+
+Run `python3 simulate.py` to reproduce this table, or `python3 -m unittest discover -s tests -v` for the full test suite (`tests/test_simulate.py`, 51 tests).
+
 ## 8. Insurance fund
 
 - **Target:** 5% of SATD supply, held in BTC in a separate DLC vault with the same oracle set.
@@ -273,7 +358,7 @@ A draw is equally slow to refill. After a US$ 200,000 draw (fund US$ 500,000 →
 
 Design consequence: **the fund must be seeded to its 5% target before the supply cap rises above US$ 100,000** (see §12, Phase 3). Launching at the US$ 100,000 cap with an empty fund would leave the first holders with no gap-crash buffer for years. Seeding can come from the launch allocation (e.g. the founding hedge providers post the first 5% as part of their collateral) or from holding the cap at US$ 100,000 until fee income builds the fund — the mechanism is a Phase 3 decision, but the requirement is in the design now: no cap raise without a full fund.
 
-Run `python3 simulate.py` to reproduce this table, or `python3 -m unittest discover -s tests -v` for the full test suite (`tests/test_simulate.py`, 21 tests).
+Run `python3 simulate.py` to reproduce this table, or `python3 -m unittest discover -s tests -v` for the full test suite (`tests/test_simulate.py`, 51 tests).
 
 ## 9. Parameters (v0.1)
 
@@ -285,8 +370,10 @@ Run `python3 simulate.py` to reproduce this table, or `python3 -m unittest disco
 | Early-roll trigger | ±30% from P0 | Well inside the range, leaves 20 points of buffer to the floor |
 | Oracle threshold | 5-of-7 FROST, 6-of-7 in stress | No single oracle can lie; stress needs a supermajority |
 | Oracle TWAP | 1 hour | Kills single-spike manipulation |
+| Attestation freshness | TWAP window ends ≤10 min before signing | Bounds staleness; even the max costs +4.12 points of user loss in a -30%/h crash (§5.3) |
 | Mint / redeem fee | 0.10% each | Pays insurance fund + HP |
-| Stability fee | 1–8% APY, default 3% | Algorithmic by HP liquidity |
+| Stability fee | 1–8% APY, default 3% | Algorithmic by HP liquidity — but §7.5 shows the band barely moves HP participation: it is unneeded in flat-to-up years and insufficient in a deep bear |
+| HP walk-away threshold | ≈ −34% BTC log drift/yr at 3% fee (−36% at 8%) | Below it a rational HP keeps the US$ 4,000 payout at a −30% roll instead of injecting US$ 6,000 (§7.5) |
 | Insurance target | 5% of supply | Covers a gap crash up to ~5% of supply |
 | Insurance fund seeding | 5% of supply before cap rises above US$ 100k | Fee income alone takes 2.8–8.3 years to build the fund (see §8.1) |
 | Forced-exit window | 7 days | L2 censorship escape to L1 |
@@ -297,8 +384,9 @@ Run `python3 simulate.py` to reproduce this table, or `python3 -m unittest disco
 | Risk | Likelihood | Mitigation |
 |---|---|---|
 | 5-of-7 oracle collusion | Low, but the core residual risk | Independent oracles, public keys/feeds, 6-of-7 in stress, dispute pause |
+| Oracle attestation stale / TWAP lag in a fast move | Medium | Quantified in §5.3–§5.4: -30% in 1h costs the user 17.65% even with instant settlement; a 72h fallback delay with a further -30% costs 42.35%. The insurance fund does not cover staleness. Mitigation candidates quantified in §5.4 — (a) 15-min TWAP cuts the loss to 5.08%, (b) window-end spot to 0.00% if the spot is honest, (c) re-attestation only helps if the move reverts — open for Phase 2 (spec §11.6) |
 | Flash crash >50% in <1h, before roll | Low | ±30% early roll, 1h TWAP, 5% insurance fund, pro-rata haircut as last resort |
-| HP liquidity dries up (no one wants 2x long in a bear market) | Medium | Stability fee rises to 8% APY automatically; mint pauses, redeem stays open |
+| HP liquidity dries up (no one wants 2x long in a bear market) | Medium | Quantified in §7.5: the 1–8% fee band is nearly irrelevant — the break-even fee is negative in flat-to-up years (HP beats holding at zero fee) but +18.9% APY in a −50% drift year, above the 8% cap. HPs walk away below about −34% log drift/yr (−36% at the 8% cap). The real fallback is the design's: vault settles, user made whole, mint pauses, redeem stays open |
 | HP cannot top up at a roll in a sustained downtrend | Medium | Roll fails closed: vault settles, user redeemable immediately; mint pauses until a funded HP posts collateral (§6.4). Each -30% leg costs the HP US$ 6,000 per US$ 10,000 vault, uncapped |
 | Insurance fund starts empty at launch | Medium | Fund seeded to its 5% target before the cap rises above US$ 100,000 (§8.1); fee income alone needs 2.8–8.3 years |
 | DLC / Taproot implementation bug | Medium | Rust DLC library, 2 independent audits, formal verification of payout math, bug bounty, phased caps |
@@ -321,8 +409,8 @@ Run `python3 simulate.py` to reproduce this table, or `python3 -m unittest disco
 ## 12. Roadmap (proposed)
 
 - **Phase 0 — Spec + simulation (now):** this whitepaper + `simulate.py`. No funds, no testnet.
-- **Phase 1 — DLC prototype on Signet:** single-oracle DLC, manual roll, 1 vault, no real value. Prove the payout math on Bitcoin testnet. Interfaces are pinned in [DLC_ORACLE_SPEC.md](DLC_ORACLE_SPEC.md) (vault terms, CETs, oracle attestation format, rollup engine, Phase 1 subset in §10).
-- **Phase 2 — Threshold oracle + rollup testnet:** 5-of-7 FROST oracle, auto-roll, mint/redeem on a ZK rollup testnet. Public testnet, bug bounty.
+- **Phase 1 — DLC prototype on Signet:** single-oracle DLC, manual roll, 1 vault, no real value. Prove the payout math on Bitcoin testnet. Interfaces are pinned in [DLC_ORACLE_SPEC.md](DLC_ORACLE_SPEC.md) (vault terms, CETs, oracle attestation format, rollup engine, Phase 1 subset in §10); the build sequence is in [PHASE1_PLAN.md](PHASE1_PLAN.md) (work packages WP1–WP7, acceptance tests, exit criteria).
+- **Phase 2 — Threshold oracle + rollup testnet:** 5-of-7 FROST oracle, auto-roll, mint/redeem on a ZK rollup testnet. Oracle staleness rule decided from the §5.4 quantified options. HP fee calibration decided from §7.5: the 1–8% band does not hold HPs in a deep bear, so Phase 2 decides whether to widen the band, recruit reserve-backed HPs, or accept mint pauses in bear years (BULL2 tradability stays Álesson's decision, §13). Public testnet, bug bounty.
 - **Phase 3 — Audit + guarded mainnet:** 2 independent audits + formal verification of the payout formula. Supply cap US$ 100,000 in immutable code. Real BTC, real users, limited. The insurance fund is seeded to its 5% target before the cap rises above US$ 100,000 (§8.1).
 - **Phase 4 — Scale only on evidence:** 6 months with no insurance-fund draw and no depeg >1% for >1 hour → cap US$ 1,000,000. Another 6 months clean → cap US$ 10,000,000. Any insurance draw pauses scaling until a public post-mortem.
 - **Phase 5 — No further scaling without a second audit** after any material change to oracle set, rollup, or DLC library.

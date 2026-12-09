@@ -154,6 +154,67 @@ Exemplo: a US$ 30.000 (-66,7%), o total travado vale só US$ 6.667, mesmo que o 
 
 Risco residual, dito claramente: se 5 dos 7 oráculos conspirarem sobre um preço falso, eles podem roubar a diferença até o limite do intervalo do DLC. Essa é a premissa de confiança. Ela é estritamente mais fraca do que confiar em um custodiante, em uma federação de ponte ou em uma corretora, mas não é zero.
 
+### 5.3 Atraso do TWAP e atestação desatualizada (quantificado)
+
+O TWAP de 1 hora elimina a manipulação por pico isolado, mas ele atrasa em relação a um movimento rápido e genuíno — e o atraso é uma perda real, não um erro de arredondamento. O CET paga pelo TWAP atestado, enquanto o BTC que o usuário recebe vale o preço verdadeiro no momento da liquidação. Para um movimento linear dentro da janela, o TWAP é o ponto médio, então uma queda de fração `m` custa ao usuário `m / (2 - m)` da paridade:
+
+| Movimento em 1 hora | TWAP | Usuário recebe | Perda vs paridade |
+|---|---|---|---|
+| -5% | US$ 87.750 | US$ 9.743,59 | 2,56% |
+| -10% | US$ 85.500 | US$ 9.473,68 | 5,26% |
+| -20% | US$ 81.000 | US$ 8.888,89 | 11,11% |
+| -30% | US$ 76.500 | US$ 8.235,29 | 17,65% |
+| +30% | US$ 103.500 | US$ 11.304,35 | -13,04% (ganho; o HP paga) |
+
+Um atraso depois da janela piora o quadro, porque o pagamento do CET fica fixo no preço atestado enquanto o preço verdadeiro continua se movendo. Depois de uma hora de crash de -30% (TWAP atestado de US$ 76.500):
+
+| Preço verdadeiro na liquidação | Usuário recebe | Perda vs paridade |
+|---|---|---|
+| US$ 63.000 (sem movimento adicional) | US$ 8.235,29 | 17,65% |
+| US$ 59.850 (10 min a mais na mesma taxa) | US$ 7.823,53 | 21,76% |
+| US$ 56.700 (-10% a mais) | US$ 7.411,76 | 25,88% |
+| US$ 44.100 (-30% a mais) | US$ 5.764,71 | 42,35% |
+| US$ 31.500 (-50% a mais) | US$ 4.117,65 | 58,82% |
+
+Duas consequências, ditas claramente:
+
+1. **Mesmo o limite de atualidade da própria especificação custa dinheiro.** Uma atestação pode ser assinada até 10 minutos depois do fim da sua janela de TWAP (spec §5.3). Em um crash de -30%/h, essa defasagem máxima permitida soma 4,12 pontos à perda do usuário (17,65% → 21,76%).
+2. **O fundo de seguro não cobre defasagem.** O fundo só paga quando o total do vault, medido ao preço de liquidação (atestado), vale menos do que o SATD emitido (§8). Com um preço atestado de US$ 76.500, o total do vault vale US$ 17.000 contra US$ 10.000 emitidos, então o gatilho do fundo nunca dispara — a perda de US$ 4.235,29 do usuário a um preço verdadeiro de US$ 44.100 é uma perda por defasagem, não por gap. O pior caso é o caminho de fallback de §5.2: sem atestação 5-de-7 em 24 horas e depois um timelock de 48 horas, a liquidação pode ficar travada por 72 horas enquanto o preço continua se movendo; uma queda adicional de -30% nesse período custa ao usuário 42,35%.
+
+### 5.4 Mitigações da defasagem — quantificadas, não decididas
+
+Os três candidatos da spec §11.6, modelados na mesma hora de crash de -30% (US$ 90.000 → US$ 63.000, linear). Linha de base (TWAP de 1 hora, liquidação imediata): o usuário perde 17,65%. Nenhum deles está decidido na v0.1 — a regra continua sendo o TWAP de 1 hora, e esta seção é a evidência a partir da qual a decisão da Fase 2 será tomada.
+
+**(a) TWAP de 15 minutos quando o movimento de 1 hora passar de 20%.** O preço atestado é o TWAP dos últimos 15 minutos da hora — o ponto médio de US$ 69.750 e US$ 63.000, ou seja, US$ 66.375 na hora de -30%. O gatilho é estrito: um movimento de exatamente -20% *não* o dispara.
+
+| Movimento em 1 hora | TWAP de 15 min | Usuário recebe | Perda vs paridade | Linha de base (TWAP de 1h) |
+|---|---|---|---|---|
+| -20% (não dispara) | — | US$ 8.888,89 | 11,11% | 11,11% |
+| -25% | US$ 70.312,50 | US$ 9.600,00 | 4,00% | 14,29% |
+| -30% | US$ 66.375,00 | US$ 9.491,53 | 5,08% | 17,65% |
+| -40% | US$ 58.500,00 | US$ 9.230,77 | 7,69% | 25,00% |
+
+Com o atraso máximo de atualidade de 10 minutos da spec (preço verdadeiro US$ 59.850), (a) custa ao usuário 9,83% em vez dos 21,76% da linha de base. O trade-off é honesto: um TWAP de 15 minutos é mais fácil de manipular do que um de 1 hora — uma janela mais curta precisa de menos capital para ser movida — então a regra só encurta a janela em horas de estresse, quando o movimento já passou de 20%.
+
+**(b) Preço spot do fim da janela quando |spot − TWAP| / TWAP > 10%.** Para um movimento linear de fração `m`, a diferença spot–TWAP é `m / (2 − m)`, então o gatilho dispara para um movimento de 1 hora além de 18,18%. Num movimento genuíno, liquidar pelo spot remove o atraso por completo: a hora de -30% liquida a US$ 63.000 e o usuário fica com exatamente US$ 10.000. Com o atraso de 10 minutos, o usuário perde só 5,00% — apenas o movimento do próprio atraso, nada mais. O preço disso: (b) converte o risco de atraso do TWAP em risco de distorção do spot. Se o spot atestado for empurrado para fora do preço verdadeiro por uma fração `δ`, o usuário fica com `1 / (1 + δ)` da paridade — uma distorção de +5% custa 4,76%, de +10% custa 9,09%, e um spot empurrado *para baixo* 5% paga ao usuário 5,26% às custas do HP. Um atacante precisaria distorcer o spot em mais de +21,43% no fim da janela para que (b) fosse pior do que o TWAP de 1 hora numa hora de crash de -30%. Mas note a assimetria: o gatilho só dispara durante um movimento grande, que é exatamente quando distorcer o spot é mais lucrativo — (b) precisa ser combinado com uma fonte de spot que o atacante não consiga mover barato, ou os 21,43% de margem são o número errado em que confiar.
+
+**(c) Recusar uma atestação desatualizada e pedir uma nova janela.** O custo é o atraso, e o atraso não compra o que parece comprar. Se o crash continuar a -30%/h na segunda hora, o TWAP novo é US$ 53.550 e o usuário perde 17,65% — a *mesma* perda, uma hora depois. Se o preço ficar parado em US$ 63.000, o usuário é ressarcido integralmente (US$ 10.000); se ele se recuperar totalmente para US$ 90.000, o usuário ganha 17,65% (US$ 11.764,71), o espelho do atraso. Com mais 10 minutos de atraso num crash que continua, (c) custa 21,76%, idêntico à linha de base. Em resumo, (c) é uma aposta na reversão à média, não uma correção para um movimento sustentado: só ajuda quando o movimento foi um pico.
+
+| Regra, hora de crash de -30%, liquidação imediata | Usuário recebe | Perda vs paridade |
+|---|---|---|
+| Linha de base: TWAP de 1 hora | US$ 8.235,29 | 17,65% |
+| (a) TWAP de 15 minutos | US$ 9.491,53 | 5,08% |
+| (b) Spot do fim da janela | US$ 10.000,00 | 0,00% |
+| (c) Nova atestação, crash continua | US$ 8.235,29 | 17,65% |
+| (c) Nova atestação, preço parado | US$ 10.000,00 | 0,00% |
+| (c) Nova atestação, recuperação total | US$ 11.764,71 | -17,65% (ganho) |
+
+Com o atraso máximo de atualidade de 10 minutos, a mesma ordem se mantém: linha de base 21,76%, (a) 9,83%, (b) 5,00%, (c) crash que continua 21,76%. A ordem é o insumo da decisão da Fase 2, não a decisão: (a) é a melhoria conservadora, (b) é a mais forte se a fonte do spot for confiável sob estresse, (c) só vale a pena se o design estiver disposto a apostar que movimentos rápidos revertem.
+
+Todos os números foram verificados por `simulate.py` (`twap_window`, `short_twap_user_frac`, `short_twap_applies`, `spot_trigger_move`, `spot_distortion_user_frac`, `reattest_user_frac`, `settle_at_attested`) e cobertos por 13 testes em `tests/test_simulate.py` (além dos 9 testes de defasagem de §5.3).
+
+Todos os números foram verificados por `simulate.py` (`twap_of_linear_move`, `settle_at_attested`, `twap_lag_user_frac`) e cobertos por 9 testes em `tests/test_simulate.py`.
+
 ## 6. Rollover
 
 ### 6.1 Roll normal — a cada 7 dias
@@ -236,6 +297,30 @@ Consequência, já na especificação de interfaces ([DLC_ORACLE_SPEC.md](DLC_OR
 
 A taxa de estabilidade é o pagamento base do HP por fornecer o hedge mesmo quando o BTC fica parado. Ela é algorítmica: se a liquidez de HP for escassa, ela sobe (até 8% ao ano); se a liquidez de HP for abundante, ela cai (piso de 1% ao ano). Ela é paga em SATD a partir das taxas de mint e de uma pequena parte do ganho do HP no roll, e não impressa do nada.
 
+### 7.5 Economia do hedge provider — Monte Carlo, verificada por simulação
+
+A taxa é o pagamento *declarado* do HP, mas o retorno real do HP é a posição 2x em si. A pergunta que o design precisa responder com honestidade é: **alguém quer esse trabalho?** A simulação roda um vault de HP por um ano de rolls semanais (52 pernas, cada uma um nocional novo de US$ 10.000 a 2x), com retornos log semanais retirados de N(μ/52, σ²/52) com σ = 80% de volatilidade anual, 20.000 caminhos, seed 20261209, em `simulate.py` (`hp_year_paths`). A alternativa do HP é deter US$ 10.000 de BTC 1x pelo ano. A taxa de estabilidade de 3% ao ano rende semanalmente sobre o nocional. Duas notas de modelagem: passos semanais ignoram o gatilho de roll de ±30% dentro da semana — um gatilho só *divide* uma perna, então os totais anuais são exatos e as estatísticas de drawdown são levemente conservadoras; e o HP é assumido como sempre completando o top-up dentro do ano, com a decisão de abandonar analisada separadamente abaixo.
+
+| Deriva log do BTC / ano | HP média | HP mediana | HP p10 | HP p90 | Hold média | Hold mediana | Caminhos abaixo de -100% em algum momento | HP supera o hold | Top-ups brutos / ano | Capital extra de pico (média / mediana) | Taxa de equilíbrio |
+|---|---|---|---|---|---|---|---|---|---|---|---|
+| -50% | -32,6% | -33,6% | -234,6% | +172,8% | -16,7% | -39,3% | 55,7% | 51,4% | 478% | 133% / 115% | +18,9% ao ano |
+| -20% | +27,4% | +26,3% | -175,8% | +233,9% | +12,4% | -18,1% | 43,1% | 64,7% | 449% | 103% / 83% | -12,0% ao ano |
+| 0% | +67,6% | +66,5% | -136,4% | +274,9% | +37,3% | +0,0% | 34,9% | 72,7% | 430% | 86% / 66% | -27,3% ao ano |
+| +20% | +107,9% | +106,8% | -96,9% | +316,0% | +67,7% | +22,2% | 27,7% | 78,1% | 412% | 72% / 52% | -37,2% ao ano |
+| +50% | +168,7% | +167,6% | -37,3% | +378,0% | +126,4% | +64,9% | 18,8% | 81,6% | 386% | 55% / 36% | -39,3% ao ano |
+
+As médias de Monte Carlo concordam com as fórmulas fechadas dentro de 0,4 ponto (média do HP sem taxa = 2 × 52 × (exp(μ_w + σ_w²/2) − 1); média do hold = exp(μ + σ²/2) − 1), então a tabela é a expectativa analítica mais a distribuição ao redor dela — e a distribuição é o ponto.
+
+**Achado 1 — o HP é um colhedor de volatilidade, não um recebedor de rendimento.** Cada roll semanal reabre o vault com um nocional fixo de US$ 10.000: depois de uma perna de queda o HP faz top-up (compra a queda), depois de uma perna de alta ele saca (vende a alta). Esse comprar-na-baixa-vender-na-alta semanal vale cerca de σ²/2 por ano em termos log esperados, dobrado pela alavancagem 2x. Num ano parado, o HP espera **+67,6%** contra **+37,3%** de deter BTC 1x, e supera o hold em 72,7% dos caminhos — *mesmo com taxa de estabilidade zero*. A taxa de equilíbrio é negativa em todos os cenários de parado a alta (−27,3% num ano parado): a taxa não é o que faz o trabalho pagar. O trabalho paga porque a estrutura de roll colhe volatilidade.
+
+**Achado 2 — a taxa não salva um bear market.** Num ano de deriva log de −50%, a taxa que igualaria o retorno médio do HP ao do hold é **+18,9% ao ano**, acima do teto de 8% do design. A banda de 1–8% é quase irrelevante para a decisão do HP em qualquer direção: desnecessária em anos parados ou de alta, insuficiente num bear profundo. A afirmação honesta é que a liquidez de HP é um recurso de *regime de mercado*, não algo ajustável por taxa.
+
+**Achado 3 — o limiar de abandono.** Num roll após uma perna de −30%, o HP fica com um pagamento de US$ 4.000 ou injeta US$ 6.000 para continuar. Um HP neutro a risco continua somente enquanto o P&L esperado de 1 ano de um vault novo for positivo, o que vale enquanto a deriva log do BTC ficar acima de **−33,5%/ano com a taxa de 3%** e **−36,0%/ano com o teto de 8%** (fórmula fechada μ* = 52 × (ln(1 − taxa/104) − σ²/104); o Monte Carlo confirma o intervalo: P&L médio negativo a −35%, positivo a −30%). A banda de taxa compra apenas ~2,5 pontos de tolerância de deriva. Abaixo de cerca de −34% de deriva, HPs racionais abandonam no primeiro roll de −30% — e a resposta do design é a que já está em §6.4: o vault liquida, o usuário é ressarcido integralmente, o mint pausa, o redeem continua aberto. Esse é o fallback real, não a taxa.
+
+**Achado 4 — risco de caminho: o HP precisa de bolso fundo.** A média é lisonjeira; o caminho é brutal. Mesmo num ano parado, **34,9%** dos HPs em algum momento perdem mais do que seus US$ 10.000 iniciais (P&L acumulado abaixo de −US$ 10.000), o percentil 10 do ano é **−136,4%**, e os top-ups brutos são em média **430% do capital inicial** (US$ 43.000 num vault de US$ 10.000) ao longo de 52 rolls. O HP típico precisa ter cerca de **US$ 6.600 de capital de reserva** (mediana do capital extra de pico) além do lock inicial pronto para injetar no pior ponto do ano — US$ 8.600 em média. Um HP pequeno com exatamente US$ 10.000 e sem reserva é eliminado pelo caminho, não pela expectativa. O recrutamento de HPs é, portanto, um problema de *capital*, não de taxa: o design precisa de HPs com reservas, ou de um mercado BULL2 que espalhe a posição entre muitos detentores (uma decisão aberta, §13).
+
+Rode `python3 simulate.py` para reproduzir esta tabela, ou `python3 -m unittest discover -s tests -v` para a suíte completa de testes (`tests/test_simulate.py`, 51 testes).
+
 ## 8. Fundo de seguro
 
 - **Meta:** 5% da oferta de SATD, detida em BTC em um vault DLC separado, com o mesmo conjunto de oráculos.
@@ -273,7 +358,7 @@ Um saque também é lento para recompor. Depois de um saque de US$ 200.000 (fund
 
 Consequência para o design: **o fundo precisa ser constituído (seeded) até a sua meta de 5% antes que o teto de oferta suba acima de US$ 100.000** (ver §12, Fase 3). Lançar com o teto de US$ 100.000 e o fundo vazio deixaria os primeiros detentores sem amortecedor contra gap crash por anos. A constituição pode vir da alocação de lançamento (por exemplo, os hedge providers fundadores apresentam os primeiros 5% como parte do seu colateral) ou de manter o teto em US$ 100.000 até que a receita de taxas forme o fundo — o mecanismo é uma decisão da Fase 3, mas o requisito já está no design: nenhuma elevação de teto sem o fundo completo.
 
-Execute `python3 simulate.py` para reproduzir esta tabela, ou `python3 -m unittest discover -s tests -v` para a suíte completa de testes (`tests/test_simulate.py`, 21 testes).
+Execute `python3 simulate.py` para reproduzir esta tabela, ou `python3 -m unittest discover -s tests -v` para a suíte completa de testes (`tests/test_simulate.py`, 51 testes).
 
 ## 9. Parâmetros (v0.1)
 
@@ -285,8 +370,10 @@ Execute `python3 simulate.py` para reproduzir esta tabela, ou `python3 -m unitte
 | Gatilho de roll antecipado | ±30% em relação a P0 | Bem dentro do intervalo, deixa 20 pontos de margem até o piso |
 | Limiar do oráculo | 5-de-7 FROST, 6-de-7 sob estresse | Nenhum oráculo sozinho pode mentir; sob estresse é preciso supermaioria |
 | TWAP do oráculo | 1 hora | Elimina manipulação por pico isolado |
+| Atualidade da atestação | Janela do TWAP termina no máximo 10 min antes da assinatura | Limita a defasagem; mesmo o máximo permitido custa +4,12 pontos de perda ao usuário em um crash de -30%/h (§5.3) |
 | Taxa de mint / redeem | 0,10% cada | Paga o fundo de seguro + HP |
-| Taxa de estabilidade | 1–8% ao ano, padrão 3% | Algorítmica conforme a liquidez de HP |
+| Taxa de estabilidade | 1–8% ao ano, padrão 3% | Algorítmica conforme a liquidez de HP — mas §7.5 mostra que a banda mal move a participação de HPs: desnecessária em anos parados ou de alta, insuficiente num bear profundo |
+| Limiar de abandono do HP | ≈ −34% de deriva log do BTC/ano com taxa de 3% (−36% com 8%) | Abaixo disso, um HP racional fica com o pagamento de US$ 4.000 num roll de −30% em vez de injetar US$ 6.000 (§7.5) |
 | Meta do seguro | 5% da oferta | Cobre um gap crash de até ~5% da oferta |
 | Constituição do fundo de seguro | 5% da oferta antes de o teto subir acima de US$ 100 mil | Só a receita de taxas leva 2,8–8,3 anos para formar o fundo (ver §8.1) |
 | Janela de forced exit | 7 dias | Fuga de censura da L2 para a L1 |
@@ -297,8 +384,9 @@ Execute `python3 simulate.py` para reproduzir esta tabela, ou `python3 -m unitte
 | Risco | Probabilidade | Mitigação |
 |---|---|---|
 | Conluio de 5-de-7 oráculos | Baixa, mas é o principal risco residual | Oráculos independentes, chaves/fontes públicas, 6-de-7 sob estresse, pausa de disputa |
+| Atestação do oráculo desatualizada / atraso do TWAP em movimento rápido | Média | Quantificado em §5.3–§5.4: -30% em 1h custa ao usuário 17,65% mesmo com liquidação imediata; um atraso de 72h no fallback com mais -30% custa 42,35%. O fundo de seguro não cobre defasagem. Candidatos a mitigação quantificados em §5.4 — (a) TWAP de 15 min reduz a perda para 5,08%, (b) spot do fim da janela para 0,00% se o spot for honesto, (c) nova atestação só ajuda se o movimento reverter — abertos para a Fase 2 (spec §11.6) |
 | Flash crash >50% em <1h, antes do roll | Baixa | Roll antecipado a ±30%, TWAP de 1h, fundo de seguro de 5%, haircut pro-rata como último recurso |
-| Liquidez de HP seca (ninguém quer long 2x em bear market) | Média | Taxa de estabilidade sobe para 8% ao ano automaticamente; mint pausa, redeem continua aberto |
+| Liquidez de HP seca (ninguém quer long 2x em bear market) | Média | Quantificado em §7.5: a banda de taxa de 1–8% é quase irrelevante — a taxa de equilíbrio é negativa em anos parados ou de alta (o HP supera o hold com taxa zero), mas de +18,9% ao ano num ano de deriva de −50%, acima do teto de 8%. HPs abandonam abaixo de cerca de −34% de deriva log/ano (−36% com o teto de 8%). O fallback real é o do design: vault liquida, usuário ressarcido, mint pausa, redeem continua aberto |
 | HP não consegue fazer top-up em um roll em tendência de baixa sustentada | Média | Roll falha de forma segura: vault é liquidado, usuário resgatável imediatamente; mint pausa até que um HP capitalizado apresente colateral (§6.4). Cada perna de -30% custa ao HP US$ 6.000 por vault de US$ 10.000, sem limite |
 | Fundo de seguro começa vazio no lançamento | Média | Fundo constituído até a meta de 5% antes de o teto subir acima de US$ 100.000 (§8.1); só a receita de taxas precisa de 2,8–8,3 anos |
 | Bug de implementação em DLC / Taproot | Média | Biblioteca DLC em Rust, 2 auditorias independentes, verificação formal da matemática de pagamento, bug bounty, tetos em fases |
@@ -321,8 +409,8 @@ Execute `python3 simulate.py` para reproduzir esta tabela, ou `python3 -m unitte
 ## 12. Roadmap (proposto)
 
 - **Fase 0 — Spec + simulação (agora):** este whitepaper + `simulate.py`. Sem fundos, sem testnet.
-- **Fase 1 — Protótipo DLC na Signet:** DLC com oráculo único, roll manual, 1 vault, sem valor real. Provar a matemática de pagamento na testnet do Bitcoin. As interfaces estão definidas em [DLC_ORACLE_SPEC.md](DLC_ORACLE_SPEC.md) (em inglês; termos do vault, CETs, formato de atestação do oráculo, motor do rollup, subconjunto da Fase 1 na §10).
-- **Fase 2 — Oráculo com limiar + testnet do rollup:** oráculo FROST 5-de-7, auto-roll, mint/redeem na testnet de um ZK rollup. Testnet pública, bug bounty.
+- **Fase 1 — Protótipo DLC na Signet:** DLC com oráculo único, roll manual, 1 vault, sem valor real. Provar a matemática de pagamento na testnet do Bitcoin. As interfaces estão definidas em [DLC_ORACLE_SPEC.md](DLC_ORACLE_SPEC.md) (em inglês; termos do vault, CETs, formato de atestação do oráculo, motor do rollup, subconjunto da Fase 1 na §10); a sequência de construção está em [PHASE1_PLAN.md](PHASE1_PLAN.md) (em inglês; pacotes de trabalho WP1–WP7, testes de aceitação, critérios de saída).
+- **Fase 2 — Oráculo com limiar + testnet do rollup:** oráculo FROST 5-de-7, auto-roll, mint/redeem na testnet de um ZK rollup. Regra de defasagem do oráculo decidida a partir das opções quantificadas de §5.4. Calibração da taxa do HP decidida a partir de §7.5: a banda de 1–8% não segura HPs num bear profundo, então a Fase 2 decide se alarga a banda, recruta HPs com reservas, ou aceita pausas de mint em anos de bear (a negociabilidade do BULL2 continua sendo decisão do Álesson, §13). Testnet pública, bug bounty.
 - **Fase 3 — Auditoria + mainnet guardada:** 2 auditorias independentes + verificação formal da fórmula de pagamento. Teto de oferta de US$ 100.000 em código imutável. BTC real, usuários reais, limitado. O fundo de seguro é constituído até a sua meta de 5% antes de o teto subir acima de US$ 100.000 (§8.1).
 - **Fase 4 — Escalar só com evidência:** 6 meses sem saque do fundo de seguro e sem depeg >1% por >1 hora → teto de US$ 1.000.000. Mais 6 meses limpos → teto de US$ 10.000.000. Qualquer saque do seguro pausa a escala até um post-mortem público.
 - **Fase 5 — Sem nova escala sem uma segunda auditoria** após qualquer mudança material no conjunto de oráculos, no rollup ou na biblioteca DLC.
