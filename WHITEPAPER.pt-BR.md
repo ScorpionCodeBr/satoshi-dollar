@@ -134,7 +134,7 @@ O payoff do DLC só é definido dentro de `[0,5 * P0, 2,0 * P0]`. Fora desse int
 
 Exemplo: a US$ 30.000 (-66,7%), o total travado vale só US$ 6.667, mesmo que o HP fique com zero. O usuário ficaria com US$ 3.333 a menos.
 
-É por isso que existe o roll antecipado a ±30% e um fundo de seguro (§6, §8). O vault nunca espera até a borda. Ele faz o roll bem antes de chegar ao piso ou ao teto, resetando `P0` para o preço atual.
+É por isso que existe o roll antecipado a ±30% e um fundo de seguro (§6, §8). Num movimento lento, o vault faz o roll bem antes de chegar ao piso ou ao teto, resetando `P0` para o preço atual. Num crash rápido e sustentado isso não vale: a verificação horária do roll lê o TWAP de 1 hora, que atrasa em relação ao preço spot a ponto de o piso ser atingido antes que o gatilho do TWAP possa disparar — quantificado em §6.2 (atraso do gatilho de roll). O roll ainda dispara na próxima verificação horária, liquidado pelo TWAP; o usuário é pago pelo TWAP enquanto o BTC vale o preço spot mais baixo, então a perda é defasagem (§5.3), e não um shortfall do fundo.
 
 ## 5. Oráculo — o último ponto de confiança, minimizado
 
@@ -234,6 +234,23 @@ Rollover trabalhado, continuando o exemplo de US$ 10.000:
 
 O usuário permanece em US$ 10.000 nos dois rolls (menos as taxas). A alavancagem 2x do HP se compõe por perna, exatamente como uma posição alavancada deve se comportar.
 
+#### Atraso do gatilho de roll — o roll por TWAP vs o piso
+
+O exemplo trabalhado acima se move 30% ao longo de dias, então a verificação horária do TWAP o vê a tempo. Num movimento rápido e sustentado, não. O TWAP da janela que começa no movimento é o ponto médio do movimento até ali, então ele cruza o gatilho de ±30% só quando o preço spot já se moveu ±60%: o gatilho dispara depois de `2 × 0,30 / |m|` horas de um movimento linear sustentado a `m` por hora, e o preço spot nesse momento é sempre 0,40 × `P0` num crash (1,60 × `P0` numa alta), qualquer que seja a taxa. O piso do DLC (0,50 × `P0`) é atingido depois de `0,50 / |m|` horas — sempre antes do gatilho, em qualquer taxa de crash. Um crash de -30%/h precisa de 2,00 h para o TWAP cruzar -30%, mas atinge o piso depois de 1,67 h; um crash de -80%/h precisa de 0,75 h e atinge o piso depois de 0,62 h. A alta é assimétrica: o teto (2,00 × `P0`) é atingido depois de `1,00 / m` horas, depois do gatilho, então uma alta sempre faz o roll antes do teto.
+
+Verificações horárias do roll (preço linear dentro de cada hora, compondo entre as horas):
+
+| Movimento | Roll dispara | TWAP no roll | Spot no roll | Usuário | HP |
+|---|---|---|---|---|---|
+| -30%/h | Hora 2 | US$ 53.550 (-40,5%) | US$ 44.100 (0,49×, abaixo do piso) | US$ 8.235,29 | US$ 1.564,71 (-84,4%) |
+| -15%/h | Hora 3 | US$ 60.148 (-33,2%) | US$ 55.271 (0,61×) | US$ 9.189,19 | US$ 3.093,31 (-69,1%) |
+| -10%/h | Hora 4 | US$ 62.330 (-30,7%) | US$ 59.049 (0,66×) | US$ 9.473,68 | US$ 3.648,32 (-63,5%) |
+| +30%/h | Hora 2 | US$ 134.550 (+49,5%) | US$ 152.100 (1,69×, abaixo do teto) | US$ 11.304,35 | US$ 22.495,65 (+125,0%) |
+
+O modo de falha é a velocidade, não o tamanho: um crash lento faz o roll a tempo, um rápido faz o roll depois do piso. Note que a fração do usuário por hora é a mesma em todas as horas para uma taxa constante — o roll atrasado aparece no saldo do HP e na distância que o spot já percorreu abaixo do piso. Esta é uma segunda razão pela qual o candidato do gatilho por spot (§5.4 (b)) importa: ele dispara quando o movimento do spot chega a 18,18%, ou seja, depois de 0,61 h de um crash de -30%/h, antes do piso a 1,67 h. Isso é evidência quantificada para a decisão da Fase 2, não a decisão em si — a regra da v0.1 continua sendo o TWAP de 1 hora.
+
+Todos os números verificados por `simulate.py` (`roll_twap_crossing_hours`, `price_at_twap_roll_crossing`, `floor_crossing_hours`, `cap_crossing_hours`, `floor_before_twap_roll`, `roll_lag_path`) e cobertos por 11 testes em `tests/test_simulate.py`.
+
 ### 6.3 Mercado lateral — sem decay para o usuário
 
 BTC US$ 90.000 → 99.000 → 81.000 → 90.000 ao longo de 30 dias, sem nunca disparar um roll (todos os movimentos <30% em relação à entrada):
@@ -319,7 +336,7 @@ As médias de Monte Carlo concordam com as fórmulas fechadas dentro de 0,4 pont
 
 **Achado 4 — risco de caminho: o HP precisa de bolso fundo.** A média é lisonjeira; o caminho é brutal. Mesmo num ano parado, **34,9%** dos HPs em algum momento perdem mais do que seus US$ 10.000 iniciais (P&L acumulado abaixo de −US$ 10.000), o percentil 10 do ano é **−136,4%**, e os top-ups brutos são em média **430% do capital inicial** (US$ 43.000 num vault de US$ 10.000) ao longo de 52 rolls. O HP típico precisa ter cerca de **US$ 6.600 de capital de reserva** (mediana do capital extra de pico) além do lock inicial pronto para injetar no pior ponto do ano — US$ 8.600 em média. Um HP pequeno com exatamente US$ 10.000 e sem reserva é eliminado pelo caminho, não pela expectativa. O recrutamento de HPs é, portanto, um problema de *capital*, não de taxa: o design precisa de HPs com reservas, ou de um mercado BULL2 que espalhe a posição entre muitos detentores (uma decisão aberta, §13).
 
-Rode `python3 simulate.py` para reproduzir esta tabela, ou `python3 -m unittest discover -s tests -v` para a suíte completa de testes (`tests/test_simulate.py`, 51 testes).
+Rode `python3 simulate.py` para reproduzir esta tabela, ou `python3 -m unittest discover -s tests -v` para a suíte completa de testes (`tests/test_simulate.py`, 62 testes).
 
 ## 8. Fundo de seguro
 
@@ -358,7 +375,7 @@ Um saque também é lento para recompor. Depois de um saque de US$ 200.000 (fund
 
 Consequência para o design: **o fundo precisa ser constituído (seeded) até a sua meta de 5% antes que o teto de oferta suba acima de US$ 100.000** (ver §12, Fase 3). Lançar com o teto de US$ 100.000 e o fundo vazio deixaria os primeiros detentores sem amortecedor contra gap crash por anos. A constituição pode vir da alocação de lançamento (por exemplo, os hedge providers fundadores apresentam os primeiros 5% como parte do seu colateral) ou de manter o teto em US$ 100.000 até que a receita de taxas forme o fundo — o mecanismo é uma decisão da Fase 3, mas o requisito já está no design: nenhuma elevação de teto sem o fundo completo.
 
-Execute `python3 simulate.py` para reproduzir esta tabela, ou `python3 -m unittest discover -s tests -v` para a suíte completa de testes (`tests/test_simulate.py`, 51 testes).
+Execute `python3 simulate.py` para reproduzir esta tabela, ou `python3 -m unittest discover -s tests -v` para a suíte completa de testes (`tests/test_simulate.py`, 62 testes).
 
 ## 9. Parâmetros (v0.1)
 
@@ -384,7 +401,7 @@ Execute `python3 simulate.py` para reproduzir esta tabela, ou `python3 -m unitte
 | Risco | Probabilidade | Mitigação |
 |---|---|---|
 | Conluio de 5-de-7 oráculos | Baixa, mas é o principal risco residual | Oráculos independentes, chaves/fontes públicas, 6-de-7 sob estresse, pausa de disputa |
-| Atestação do oráculo desatualizada / atraso do TWAP em movimento rápido | Média | Quantificado em §5.3–§5.4: -30% em 1h custa ao usuário 17,65% mesmo com liquidação imediata; um atraso de 72h no fallback com mais -30% custa 42,35%. O fundo de seguro não cobre defasagem. Candidatos a mitigação quantificados em §5.4 — (a) TWAP de 15 min reduz a perda para 5,08%, (b) spot do fim da janela para 0,00% se o spot for honesto, (c) nova atestação só ajuda se o movimento reverter — abertos para a Fase 2 (spec §11.6) |
+| Atestação do oráculo desatualizada / atraso do TWAP em movimento rápido | Média | Quantificado em §5.3–§5.4: -30% em 1h custa ao usuário 17,65% mesmo com liquidação imediata; um atraso de 72h no fallback com mais -30% custa 42,35%. O fundo de seguro não cobre defasagem. Candidatos a mitigação quantificados em §5.4 — (a) TWAP de 15 min reduz a perda para 5,08%, (b) spot do fim da janela para 0,00% se o spot for honesto, (c) nova atestação só ajuda se o movimento reverter — abertos para a Fase 2 (spec §11.6). Atraso do gatilho de roll (§6.2): num crash rápido e sustentado, o roll por TWAP só dispara depois que o spot passa o piso de 0,50× (spot a 0,40× no gatilho, qualquer taxa); crashes lentos fazem o roll a tempo. O candidato (b) dispararia antes (0,61 h num crash de -30%/h vs o piso a 1,67 h) — evidência para a Fase 2, não decidido. |
 | Flash crash >50% em <1h, antes do roll | Baixa | Roll antecipado a ±30%, TWAP de 1h, fundo de seguro de 5%, haircut pro-rata como último recurso |
 | Liquidez de HP seca (ninguém quer long 2x em bear market) | Média | Quantificado em §7.5: a banda de taxa de 1–8% é quase irrelevante — a taxa de equilíbrio é negativa em anos parados ou de alta (o HP supera o hold com taxa zero), mas de +18,9% ao ano num ano de deriva de −50%, acima do teto de 8%. HPs abandonam abaixo de cerca de −34% de deriva log/ano (−36% com o teto de 8%). O fallback real é o do design: vault liquida, usuário ressarcido, mint pausa, redeem continua aberto |
 | HP não consegue fazer top-up em um roll em tendência de baixa sustentada | Média | Roll falha de forma segura: vault é liquidado, usuário resgatável imediatamente; mint pausa até que um HP capitalizado apresente colateral (§6.4). Cada perna de -30% custa ao HP US$ 6.000 por vault de US$ 10.000, sem limite |

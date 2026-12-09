@@ -231,6 +231,123 @@ def reattest_user_frac(p_start, p_end, p_next_end):
     fresh_twap = twap_of_linear_move(p_end, p_next_end)
     return p_next_end / fresh_twap
 
+# ---------------------------------------------------------------------------
+# Roll-trigger lag (WHITEPAPER.md section 6.2, DLC_ORACLE_SPEC.md 5.7)
+#
+# The early roll is checked hourly against the 1-hour TWAP, not the spot
+# price. In a sustained linear move the TWAP lags the spot by half the
+# move so far, so the trigger fires late — and on the downside it fires
+# too late: the spot price always reaches the DLC floor first.
+# ---------------------------------------------------------------------------
+
+def roll_twap_crossing_hours(move_per_hour, threshold=0.30):
+    """Hours of sustained linear move until the TWAP crosses the roll trigger.
+
+    The price moves linearly at `move_per_hour` (signed fraction per
+    hour, e.g. -0.30 for a -30%/h crash). The TWAP over the window
+    starting at the move is P0 * (1 + m * t / 2) after t hours, so it
+    crosses P0 * (1 +/- threshold) at t = 2 * threshold / |m|. A
+    -30%/h crash needs 2.0 hours; -60%/h needs 1.0 hour; -80%/h needs
+    0.75 hours. Zero move never crosses (infinity).
+    """
+    if move_per_hour == 0:
+        return float("inf")
+    return 2 * threshold / abs(move_per_hour)
+
+def price_at_twap_roll_crossing(move_per_hour, threshold=0.30):
+    """Spot price (fraction of P0) when the TWAP roll trigger fires.
+
+    At the crossing time the spot has moved twice the threshold: the
+    TWAP is the midpoint of the move so far, so TWAP = 1 +/- threshold
+    exactly when spot = 1 +/- 2 * threshold. The result does not depend
+    on the move rate: any sustained linear crash fires the roll with
+    spot at 0.40 * P0, any sustained linear pump with spot at 1.60 *
+    P0. Zero move has no crossing (None).
+    """
+    if move_per_hour == 0:
+        return None
+    return 1 + math.copysign(2 * threshold, move_per_hour)
+
+def floor_crossing_hours(move_per_hour, floor_frac=0.50):
+    """Hours until the spot price hits the DLC floor in a sustained crash.
+
+    The floor is `floor_frac` * P0 (0.50 in v0.1). A crash at
+    `move_per_hour` reaches it at t = (1 - floor_frac) / |m|: 1.67 h
+    at -30%/h, 1.0 h at -50%/h, 0.625 h at -80%/h. A flat or rising
+    price never reaches the floor (infinity).
+    """
+    if move_per_hour >= 0:
+        return float("inf")
+    return (1 - floor_frac) / abs(move_per_hour)
+
+def cap_crossing_hours(move_per_hour, cap_frac=2.00):
+    """Hours until the spot price hits the DLC cap in a sustained pump.
+
+    Mirror of floor_crossing_hours: t = (cap_frac - 1) / m, 3.33 h at
+    +30%/h. A flat or falling price never reaches the cap (infinity).
+    """
+    if move_per_hour <= 0:
+        return float("inf")
+    return (cap_frac - 1) / move_per_hour
+
+def floor_before_twap_roll(move_per_hour, threshold=0.30, floor_frac=0.50):
+    """True when the spot price reaches the floor before the TWAP roll fires.
+
+    The floor is hit at (1 - floor_frac) / |m| hours and the TWAP
+    trigger at 2 * threshold / |m| hours; with the v0.1 values
+    (0.50 < 0.60) the floor always comes first, for any crash rate.
+    The upside is asymmetric: the cap is hit at 1.0 / m hours, after
+    the TWAP trigger at 0.6 / m, so a pump always rolls before the cap.
+    """
+    if move_per_hour >= 0:
+        return False
+    return (floor_crossing_hours(move_per_hour, floor_frac)
+            < roll_twap_crossing_hours(move_per_hour, threshold))
+
+def roll_lag_path(mint, p0, hourly_moves, threshold=0.30):
+    """Hour-by-hour TWAP roll check through a multi-hour move.
+
+    `hourly_moves` is a list of signed per-hour fractions; the price
+    moves linearly inside each hour and compounds across hours. At
+    each hour boundary the 1-hour TWAP (the leg's midpoint) is checked
+    against P0: the vault rolls when |TWAP / P0 - 1| >= threshold.
+    Each entry reports the hour, the spot price, the TWAP, whether the
+    roll fired, and what settlement at that TWAP would pay the user
+    and the HP at the true spot price (via settle_at_attested). The
+    simulation stops at the first roll, or at the end of the moves.
+
+    The per-hour user fraction is the same every hour for a constant
+    rate (P_end / TWAP = (1 + m) / (1 + m / 2)), so the damage of a
+    delayed roll shows up in the HP balance and in how far below the
+    floor the spot price has travelled, not in a worsening user
+    fraction: a -30%/h crash rolls at hour 2 with spot at 0.49 * P0
+    (below the floor) and the HP at $1,564.71, while a -10%/h crash
+    rolls at hour 4 with spot still at 0.66 * P0 and the HP at
+    $3,648.32. Slow crashes roll in time; fast ones do not.
+    """
+    price = p0
+    hours = []
+    for hour, move in enumerate(hourly_moves, 1):
+        p_start = price
+        p_end = p_start * (1 + move)
+        twap = twap_of_linear_move(p_start, p_end)
+        roll = abs(twap / p0 - 1) >= threshold
+        r = settle_at_attested(mint, p0, twap, p_end)
+        hours.append({
+            "hour": hour,
+            "p_start": p_start, "p_end": p_end, "twap": twap,
+            "twap_move_frac": twap / p0 - 1,
+            "roll_fired": roll,
+            "user_usd": r["user_usd"],
+            "user_loss_frac": r["user_loss_frac"],
+            "hp_usd": r["hp_usd"],
+            "hp_return": r["hp_usd"] / mint - 1,
+        })
+        price = p_end
+        if roll:
+            break
+    return hours
+
 def fund_annual_income_frac(stability_apy, annual_churn):
     """Annual insurance-fund income as a fraction of SATD supply.
 
@@ -446,6 +563,35 @@ if __name__ == "__main__":
         print(f"  Whitepaper example: shortfall ${sf_example:,.0f} -> "
               f"fund pays ${paid:,.0f}, haircut ${remaining:,.0f} "
               f"({haircut*100:.2f}%)")
+    print("\n-- Roll-trigger lag: the TWAP roll vs the floor --")
+    print("  (hourly roll check on the 1h TWAP; sustained linear move at m/h)")
+    print("  The TWAP is the midpoint of the move so far, so it crosses +-30%")
+    print("  only when spot has moved +-60%: spot is at 0.40x P0 at the roll,")
+    print("  below the 0.50x floor. The floor is always hit first in a crash.")
+    for m in [-0.30, -0.50, -0.60, -0.80, 0.30]:
+        tc = roll_twap_crossing_hours(m)
+        tf = floor_crossing_hours(m)
+        pc = price_at_twap_roll_crossing(m)
+        floor_txt = (f"floor hit after {tf:.2f}h"
+                     if tf != float("inf") else "floor never hit")
+        print(f"  m {m:+.0%}/h: TWAP crosses +-30% after {tc:.2f}h, "
+              f"spot then {pc:.2f}x P0 (${P0*pc:,.0f}); "
+              f"{floor_txt}"
+              f"{' — floor first' if floor_before_twap_roll(m) else ' — roll first'}")
+    for label, moves in [("Fast crash -30%/h", [-0.30, -0.30]),
+                         ("Medium crash -15%/h", [-0.15] * 4),
+                         ("Slow crash -10%/h", [-0.10] * 6),
+                         ("Pump +30%/h", [0.30, 0.30])]:
+        hours = roll_lag_path(MINT, P0, moves)
+        last = hours[-1]
+        print(f"  {label}: roll at hour {last['hour']} "
+              f"(TWAP ${last['twap']:,.0f}, {last['twap_move_frac']:+.1%}), "
+              f"spot ${last['p_end']:,.0f} ({last['p_end']/P0:.2f}x P0), "
+              f"user ${last['user_usd']:,.2f}, HP ${last['hp_usd']:,.2f} "
+              f"({last['hp_return']*100:+.1f}%)")
+    print("  Spot-trigger candidate (b) would fire at a 18.18% spot move,")
+    print(f"  i.e. after {spot_trigger_move(0.10)/0.30:.2f}h of a -30%/h crash — "
+          f"before the floor at {floor_crossing_hours(-0.30):.2f}h.")
     print("\n-- Multi-roll downtrend: 3 x -30% legs --")
     print("  ($90,000 -> $63,000 -> $44,100 -> $30,870; BTC -65.7% total)")
     legs, summary = roll_chain(MINT, P0, [63_000, 44_100, 30_870])

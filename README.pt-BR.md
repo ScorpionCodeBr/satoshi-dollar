@@ -61,7 +61,7 @@ Também não há implantação ativa, auditoria nem garantia de que os números 
 
 ## Rodar a simulação
 
-A matemática de pagamento do whitepaper (§4.3, §5.3, §5.4, §6.2, §6.3, §6.4, §7.4, §7.5, §8, §8.1) é verificada por `simulate.py` e coberta por uma suíte de testes em `tests/test_simulate.py` (51 testes, só biblioteca padrão). Sem chamadas de rede, sem fundos reais.
+A matemática de pagamento do whitepaper (§4.3, §5.3, §5.4, §6.2, §6.3, §6.4, §7.4, §7.5, §8, §8.1) é verificada por `simulate.py` e coberta por uma suíte de testes em `tests/test_simulate.py` (62 testes, só biblioteca padrão). Sem chamadas de rede, sem fundos reais.
 
 ```bash
 python3 simulate.py
@@ -81,7 +81,7 @@ Ele imprime a tabela de liquidação (US$ 81 mil / 99 mil / 45 mil / 180 mil / 1
 | [DLC_ORACLE_SPEC.md](DLC_ORACLE_SPEC.md) | Especificação de interfaces DLC / oráculo (em inglês): termos do vault, CETs, formato de atestação, motor do rollup, subconjunto da Fase 1 |
 | [PHASE1_PLAN.md](PHASE1_PLAN.md) | Plano de implementação da Fase 1 (em inglês): protótipo DLC na Signet, pacotes de trabalho WP1–WP7, testes de aceitação, critérios de saída |
 | [simulate.py](simulate.py) | Simulação do vault DLC (verificada) |
-| [tests/test_simulate.py](tests/test_simulate.py) | Suíte de testes da matemática de pagamento, cadeia de rolls, taxas, fundo de seguro, defasagem do oráculo, mitigações da defasagem e economia do hedge provider (51 testes) |
+| [tests/test_simulate.py](tests/test_simulate.py) | Suíte de testes da matemática de pagamento, cadeia de rolls, taxas, fundo de seguro, defasagem do oráculo, mitigações da defasagem, atraso do gatilho de roll e economia do hedge provider (62 testes) |
 | [LICENSE](LICENSE) | MIT |
 | [CONTRIBUTING.md](CONTRIBUTING.md) | Como contribuir |
 | [SECURITY.md](SECURITY.md) | Como reportar vulnerabilidades |

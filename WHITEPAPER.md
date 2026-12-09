@@ -134,7 +134,7 @@ The DLC payoff is defined only inside `[0.5 * P0, 2.0 * P0]`. Outside that range
 
 Example: at US$ 30,000 (-66.7%), total locked is worth only US$ 6,667, even if the HP gets zero. The user would be short US$ 3,333.
 
-That is why there is an early roll at ±30% and an insurance fund (§6, §8). The vault never waits until the edge. It rolls long before the floor or cap is reached, resetting `P0` to the current price.
+That is why there is an early roll at ±30% and an insurance fund (§6, §8). In a slow move the vault rolls long before the floor or cap is reached, resetting `P0` to the current price. In a sustained *fast* crash that is not true: the hourly roll check reads the 1-hour TWAP, which lags the spot price so far that the floor is reached before the TWAP trigger can fire — quantified in §6.2 (roll-trigger lag). The roll still fires at the next hourly check, settled at the TWAP; the user is paid at the TWAP while the BTC is worth the lower spot price, so the loss is staleness (§5.3), not a fund shortfall.
 
 ## 5. Oracle — the last trust point, minimized
 
@@ -234,6 +234,23 @@ Worked rollover, continuing the US$ 10,000 example:
 
 The user stays at US$ 10,000 through both rolls (minus fees). The HP's 2x leverage compounds per leg, exactly as a leveraged position should.
 
+#### Roll-trigger lag — the TWAP roll vs the floor
+
+The worked example above moves 30% over days, so the hourly TWAP check sees it in time. In a sustained *fast* move it does not. The TWAP over the window starting at the move is the midpoint of the move so far, so it crosses the ±30% trigger only when the spot price has moved ±60%: the trigger fires after `2 × 0.30 / |m|` hours of a sustained linear move at `m` per hour, and the spot price at that moment is always 0.40 × `P0` in a crash (1.60 × `P0` in a pump), whatever the rate. The DLC floor (0.50 × `P0`) is hit after `0.50 / |m|` hours — always before the trigger, at any crash rate. A -30%/h crash needs 2.00 h for the TWAP to cross -30%, but hits the floor after 1.67 h; a -80%/h crash needs 0.75 h and hits the floor after 0.62 h. The upside is asymmetric: the cap (2.00 × `P0`) is hit after `1.00 / m` hours, after the trigger, so a pump always rolls before the cap.
+
+Hour-by-hour roll checks (price linear inside each hour, compounding across hours):
+
+| Move | Roll fires | TWAP at roll | Spot at roll | User | HP |
+|---|---|---|---|---|---|
+| -30%/h | Hour 2 | $53,550 (-40.5%) | $44,100 (0.49×, below floor) | $8,235.29 | $1,564.71 (-84.4%) |
+| -15%/h | Hour 3 | $60,148 (-33.2%) | $55,271 (0.61×) | $9,189.19 | $3,093.31 (-69.1%) |
+| -10%/h | Hour 4 | $62,330 (-30.7%) | $59,049 (0.66×) | $9,473.68 | $3,648.32 (-63.5%) |
+| +30%/h | Hour 2 | $134,550 (+49.5%) | $152,100 (1.69×, below cap) | $11,304.35 | $22,495.65 (+125.0%) |
+
+The failure mode is speed, not size: a slow crash rolls in time, a fast one rolls after the floor. Note the per-hour user fraction is the same every hour for a constant rate — the delayed roll shows up in the HP balance and in how far below the floor the spot has travelled. This is a second reason the spot-trigger candidate (§5.4 (b)) matters: it fires when the spot move reaches 18.18%, i.e. after 0.61 h of a -30%/h crash, before the floor at 1.67 h. That is quantified evidence for the Phase 2 decision, not the decision itself — the v0.1 rule stays the 1-hour TWAP.
+
+All numbers verified by `simulate.py` (`roll_twap_crossing_hours`, `price_at_twap_roll_crossing`, `floor_crossing_hours`, `cap_crossing_hours`, `floor_before_twap_roll`, `roll_lag_path`) and covered by 11 tests in `tests/test_simulate.py`.
+
 ### 6.3 Sideways market — no decay for the user
 
 BTC US$ 90,000 → 99,000 → 81,000 → 90,000 over 30 days, never triggering a roll (all moves <30% from entry):
@@ -319,7 +336,7 @@ Monte Carlo means agree with the closed forms within 0.4 points (HP mean ex-fee 
 
 **Finding 4 — path risk: the HP needs deep pockets.** The mean is flattering; the path is brutal. Even in a flat year, **34.9%** of HPs at some point lose more than their entire initial US$ 10,000 (cumulative P&L below −US$ 10,000), the 10th percentile year is **−136.4%**, and gross top-ups average **430% of initial capital** (US$ 43,000 on a US$ 10,000 vault) over 52 rolls. The typical HP must have about **US$ 6,600 of spare capital** (median peak extra capital) beyond its initial lock ready to inject at the worst point of the year — US$ 8,600 on average. A small HP with exactly US$ 10,000 and no reserve gets stopped out by the path, not by the expectation. HP recruitment is therefore a *capital* problem, not a fee problem: the design needs HPs with reserves, or a BULL2 market that spreads the position across many holders (an open decision, §13).
 
-Run `python3 simulate.py` to reproduce this table, or `python3 -m unittest discover -s tests -v` for the full test suite (`tests/test_simulate.py`, 51 tests).
+Run `python3 simulate.py` to reproduce this table, or `python3 -m unittest discover -s tests -v` for the full test suite (`tests/test_simulate.py`, 62 tests).
 
 ## 8. Insurance fund
 
@@ -358,7 +375,7 @@ A draw is equally slow to refill. After a US$ 200,000 draw (fund US$ 500,000 →
 
 Design consequence: **the fund must be seeded to its 5% target before the supply cap rises above US$ 100,000** (see §12, Phase 3). Launching at the US$ 100,000 cap with an empty fund would leave the first holders with no gap-crash buffer for years. Seeding can come from the launch allocation (e.g. the founding hedge providers post the first 5% as part of their collateral) or from holding the cap at US$ 100,000 until fee income builds the fund — the mechanism is a Phase 3 decision, but the requirement is in the design now: no cap raise without a full fund.
 
-Run `python3 simulate.py` to reproduce this table, or `python3 -m unittest discover -s tests -v` for the full test suite (`tests/test_simulate.py`, 51 tests).
+Run `python3 simulate.py` to reproduce this table, or `python3 -m unittest discover -s tests -v` for the full test suite (`tests/test_simulate.py`, 62 tests).
 
 ## 9. Parameters (v0.1)
 
@@ -384,7 +401,7 @@ Run `python3 simulate.py` to reproduce this table, or `python3 -m unittest disco
 | Risk | Likelihood | Mitigation |
 |---|---|---|
 | 5-of-7 oracle collusion | Low, but the core residual risk | Independent oracles, public keys/feeds, 6-of-7 in stress, dispute pause |
-| Oracle attestation stale / TWAP lag in a fast move | Medium | Quantified in §5.3–§5.4: -30% in 1h costs the user 17.65% even with instant settlement; a 72h fallback delay with a further -30% costs 42.35%. The insurance fund does not cover staleness. Mitigation candidates quantified in §5.4 — (a) 15-min TWAP cuts the loss to 5.08%, (b) window-end spot to 0.00% if the spot is honest, (c) re-attestation only helps if the move reverts — open for Phase 2 (spec §11.6) |
+| Oracle attestation stale / TWAP lag in a fast move | Medium | Quantified in §5.3–§5.4: -30% in 1h costs the user 17.65% even with instant settlement; a 72h fallback delay with a further -30% costs 42.35%. The insurance fund does not cover staleness. Mitigation candidates quantified in §5.4 — (a) 15-min TWAP cuts the loss to 5.08%, (b) window-end spot to 0.00% if the spot is honest, (c) re-attestation only helps if the move reverts — open for Phase 2 (spec §11.6). Roll-trigger lag (§6.2): in a sustained fast crash the TWAP roll fires only after spot passes the 0.50× floor (spot 0.40× at the trigger, any rate); slow crashes roll in time. Candidate (b) would fire first (0.61 h into a -30%/h crash vs the floor at 1.67 h) — evidence for Phase 2, not decided. |
 | Flash crash >50% in <1h, before roll | Low | ±30% early roll, 1h TWAP, 5% insurance fund, pro-rata haircut as last resort |
 | HP liquidity dries up (no one wants 2x long in a bear market) | Medium | Quantified in §7.5: the 1–8% fee band is nearly irrelevant — the break-even fee is negative in flat-to-up years (HP beats holding at zero fee) but +18.9% APY in a −50% drift year, above the 8% cap. HPs walk away below about −34% log drift/yr (−36% at the 8% cap). The real fallback is the design's: vault settles, user made whole, mint pauses, redeem stays open |
 | HP cannot top up at a roll in a sustained downtrend | Medium | Roll fails closed: vault settles, user redeemable immediately; mint pauses until a funded HP posts collateral (§6.4). Each -30% leg costs the HP US$ 6,000 per US$ 10,000 vault, uncapped |
