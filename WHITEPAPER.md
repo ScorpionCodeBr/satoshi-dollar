@@ -345,6 +345,28 @@ The chain P&L is the **sum of the per-leg 2x returns on a fixed US$ 10,000 notio
 
 Consequence, already in the interface spec ([DLC_ORACLE_SPEC.md](DLC_ORACLE_SPEC.md) §6.2): **a roll fails closed if the HP cannot top up**. The vault settles, does not reopen, and the user's SATD is redeemable immediately. Minting of new vaults pauses until a hedge provider with enough capital posts collateral. This is a liveness limit on minting, not a solvency risk for existing holders — the user is still made whole at settlement.
 
+### 6.5 Roll cost — the fee the design never prices — verified by simulation
+
+The whitepaper §7.4 table prices one mint and one redeem per 30 days. But the maturity clock is 7 days, so a holder who stays 30 days goes through ~4.3 rolls and a holder who stays a year through ~52 — and neither the whitepaper nor the spec ever says whether a roll charges a fee. The spec says only that the new vault "inherits the same `M`, the same fee schedule" (§6.2) — a schedule, not a charge. Three readings, priced on the same US$ 10,000 vault:
+
+| Reading | Fee per roll | 30-day cost (§7.4 basis) | Annual roll cost | User after 52 rolls (if user pays) | Holding cost / yr |
+|---|---|---|---|---|---|
+| (a) Free roll | 0 | US$ 44.66 | 0.00% | US$ 10,000.00 | 3.00% APY |
+| (b) Mint fee on the new vault | 0.10% | US$ 87.51 | 5.21% | US$ 9,493.04 | 8.21% APY |
+| (c) Redeem + mint | 0.20% | US$ 130.37 | 10.43% | US$ 9,011.31 | 13.43% APY |
+
+The §7.4 table is only true under reading (a). Under (c) the 30-day cost is 2.9x the table, and a holder who pays the roll fee loses 9.89% of the peg in a year to roll fees alone, before the 3% stability fee — the "stable" coin bleeds a tenth of its value a year. The roll count is not the escape hatch: a Monte Carlo of daily log returns (2,000 paths) finds ~52 rolls a year at any volatility up to 80% (mean 52.00, max 53) and 52.84 at 120% vol — the maturity clock dominates, early rolls add less than one a year even in a wild market. (Daily closes understate intraday crossings slightly, so these are lower bounds on the early-roll rate.)
+
+Who pays is equally undecided, and the two natural payers bound the damage. If the **user** pays, the fee compounds off the user's balance (`M * (1 - f)^N`). If the **HP** pays, it comes straight off the HP's expected return in §7.5 and moves the walk-away threshold up: at 80% volatility the drift below which a rational HP walks away moves from **−33.5%/yr** (free rolls) to **−30.9%** under (b) and **−28.3%** under (c). Either way the cost is real — the only question is whose balance sheet it lands on.
+
+The same fees that bleed the holder build the insurance fund, because the fund takes 50% of mint/redeem fees. At zero churn the fund grows 0.60% of supply a year under (a) — 8.33 years to the 5% target — but 3.21%/yr under (b) (1.56 years) and 5.81%/yr under (c) (0.86 years). The trade-off is one number, not two: charging roll fees buys a funded insurance fund in under a year and charges the holder up to 13.43% a year for it; free rolls keep holding cheap and leave the fund dependent on the seed (§8.1).
+
+On top of the protocol fees, every roll touches L1 twice — one CET broadcast settles the old vault, one funding transaction opens the new one — about 370 vB per roll at the WP2 budgeting estimates (a 2-input P2TR funding tx ~170 vB, a 1-input 2-output CET ~200 vB; real sizes come from WP2/WP5). At 20 sats/vB that is US$ 6.66 per roll, US$ 347.27 a year on a US$ 10,000 vault — 3.47% of notional a year, more than the 3% stability fee. At 5 sats/vB it is 0.87%/yr; at 100 sats/vB it is 17.36%/yr. The roll cadence, not the fee schedule, is the binding cost driver — and the §9 parameter table's rationale for the 7-day cycle ("long enough to limit fees") holds only under reading (a).
+
+Phase 2 must pick a reading and a payer together, and state both in the token terms: a holder cannot price SATD until the roll fee is priced, and an HP cannot price the hedge until it knows whether it pays it. This section does not pick either — it prices all three, so the decision is made from numbers.
+
+Run `python3 simulate.py` to reproduce this section, or `python3 -m unittest discover -s tests -v` for the full test suite (`tests/test_simulate.py`, 112 tests).
+
 ## 7. Mint, redeem, peg, and fees
 
 ### 7.1 Mint
@@ -399,7 +421,7 @@ Monte Carlo means agree with the closed forms within 0.4 points (HP mean ex-fee 
 
 **Finding 4 — path risk: the HP needs deep pockets.** The mean is flattering; the path is brutal. Even in a flat year, **34.9%** of HPs at some point lose more than their entire initial US$ 10,000 (cumulative P&L below −US$ 10,000), the 10th percentile year is **−136.4%**, and gross top-ups average **430% of initial capital** (US$ 43,000 on a US$ 10,000 vault) over 52 rolls. The typical HP must have about **US$ 6,600 of spare capital** (median peak extra capital) beyond its initial lock ready to inject at the worst point of the year — US$ 8,600 on average. A small HP with exactly US$ 10,000 and no reserve gets stopped out by the path, not by the expectation. HP recruitment is therefore a *capital* problem, not a fee problem: the design needs HPs with reserves, or a BULL2 market that spreads the position across many holders (an open decision, §13).
 
-Run `python3 simulate.py` to reproduce this table, or `python3 -m unittest discover -s tests -v` for the full test suite (`tests/test_simulate.py`, 97 tests).
+Run `python3 simulate.py` to reproduce this table, or `python3 -m unittest discover -s tests -v` for the full test suite (`tests/test_simulate.py`, 112 tests).
 
 ## 8. Insurance fund
 
@@ -438,7 +460,7 @@ A draw is equally slow to refill. After a US$ 200,000 draw (fund US$ 500,000 →
 
 Design consequence: **the fund must be seeded to its 5% target before the supply cap rises above US$ 100,000** (see §12, Phase 3). Launching at the US$ 100,000 cap with an empty fund would leave the first holders with no gap-crash buffer for years. Seeding can come from the launch allocation (e.g. the founding hedge providers post the first 5% as part of their collateral) or from holding the cap at US$ 100,000 until fee income builds the fund — the mechanism is a Phase 3 decision, but the requirement is in the design now: no cap raise without a full fund.
 
-Run `python3 simulate.py` to reproduce this table, or `python3 -m unittest discover -s tests -v` for the full test suite (`tests/test_simulate.py`, 97 tests).
+Run `python3 simulate.py` to reproduce this table, or `python3 -m unittest discover -s tests -v` for the full test suite (`tests/test_simulate.py`, 112 tests).
 
 ## 9. Parameters (v0.1)
 
@@ -446,7 +468,7 @@ Run `python3 simulate.py` to reproduce this table, or `python3 -m unittest disco
 |---|---|---|
 | Collateral per side | 100% of minted value | Total locked 200%, user capital-efficient at 1:1 |
 | DLC range | [0.5x, 2.0x] P0 | HP zero at -50%, user still whole; cap at +100% |
-| Roll cycle | 7 days | Short enough to limit oracle drift, long enough to limit fees |
+| Roll cycle | 7 days | Short enough to limit oracle drift; "long enough to limit fees" holds only if rolls are fee-free — see §6.5 |
 | Early-roll trigger | ±30% from P0 | Well inside the range, leaves 20 points of buffer to the floor |
 | Oracle threshold | 5-of-7 FROST, 6-of-7 in stress | No single oracle can lie; stress needs a supermajority |
 | Oracle TWAP | 1 hour | Kills single-spike manipulation |

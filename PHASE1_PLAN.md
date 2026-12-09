@@ -353,6 +353,18 @@ Every number in this plan was reproduced from `simulate.py` before writing:
   **$44.66** on $10,000.
 - Fund break-even: `fund_break_even_price(90000, 0.05)` = **$42,750**;
   `shortfall(10000, 90000, 42750)` = **$500** (5.00% of supply).
+- Roll cost: `maturity_rolls_per_year()` = **52.14**; `rolls_per_year_mc(0.8)`
+  mean 52.00, max 53 (2,000 paths) — the maturity clock dominates, early
+  rolls add <1/yr even at 120% vol (mean 52.84, max 56). `thirty_day_cost`
+  reproduces the whitepaper §7.4 table under the free reading (**$44.66**)
+  and gives **$87.51** under mint-only and **$130.37** under mint+redeem;
+  `user_value_after_rolls(10000, 52, "both")` = **$9,011.31** (-9.89%);
+  `holding_cost_apy` 3.00% / 8.21% / 13.43% APY; `fund_income_with_roll_fees`
+  0.60% / 3.21% / 5.81% of supply/yr (5% target in 8.33 / 1.56 / 0.86 yr);
+  `roll_onchain_cost_usd(20, 90000)` = **$6.66**/roll, $347.27/yr (3.47%);
+  `hp_walkaway_threshold_with_roll_fees(0.80)` -33.5% / -30.9% / -28.3%/yr.
+  The ~370 vB/roll on-chain sizes are WP2 budgeting estimates, to be
+  replaced by measured sizes in WP2/WP5.
 - Collateral: `10000 / 90000` = 0.111111 BTC per side, 0.222222 BTC total.
 - Roll trigger: `needs_roll(90000, 117000)` is true at +30%.
 - Circuit breaker: `breaker_twap_move_within_window(-0.30)` = -15% (the
