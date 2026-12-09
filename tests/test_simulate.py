@@ -1,10 +1,12 @@
 #!/usr/bin/env python3
 """Tests for the SATD DLC vault math in simulate.py.
 
-Verifies every number in WHITEPAPER.md sections 4.3, 5.3, 6.2, 6.3, 7.4
-and 8, plus the boundary behaviour of the roll trigger, the insurance
-fund, oracle TWAP lag / attestation staleness, and roll-trigger lag
-(the TWAP-based early roll vs the DLC floor).
+Verifies every number in WHITEPAPER.md sections 4.3, 5.2, 5.3, 5.4, 5.5,
+5.6, 5.7, 6.2, 6.3, 7.4 and 8, plus the boundary behaviour of the roll
+trigger, the insurance fund, oracle TWAP lag / attestation staleness,
+roll-trigger lag (the TWAP-based early roll vs the DLC floor), CET
+quantization error (spec section 4.2), circuit-breaker lag (spec
+section 5.4), and median-of-sources robustness (spec section 5.2).
 Standard library only; run with:
 
     python3 -m unittest discover -s tests -v
@@ -22,28 +24,43 @@ from simulate import (  # noqa: E402
     MINT,
     P0,
     apply_insurance_fund,
+    attested_median,
+    breaker_fires_hour_over_hour,
+    breaker_fires_within_window,
+    breaker_spot_move_needed,
+    breaker_twap_move_within_window,
     cap_crossing_hours,
+    cet_count,
+    cet_max_error_frac,
+    cet_mean_abs_error_frac,
+    cet_range_mean_abs_error_frac,
+    cet_user_frac,
     floor_before_twap_roll,
     floor_crossing_hours,
     fund_annual_income_frac,
     fund_break_even_price,
     hold_mean_return_closed_form,
+    hour_over_hour_twap_move,
     hp_breakeven_fee_closed_form,
     hp_mean_return_closed_form,
     hp_walkaway_threshold,
     hp_weekly_pnl,
     hp_year_paths,
+    median_price,
     needs_roll,
     price_at_twap_roll_crossing,
+    quantized_price,
     reattest_user_frac,
     roll_chain,
     roll_lag_path,
     roll_twap_crossing_hours,
+    satoshi_floor_loss_frac,
     settle,
     settle_at_attested,
     shortfall,
     short_twap_applies,
     short_twap_user_frac,
+    source_drag_frac,
     spot_distortion_user_frac,
     spot_trigger_move,
     stability_fee,
@@ -783,6 +800,342 @@ class TestHedgeProviderEconomics(unittest.TestCase):
         self.assertLess(hp_year_paths(-0.35, 0.80, n_paths=5000)["hp_mean"], 0.0)
         self.assertGreater(
             hp_year_paths(-0.30, 0.80, n_paths=5000)["hp_mean"], 0.0)
+
+
+class TestCETQuantization(unittest.TestCase):
+    def test_cet_counts(self):
+        """0.5% steps give 301 CETs; 0.1% give 1,501; 1% give 151."""
+        self.assertEqual(cet_count(0.005), 301)
+        self.assertEqual(cet_count(0.001), 1501)
+        self.assertEqual(cet_count(0.0025), 601)
+        self.assertEqual(cet_count(0.01), 151)
+        self.assertEqual(cet_count(0.02), 76)
+
+    def test_max_error_bound_is_price_dependent(self):
+        """The spec's flat 'at most 0.25%' is wrong below the peg: the
+        bound is (step/2) / (P_q / P0) — 0.50% at the floor step,
+        0.25% at the peg, 0.125% at the cap, for 0.5% steps."""
+        self.assertAlmostEqual(cet_max_error_frac(0.005, 0.50), 0.005)
+        self.assertAlmostEqual(cet_max_error_frac(0.005, 1.00), 0.0025)
+        self.assertAlmostEqual(cet_max_error_frac(0.005, 2.00), 0.00125)
+        self.assertAlmostEqual(cet_max_error_frac(0.001, 0.50), 0.001)
+
+    def test_spec_claim_fails_at_floor(self):
+        """A true price at the half-step boundary of the floor step
+        loses ~0.495% — double the spec's claimed 0.25% maximum.
+        $45,225 sits exactly between the $45,000 and $45,450 CETs."""
+        frac = cet_user_frac(45_225, P0, 0.005)
+        self.assertAlmostEqual(1 - frac, 0.00495, places=4)
+        self.assertGreater(1 - frac, 0.0025)
+
+    def test_peg_step_bound_is_tight(self):
+        """At the peg step the 0.25% bound is attained: $90,225 is
+        exactly halfway between the $90,000 and $90,450 CETs."""
+        frac = cet_user_frac(90_225, P0, 0.005)
+        self.assertAlmostEqual(1 - frac, 0.002487, places=5)
+
+    def test_sampled_errors_never_exceed_bound(self):
+        """On a fine grid over the whole range, no settlement loses
+        more than the floor-step bound of 0.50% under nearest rounding."""
+        worst = 0.0
+        for i in range(20001):
+            p = 45_000 + i * (180_000 - 45_000) / 20000
+            worst = max(worst, abs(cet_user_frac(p, P0, 0.005) - 1))
+        self.assertLessEqual(worst, 0.005)
+        self.assertGreater(worst, 0.0049)
+
+    def test_nearest_rounding_is_symmetric(self):
+        """Nearest rounding is zero-mean inside a step: true prices
+        either side of a step centre, at the same distance, give
+        equal and opposite errors, and the mean absolute error
+        matches (step/4) / price_frac."""
+        lo = cet_user_frac(90_000 - 100, P0, 0.005)
+        hi = cet_user_frac(90_000 + 100, P0, 0.005)
+        self.assertAlmostEqual((lo - 1) + (hi - 1), 0.0, places=9)
+        self.assertAlmostEqual(cet_mean_abs_error_frac(0.005, 1.0), 0.00125)
+        self.assertAlmostEqual(cet_mean_abs_error_frac(0.005, 0.5), 0.0025)
+        errs = [abs(cet_user_frac(90_000 + d, P0, 0.005) - 1)
+                for d in range(-220, 221, 5)]
+        self.assertAlmostEqual(sum(errs) / len(errs), 0.00125, places=3)
+
+    def test_range_mean_matches_numeric_integration(self):
+        """The closed form for the range-mean error (0.116% at 0.5%
+        steps) matches a numeric average over the range."""
+        closed = cet_range_mean_abs_error_frac(0.005)
+        self.assertAlmostEqual(closed, 0.0011552, places=6)
+        total = 0.0
+        n = 20000
+        for i in range(n):
+            p = 45_000 + (i + 0.5) * (180_000 - 45_000) / n
+            total += abs(cet_user_frac(p, P0, 0.005) - 1)
+        self.assertAlmostEqual(total / n, closed, places=4)
+
+    def test_floor_rounding_is_one_sided_for_user(self):
+        """Floor rounding (price rounded down) always pays the user
+        MORE, never less: the quantized price is <= the true price,
+        so M / P_q >= M / P_true. The HP bears the mirror amount,
+        up to a full step — 1.00% at the floor."""
+        for i in range(2001):
+            p = 45_000 + i * (180_000 - 45_000) / 2000
+            self.assertGreaterEqual(cet_user_frac(p, P0, 0.005, "floor"), 1.0)
+        frac = cet_user_frac(45_449, P0, 0.005, "floor")
+        self.assertAlmostEqual(frac - 1, 0.00998, places=4)
+        self.assertLess(frac - 1, 0.01)
+
+    def test_quantized_price_clamps_to_range(self):
+        """Prices outside [0.5x, 2.0x] settle at the edge CET — the
+        floor CET pays the whole vault, which is the floor behaviour."""
+        self.assertEqual(quantized_price(40_000, P0, 0.005), 45_000)
+        self.assertEqual(quantized_price(200_000, P0, 0.005), 180_000)
+        self.assertEqual(quantized_price(90_000, P0, 0.005), 90_000)
+
+    def test_satoshi_floor_is_negligible(self):
+        """floor() to whole satoshis loses <1 sat: under 0.000005% on
+        a $10,000 mint at the floor, under 0.002% even on a $100 mint
+        at the cap."""
+        self.assertLess(satoshi_floor_loss_frac(MINT, 45_000), 0.00000005)
+        self.assertLess(satoshi_floor_loss_frac(100, 180_000), 0.00002)
+
+    def test_finer_steps_buy_depeg_headroom(self):
+        """0.25% steps (601 CETs) cap the worst error at 0.25% even at
+        the floor — half the 0.5% of v0.1, and a quarter of Phase 4's
+        1% depeg budget instead of half."""
+        self.assertAlmostEqual(cet_max_error_frac(0.0025, 0.50), 0.0025)
+        self.assertEqual(cet_count(0.0025), 601)
+
+
+class TestCircuitBreakerLag(unittest.TestCase):
+    """WHITEPAPER.md section 5.6, spec section 5.4: the 20% circuit
+    breaker reads a TWAP, not the spot price — and the spec does not
+    pin which comparison it reads. The two readings differ by 2x.
+
+    Within-window: the hour's TWAP against the window-start price —
+    the TWAP moves half the spot move, so the breaker needs a spot
+    move beyond +-40% in the hour. Hour-over-hour: this hour's TWAP
+    against the last hour's — consecutive TWAPs differ by the full
+    hourly move, so the breaker fires at |m| > 20%.
+    """
+
+    def test_within_window_twap_move_is_half_spot_move(self):
+        """The TWAP is the midpoint, so it moves m / 2."""
+        for move, expected in [(-0.30, -0.15), (-0.40, -0.20),
+                               (0.30, 0.15), (0.10, 0.05), (0.0, 0.0)]:
+            self.assertAlmostEqual(
+                breaker_twap_move_within_window(move), expected, places=9)
+
+    def test_spot_move_needed_is_twice_threshold(self):
+        """A 20% breaker needs a 40% spot move in the hour (within-
+        window reading); a 10% threshold needs 20%."""
+        self.assertAlmostEqual(breaker_spot_move_needed(0.20), 0.40)
+        self.assertAlmostEqual(breaker_spot_move_needed(0.10), 0.20)
+        self.assertAlmostEqual(breaker_spot_move_needed(0.05), 0.10)
+
+    def test_30pct_crash_never_fires_within_window(self):
+        """A -30%/h crash moves the within-window TWAP only -15%:
+        the breaker stays silent, minting does not pause, settlement
+        stays 5-of-7 — while the user is losing 17.65%."""
+        self.assertFalse(breaker_fires_within_window(-0.30))
+        self.assertFalse(breaker_fires_within_window(0.30))
+        # ... but the hour-over-hour reading fires on the same move.
+        self.assertTrue(breaker_fires_hour_over_hour(-0.30))
+        self.assertTrue(breaker_fires_hour_over_hour(0.30))
+
+    def test_boundary_40pct_does_not_fire_strict(self):
+        """The trigger is strict: a spot move of exactly +-40% leaves
+        the within-window TWAP exactly at +-20% and does not fire;
+        +-41% does."""
+        self.assertFalse(breaker_fires_within_window(-0.40))
+        self.assertFalse(breaker_fires_within_window(0.40))
+        self.assertTrue(breaker_fires_within_window(-0.41))
+        self.assertTrue(breaker_fires_within_window(0.41))
+
+    def test_hour_over_hour_twap_ratio_is_full_move(self):
+        """Consecutive hourly TWAPs under a sustained -30%/h crash:
+        $76,500 -> $53,550, a -30.00% move — the full hourly move,
+        not half of it."""
+        twap1 = twap_of_linear_move(90_000, 63_000)
+        twap2 = twap_of_linear_move(63_000, 44_100)
+        self.assertAlmostEqual(twap1, 76_500.0)
+        self.assertAlmostEqual(twap2, 53_550.0)
+        self.assertAlmostEqual(twap2 / twap1 - 1, -0.30, places=9)
+        self.assertAlmostEqual(
+            hour_over_hour_twap_move(-0.30), twap2 / twap1 - 1, places=9)
+
+    def test_breaker_fires_at_second_hourly_check(self):
+        """Sustained -30%/h crash. Hour 1: within-window TWAP move
+        -15% (silent) and hour-over-hour vs a flat pre-crash TWAP
+        ($90,000 -> $76,500) also -15% (silent). Hour 2: the
+        hour-over-hour move is -30% (fires); the within-window
+        reading is -15% again and never fires at this rate."""
+        self.assertFalse(breaker_fires_within_window(-0.30))
+        self.assertFalse(breaker_fires_hour_over_hour(-0.15))
+        self.assertTrue(breaker_fires_hour_over_hour(-0.30))
+
+    def test_pump_mirror(self):
+        """A +30%/h pump is silent within-window and fires
+        hour-over-hour; a +50%/h pump fires under both readings."""
+        self.assertFalse(breaker_fires_within_window(0.30))
+        self.assertTrue(breaker_fires_hour_over_hour(0.30))
+        self.assertTrue(breaker_fires_within_window(0.50))
+        self.assertTrue(breaker_fires_hour_over_hour(0.50))
+
+    def test_threshold_parameter(self):
+        """With a 10% threshold the within-window reading needs a
+        20% spot move: -25% fires, -15% does not."""
+        self.assertTrue(breaker_fires_within_window(-0.25, 0.10))
+        self.assertFalse(breaker_fires_within_window(-0.15, 0.10))
+        self.assertTrue(breaker_fires_hour_over_hour(-0.15, 0.10))
+
+
+class TestMedianRobustness(unittest.TestCase):
+    """WHITEPAPER.md section 5.7, spec section 5.2: the median of the
+    four spot sources, with any source more than 1% from the median
+    discarded for the round. Honest price $90,000 throughout.
+
+    One bad source cannot move the median at all; two can drag it
+    1.00% without tripping the discard; three own it outright. The
+    discard can empty the set on a 2-2 split — the fallback is the
+    unfiltered median, flagged, not a clean round.
+    """
+
+    def test_median_price_basics(self):
+        """Odd count takes the middle value; even count the mean of
+        the middle two."""
+        self.assertEqual(median_price([90_000]), 90_000)
+        self.assertEqual(median_price([89_000, 90_000, 91_000]), 90_000)
+        self.assertEqual(median_price([90_000, 90_000, 90_000, 90_000]),
+                         90_000)
+        self.assertEqual(median_price([63_000, 63_000, 90_000, 90_000]),
+                         76_500)
+
+    def test_attested_median_clean_round(self):
+        """No outlier: all four sources survive and the attested
+        price is the median."""
+        price, survivors, emptied = attested_median(
+            [90_000, 90_000, 90_000, 90_000])
+        self.assertEqual(price, 90_000)
+        self.assertEqual(len(survivors), 4)
+        self.assertFalse(emptied)
+
+    def test_attested_median_requires_a_source(self):
+        with self.assertRaises(ValueError):
+            attested_median([])
+
+    def test_attested_median_drops_one_outlier(self):
+        """One source at $99,000 (+10%) is discarded; the other three
+        set the price."""
+        price, survivors, emptied = attested_median(
+            [90_000, 90_000, 90_000, 99_000])
+        self.assertEqual(price, 90_000)
+        self.assertEqual(survivors, [90_000, 90_000, 90_000])
+        self.assertFalse(emptied)
+
+    def test_one_bad_source_zero_drag(self):
+        """A single pushed source is an extreme, never one of the
+        middle two — the median does not move, for any size of push,
+        with 4 sources or with 3 (one missing)."""
+        for delta in [0.01, 0.02, 0.05, 0.50, -0.05]:
+            self.assertAlmostEqual(
+                source_drag_frac([90_000] * 4, 0, delta), 0.0, places=9)
+            self.assertAlmostEqual(
+                source_drag_frac([90_000] * 3, 0, delta), 0.0, places=9)
+
+    def test_two_bad_sources_drag_1pct_at_boundary(self):
+        """Two sources pushed +2%: the median moves to $90,900
+        (+1.00%) and all four survive — each pushed source sits
+        0.99% from the moved median, inside the 1% discard band."""
+        price, survivors, emptied = attested_median(
+            [90_000, 90_000, 91_800, 91_800])
+        self.assertAlmostEqual(price, 90_900.0)
+        self.assertEqual(len(survivors), 4)
+        self.assertFalse(emptied)
+        self.assertAlmostEqual(price / 90_000 - 1, 0.01, places=9)
+
+    def test_two_bad_sources_downside_empties_set(self):
+        """The boundary is not symmetric: two sources pushed -2%
+        put the median at $89,100, and the same $900 gap is 1.01%
+        of that lower median — the discard empties the set and the
+        fallback attests the unfiltered $89,100 (-1.00%)."""
+        price, survivors, emptied = attested_median(
+            [88_200, 88_200, 90_000, 90_000])
+        self.assertAlmostEqual(price, 89_100.0)
+        self.assertEqual(survivors, [])
+        self.assertTrue(emptied)
+
+    def test_two_bad_sources_beyond_boundary(self):
+        """Two sources pushed +2.1%: the median ($90,945) sits
+        between the clusters and every source is 1.04% from it, so
+        the discard empties the set; the fallback attests $90,945
+        (+1.05%). At +5% the fallback attests $92,250 (+2.50%)."""
+        price, survivors, emptied = attested_median(
+            [90_000, 90_000, 91_890, 91_890])
+        self.assertAlmostEqual(price, 90_945.0)
+        self.assertTrue(emptied)
+        self.assertAlmostEqual(price / 90_000 - 1, 0.0105, places=4)
+        price, _, emptied = attested_median(
+            [90_000, 90_000, 94_500, 94_500])
+        self.assertAlmostEqual(price, 92_250.0)
+        self.assertTrue(emptied)
+        self.assertAlmostEqual(price / 90_000 - 1, 0.025, places=9)
+
+    def test_three_bad_sources_own_the_median(self):
+        """Three pushed sources set the median outright: +2% in,
+        +2% attested; +5% in, +5% attested. The discard never fires
+        on them — the bad sources agree with the median they set —
+        and it fires on the one honest source instead (1.96% from
+        the moved median at +2%), discarding it."""
+        for delta, expected in [(0.02, 91_800.0), (0.05, 94_500.0)]:
+            price, survivors, emptied = attested_median(
+                [90_000, 90_000 * (1 + delta), 90_000 * (1 + delta),
+                 90_000 * (1 + delta)])
+            self.assertAlmostEqual(price, expected)
+            self.assertEqual(len(survivors), 3)
+            self.assertFalse(emptied)
+            self.assertAlmostEqual(price / 90_000 - 1, delta, places=9)
+
+    def test_one_frozen_source_no_drag(self):
+        """Crash to $63,000 with one source frozen at $90,000: the
+        median is $63,000 with 4 sources and with 3 — the frozen
+        source is an extreme the median ignores."""
+        price, _, emptied = attested_median([63_000, 63_000, 63_000, 90_000])
+        self.assertEqual(price, 63_000)
+        self.assertFalse(emptied)
+        price, _, emptied = attested_median([63_000, 63_000, 90_000])
+        self.assertEqual(price, 63_000)
+        self.assertFalse(emptied)
+
+    def test_two_frozen_sources_split(self):
+        """Crash to $63,000 with two sources frozen at $90,000: a
+        2-2 split. The median ($76,500) sits between the clusters,
+        every source is 17.65% from it, the discard empties the set
+        and the fallback attests $76,500 — 21.43% above the true
+        price, the same magnitude as the TWAP lag itself."""
+        price, survivors, emptied = attested_median(
+            [63_000, 63_000, 90_000, 90_000])
+        self.assertEqual(price, 76_500)
+        self.assertEqual(survivors, [])
+        self.assertTrue(emptied)
+        self.assertAlmostEqual(price / 63_000 - 1, 0.2143, places=4)
+
+    def test_spread_honest_discard_can_amplify(self):
+        """Honest sources spread $89,000 / $90,000 / $91,000. Push
+        the middle source +0.56% and the attested drag is +0.84%:
+        the discard removes the honest $89,000 source (1.66% from
+        the median) and the median of the survivors sits higher than
+        the push. A bigger push is capped at the gap to the next
+        honest source: +2.22% in, +1.11% attested."""
+        self.assertAlmostEqual(
+            source_drag_frac([89_000, 90_000, 91_000], 1, 0.0056),
+            0.0084, places=4)
+        price, survivors, _ = attested_median(
+            [89_000, 90_000 * 1.0056, 91_000])
+        self.assertAlmostEqual(price, 90_752.0)
+        self.assertEqual(len(survivors), 2)
+        self.assertAlmostEqual(survivors[0], 90_504.0)
+        self.assertAlmostEqual(survivors[1], 91_000.0)
+        self.assertAlmostEqual(
+            source_drag_frac([89_000, 90_000, 91_000], 1, 0.0222),
+            0.0111, places=4)
 
 
 if __name__ == "__main__":

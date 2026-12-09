@@ -348,6 +348,252 @@ def roll_lag_path(mint, p0, hourly_moves, threshold=0.30):
             break
     return hours
 
+# ---------------------------------------------------------------------------
+# CET quantization error (DLC_ORACLE_SPEC.md section 4.2)
+#
+# The CET set quantizes prices in absolute steps of `step_frac * P0`
+# across [0.5 * P0, 2.0 * P0], so the step is a FIXED dollar amount
+# ($450 at the 0.5% step), not a fixed fraction of the price. The
+# relative rounding error therefore grows as the price falls: the
+# spec's v0.1 claim "at most 0.25% of the payout" is only true at
+# P1 = P0. The correct bound for nearest-step rounding is
+# (step / 2) / (P_q / P0), where P_q is the quantized (CET) price:
+# 0.50% at the floor step, 0.25% at the peg, 0.125% at the cap.
+# The error is symmetric (zero-mean) under nearest rounding; under
+# floor rounding it is one-sided in the USER's favour (a lower
+# quantized price pays more BTC) and twice as large — the HP bears
+# it. Either way the bound, not the direction, is what matters.
+# ---------------------------------------------------------------------------
+
+def cet_count(step_frac, floor_frac=0.50, cap_frac=2.00):
+    """Number of CETs for a step size across [floor, cap] of P0.
+
+    Steps are absolute: (cap - floor) / step intervals plus the first
+    CET. 0.5% steps give 301 CETs; 0.1% steps give 1,501.
+    """
+    span = cap_frac - floor_frac
+    n = span / step_frac
+    if abs(n - round(n)) > 1e-9:
+        raise ValueError("step_frac must divide the range evenly")
+    return int(round(n)) + 1
+
+def quantized_price(p_true, p0, step_frac, rule="nearest",
+                    floor_frac=0.50, cap_frac=2.00):
+    """Quantized CET price for a true price.
+
+    Steps sit at floor_frac * P0 + k * step_frac * P0. `rule` is
+    "nearest" (the spec's rule, symmetric), "floor" (round down) or
+    "ceiling" (round up). Prices outside the range clamp to the edge
+    CET: below the floor the user is paid the floor CET's payout
+    (the whole vault), which is exactly the floor behaviour.
+    """
+    if rule not in ("nearest", "floor", "ceiling"):
+        raise ValueError("rule must be nearest, floor or ceiling")
+    step = step_frac * p0
+    lo, hi = floor_frac * p0, cap_frac * p0
+    p = min(max(p_true, lo), hi)
+    k = p / step
+    if rule == "nearest":
+        q = math.floor(k + 0.5)
+    elif rule == "floor":
+        q = math.floor(k)
+    else:
+        q = math.ceil(k)
+    return q * step
+
+def cet_user_frac(p_true, p0, step_frac, rule="nearest"):
+    """User's USD fraction of the peg settling at the quantized CET price.
+
+    The CET pays M / P_q BTC; marked at the true price that is worth
+    M * P_true / P_q. Same shape as settle_at_attested: quantization
+    is a second, much smaller rounding on top of the TWAP lag.
+    """
+    return p_true / quantized_price(p_true, p0, step_frac, rule)
+
+def cet_max_error_frac(step_frac, price_frac):
+    """Worst-case |user USD - peg| / peg from nearest-step quantization.
+
+    `price_frac` is the CET step's price as a fraction of P0. The
+    worst true price in the step sits half a step from the CET price,
+    so the bound is (step / 2) / price_frac: 0.50% at the floor step
+    (0.50x), 0.25% at the peg, 0.125% at the cap, for 0.5% steps.
+    """
+    return (step_frac / 2) / price_frac
+
+def cet_mean_abs_error_frac(step_frac, price_frac):
+    """Mean |error| for a true price uniform inside one step.
+
+    The error is uniform on [-(step/2)/price_frac,
+    +(step/2)/price_frac] under nearest rounding, so the mean absolute
+    error is half the worst case: (step / 4) / price_frac.
+    """
+    return (step_frac / 4) / price_frac
+
+def cet_range_mean_abs_error_frac(step_frac, floor_frac=0.50, cap_frac=2.00):
+    """Mean |error| averaged over a true price uniform across the range.
+
+    Average of (step / 4) / f over f uniform in [floor, cap]:
+    step * ln(cap / floor) / (4 * (cap - floor)). For 0.5% steps
+    across [0.5x, 2.0x] that is 0.116% — the typical settlement loses
+    about a tenth of a percent to quantization, not a quarter.
+    """
+    return (step_frac / 4) * math.log(cap_frac / floor_frac) / (cap_frac - floor_frac)
+
+def satoshi_floor_loss_frac(mint, p1):
+    """Worst-case fraction of the payout lost to floor() to whole satoshis.
+
+    The CET pays floor(M / P1 * 1e8) sats, so at most 1 sat is lost:
+    1 / (M / P1 * 1e8). Negligible at any realistic mint size.
+    """
+    return 1.0 / (mint / p1 * 1e8)
+
+# ---------------------------------------------------------------------------
+# Circuit-breaker lag (WHITEPAPER.md section 5.2, DLC_ORACLE_SPEC.md 5.4)
+#
+# The breaker fires when "BTC moves more than 20% in 1 hour (TWAP)".
+# The parenthetical matters, because a TWAP move is not a spot move, and
+# the spec does not pin which comparison the breaker reads. Two readings:
+#   (a) within-window: the hour's TWAP against the price at the window
+#       start. For a linear move of fraction m the TWAP is the midpoint,
+#       so the TWAP moves m / 2: the breaker needs a spot move beyond
+#       2 * threshold in the hour — +-40% for the 20% threshold. A
+#       -30%/h crash moves the TWAP only -15%, so the breaker never
+#       fires during it: minting does not pause and settlement stays
+#       5-of-7 while the user is losing 17.65%.
+#   (b) hour-over-hour: the hour's TWAP against the previous hour's
+#       TWAP. Under a sustained linear move both TWAPs are midpoints of
+#       adjacent legs, so consecutive TWAPs differ by the full hourly
+#       move m: the breaker fires at |m| > threshold — a -30%/h crash
+#       fires, but only at the second hourly check (the first hour has
+#       no previous TWAP to compare against, or compares against a flat
+#       pre-crash TWAP and reads -15%).
+# The two readings differ by exactly 2x, and the spec must pin one of
+# them: under (a) the breaker is a >40%/h device, under (b) a >20%/h
+# device. Firing changes nothing about the settlement itself — it
+# pauses minting for an hour and raises the threshold to 6-of-7; the
+# user still settles at the TWAP and still loses the staleness amount.
+# The 20% figure in the headline is therefore the hour-over-hour
+# reading; the within-window reading's headline would be 40%.
+# ---------------------------------------------------------------------------
+
+def breaker_twap_move_within_window(move_frac):
+    """TWAP move vs the window-start price for a linear move.
+
+    The TWAP is the midpoint, so it moves half the spot move: m / 2.
+    """
+    return move_frac / 2
+
+def breaker_spot_move_needed(threshold=0.20):
+    """Smallest sustained linear 1-hour spot move that moves the
+    within-window TWAP by `threshold`: 2 * threshold. 40% for the
+    v0.1 20% breaker; 20% for a 10% threshold."""
+    return 2 * threshold
+
+def breaker_fires_within_window(move_frac, threshold=0.20):
+    """True when the within-window TWAP moves more than `threshold`.
+
+    Strict: a move of exactly 2 * threshold leaves the TWAP exactly
+    at the threshold and does not fire.
+    """
+    return abs(breaker_twap_move_within_window(move_frac)) > threshold
+
+def hour_over_hour_twap_move(move_per_hour):
+    """Move of one hour's TWAP against the previous hour's TWAP.
+
+    Under a sustained linear move at `move_per_hour`, consecutive
+    hourly TWAPs are midpoints of adjacent legs, so they differ by
+    the full hourly move: TWAP_k / TWAP_{k-1} - 1 = m. Verified
+    against twap_of_linear_move on the -30%/h crash hour pair
+    ($76,500 -> $53,550 = -30.00%).
+    """
+    return move_per_hour
+
+def breaker_fires_hour_over_hour(move_per_hour, threshold=0.20):
+    """True when consecutive hourly TWAPs differ by more than
+    `threshold`. Strict, as above."""
+    return abs(hour_over_hour_twap_move(move_per_hour)) > threshold
+
+# ---------------------------------------------------------------------------
+# Median-of-sources robustness (DLC_ORACLE_SPEC.md section 5.2)
+#
+# Each oracle takes the median of the available spot sources (Binance,
+# Coinbase, Kraken, Bitstamp) and discards any source more than 1% from
+# that median for the round. The median is a robust statistic, but how
+# robust depends on how many sources are bad — and the discard rule has
+# two sharp edges of its own:
+#   - One bad source, honest sources in agreement: the median does not
+#     move at all, for any size of push. With 4 sources the median is
+#     the mean of the middle two; a single pushed source is an extreme,
+#     never one of the middle two. Same with 3 sources (one missing):
+#     the median is the middle value and a single push cannot move it.
+#   - Two bad sources: they can drag the attested price by up to 1.00%
+#     without tripping the discard — at exactly +-2% the pushed sources
+#     sit 0.99% from the moved median on the upside and survive. The
+#     boundary is not symmetric: on the downside the median sits lower,
+#     so the same 2% push is 1.01% from the median and the discard
+#     empties the set (see below).
+#   - Three bad sources: the median is theirs. The drag is the full
+#     push (2% in, 2% attested; 5% in, 5% attested) and the discard
+#     never fires on them, because the bad sources agree with the
+#     median they set — it fires on the one honest source instead
+#     (1.96% from the moved median at +2%), discarding it. The price
+#     feed tolerates a minority of bad sources, not a majority — the
+#     same shape as the 5-of-7 oracle trust assumption.
+#   - The discard can empty the set. When the sample splits 2-2 more
+#     than 2% apart, the median sits between the clusters and every
+#     source is more than 1% from it, so the rule as written discards
+#     all four. The simulation models the natural fallback — keep the
+#     unfiltered median and flag it — and the spec records the corner
+#     as a WP3 implementation note: the fallback must be defined and
+#     logged, not silently assumed. Two frozen sources in a crash are
+#     the live case: true price $63,000, two sources stuck at $90,000,
+#     the discard empties the set and the fallback attests $76,500,
+#     21.43% above the true price. One frozen source is harmless
+#     (0.00% drag): the median ignores it.
+#   - With honest sources spread out, the discard can amplify a small
+#     push: honest prices $89,000 / $90,000 / $91,000, middle source
+#     pushed +0.56%, attests +0.84% — the discard removes the honest
+#     $89,000 source (1.66% from the median) and the median of the
+#     survivors sits higher than the push. A bigger push is capped at
+#     the gap to the next honest source (+2.22% in, +1.11% attested).
+# ---------------------------------------------------------------------------
+
+def median_price(values):
+    """Median of the available spot source prices."""
+    return statistics.median(values)
+
+def attested_median(values, tol=0.01):
+    """Attested price under the spec section 5.2 median + discard rule.
+
+    Returns (price, survivors, all_discarded). The median is computed
+    over all available sources; any source more than `tol` (1% in
+    v0.1, strict) from that median is discarded and the median is
+    recomputed over the survivors. If the discard empties the set,
+    the price falls back to the unfiltered median and `all_discarded`
+    is True — the caller must log that, not treat it as a clean round.
+    """
+    if not values:
+        raise ValueError("at least one source price is required")
+    median = statistics.median(values)
+    survivors = [v for v in values if abs(v - median) / median <= tol]
+    if not survivors:
+        return median, [], True
+    return statistics.median(survivors), survivors, False
+
+def source_drag_frac(values, index, delta_frac, tol=0.01):
+    """Attested-price drag from pushing one source by `delta_frac`.
+
+    Returns (attested after push / attested before push) - 1. Positive
+    means the attested price moved up. Pushing one source of an
+    agreeing set moves nothing; pushing the middle source of a spread
+    set moves at most the gap to the next honest source.
+    """
+    base, _, _ = attested_median(values, tol)
+    moved = list(values)
+    moved[index] *= (1 + delta_frac)
+    new, _, _ = attested_median(moved, tol)
+    return new / base - 1
+
 def fund_annual_income_frac(stability_apy, annual_churn):
     """Annual insurance-fund income as a fraction of SATD supply.
 
@@ -592,6 +838,38 @@ if __name__ == "__main__":
     print("  Spot-trigger candidate (b) would fire at a 18.18% spot move,")
     print(f"  i.e. after {spot_trigger_move(0.10)/0.30:.2f}h of a -30%/h crash — "
           f"before the floor at {floor_crossing_hours(-0.30):.2f}h.")
+    print("\n-- CET quantization: the spec's 0.25% claim, checked --")
+    print("  (steps are absolute fractions of P0, so the relative error")
+    print("   grows as the price falls: bound = (step/2) / (P_q / P0))")
+    for s in [0.001, 0.0025, 0.005, 0.01, 0.02]:
+        print(f"  Step {s*100:.2f}%: {cet_count(s)} CETs | worst error "
+              f"floor {cet_max_error_frac(s, 0.50)*100:.2f}% "
+              f"peg {cet_max_error_frac(s, 1.00)*100:.2f}% "
+              f"cap {cet_max_error_frac(s, 2.00)*100:.2f}% | "
+              f"mean over range "
+              f"{cet_range_mean_abs_error_frac(s)*100:.3f}%")
+    print("  v0.1 (0.5% steps, 301 CETs): the spec said 'at most 0.25%'.")
+    print(f"  True worst case is {cet_max_error_frac(0.005, 0.50)*100:.2f}% "
+          f"at the floor step — the claim holds only at the peg.")
+    print("  Nearest vs floor rounding, 0.5% steps, true price just below")
+    print("  a step ($45,449, floor step $45,000, next $45,450):")
+    for rule in ["nearest", "floor"]:
+        frac = cet_user_frac(45_449, P0, 0.005, rule)
+        print(f"    {rule}: user ${MINT*frac:,.2f} "
+              f"({(frac-1)*100:+.3f}% vs peg)")
+    print(f"  Floor rounding is one-sided in the user's favour (a lower")
+    print(f"  quantized price pays more BTC): the user gains up to "
+          f"{cet_max_error_frac(0.005, 0.50)*2*100:.2f}% at the floor, "
+          f"the HP pays the mirror amount. Nearest rounding stays —")
+    print(f"  it is symmetric, zero-mean, and halves the worst error.")
+    print(f"  Satoshi floor: a $10,000 mint at the $45,000 floor pays "
+          f"{MINT/45_000*1e8:,.0f} sats; losing <1 sat is <"
+          f"{satoshi_floor_loss_frac(MINT, 45_000)*100:.6f}% — negligible.")
+    print("  Scale note: quantization is second-order next to the 17.65%")
+    print("  TWAP lag, but 0.50% is half of Phase 4's 1% depeg budget —")
+    print("  if depegs are measured at settlement, 0.25% steps (601 CETs,")
+    print(f"  worst {cet_max_error_frac(0.0025, 0.50)*100:.2f}% at the floor) "
+          f"are the cheap way to buy the headroom back.")
     print("\n-- Multi-roll downtrend: 3 x -30% legs --")
     print("  ($90,000 -> $63,000 -> $44,100 -> $30,870; BTC -65.7% total)")
     legs, summary = roll_chain(MINT, P0, [63_000, 44_100, 30_870])
@@ -778,4 +1056,53 @@ if __name__ == "__main__":
     print("  initial capital a year. In a -50% drift year the fee that")
     print("  would attract HPs is +18.9% APY, above the 8% cap: mint")
     print("  pauses, redeem stays open (the design's real fallback).")
-    print("\nAll rows match WHITEPAPER.md sections 4.3, 5.3, 5.4, 6.2, 6.3, 6.4, 7.4, 7.5, 8, 8.1.")
+    print("\n-- Circuit breaker: the 20% breaker reads a TWAP, not the spot --")
+    print("  (spec section 5.4: 'BTC moves more than 20% in 1 hour (TWAP)'.")
+    print("   Two readings, 2x apart. Within-window: the hour's TWAP vs")
+    print("   the window-start price — the TWAP moves half the spot move,")
+    print("   so the breaker needs a +-40% spot move in the hour.")
+    print("   Hour-over-hour: this hour's TWAP vs the last hour's —")
+    print("   consecutive TWAPs differ by the full hourly move.)")
+    for m in [-0.30, -0.40, -0.41, 0.30, 0.50]:
+        ww = breaker_twap_move_within_window(m)
+        print(f"  Spot move {m:+.0%} in 1h: within-window TWAP move "
+              f"{ww:+.1%} (breaker: "
+              f"{'FIRES' if breaker_fires_within_window(m) else 'silent'}), "
+              f"hour-over-hour {hour_over_hour_twap_move(m):+.0%} (breaker: "
+              f"{'FIRES' if breaker_fires_hour_over_hour(m) else 'silent'})")
+    print(f"  Spot move needed for the within-window reading: "
+          f"{breaker_spot_move_needed()*100:.0f}% (2x the 20% threshold).")
+    print("  A -30%/h crash never fires the within-window breaker: minting")
+    print("  does not pause and settlement stays 5-of-7 while the user")
+    print("  loses 17.65%. The hour-over-hour reading fires at the second")
+    print("  hourly check (TWAP $76,500 -> $53,550 = -30.00%). Firing")
+    print("  changes nothing about the settlement: the user still settles")
+    print("  at the TWAP. The spec must pin which reading the breaker uses.")
+    print("\n-- Oracle sources: what the median + 1% discard can and cannot do --")
+    print("  (spec section 5.2: median of Binance/Coinbase/Kraken/Bitstamp,")
+    print("   discard any source >1% from the median. Honest price $90,000.)")
+    for n_bad, delta in [(1, 0.05), (2, 0.02), (2, 0.05), (3, 0.02), (3, 0.05)]:
+        values = [P0] * 4
+        for i in range(n_bad):
+            values[i] *= (1 + delta)
+        price, survivors, emptied = attested_median(values)
+        print(f"  {n_bad} bad source(s) pushed {delta:+.0%}: attested "
+              f"${price:,.0f} ({price/P0-1:+.2%}), {len(survivors)} survivor(s)"
+              f"{' — discard EMPTIED the set, fallback to unfiltered median' if emptied else ''}")
+    price, _, _ = attested_median([63_000, 63_000, 63_000, 90_000])
+    print(f"  Crash to $63,000, one source frozen at $90,000: attested "
+          f"${price:,.0f} ({price/63_000-1:+.2%} drag) — the median ignores it.")
+    price, _, emptied = attested_median([63_000, 63_000, 90_000, 90_000])
+    print(f"  Same crash, two sources frozen: attested ${price:,.0f} "
+          f"({price/63_000-1:+.2%} vs the true price) — 2-2 split, discard "
+          f"emptied the set={emptied}, fallback is the unfiltered median.")
+    for delta in [0.0056, 0.0222]:
+        drag = source_drag_frac([89_000, 90_000, 91_000], 1, delta)
+        print(f"  Honest spread $89k/$90k/$91k, middle source pushed "
+              f"{delta:+.2%}: attested drag {drag:+.2%}"
+              f"{' — the discard removed the honest $89k source' if delta == 0.0056 else ' — capped at the gap to the next honest source'}")
+    print("  Headline: one bad source cannot move the median at all; two")
+    print("  can drag it 1.00% without tripping the discard; three own it")
+    print("  outright. The feed tolerates a minority of bad sources, not")
+    print("  a majority — the same shape as the 5-of-7 trust assumption.")
+    print("\nAll rows match WHITEPAPER.md sections 4.3, 5.2, 5.3, 5.4, 5.5, 5.6, 5.7, 6.2, 6.3, 6.4, 7.4, 7.5, 8, 8.1.")
