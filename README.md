@@ -61,14 +61,14 @@ There is also no live deployment, no audit, and no guarantee the numbers hold in
 
 ## Run the simulation
 
-The payout math in the whitepaper (§4.3, §6.2, §6.3, §6.4, §7.4, §8, §8.1) is verified by `simulate.py` and covered by a test suite in `tests/test_simulate.py` (21 tests, standard library only). No network calls, no real funds.
+The payout math in the whitepaper (§4.3, §5.3, §5.4, §6.2, §6.3, §6.4, §7.4, §7.5, §8, §8.1) is verified by `simulate.py` and covered by a test suite in `tests/test_simulate.py` (51 tests, standard library only). No network calls, no real funds.
 
 ```bash
 python3 simulate.py
 python3 -m unittest discover -s tests -v
 ```
 
-It prints the settlement table ($81k / $99k / $45k / $180k / $117k), the two-leg rollover ($90k → $117k → $81k), the sideways 30-day path, and the $44.66 fee total — all matching the whitepaper. It also prints the gap-crash table from §8: the 5% insurance fund exactly covers a gap crash down to $42,750 (-52.5%) from a $90,000 entry; a gap to $40,000 leaves a 6.11% haircut after the fund pays, and a gap to $30,000 leaves a 28.33% haircut. The multi-roll chain from §6.4 (three -30% legs: HP injects $28,000, net P&L -$18,000) and the fund build-up/refill table from §8.1 (5% target in 2.78–8.33 years, depending on churn) are printed too.
+It prints the settlement table ($81k / $99k / $45k / $180k / $117k), the two-leg rollover ($90k → $117k → $81k), the sideways 30-day path, and the $44.66 fee total — all matching the whitepaper. It also prints the gap-crash table from §8: the 5% insurance fund exactly covers a gap crash down to $42,750 (-52.5%) from a $90,000 entry; a gap to $40,000 leaves a 6.11% haircut after the fund pays, and a gap to $30,000 leaves a 28.33% haircut. The multi-roll chain from §6.4 (three -30% legs: HP injects $28,000, net P&L -$18,000) and the fund build-up/refill table from §8.1 (5% target in 2.78–8.33 years, depending on churn) are printed too. The staleness-mitigation comparison from §5.4 is printed as well: on a -30% crash hour the 15-minute TWAP cuts the user's loss from 17.65% to 5.08%, the window-end spot to 0.00%, and re-attestation only helps if the price stops falling or recovers.
 
 ## Repository
 
@@ -79,8 +79,9 @@ It prints the settlement table ($81k / $99k / $45k / $180k / $117k), the two-leg
 | [README.md](README.md) | This file |
 | [README.pt-BR.md](README.pt-BR.md) | This file, Portuguese |
 | [DLC_ORACLE_SPEC.md](DLC_ORACLE_SPEC.md) | DLC / oracle interface spec: vault terms, CETs, attestation format, rollup engine, Phase 1 subset |
+| [PHASE1_PLAN.md](PHASE1_PLAN.md) | Phase 1 implementation plan: Signet DLC prototype, work packages WP1–WP7, acceptance tests, exit criteria |
 | [simulate.py](simulate.py) | DLC vault simulation (verified) |
-| [tests/test_simulate.py](tests/test_simulate.py) | Test suite for the payout, roll-chain, fee, and insurance-fund math (21 tests) |
+| [tests/test_simulate.py](tests/test_simulate.py) | Test suite for the payout, roll-chain, fee, insurance-fund, oracle-staleness, staleness-mitigation, and hedge-provider-economics math (51 tests) |
 | [LICENSE](LICENSE) | MIT |
 | [CONTRIBUTING.md](CONTRIBUTING.md) | How to contribute |
 | [SECURITY.md](SECURITY.md) | How to report vulnerabilities |
