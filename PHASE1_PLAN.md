@@ -566,6 +566,24 @@ does. 49 Rust tests (was 47), clippy + fmt clean, rehearsal still
 45/45. WP5 itself still needs faucet coins (wallets re-checked
 2026-12-13: 0 sats both sides, node at Signet block 0).
 
+**Floor-CET fee waterfall DONE 2026-12-13** (`satd-vault/src/tx.rs`
+`cet_outputs`/`cet_fee_sats` + `prototype/cli/ledger.py`
+`_cet_waterfall`): the recorded open WP5 question — who pays the CET
+fee at the floor, where the HP share is 0 and the capped-fee CET
+carried fee 0 with a zero-value HP output no node relays — is closed
+as a prototype decision. Fee waterfall: HP share first (user paid the
+exact §8 payout wherever that share can carry the fee), a dust HP
+remainder (≤330 sats) omitted and folded into the fee, any fee beyond
+the whole HP share from the user's share. The floor CET now completes
+as a single user output of `2C - fee` (canonical: 22,222,010 sats at a
+212-sat fee, 169 vB signed vs 212 vB two-output); every one of the 301
+pre-signed CETs relays (nonzero fee, no dust output, conservation
+checked per step). The ledger evidence check mirrors the waterfall:
+the implied fee must reproduce the observed outputs exactly, so the
+floor split books and a fee taken from the user while the HP share
+could carry it is refused. Spec §4.2 records the rule. WP5 itself
+still needs faucet coins.
+
 **CET outpoint binding DONE 2026-12-13** (`satd-vault/src/tx.rs`
 `verify_presigned_cets` + `complete_presigned_cet`): the refund
 gate bound its agreed funding outpoints, the CET gate did not —

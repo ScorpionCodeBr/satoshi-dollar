@@ -59,6 +59,25 @@ TRANSITIONS = {
 }
 
 
+P2TR_DUST_SATS = 330
+
+
+def _cet_waterfall(user_sats, hp_sats, fee_sats):
+    """CET outputs under the fee waterfall (satd-vault tx.rs):
+    fee from the HP share first, a dust HP remainder omitted (0)
+    and folded into the fee, the rest from the user's share.
+    Mirrors `cet_outputs`/`cet_fee_sats` in Rust; idempotent in
+    the effective fee, which is what evidence checking relies on."""
+    from_hp = min(fee_sats, hp_sats)
+    hp_after = hp_sats - from_hp
+    # Only fee beyond the whole HP share touches the user; a folded
+    # dust remainder is HP money becoming fee, not a user charge.
+    from_user = max(0, fee_sats - hp_sats)
+    if hp_after <= P2TR_DUST_SATS:
+        hp_after = 0
+    return user_sats - from_user, hp_after
+
+
 class LedgerError(Exception):
     """A rejected operation. The ledger state is left unchanged."""
 
@@ -260,12 +279,15 @@ class Ledger:
         - signet funding: `cet_txid` is required and `cet_evidence`
           {confirmations, inputs, outputs} read from the node must
           show >= 1 confirmation, exactly the two funding outpoints
-          as inputs, and exactly the CET outputs -- user paid
-          exactly `user_sats` at the user payout address derived
-          from the recorded key, HP paid at most `hp_sats` at the
-          HP payout address (the difference is the miner fee, which
-          the fee rule takes from the HP share; a missing HP output
-          is accepted only when `hp_sats` is 0, the floor CET).
+          as inputs, and exactly the CET outputs under the fee
+          waterfall (satd-vault tx.rs module docs): the miner fee
+          comes from the HP share first, a dust HP remainder is
+          omitted and folded into the fee, and any fee the HP share
+          cannot carry comes from the user's share -- so the floor
+          CET pays the user the whole total minus the fee with no
+          HP output. The implied fee (shares minus outputs) must
+          reproduce the observed outputs exactly under that rule;
+          a split no pre-signed CET could have produced is refused.
         - offline-fixture funding: a recorded CET id must carry the
           fixture- prefix (a Signet-looking id would let a fixture
           run pass as on-chain); evidence is optional, but when
@@ -355,31 +377,44 @@ class Ledger:
             raise LedgerError(
                 "CET pays an address that is neither party's "
                 f"payout address: {sorted(by_address)}")
-        if by_address.get(user_address) != user_sats:
-            raise LedgerError(
-                f"CET pays the user {by_address.get(user_address)} "
-                f"sats, not the CET payout {user_sats} sats")
-        hp_paid = by_address.get(hp_address)
-        if hp_paid is None:
-            if hp_sats != 0:
+        user_paid = by_address.get(user_address)
+        hp_paid = by_address.get(hp_address, 0)
+        for role, paid in (("user", user_paid), ("HP", hp_paid)):
+            if not isinstance(paid, int) or isinstance(paid, bool) \
+                    or paid < 0:
                 raise LedgerError(
-                    "CET has no HP payout output but the HP share "
-                    f"is {hp_sats} sats")
-            hp_paid = 0
-        if not isinstance(hp_paid, int) or not 0 <= hp_paid <= hp_sats:
+                    f"CET pays the {role} {paid!r} sats, not a "
+                    "non-negative integer")
+        if user_paid <= P2TR_DUST_SATS or \
+                0 < hp_paid <= P2TR_DUST_SATS:
             raise LedgerError(
-                f"CET pays the HP {hp_paid!r} sats, outside "
-                f"[0, {hp_sats}] (fee comes from the HP share)")
+                f"CET outputs user {user_paid} / HP {hp_paid} sats "
+                f"include a dust output (limit {P2TR_DUST_SATS}); "
+                "no pre-signed CET pays dust")
+        fee_sats = user_sats + hp_sats - user_paid - hp_paid
+        if fee_sats < 0:
+            raise LedgerError(
+                f"CET pays out {-fee_sats} sats more than the "
+                f"shares {user_sats} + {hp_sats}")
+        expected_user, expected_hp = _cet_waterfall(
+            user_sats, hp_sats, fee_sats)
+        if (user_paid, hp_paid) != (expected_user, expected_hp):
+            raise LedgerError(
+                f"CET pays user {user_paid} / HP {hp_paid} sats; "
+                f"the fee waterfall on shares {user_sats} / "
+                f"{hp_sats} with implied fee {fee_sats} pays "
+                f"{expected_user} / {expected_hp} -- no pre-signed "
+                "CET produces this split")
         return {
             "mode": mode,
             "confirmations": confirmations,
             "inputs": [{"txid": t, "vout": v}
                        for t, v in actual_inputs],
             "user_payout_address": user_address,
-            "user_paid_sats": user_sats,
+            "user_paid_sats": user_paid,
             "hp_payout_address": hp_address,
             "hp_paid_sats": hp_paid,
-            "fee_sats": hp_sats - hp_paid,
+            "fee_sats": fee_sats,
         }
 
     def _settle_at(self, vault, attestation, oracle_pubkey32, now,

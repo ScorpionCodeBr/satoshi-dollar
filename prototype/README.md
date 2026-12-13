@@ -26,7 +26,7 @@ prototype/
     satd.py                  # propose / fund / activate / settle / roll / redeem / status
     ledger.py                # spec section 2 state machine + fee/fund accounting
     vault_address.py         # MuSig2/Taproot funding + payout address derivation (WP4/WP5 binding)
-    tests/test_cli.py        # 35 tests
+    tests/test_cli.py        # 36 tests
   satd-oracle/               # WP3: single-oracle attestation service (Python)
     bip340.py                # pure-Python BIP340 Schnorr sign/verify
     oracle.py                # fetchers, median/discard, TWAP, price + outcome attestation, breaker
@@ -193,11 +193,9 @@ prototype/
   inputs, each under its own outcome point) are pre-signed and
   verified before funding; `verify_presigned_cets` lets the
   counterparty re-check the received set with no secret keys
-  (grid order, rebuilt transactions, capped fee, announcement
+  (grid order, rebuilt transactions, waterfall fee, announcement
   points, both signatures) before broadcasting its funding
-  transaction. Fee is capped at the HP share, so the floor CET
-  carries fee 0 and a zero-value HP output — recorded open WP5
-  relay question, not silently charged to the user.
+  transaction.
 - **CET completion: done 2026-12-13** (`satd-vault/src/tx.rs`
   `complete_presigned_cet`, 47 Rust tests). Adapting a pre-signed
   CET with the attestation scalar and attaching both key-path
@@ -207,11 +205,19 @@ prototype/
   re-checked, each adapted signature must verify over its input
   sighash under the tweaked aggregate key (a neighbouring step's
   attestation or the oracle's long-term secret is refused), and a
-  CET that would not relay (zero fee, dust output — the floor CET
-  as built) is refused instead of handed to the operator dead.
-  The +10% CET completes at 212 vB, user 10,101,010 / HP
-  12,121,012 sats at a 200-sat fee. WP5 itself still needs faucet
-  coins.
+  CET that would not relay (zero fee, dust output) is refused
+  instead of handed to the operator dead. The +10% CET completes
+  at 212 vB, user 10,101,010 / HP 12,121,012 sats at a 200-sat
+  fee. WP5 itself still needs faucet coins.
+- **Floor-CET fee waterfall: done 2026-12-13** (`tx.rs`
+  `cet_outputs`/`cet_fee_sats`, ledger `_cet_waterfall`). The fee
+  comes from the HP share first; a dust HP remainder is omitted
+  and folded into the fee; any fee beyond the whole HP share
+  comes from the user's share. The floor CET (HP share 0) now
+  completes as one user output of 2C − fee (169 vB) instead of a
+  zero-fee CET with a zero-value output that could never relay,
+  and all 301 grid CETs relay. Ledger CET-evidence checking
+  mirrors the waterfall exactly.
 - **Refund rehearsed under consensus: done 2026-12-13**
   (`regtest/rehearse_wp5.py` refund leg + `regtest_cet refund`).
   The dead-oracle timeout refund (§4.3/§5.5) ran on the regtest

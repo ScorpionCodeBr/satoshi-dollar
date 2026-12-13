@@ -774,6 +774,41 @@ class TestCetEvidence(unittest.TestCase):
         self.assertEqual(
             led.status()["settled_without_cet_evidence_vaults"], [])
 
+    def test_signet_floor_settle_waterfall_evidence(self):
+        # Floor step (-50%, $45,000): HP share 0, so the waterfall
+        # takes the fee from the user's share and omits the HP
+        # output. That CET relays; the old zero-fee/zero-output
+        # shape never could. Evidence must match the waterfall
+        # exactly -- user paid in full with no HP output would
+        # imply a zero fee, and a split taking the fee from the
+        # user while the HP share could carry it is no pre-signed
+        # CET at all.
+        led = ledger_mod.Ledger()
+        vault = self.signet_active(led)
+        vid = vault["vault_id"]
+        att = attestation(vid, 4_500_000)
+        settled, _ = led.settle(
+            vid, att, ORACLE_PK, now=CREATED + 3600,
+            cet_txid="ef" * 32,
+            cet_evidence=self.evidence(22_222_222 - 212, None))
+        self.assertEqual(settled["state"], "SETTLED")
+        evidence = settled["settlement"]["cet_evidence"]
+        self.assertEqual(evidence["fee_sats"], 212)
+        self.assertEqual(evidence["user_paid_sats"], 22_222_010)
+        self.assertEqual(evidence["hp_paid_sats"], 0)
+
+        led2 = ledger_mod.Ledger()
+        vault2 = self.signet_active(led2)
+        att2 = attestation(vault2["vault_id"], 9_900_000)  # +10%
+        with self.assertRaises(ledger_mod.LedgerError):
+            # Fee taken from the user while the HP share is ample.
+            led2.settle(vault2["vault_id"], att2, ORACLE_PK,
+                        now=CREATED + 3600, cet_txid="ef" * 32,
+                        cet_evidence=self.evidence(10_101_010 - 212,
+                                                   12_121_212))
+        self.assertEqual(led2.status(vault2["vault_id"])["state"],
+                         "ACTIVE")
+
     def test_fixture_vault_rejects_signet_looking_cet(self):
         led = ledger_mod.Ledger()
         vault = active_vault(led)

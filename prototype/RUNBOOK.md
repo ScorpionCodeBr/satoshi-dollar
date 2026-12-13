@@ -64,7 +64,7 @@ observed on 2026-12-11 while writing this runbook.
 python3 simulate.py            # exit 0; last line: "All rows match
                                # WHITEPAPER.md sections 4.3, ... 8, 8.1."
 python3 -m unittest discover -s tests            # 119 tests, OK
-cd prototype/cli        && python3 -m unittest discover -s tests   # 35 tests, OK
+cd prototype/cli        && python3 -m unittest discover -s tests   # 36 tests, OK
 cd ../satd-oracle       && python3 -m unittest discover -s tests   # 26 tests, OK
 cd ..                   && cargo test --offline  # 36 tests passed
 ```
@@ -255,9 +255,13 @@ Once coins exist, in order:
    $90,000 with vectors recomputed from the actual entry price);
    build the P2TR funding output to the Taproot-tweaked MuSig2
    aggregate key (`prototype/satd-vault/src/tx.rs`); fund both sides
-   from real Signet UTXOs. CET fee rule: the user is paid exactly the
-   §8 payout and the miner fee comes out of the HP share, so fee-0
-   CETs reproduce §8 exactly; the CET to broadcast is the two-input
+   from real Signet UTXOs. CET fee rule (waterfall, spec §4.2): the
+   miner fee comes out of the HP share first — the user is paid
+   exactly the §8 payout wherever that share can carry the fee — a
+   dust HP remainder is omitted and folded into the fee, and any
+   fee beyond the whole HP share comes from the user's share, so
+   the floor CET pays 2C − fee in one output (169 vB) and relays;
+   the CET to broadcast is the two-input
    form spending both funding UTXOs (`cet_tx_two_inputs`), measured
    178 vB unsigned / 212 vB signed, adaptor-signed per input with
    four distinct nonce seeds.
@@ -274,10 +278,10 @@ Once coins exist, in order:
    confirmation, then `settle` with the attestation and the CET txid
    (`--cet-txid`, required for a Signet-funded vault): the CLI reads
    the CET back from the node and the ledger refuses it unless it
-   spends exactly the two funding outpoints and pays the user
-   exactly the CET payout at the user payout address (printed by
-   `propose`), the HP at most its share at the HP payout address,
-   fee from the HP share. Verify the on-chain split against
+   spends exactly the two funding outpoints and pays exactly the
+   fee-waterfall split of the CET shares at the payout addresses
+   printed by `propose` (implied fee must reproduce the outputs).
+   Verify the on-chain split against
    `simulate.py` within 1 satoshi.
 5. Execute a roll (manual roll at a smaller move for the first run,
    labelled manual, not trigger): new vault at P0_new = P1, each side

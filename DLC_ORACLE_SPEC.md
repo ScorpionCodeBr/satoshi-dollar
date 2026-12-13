@@ -155,6 +155,19 @@ that order, and pays:
 - `user_payout_sats = floor(M / P1 * 1e8)` to the user's address.
 - `hp_payout_sats = T_sats - user_payout_sats` to the HP's address.
 
+**CET fee waterfall (prototype decision, 2026-12-13):** the miner fee
+comes out of the HP share first, so on every step where that share can
+carry it the user is paid exactly `user_payout_sats`. At the floor step
+the HP share is 0; capping the fee there produced a zero-fee CET with a
+zero-value HP output that no node relays, locking the user's collateral
+until the refund timelock. So an HP remainder at or below the P2TR dust
+limit (330 sats) is omitted as an output and folded into the fee, and
+any fee beyond the whole HP share comes out of the user's share: the
+floor CET pays the user `T_sats - fee` in a single output (169 vB
+signed for the canonical vault, vs 212 vB for two-output CETs) and
+relays. The ledger's CET-evidence check mirrors the same waterfall, so
+a split no pre-signed CET could produce is refused at settlement.
+
 The payout function is the only logic the CETs encode:
 
 ```
