@@ -439,10 +439,12 @@ def cmd_attest_outcome(args):
 def cmd_verify_outcome(args):
     with open(args.file) as f:
         data = json.load(f)
-    outcome = data.get("outcome_attestation", data)
+    outcome = data.get("outcome_attestation", data) \
+        if isinstance(data, dict) else data
     with open(args.announcement) as f:
         announcement = json.load(f)
-    announcement = announcement.get("announcement", announcement)
+    announcement = announcement.get("announcement", announcement) \
+        if isinstance(announcement, dict) else announcement
     failures = oracle.verify_outcome_attestation(
         outcome, announcement, args.p0_cents)
     if failures:

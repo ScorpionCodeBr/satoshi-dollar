@@ -425,6 +425,33 @@ class TestAttestation(unittest.TestCase):
             oracle.build_attestation(
                 **{**base, "sources": ["coinbase", "kraken"]})
 
+    def test_verify_never_raises_on_malformed_input(self):
+        # Premise check 2026-12-13: a non-object attestation raised
+        # AttributeError and unhashable source entries raised
+        # TypeError out of the verifier; the ledger re-verifies
+        # recorded attestations inside status(), so hand-edited
+        # state froze every transition instead of being flagged.
+        att, pub, p0, now = _demo_attestation()
+        for bad in (None, [], "attestation", 42):
+            self.assertTrue(oracle.verify_attestation(
+                bad, pub, p0, now=now))
+        for sources in ([["coinbase"]], [None, None],
+                        [{"name": "coinbase"}], "coinbase"):
+            broken = dict(att, sources=sources)
+            self._resign(broken) if all(
+                isinstance(x, str) for x in sources) else None
+            failures = oracle.verify_attestation(
+                broken, pub, p0, now=now)
+            self.assertTrue(any("sources" in f for f in failures),
+                            sources)
+        extra = dict(att, note="unaudited")
+        self._resign(extra)
+        self.assertTrue(any("field set" in f for f in
+                            oracle.verify_attestation(
+                                extra, pub, p0, now=now)))
+        self.assertTrue(oracle.verify_attestation(
+            dict(att, version=True), pub, p0, now=now))
+
     def test_rejects_wrong_oracle_key(self):
         att, _, p0, now = _demo_attestation()
         other_pub = bip340.pubkey_from_secret(bytes.fromhex("22" * 32))
@@ -590,6 +617,26 @@ class TestOutcomeAttestation(unittest.TestCase):
         other_vault = dict(outcome, vault_id=(bytes(32)).hex())
         self.assertTrue(oracle.verify_outcome_attestation(
             other_vault, announcement, self.P0))
+
+    def test_verify_outcome_never_raises_on_malformed_input(self):
+        announcement = oracle.announce_event(SECRET_3, self.VAULT_ID,
+                                             SECRET_4)
+        outcome = oracle.attest_outcome(
+            oracle_secret=SECRET_3, nonce_secret=SECRET_4,
+            vault_id_bytes=self.VAULT_ID, price_cents=9_900_000,
+            p0_cents=self.P0)
+        for bad_outcome, bad_announcement in (
+                (None, announcement), ([], announcement),
+                (outcome, None), (outcome, []),
+                (dict(outcome, note="unaudited"), announcement),
+                (outcome, dict(announcement, note="unaudited")),
+                (dict(outcome, p0_usd_cents=self.P0 + 1),
+                 announcement)):
+            self.assertTrue(oracle.verify_outcome_attestation(
+                bad_outcome, bad_announcement, self.P0),
+                (bad_outcome, bad_announcement))
+        self.assertEqual(oracle.verify_outcome_attestation(
+            outcome, announcement, self.P0), [])
 
     def test_cli_announce_attest_burn_cycle(self):
         # Full CLI cycle in a temp HOME: announce once, attest once,

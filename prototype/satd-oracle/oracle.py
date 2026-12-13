@@ -376,24 +376,61 @@ def verify_attestation(attestation, oracle_pubkey32, p0_cents, now=None):
        same premise check found one source listed three times
        passing as "3 of 4". Version 1, known type, and the ids
        are well-formed.
+
+    Never raises on malformed input (premise check 2026-12-13):
+    the ledger re-verifies recorded attestations inside status(),
+    which must flag hand-edited state, never crash on it — but a
+    non-object attestation raised AttributeError and unhashable
+    source entries ([["coinbase"]], [None, None]) raised TypeError
+    out of the verifier, freezing every ledger transition and the
+    status report instead of refusing the record. Malformed is a
+    failure string, like every other rejection. The field set is
+    exact, as the writer emits it: an extra field is unaudited
+    signed content no check here reads.
     """
+    if not isinstance(attestation, dict):
+        return ["attestation is not an object"]
     failures = []
-    now = int(time.time()) if now is None else int(now)
-    if attestation.get("version") != ATTESTATION_VERSION:
+    if set(attestation) != {
+            "version", "oracle_set_id", "vault_id",
+            "attestation_type", "price_usd_cents",
+            "twap_window_seconds", "twap_start", "twap_end",
+            "sources", "signature"}:
+        failures.append("attestation fields are not exactly the "
+                        "section 5.3 field set")
+    if (not isinstance(p0_cents, int) or isinstance(p0_cents, bool)
+            or p0_cents <= 0):
+        failures.append("p0_cents is not a positive integer")
+        p0_cents = 0
+    if now is not None and (not isinstance(now, int)
+                            or isinstance(now, bool)):
+        failures.append("now is not an integer")
+        now = 0
+    now = int(time.time()) if now is None else now
+    version = attestation.get("version")
+    if not isinstance(version, int) or isinstance(version, bool) \
+            or version != ATTESTATION_VERSION:
         failures.append(f"version {attestation.get('version')!r} is not 1")
     if attestation.get("attestation_type") not in ATTESTATION_TYPES:
         failures.append(f"unknown attestation_type {attestation.get('attestation_type')!r}")
     for field in ("oracle_set_id", "vault_id"):
         value = attestation.get(field, "")
-        if not isinstance(value, str) or len(value) != 64:
+        if not isinstance(value, str) or len(value) != 64 or any(
+                c not in "0123456789abcdef" for c in value):
             failures.append(f"{field} is not 32-byte hex")
+    signature = attestation.get("signature", "")
     try:
-        sig = bytes.fromhex(attestation.get("signature", ""))
+        if not isinstance(signature, str):
+            raise ValueError("not a string")
+        sig = bytes.fromhex(signature)
     except ValueError:
         failures.append("signature is not hex")
         sig = b""
-    if not failures or "signature is not hex" not in failures:
+    try:
         msg_hash = hashlib.sha256(canonical_message(attestation)).digest()
+    except (TypeError, ValueError):
+        failures.append("attestation is not canonical JSON")
+    else:
         if not schnorr_verify(oracle_pubkey32, msg_hash, sig):
             failures.append("signature does not verify against the oracle public key")
     price = attestation.get("price_usd_cents")
@@ -426,9 +463,11 @@ def verify_attestation(attestation, oracle_pubkey32, p0_cents, now=None):
         if now - end > FRESHNESS_SECONDS:
             failures.append(f"twap_end is {now - end}s old, over the 10-minute freshness bound")
     sources = attestation.get("sources", [])
-    if not isinstance(sources, list):
-        failures.append("sources is not a list")
-        sources = []
+    if not isinstance(sources, list) or not all(
+            isinstance(s, str) for s in sources):
+        failures.append("sources is not a list of source names")
+        sources = [s for s in sources if isinstance(s, str)] \
+            if isinstance(sources, list) else []
     distinct = set(sources)
     if len(distinct) != len(sources):
         failures.append(f"duplicate sources: {sorted(sources)}")
@@ -631,7 +670,37 @@ def verify_outcome_attestation(outcome, announcement, p0_cents):
        under the oracle key, its R is the announced nonce, and its
        scalar s satisfies s*G == T(m), the outcome adaptor point.
     """
+    # Never raises on malformed input, same rule as
+    # verify_attestation: a non-object outcome/announcement raised
+    # AttributeError instead of refusing.
+    if not isinstance(outcome, dict):
+        return ["outcome attestation is not an object"]
+    if not isinstance(announcement, dict):
+        return ["announcement is not an object"]
     failures = []
+    if set(outcome) != {
+            "version", "vault_id", "oracle_pubkey", "nonce_point",
+            "attested_price_usd_cents", "p0_usd_cents", "cet_step",
+            "price_bps", "grid_price_usd_cents", "outcome_message",
+            "signature", "adaptation_secret"}:
+        failures.append("outcome fields are not exactly the "
+                        "attested field set")
+    if set(announcement) != {"version", "vault_id",
+                             "oracle_pubkey", "nonce_point"}:
+        failures.append("announcement fields are not exactly the "
+                        "announced field set")
+    for label, record in (("outcome", outcome),
+                          ("announcement", announcement)):
+        version = record.get("version")
+        if not isinstance(version, int) or isinstance(version, bool) \
+                or version != ATTESTATION_VERSION:
+            failures.append(f"{label} version is not 1")
+    if (not isinstance(p0_cents, int) or isinstance(p0_cents, bool)
+            or p0_cents <= 0):
+        failures.append("p0_cents is not a positive integer")
+        p0_cents = 0
+    if outcome.get("p0_usd_cents") != p0_cents:
+        failures.append("p0_usd_cents does not match the vault P0")
     for field in ("vault_id", "oracle_pubkey", "nonce_point"):
         if outcome.get(field) != announcement.get(field):
             failures.append(f"{field} does not match the announcement")

@@ -758,6 +758,27 @@ loader reads each row exactly as written or refuses to sign.
 (wallets re-checked 2026-12-13: 0 sats both sides, node
 restarted, Signet block 0, 0 peers).
 
+**Verifier malformed-input refusal DONE 2026-12-13**
+(`prototype/satd-oracle/oracle.py` `verify_attestation` +
+`verify_outcome_attestation`, `prototype/cli/ledger.py`
+`_verify_attestation`; spec section 5.3): the verifiers raised on
+malformed input instead of refusing it — reproduced, a non-object
+attestation raised `AttributeError` and unhashable source entries
+(`[["coinbase"]]`, `[None, None]`) raised `TypeError` out of
+`verify_attestation`. The ledger re-verifies recorded
+attestations inside `status()`, which must flag hand-edited state
+and never crash on it, so one edited settlement record froze
+every transition and the status report. Malformed input is now a
+failure string like every other rejection; the attestation,
+outcome, and announcement field sets are exact (an extra field
+is unaudited signed content no check reads), `version: true` no
+longer passes as version 1, ids must be lowercase hex, and the
+outcome verifier binds the recorded `p0_usd_cents` to the vault
+P0. 44 oracle tests (was 42), 84 CLI + 119 Python tests,
+simulate.py exit 0. WP5 itself still needs faucet coins (wallets
+re-checked 2026-12-13: 0 sats both sides, node Signet block 0,
+0 peers).
+
 **Stability-fee period gate DONE 2026-12-13**
 (`prototype/cli/ledger.py` `accrue_stability_fee` +
 `_activation_mismatches`; spec section 7): the accrual day count

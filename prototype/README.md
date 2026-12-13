@@ -323,6 +323,20 @@ prototype/
   and duplicated JSON keys. Repeated timestamps and malformed
   samples are now refused at signing, never coerced. 42 oracle
   tests. WP5 itself still needs faucet coins.
+- **Verifier malformed-input refusal: done 2026-12-13**
+  (`satd-oracle/oracle.py` `verify_attestation` +
+  `verify_outcome_attestation`, `cli/ledger.py`
+  `_verify_attestation`). The verifiers raised on malformed input
+  instead of refusing it: a non-object attestation raised
+  `AttributeError` and unhashable source entries (`[["coinbase"]]`,
+  `[None, None]`) raised `TypeError` — and the ledger re-verifies
+  recorded attestations inside `status()`, so hand-edited state
+  froze every transition and the status report rather than being
+  flagged. Malformed input is now a failure string; the field
+  sets are exact (an extra field is unaudited signed content),
+  `version: true` no longer passes as version 1, and the outcome
+  verifier binds the recorded P0 to the vault P0. 44 oracle tests.
+  WP5 itself still needs faucet coins.
 - **Funding-record re-derivation: done 2026-12-13**
   (`cli/ledger.py` `_funding_mismatches`, 55 CLI tests). The state
   field and funding record were trusted as recorded: editing a

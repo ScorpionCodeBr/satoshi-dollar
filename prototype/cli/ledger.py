@@ -1386,6 +1386,8 @@ class Ledger:
         # fund draw (spec sections 5.3 and 6.1; premise check
         # 2026-12-13: a roll_check settled a vault fee-free one hour
         # after creation, and a +1% move rolled it on day zero).
+        if not isinstance(attestation, dict):
+            raise LedgerError("attestation is not an object")
         if attestation.get("attestation_type") not in allowed_types:
             raise LedgerError(
                 f"attestation_type "
@@ -1405,7 +1407,8 @@ class Ledger:
         if pinned is None:
             raise LedgerError(
                 "vault has no pinned oracle key; attestation refused")
-        if bytes(oracle_pubkey32) != pinned:
+        if not isinstance(oracle_pubkey32, (bytes, bytearray)) \
+                or bytes(oracle_pubkey32) != pinned:
             raise LedgerError(
                 "oracle pubkey does not match the key pinned at propose")
         clock = self._require_clock(vault, now)
