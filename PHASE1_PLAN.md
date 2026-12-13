@@ -776,6 +776,25 @@ in tests now enter as historical records, since live
 fund/activate refuse a backdated clock. 81 CLI tests (was 76).
 WP5 itself still needs faucet coins.
 
+**Roll successor dry-run DONE 2026-12-13**
+(`prototype/cli/ledger.py` `roll`/`fund`): successor funding was
+pre-validated only for txid reuse and output address/amount, so
+zero/bool confirmations, an unknown or mode-downgraded successor
+(Signet rolling into an offline-fixture successor minted against
+no lock), a fixture txid without the prefix, a missing/extra
+`new_funding` key, a bad vout, a successor id collision, or a
+non-integer `hp_available_topup_sats` (compared only after the
+transitions) failed inside `fund()`/`propose()` after the old
+vault had settled — successor PROPOSED or absent, SATD neither
+rolled nor marked redeemable (all reproduced). `roll` now
+dry-runs the real propose/fund/activate on a clone before any
+transition (successor mode must match the old vault's), so a
+refusal leaves the old vault ACTIVE; `fund` refuses non-string
+txids and bool/float confirmations instead of truncating or
+crashing. 82 CLI tests (was 81). WP5 itself still needs faucet
+coins (wallets re-checked 2026-12-13: 0 sats both sides, node
+at Signet block 0, 0 peers).
+
 ### WP6 — Gap-crash and insurance-fund draw demonstration
 
 Demonstrate the failure path that the fund exists for, on the local ledger

@@ -17,6 +17,7 @@
 #
 # Signet only. No mainnet, no token, no real funds.
 
+import copy
 import json
 import os
 import sys
@@ -1901,6 +1902,10 @@ class Ledger:
                 f"{created + PROPOSAL_TIMEOUT_SECONDS} (24 h, spec "
                 f"section 2); funding at {effective_now} is outside "
                 "it -- cancel and re-propose at a fresh entry price")
+        for role, txid in (("user", user_txid), ("hp", hp_txid)):
+            if not isinstance(txid, str) or not txid:
+                raise LedgerError(
+                    f"{role} funding txid must be a non-empty string")
         if mode == "offline-fixture" and not (
                 user_txid.startswith("fixture-")
                 and hp_txid.startswith("fixture-")):
@@ -1921,16 +1926,24 @@ class Ledger:
                 "side locks its own collateral (spec section 3)")
         self._check_txid_free(user_txid, "user funding")
         self._check_txid_free(hp_txid, "hp funding")
-        if user_confirmations < 1 or hp_confirmations < 1:
-            raise LedgerError(
-                "both funding transactions need at least 1 confirmation "
-                f"(user {user_confirmations}, hp {hp_confirmations})")
+        for role, confirmations in (
+                ("user", user_confirmations),
+                ("hp", hp_confirmations)):
+            if not isinstance(confirmations, int) \
+                    or isinstance(confirmations, bool) \
+                    or confirmations < 1:
+                raise LedgerError(
+                    "both funding transactions need at least 1 "
+                    f"confirmation ({role} {confirmations!r})")
         bound_address = self._bound_funding_address(vault)
         outputs = {}
         for role, evidence in (("user", user_funding_output),
                                ("hp", hp_funding_output)):
             if evidence is None:
                 continue
+            if not isinstance(evidence, dict):
+                raise LedgerError(
+                    f"{role} funding output evidence must be a dict")
             if evidence.get("address") != bound_address:
                 raise LedgerError(
                     f"{role} funding pays {evidence.get('address')}, "
@@ -1941,7 +1954,8 @@ class Ledger:
                     f"not the collateral "
                     f"{vault['collateral_sats_per_side']} sats")
             vout = evidence.get("vout")
-            if not isinstance(vout, int) or vout < 0:
+            if not isinstance(vout, int) or isinstance(vout, bool) \
+                    or vout < 0:
                 raise LedgerError(f"{role} funding vout is invalid")
             outputs[role] = {"address": bound_address,
                              "sats": vault["collateral_sats_per_side"],
@@ -2266,42 +2280,92 @@ class Ledger:
             "roll_fee_note": "open question 11.7, not decided; none charged",
         }
         txids = {"cet": cet_txid} if cet_txid else {}
-        if new_funding is not None:
-            # Pre-validate the new vault's funding BEFORE settling
-            # the old vault: fund() refusing afterwards would leave
-            # the old vault settled with no successor and the SATD
-            # neither rolled nor marked redeemable. The successor's
-            # activation charges a mint fee, so an edited fund
-            # balance refuses here too, before the old vault settles.
-            self._require_insurance_fund_cents()
-            nf = new_funding
-            if nf.get("user_txid") == nf.get("hp_txid"):
+        if hp_available_topup_sats is not None and (
+                not isinstance(hp_available_topup_sats, int)
+                or isinstance(hp_available_topup_sats, bool)
+                or hp_available_topup_sats < 0):
+            raise LedgerError(
+                "hp_available_topup_sats must be a non-negative "
+                f"integer or None, not {hp_available_topup_sats!r}")
+        fail_closed = (
+            new_lock_sats <= P2TR_DUST_SATS
+            or new_lock_sats > MAX_COLLATERAL_SATS
+            or (hp_diff_sats > 0
+                and hp_available_topup_sats is not None
+                and hp_available_topup_sats < hp_diff_sats))
+        created_at = self._effective_now(now)
+        if not fail_closed:
+            # Dry-run the whole successor opening on a clone BEFORE
+            # settling the old vault. Premise check 2026-12-13: the
+            # old pre-validation checked only txid reuse and output
+            # address/amount, so zero confirmations, an unknown or
+            # downgraded mode, a fixture txid without the prefix, a
+            # missing/extra new_funding key, a bad vout, a successor
+            # id collision, or a non-integer hp_available_topup_sats
+            # (compared only after the transitions) failed inside
+            # fund()/propose() AFTER the old vault had settled --
+            # successor PROPOSED or absent, SATD neither rolled nor
+            # marked redeemable. The clone runs the real propose /
+            # fund / activate, so the check cannot drift from them;
+            # a refusal leaves this ledger untouched and the old
+            # vault ACTIVE.
+            if new_funding is not None:
+                if not isinstance(new_funding, dict):
+                    raise LedgerError(
+                        "roll new_funding must be a dict of fund() "
+                        "arguments")
+                required = {"user_txid", "hp_txid",
+                            "user_confirmations", "hp_confirmations",
+                            "mode"}
+                allowed = required | {"user_funding_output",
+                                      "hp_funding_output"}
+                if set(new_funding) - allowed or required - set(
+                        new_funding):
+                    raise LedgerError(
+                        "roll new_funding keys must be exactly the "
+                        f"fund() arguments {sorted(required)} plus "
+                        "optional output evidence; got "
+                        f"{sorted(new_funding)}")
+                old_mode = (vault.get("funding") or {}).get("mode")
+                if new_funding["mode"] != old_mode:
+                    raise LedgerError(
+                        f"roll successor funding mode "
+                        f"{new_funding['mode']!r} does not match the "
+                        f"old vault's {old_mode!r}; a Signet vault "
+                        "never rolls into an offline-fixture "
+                        "successor (minted against no lock), nor a "
+                        "fixture into a claimed Signet one")
+                for role in ("user_txid", "hp_txid"):
+                    if cet_txid is not None and \
+                            new_funding[role] == cet_txid:
+                        raise LedgerError(
+                            "roll funding txid reuses the settlement "
+                            "CET txid")
+            clone = Ledger()
+            clone.data = copy.deepcopy(self.data)
+            try:
+                # No rolled_from in the dry run: the predecessor is
+                # still ACTIVE on the clone, so a claimed lineage
+                # would (correctly) read as fake and fund() would
+                # refuse it. The vault id does not bind rolled_from,
+                # and fund/activate check everything else the same;
+                # the real successor claims the lineage only after
+                # the old vault has settled.
+                successor = clone.propose(
+                    user_pubkey33=bytes.fromhex(vault["user_pubkey"]),
+                    hp_pubkey33=bytes.fromhex(vault["hp_pubkey"]),
+                    oracle_pubkey32=oracle_pubkey32,
+                    mint_cents=vault["mint_cents"],
+                    p0_cents=p1_cents,
+                    created_at=created_at)
+                if new_funding is not None:
+                    clone.fund(successor["vault_id"], now=now,
+                               **new_funding)
+                    clone.activate(successor["vault_id"], now=now)
+            except LedgerError as exc:
                 raise LedgerError(
-                    "roll funding: user and HP txids are identical")
-            for role in ("user_txid", "hp_txid"):
-                if nf.get(role) == cet_txid and cet_txid is not None:
-                    raise LedgerError(
-                        "roll funding txid reuses the settlement CET txid")
-                self._check_txid_free(nf.get(role), f"roll {role}")
-            if nf.get("mode") == "signet" and (
-                    nf.get("user_funding_output") is None
-                    or nf.get("hp_funding_output") is None):
-                raise LedgerError(
-                    "signet roll funding needs output evidence for "
-                    "both sides")
-            bound = self._bound_funding_address(vault)
-            for role in ("user_funding_output", "hp_funding_output"):
-                evidence = nf.get(role)
-                if evidence is None:
-                    continue
-                if evidence.get("address") != bound:
-                    raise LedgerError(
-                        "roll funding pays an address other than the "
-                        "vault funding address")
-                if evidence.get("sats") != new_lock_sats:
-                    raise LedgerError(
-                        "roll funding amount is not the new collateral "
-                        f"{new_lock_sats} sats")
+                    "roll successor cannot open, old vault left "
+                    f"ACTIVE: {exc}") from None
         self._transition(vault, "ROLLING", attestation=attestation,
                          txids=txids, detail=detail, now=now)
         vault["settlement"] = {
@@ -2312,10 +2376,7 @@ class Ledger:
         }
         self._transition(vault, "SETTLED", attestation=attestation,
                          txids=txids, detail=detail, now=now)
-        if (new_lock_sats <= P2TR_DUST_SATS
-                or (hp_diff_sats > 0
-                    and hp_available_topup_sats is not None
-                    and hp_available_topup_sats < hp_diff_sats)):
+        if fail_closed:
             vault["redeemable_immediately"] = True
             detail["fail_closed"] = True
             self.data["events"].append({
@@ -2331,7 +2392,6 @@ class Ledger:
             })
             self.save()
             return vault, None, detail
-        created_at = int(time.time()) if now is None else int(now)
         new_vault = self.propose(
             user_pubkey33=bytes.fromhex(vault["user_pubkey"]),
             hp_pubkey33=bytes.fromhex(vault["hp_pubkey"]),

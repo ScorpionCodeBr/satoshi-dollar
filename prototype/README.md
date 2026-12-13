@@ -392,6 +392,17 @@ prototype/
   the windows flag the funding/activation mismatch lists, and
   non-integer terms are refused at proposal. WP5 itself still
   needs faucet coins.
+- **Roll successor dry-run: done 2026-12-13** (`cli/ledger.py`
+  `roll`/`fund`, 82 CLI tests). Successor funding was
+  pre-validated only for txid reuse and output address/amount,
+  so zero confirmations, a mode-downgraded successor, a
+  missing/extra `new_funding` key, a bad vout, a successor id
+  collision, or a non-integer top-up declaration failed after
+  the old vault had settled, leaving SATD neither rolled nor
+  redeemable. The roll now dry-runs the real
+  propose/fund/activate on a clone before any transition, and
+  the successor mode must match the old vault's. WP5 itself
+  still needs faucet coins.
 
 ## Build and test
 

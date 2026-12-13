@@ -341,6 +341,70 @@ class TestFundingBinding(unittest.TestCase):
         # The old vault must not have settled on a refused roll.
         self.assertEqual(led.status(vault["vault_id"])["state"], "ACTIVE")
 
+    def test_roll_successor_dry_run_before_settling(self):
+        # Premise check 2026-12-13: pre-validation covered only
+        # txid reuse and output address/amount, so each of these
+        # failed inside fund()/propose() after the old vault had
+        # settled -- successor PROPOSED or absent, SATD neither
+        # rolled nor redeemable. Every refusal now leaves the old
+        # vault ACTIVE and opens no successor.
+        good = dict(user_txid="fixture-nu", hp_txid="fixture-nh",
+                    user_confirmations=1, hp_confirmations=1,
+                    mode="offline-fixture")
+        variants = [
+            dict(good, user_confirmations=0),
+            dict(good, user_confirmations=True),
+            dict(good, mode="bogus"),
+            # A fixture vault never rolls into a claimed Signet
+            # successor (and, by the same check, a Signet vault
+            # never rolls into a fixture one minted on no lock).
+            dict(good, mode="signet", user_txid="ab" * 32,
+                 hp_txid="cd" * 32),
+            dict(good, user_txid="nu", hp_txid="nh"),
+            dict(user_txid="fixture-nu"),          # missing keys
+            dict(good, now=CREATED),               # extra key
+            dict(good, user_funding_output={
+                "address": None, "sats": 8_547_008, "vout": -1}),
+        ]
+        for nf in variants:
+            led = ledger_mod.Ledger()
+            vault = active_vault(led)
+            if nf.get("user_funding_output"):
+                nf["user_funding_output"]["address"] = \
+                    vault["funding_address"]
+            with self.assertRaises(ledger_mod.LedgerError, msg=str(nf)):
+                led.roll(vault["vault_id"],
+                         attestation(vault["vault_id"], 11_700_000),
+                         ORACLE_PK, now=CREATED + 3600, new_funding=nf)
+            self.assertEqual(
+                led.status(vault["vault_id"])["state"], "ACTIVE")
+            self.assertEqual(len(led.data["vaults"]), 1)
+        # A non-integer top-up declaration was compared only after
+        # the transitions (TypeError on a settled vault).
+        led = ledger_mod.Ledger()
+        vault = active_vault(led)
+        with self.assertRaises(ledger_mod.LedgerError):
+            led.roll(vault["vault_id"],
+                     attestation(vault["vault_id"], 6_300_000),
+                     ORACLE_PK, now=CREATED + 3600,
+                     hp_available_topup_sats="plenty")
+        self.assertEqual(led.status(vault["vault_id"])["state"],
+                         "ACTIVE")
+        # Successor id collision: an identical-terms vault already
+        # proposed at the roll second.
+        led = ledger_mod.Ledger()
+        vault = active_vault(led)
+        led.propose(user_pubkey33=USER_PK, hp_pubkey33=HP_PK,
+                    oracle_pubkey32=ORACLE_PK, mint_cents=MINT_CENTS,
+                    p0_cents=11_700_000, created_at=CREATED + 3600)
+        with self.assertRaises(ledger_mod.LedgerError):
+            led.roll(vault["vault_id"],
+                     attestation(vault["vault_id"], 11_700_000),
+                     ORACLE_PK, now=CREATED + 3600)
+        self.assertEqual(led.status(vault["vault_id"])["state"],
+                         "ACTIVE")
+        self.assertEqual(len(led.data["vaults"]), 2)
+
 
 class TestSettlement(unittest.TestCase):
     def test_section_8_rows_reproduce_exactly(self):

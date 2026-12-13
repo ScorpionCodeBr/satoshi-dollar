@@ -241,11 +241,31 @@ Honest limit: rewriting the record, events, attestation, and
 evidence together with a valid oracle signature still passes; that
 is what the node evidence at settlement time is for.
 
+## Roll successor dry-run (2026-12-13 premise check)
+
+A roll's successor funding was pre-validated only for txid reuse
+and output address/amount. Reproduced: zero confirmations, an
+unknown mode, a fixture txid without the prefix, a missing or
+extra `new_funding` key, and a bad vout each failed inside
+`fund()` after the old vault had settled — successor PROPOSED,
+SATD neither rolled nor marked redeemable; a non-integer
+`hp_available_topup_sats` was compared only after the
+transitions, and a successor id collision failed in `propose()`
+the same way. `roll` now dry-runs the real
+propose/fund/activate on a clone of the ledger before any
+transition, so the check cannot drift from the code it guards,
+and the successor funding mode must match the old vault's: a
+Signet vault never rolls into an offline-fixture successor
+minted against no lock, nor a fixture into a claimed Signet
+one. A refusal leaves the old vault ACTIVE. `fund` also refuses
+non-string txids and bool/float confirmations instead of
+truncating them on store or crashing the comparison.
+
 ## Tests
 
 ```
 cd prototype/cli
-python3 -m unittest discover -s tests -v   # 81 tests, no network
+python3 -m unittest discover -s tests -v   # 82 tests, no network
 ```
 
 Test keys in the tests are the integers 1, 2, 3 as secrets — public,
