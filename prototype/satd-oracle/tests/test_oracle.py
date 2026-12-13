@@ -204,6 +204,35 @@ class TestTwap(unittest.TestCase):
         with self.assertRaises(ValueError):
             oracle.twap(samples, 0, 3600)
 
+    def test_density_refuses_two_sample_window(self):
+        # Premise check 2026-12-13: two endpoint samples attested the
+        # crash-hour $76,500 as a "1-hour TWAP" (spec section 5.2
+        # requires 60+ samples); whoever controls the endpoints
+        # would control the price.
+        samples = [(0, 90000.0), (3600, 63000.0)]
+        with self.assertRaises(ValueError):
+            oracle.require_twap_density(samples, 0, 3600)
+
+    def test_density_refuses_hole_despite_enough_samples(self):
+        # 60+ samples clustered at the edges with a 25-minute hole:
+        # count passes, the gap must not.
+        samples = [(t, 90000.0) for t in range(0, 1801, 30)]
+        samples += [(t, 63000.0) for t in range(3300, 3601, 30)]
+        self.assertGreaterEqual(len(samples), 60)
+        with self.assertRaises(ValueError):
+            oracle.require_twap_density(samples, 0, 3600)
+
+    def test_density_accepts_per_minute_and_one_missed_minute(self):
+        oracle.require_twap_density(self._crash_hour_samples(), 0, 3600)
+        samples = [(i * 60, 90000.0) for i in range(61) if i != 30]
+        oracle.require_twap_density(samples, 0, 3600)
+
+    def test_density_counts_distinct_timestamps_only(self):
+        # Duplicated rows cannot inflate the count past the spec floor.
+        samples = [(0, 90000.0)] * 59 + [(3600, 63000.0)]
+        with self.assertRaises(ValueError):
+            oracle.require_twap_density(samples, 0, 3600)
+
     def test_latest_full_window_skips_gappy_edges(self):
         # 90 minutes with a gap in the middle: the latest fully
         # covered hour is the 61 minutes after the gap.

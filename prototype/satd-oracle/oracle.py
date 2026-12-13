@@ -32,6 +32,10 @@ SOURCES = ("binance", "coinbase", "kraken", "bitstamp")
 MIN_SOURCES = 3  # spec section 5.3: at least 3 of the 4 must be present.
 DISCARD_TOL = 0.01  # discard a source more than 1% from the median.
 TWAP_WINDOW_SECONDS = 3600  # 1 hour, spec section 5.3.
+# Spec section 5.2: sampled at least once per minute (60+ samples).
+# One missed minute is tolerated (sampler jitter / a dropped fetch),
+# so no gap inside the window may exceed two minutes.
+MAX_SAMPLE_GAP_SECONDS = 120
 FRESHNESS_SECONDS = 600  # TWAP window must end within 10 min of signing.
 ATTESTATION_VERSION = 1
 ATTESTATION_TYPES = ("settlement", "roll_check", "maturity", "default")
@@ -201,6 +205,35 @@ def twap(samples, start, end):
         for (t0, p0), (t1, p1) in zip(points, points[1:])
     )
     return area / (end - start)
+
+
+def require_twap_density(samples, start, end):
+    """Refuse to attest a TWAP the samples do not actually support.
+
+    Spec section 5.2 requires sampling at least once per minute
+    (60+ samples in the hour). Premise check 2026-12-13: nothing
+    enforced it — `twap()` interpolates linearly, so two samples an
+    hour apart attested the crash-hour $76,500 exactly, and a
+    25-minute hole in the middle attested $82,125, both signed as
+    1-hour TWAPs with none of the window's manipulation resistance
+    (whoever controls the two endpoint samples controls the price).
+    Signing paths call this first; the pure `twap()` math stays
+    usable for the logged 15-minute figure and the breaker.
+    """
+    stamps = sorted({ts for ts, _ in samples if start <= ts <= end})
+    needed = (end - start) // 60
+    if len(stamps) < needed:
+        raise ValueError(
+            f"only {len(stamps)} distinct samples in the TWAP window, "
+            f"spec section 5.2 needs at least {needed} "
+            f"(one per minute)")
+    anchors = [start] + stamps + [end]
+    worst = max(b - a for a, b in zip(anchors, anchors[1:]))
+    if worst > MAX_SAMPLE_GAP_SECONDS:
+        raise ValueError(
+            f"sample gap of {worst}s inside the TWAP window exceeds "
+            f"{MAX_SAMPLE_GAP_SECONDS}s (spec section 5.2: at least "
+            f"one sample per minute)")
 
 
 def round_to_cents(price_usd):

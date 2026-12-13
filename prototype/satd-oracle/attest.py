@@ -145,6 +145,10 @@ def cmd_attest(args):
     start = end - oracle.TWAP_WINDOW_SECONDS
     if samples[0][0] > start:
         sys.exit(f"samples start at {samples[0][0]}, window needs {start}")
+    try:
+        oracle.require_twap_density(samples, start, end)
+    except ValueError as exc:
+        sys.exit(f"REFUSE TO SIGN: {exc}")
     twap_1h = oracle.twap(samples, start, end)
     twap_15m = oracle.twap(samples, end - 900, end)
     price_cents = oracle.round_to_cents(twap_1h)
@@ -304,6 +308,10 @@ def cmd_attest_outcome(args):
         start = end - oracle.TWAP_WINDOW_SECONDS
         if samples[0][0] > start:
             sys.exit(f"samples start at {samples[0][0]}, window needs {start}")
+        try:
+            oracle.require_twap_density(samples, start, end)
+        except ValueError as exc:
+            sys.exit(f"REFUSE TO ATTEST: {exc}")
         twap_1h = oracle.twap(samples, start, end)
         price_cents = oracle.round_to_cents(twap_1h)
         price_source = "1-hour TWAP from samples.jsonl"

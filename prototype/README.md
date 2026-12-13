@@ -306,6 +306,13 @@ prototype/
   derived to estimate an unlock at maturity + 7 days (spec
   §4.3) and the sign/verify gates refuse past, early, or
   far-future heights. WP5 itself still needs faucet coins.
+- **TWAP sample-density gate: done 2026-12-13**
+  (`satd-oracle/oracle.py` `require_twap_density`). Spec §5.2
+  requires 60+ samples in the hour, but interpolation let two
+  endpoint samples attest $76,500 and a 25-minute hole attest
+  $82,125 as 1-hour TWAPs. Both signing paths now refuse fewer
+  than 60 distinct samples or any gap over 120s. 39 oracle tests.
+  WP5 itself still needs faucet coins.
 
 ## Build and test
 

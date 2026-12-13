@@ -727,6 +727,20 @@ source list, so the service cannot issue what the verifier must
 refuse. 35 oracle tests (was 32), 119 Python + 45 CLI + 56 Rust
 tests, `simulate.py` exit 0. WP5 itself still needs faucet coins.
 
+**TWAP sample-density gate DONE 2026-12-13**
+(`prototype/satd-oracle/oracle.py` `require_twap_density`, called by
+both signing paths in `attest.py`; spec section 5.2): the spec
+requires sampling at least once per minute (60+ samples), but
+nothing enforced it — reproduced, two endpoint samples attested the
+crash-hour $76,500 exactly and a 25-minute hole attested $82,125,
+both signed as 1-hour TWAPs, because `twap()` interpolates linearly
+across any gap; whoever controls the endpoints controls the price.
+Both `attest` and `attest-outcome` now refuse to sign with fewer
+than 60 distinct samples in the window or any gap over 120 seconds
+(one missed minute tolerated for sampler jitter); duplicated rows
+cannot inflate the count. 39 oracle tests (was 35). WP5 itself
+still needs faucet coins.
+
 ### WP6 — Gap-crash and insurance-fund draw demonstration
 
 Demonstrate the failure path that the fund exists for, on the local ledger

@@ -315,7 +315,12 @@ already spent or never existed.
    from the median for that round.
 3. Compute the **1-hour TWAP**: time-weighted average of the median price,
    sampled at least once per minute (60+ samples). A 1-minute spot spike
-   cannot move the TWAP materially.
+   cannot move the TWAP materially. The density is a signing gate, not a
+   hope (premise check 2026-12-13: linear interpolation let two endpoint
+   samples attest the crash-hour $76,500 and a 25-minute hole attest
+   $82,125, both as "1-hour TWAPs" — the service now refuses to sign
+   with fewer than 60 distinct samples in the window or any sample gap
+   over 120 seconds, one missed minute tolerated).
 4. Round to the nearest USD cent. That is the attested price.
 
 Each oracle publishes its four source prices and its TWAP inputs alongside
