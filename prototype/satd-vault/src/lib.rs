@@ -27,8 +27,9 @@ pub use oracle::{
 pub use terms::{VaultTerms, RANGE_MAX_BPS, RANGE_MIN_BPS};
 pub use tx::{
     aggregate_internal_key, cet_sighash, cet_sighash_input, cet_tx, cet_tx_two_inputs,
-    complete_presigned_cet, funding_address, funding_txout, payout_script_pubkey,
-    presign_all_cets_two_inputs, side_funding_txout, sign_cet_tx_adaptor,
-    sign_cet_tx_adaptor_two_inputs, tap_tweak, taproot_output_key, taproot_output_key_manual,
-    tweaked_aggregate_pubkey, verify_presigned_cets, PresignedCet, TxError,
+    complete_presigned_cet, complete_signed_refund, funding_address, funding_txout,
+    payout_script_pubkey, presign_all_cets_two_inputs, refund_tx_two_inputs, side_funding_txout,
+    sign_cet_tx_adaptor, sign_cet_tx_adaptor_two_inputs, sign_refund_tx_two_inputs, tap_tweak,
+    taproot_output_key, taproot_output_key_manual, tweaked_aggregate_pubkey, verify_presigned_cets,
+    verify_signed_refund, PresignedCet, SignedRefund, TxError,
 };

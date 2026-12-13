@@ -219,12 +219,24 @@ prototype/
   locktime, accepted at the locktime, confirms returning each
   side 12,345,573 sats (C3 − 106-sat fee share, 212 vB).
   Rehearsal now 45/45 checks. WP5 itself still needs faucet coins.
+- **Received-refund verification: done 2026-12-13**
+  (`satd-vault/src/tx.rs` `verify_signed_refund` +
+  `complete_signed_refund`, 49 Rust tests). The CET set had a
+  counterparty check before funding; the refund did not, so
+  signatures over a different transaction (earlier locktime, or
+  both collaterals to one side) would only surface when
+  broadcasting after the oracle died. The received refund is now
+  re-verified with no secret keys — agreed locktime/fees, rebuilt
+  transaction over the two agreed funding outpoints, both
+  signatures — and completion attaches witnesses only after that
+  check, refusing a zero-fee refund. WP5 itself still needs
+  faucet coins.
 
 ## Build and test
 
 ```bash
 cd prototype
-cargo test --offline   # 47 tests; dependencies are in the local cargo cache
+cargo test --offline   # 49 tests; dependencies are in the local cargo cache
 cargo clippy --offline --all-targets
 cargo fmt --check
 ```

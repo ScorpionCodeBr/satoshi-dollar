@@ -626,12 +626,31 @@ pub fn refund_tx_two_inputs(
     })
 }
 
+/// The co-signed timeout refund: the unsigned two-input
+/// transaction, one plain MuSig2 signature per input under the
+/// Taproot-tweaked aggregate key, and the locktime and per-side
+/// fee shares the signatures commit to. The receiving party
+/// re-checks all of it with `verify_signed_refund` before funding
+/// and attaches the witnesses with `complete_signed_refund` when
+/// the refund path is taken.
+#[derive(Debug, Clone)]
+pub struct SignedRefund {
+    pub tx: Transaction,
+    pub signatures: [musig2::LiftedSignature; 2],
+    pub locktime: u32,
+    pub user_fee_sats: u64,
+    pub hp_fee_sats: u64,
+}
+
 /// Co-sign the refund transaction with both vault parties: one plain
 /// MuSig2 signature per input under the Taproot-tweaked aggregate
 /// key, valid at setup with no oracle secret. The sighashes commit
 /// to `refund_locktime`, so neither party can move the refund
 /// earlier after setup. Four distinct nonce seeds, as in
-/// `sign_cet_tx_adaptor_two_inputs`.
+/// `sign_cet_tx_adaptor_two_inputs`. The signer keys must be the
+/// terms' party keys and both prevouts must pay the vault aggregate
+/// address (as in `presign_all_cets_two_inputs`), and both
+/// signatures are verified before returning.
 #[allow(clippy::too_many_arguments)]
 pub fn sign_refund_tx_two_inputs(
     user_sk: &SecretKey,
@@ -645,7 +664,7 @@ pub fn sign_refund_tx_two_inputs(
     hp_fee_sats: u64,
     user_nonce_seeds: [[u8; 32]; 2],
     hp_nonce_seeds: [[u8; 32]; 2],
-) -> Result<(Transaction, [musig2::LiftedSignature; 2]), TxError> {
+) -> Result<SignedRefund, TxError> {
     let seeds = [
         user_nonce_seeds[0],
         user_nonce_seeds[1],
@@ -674,7 +693,10 @@ pub fn sign_refund_tx_two_inputs(
     let secp = Secp256k1::new();
     let user_pk = PublicKey::from_secret_key(&secp, user_sk);
     let hp_pk = PublicKey::from_secret_key(&secp, hp_sk);
+    check_party_keys(terms, &user_pk, &hp_pk, funding_txouts)?;
     let ctx = tweaked_key_agg_context(&user_pk, &hp_pk)?;
+    let tweaked_pk = PublicKey::from_slice(&tweaked_aggregate_pubkey(&user_pk, &hp_pk)?)
+        .map_err(|e| TxError::InvalidKeys(format!("bad tweaked aggregate key: {e}")))?;
     let mut sigs = Vec::with_capacity(2);
     for input_index in 0..2 {
         let sighash = cet_sighash_input(&tx, &funding_txouts, input_index)?;
@@ -683,9 +705,136 @@ pub fn sign_refund_tx_two_inputs(
             (*hp_sk, hp_pk, hp_nonce_seeds[input_index]),
         ];
         signers.sort_by_key(|(_, pk, _)| pk.serialize());
-        sigs.push(sign_plain_with_context(&ctx, &signers, sighash)?);
+        let sig = sign_plain_with_context(&ctx, &signers, sighash)?;
+        verify_cet_signature(&tweaked_pk, &sig, &sighash).map_err(|e| {
+            TxError::SigningFailed(format!(
+                "refund input {input_index} signature does not verify: {e}"
+            ))
+        })?;
+        sigs.push(sig);
     }
-    Ok((tx, [sigs[0], sigs[1]]))
+    Ok(SignedRefund {
+        tx,
+        signatures: [sigs[0], sigs[1]],
+        locktime: refund_locktime,
+        user_fee_sats,
+        hp_fee_sats,
+    })
+}
+
+/// Independently verify a received co-signed refund before funding
+/// — the counterparty check, mirroring `verify_presigned_cets`.
+/// No secret keys: the recorded locktime and fee shares must equal
+/// the agreed ones, the transaction must equal the refund rebuilt
+/// from the terms, the two agreed funding outpoints (in order) and
+/// those fees — so a refund paying anyone else, returning less
+/// than `C` minus the agreed fee share, carrying an earlier
+/// locktime, final sequences that would disable the locktime, or
+/// witnesses already attached fails — and both signatures must
+/// verify over their input sighashes under the Taproot-tweaked
+/// aggregate key.
+///
+/// This gate is what makes the dead-oracle exit real: without it a
+/// party could hand over signatures over a different transaction
+/// (an earlier locktime, or outputs paying itself both collaterals)
+/// and the receiver would learn only when broadcasting after the
+/// oracle died — with the funding already locked in the 2-of-2.
+#[allow(clippy::too_many_arguments)]
+pub fn verify_signed_refund(
+    refund: &SignedRefund,
+    terms: &VaultTerms,
+    user_pk: &PublicKey,
+    hp_pk: &PublicKey,
+    user_funding_outpoint: OutPoint,
+    hp_funding_outpoint: OutPoint,
+    funding_txouts: [&TxOut; 2],
+    expected_locktime: u32,
+    expected_user_fee_sats: u64,
+    expected_hp_fee_sats: u64,
+) -> Result<(), TxError> {
+    check_party_keys(terms, user_pk, hp_pk, funding_txouts)?;
+    if refund.locktime != expected_locktime
+        || refund.user_fee_sats != expected_user_fee_sats
+        || refund.hp_fee_sats != expected_hp_fee_sats
+    {
+        return Err(TxError::InvalidTransaction(format!(
+            "refund records locktime {} and fees {}/{} sats, agreed {expected_locktime} and {expected_user_fee_sats}/{expected_hp_fee_sats}",
+            refund.locktime, refund.user_fee_sats, refund.hp_fee_sats
+        )));
+    }
+    let rebuilt = refund_tx_two_inputs(
+        terms,
+        user_funding_outpoint,
+        hp_funding_outpoint,
+        funding_txouts,
+        expected_locktime,
+        expected_user_fee_sats,
+        expected_hp_fee_sats,
+    )?;
+    if refund.tx != rebuilt {
+        return Err(TxError::InvalidTransaction(
+            "refund transaction does not match the rebuilt refund (outpoints, locktime, sequences, outputs or witnesses differ)"
+                .into(),
+        ));
+    }
+    let tweaked_pk = PublicKey::from_slice(&tweaked_aggregate_pubkey(user_pk, hp_pk)?)
+        .map_err(|e| TxError::InvalidKeys(format!("bad tweaked aggregate key: {e}")))?;
+    for (input_index, sig) in refund.signatures.iter().enumerate() {
+        let sighash = cet_sighash_input(&refund.tx, &funding_txouts, input_index)?;
+        verify_cet_signature(&tweaked_pk, sig, &sighash).map_err(|e| {
+            TxError::SigningFailed(format!(
+                "refund input {input_index} signature does not verify: {e}"
+            ))
+        })?;
+    }
+    Ok(())
+}
+
+/// Complete a co-signed refund into the broadcast-ready transaction
+/// when the timeout path is taken (spec sections 4.3/5.5): verify
+/// it exactly as `verify_signed_refund` does, refuse a zero total
+/// fee (it would not relay), and attach each signature as that
+/// input's key-path witness. Until now attaching the witnesses was
+/// ad-hoc caller code with nothing re-checked first. Broadcasting
+/// — only at or after the locktime height — is the caller's step;
+/// nothing here touches the network.
+#[allow(clippy::too_many_arguments)]
+pub fn complete_signed_refund(
+    refund: &SignedRefund,
+    terms: &VaultTerms,
+    user_pk: &PublicKey,
+    hp_pk: &PublicKey,
+    user_funding_outpoint: OutPoint,
+    hp_funding_outpoint: OutPoint,
+    funding_txouts: [&TxOut; 2],
+    expected_locktime: u32,
+    expected_user_fee_sats: u64,
+    expected_hp_fee_sats: u64,
+) -> Result<Transaction, TxError> {
+    verify_signed_refund(
+        refund,
+        terms,
+        user_pk,
+        hp_pk,
+        user_funding_outpoint,
+        hp_funding_outpoint,
+        funding_txouts,
+        expected_locktime,
+        expected_user_fee_sats,
+        expected_hp_fee_sats,
+    )?;
+    if expected_user_fee_sats + expected_hp_fee_sats == 0 {
+        return Err(TxError::InvalidTransaction(
+            "refund carries no fee and will not relay".into(),
+        ));
+    }
+    let mut tx = refund.tx.clone();
+    for (input_index, sig) in refund.signatures.iter().enumerate() {
+        let sig_bytes: [u8; 64] =
+            secp256k1::schnorr::Signature::from(sig.compact()).to_byte_array();
+        tx.input[input_index].witness = bitcoin::Witness::from_slice(&[sig_bytes]);
+    }
+    Ok(tx)
 }
 
 /// One pre-signed CET of the whole grid: the unsigned two-input
@@ -1952,7 +2101,7 @@ mod tests {
     fn refund_returns_c_per_side_and_signs_without_oracle() {
         let terms = canonical_terms();
         let (user_funding, hp_funding) = side_fundings();
-        let (mut tx, sigs) = sign_refund_tx_two_inputs(
+        let refund = sign_refund_tx_two_inputs(
             &secret(1),
             &secret(2),
             &terms,
@@ -1967,10 +2116,11 @@ mod tests {
         )
         .expect("refund signs at setup, no oracle");
         // Each side reclaims C minus its fee share: the 50/50 split.
-        assert_eq!(tx.output[0].value.to_sat(), 11_111_111 - 500);
-        assert_eq!(tx.output[1].value.to_sat(), 11_111_111 - 500);
-        assert_eq!(tx.lock_time, LockTime::from_height(400_000).unwrap());
-        for input in &tx.input {
+        assert_eq!(refund.tx.output[0].value.to_sat(), 11_111_111 - 500);
+        assert_eq!(refund.tx.output[1].value.to_sat(), 11_111_111 - 500);
+        assert_eq!(refund.tx.lock_time, LockTime::from_height(400_000).unwrap());
+        assert_eq!(refund.locktime, 400_000);
+        for input in &refund.tx.input {
             assert_eq!(input.sequence, Sequence::ENABLE_LOCKTIME_NO_RBF);
         }
         // Both signatures verify under the tweaked aggregate key.
@@ -1978,24 +2128,36 @@ mod tests {
             tweaked_aggregate_pubkey(&pubkey_of(&secret(1)), &pubkey_of(&secret(2)))
                 .expect("tweaked key works");
         let tweaked_pk = PublicKey::from_slice(&tweaked_bytes).expect("valid tweaked key");
-        for (i, sig) in sigs.iter().enumerate() {
+        for (i, sig) in refund.signatures.iter().enumerate() {
             let sighash =
-                cet_sighash_input(&tx, &[&user_funding, &hp_funding], i).expect("sighash");
+                cet_sighash_input(&refund.tx, &[&user_funding, &hp_funding], i).expect("sighash");
             crate::adaptor::verify_cet_signature(&tweaked_pk, sig, &sighash)
                 .expect("refund signature verifies");
-            let sig_bytes: [u8; 64] =
-                secp256k1::schnorr::Signature::from(sig.compact()).to_byte_array();
-            tx.input[i].witness = bitcoin::Witness::from_slice(&[sig_bytes]);
         }
-        // Signed refund: 2 key-path inputs, 2 P2TR outputs.
-        assert_eq!(tx.vsize(), 212);
+        // Completion attaches both witnesses: 2 key-path inputs,
+        // 2 P2TR outputs, 212 vB.
+        let completed = complete_signed_refund(
+            &refund,
+            &terms,
+            &pubkey_of(&secret(1)),
+            &pubkey_of(&secret(2)),
+            funding_outpoint(),
+            hp_funding_outpoint(),
+            [&user_funding, &hp_funding],
+            400_000,
+            500,
+            500,
+        )
+        .expect("refund completes");
+        assert_eq!(completed.vsize(), 212);
+        assert!(completed.input.iter().all(|i| i.witness.len() == 1));
     }
 
     #[test]
     fn refund_locktime_is_bound_by_the_signatures() {
         let terms = canonical_terms();
         let (user_funding, hp_funding) = side_fundings();
-        let (tx, sigs) = sign_refund_tx_two_inputs(
+        let refund = sign_refund_tx_two_inputs(
             &secret(1),
             &secret(2),
             &terms,
@@ -2011,13 +2173,13 @@ mod tests {
         .expect("refund signs");
         // Moving the locktime earlier invalidates both signatures:
         // neither party can unwind before the agreed height.
-        let mut early = tx.clone();
+        let mut early = refund.tx.clone();
         early.lock_time = LockTime::from_height(399_999).unwrap();
         let tweaked_bytes =
             tweaked_aggregate_pubkey(&pubkey_of(&secret(1)), &pubkey_of(&secret(2)))
                 .expect("tweaked key works");
         let tweaked_pk = PublicKey::from_slice(&tweaked_bytes).expect("valid tweaked key");
-        for (i, sig) in sigs.iter().enumerate() {
+        for (i, sig) in refund.signatures.iter().enumerate() {
             let sighash =
                 cet_sighash_input(&early, &[&user_funding, &hp_funding], i).expect("sighash");
             assert!(crate::adaptor::verify_cet_signature(&tweaked_pk, sig, &sighash).is_err());
@@ -2082,6 +2244,177 @@ mod tests {
             0,
             [[0x31; 32], [0x31; 32]],
             [[0x41; 32], [0x42; 32]],
+        )
+        .is_err());
+    }
+
+    fn signed_canonical_refund(locktime: u32, fee: u64) -> SignedRefund {
+        let terms = canonical_terms();
+        let (user_funding, hp_funding) = side_fundings();
+        sign_refund_tx_two_inputs(
+            &secret(1),
+            &secret(2),
+            &terms,
+            funding_outpoint(),
+            hp_funding_outpoint(),
+            [&user_funding, &hp_funding],
+            locktime,
+            fee,
+            fee,
+            [[0x31; 32], [0x32; 32]],
+            [[0x41; 32], [0x42; 32]],
+        )
+        .expect("refund signs")
+    }
+
+    #[test]
+    fn received_refund_verifies_with_no_secrets_and_tampering_fails() {
+        let terms = canonical_terms();
+        let (user_funding, hp_funding) = side_fundings();
+        let refund = signed_canonical_refund(400_000, 106);
+        let verify = |r: &SignedRefund, locktime: u32, fee: u64| {
+            verify_signed_refund(
+                r,
+                &terms,
+                &pubkey_of(&secret(1)),
+                &pubkey_of(&secret(2)),
+                funding_outpoint(),
+                hp_funding_outpoint(),
+                [&user_funding, &hp_funding],
+                locktime,
+                fee,
+                fee,
+            )
+        };
+        verify(&refund, 400_000, 106).expect("received refund verifies");
+        // Agreed terms differ from what was signed: refused.
+        assert!(verify(&refund, 399_999, 106).is_err());
+        assert!(verify(&refund, 400_000, 105).is_err());
+        // Earlier locktime in the transaction itself.
+        let mut early = refund.clone();
+        early.tx.lock_time = LockTime::from_height(1).unwrap();
+        assert!(verify(&early, 400_000, 106).is_err());
+        // One satoshi moved from the user output to the HP output.
+        let mut skimmed = refund.clone();
+        skimmed.tx.output[0].value = Amount::from_sat(11_111_111 - 107);
+        skimmed.tx.output[1].value = Amount::from_sat(11_111_111 - 105);
+        assert!(verify(&skimmed, 400_000, 106).is_err());
+        // User output redirected to the HP payout script.
+        let mut redirected = refund.clone();
+        redirected.tx.output[0].script_pubkey = redirected.tx.output[1].script_pubkey.clone();
+        assert!(verify(&redirected, 400_000, 106).is_err());
+        // Final sequences would disable the locktime.
+        let mut final_seq = refund.clone();
+        for input in &mut final_seq.tx.input {
+            input.sequence = Sequence::MAX;
+        }
+        assert!(verify(&final_seq, 400_000, 106).is_err());
+        // Signatures swapped between inputs (sighashes differ).
+        let mut swapped = refund.clone();
+        swapped.signatures.swap(0, 1);
+        assert!(verify(&swapped, 400_000, 106).is_err());
+        // Signatures from a refund with a different locktime.
+        let mut foreign = refund.clone();
+        foreign.signatures = signed_canonical_refund(400_001, 106).signatures;
+        assert!(verify(&foreign, 400_000, 106).is_err());
+        // Witnesses already attached: not the received shape.
+        let mut witnessed = refund.clone();
+        witnessed.tx.input[0].witness = bitcoin::Witness::from_slice(&[[7u8; 64]]);
+        assert!(verify(&witnessed, 400_000, 106).is_err());
+        // Wrong agreed funding outpoint.
+        assert!(verify_signed_refund(
+            &refund,
+            &terms,
+            &pubkey_of(&secret(1)),
+            &pubkey_of(&secret(2)),
+            hp_funding_outpoint(),
+            funding_outpoint(),
+            [&user_funding, &hp_funding],
+            400_000,
+            106,
+            106,
+        )
+        .is_err());
+        // Party key that is not in the terms.
+        assert!(verify_signed_refund(
+            &refund,
+            &terms,
+            &pubkey_of(&secret(1)),
+            &pubkey_of(&secret(3)),
+            funding_outpoint(),
+            hp_funding_outpoint(),
+            [&user_funding, &hp_funding],
+            400_000,
+            106,
+            106,
+        )
+        .is_err());
+    }
+
+    #[test]
+    fn refund_signing_and_completion_are_fail_closed() {
+        let terms = canonical_terms();
+        let (user_funding, hp_funding) = side_fundings();
+        // A signer who is not a party in the terms cannot co-sign.
+        assert!(sign_refund_tx_two_inputs(
+            &secret(1),
+            &secret(3),
+            &terms,
+            funding_outpoint(),
+            hp_funding_outpoint(),
+            [&user_funding, &hp_funding],
+            400_000,
+            106,
+            106,
+            [[0x31; 32], [0x32; 32]],
+            [[0x41; 32], [0x42; 32]],
+        )
+        .is_err());
+        // Prevouts paying some other script cannot be refunded
+        // under the vault aggregate key.
+        let mut elsewhere = user_funding.clone();
+        elsewhere.script_pubkey = payout_script_pubkey(&terms.user_pubkey).expect("payout script");
+        assert!(sign_refund_tx_two_inputs(
+            &secret(1),
+            &secret(2),
+            &terms,
+            funding_outpoint(),
+            hp_funding_outpoint(),
+            [&elsewhere, &elsewhere],
+            400_000,
+            106,
+            106,
+            [[0x31; 32], [0x32; 32]],
+            [[0x41; 32], [0x42; 32]],
+        )
+        .is_err());
+        // A zero-fee refund verifies as signed but will not relay,
+        // so completion refuses it.
+        let free = signed_canonical_refund(400_000, 0);
+        verify_signed_refund(
+            &free,
+            &terms,
+            &pubkey_of(&secret(1)),
+            &pubkey_of(&secret(2)),
+            funding_outpoint(),
+            hp_funding_outpoint(),
+            [&user_funding, &hp_funding],
+            400_000,
+            0,
+            0,
+        )
+        .expect("zero-fee refund is validly signed");
+        assert!(complete_signed_refund(
+            &free,
+            &terms,
+            &pubkey_of(&secret(1)),
+            &pubkey_of(&secret(2)),
+            funding_outpoint(),
+            hp_funding_outpoint(),
+            [&user_funding, &hp_funding],
+            400_000,
+            0,
+            0,
         )
         .is_err());
     }

@@ -541,6 +541,31 @@ accepts it at the locktime, and it confirms returning each side
 Rehearsal is now 45/45 checks. This proves the dead-oracle exit
 under real consensus rules; WP5 itself still needs faucet coins.
 
+**Received-refund verification DONE 2026-12-13**
+(`satd-vault/src/tx.rs` `SignedRefund` + `verify_signed_refund` +
+`complete_signed_refund`): the CET set had a counterparty check
+before funding, the refund did not — a party could hand over
+signatures over a different transaction (an earlier locktime, or
+outputs paying itself both collaterals) and the receiver would
+learn only when broadcasting after the oracle died, with the
+funding already locked in the 2-of-2. The co-signed refund is now
+a typed value recording locktime and per-side fee shares;
+`verify_signed_refund` re-checks it with no secret keys (agreed
+locktime/fees, transaction equal to the refund rebuilt from the
+terms and the two agreed funding outpoints in order — tampered
+outputs, redirected payout script, final sequences that would
+disable the locktime, or pre-attached witnesses all fail — and
+both signatures over their input sighashes under the tweaked
+aggregate key; swapped-input and foreign-locktime signatures
+refused). `complete_signed_refund` attaches the witnesses only
+after that verification and refuses a zero-fee refund that would
+not relay; the regtest example completes through it. Signing now
+also enforces the terms' party keys and the vault funding script
+and verifies its own signatures, as the CET pre-signing gate
+does. 49 Rust tests (was 47), clippy + fmt clean, rehearsal still
+45/45. WP5 itself still needs faucet coins (wallets re-checked
+2026-12-13: 0 sats both sides, node at Signet block 0).
+
 ### WP6 — Gap-crash and insurance-fund draw demonstration
 
 Demonstrate the failure path that the fund exists for, on the local ledger

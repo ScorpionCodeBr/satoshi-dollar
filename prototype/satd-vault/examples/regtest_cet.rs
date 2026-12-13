@@ -46,8 +46,8 @@ use bitcoin::{Address, Network, OutPoint, Txid, Witness};
 use satd_vault::cet::{cet_for_price, cet_payout};
 use satd_vault::oracle::{adaptation_secret, announce, attest, outcome_message};
 use satd_vault::tx::{
-    aggregate_internal_key, funding_address, payout_script_pubkey, side_funding_txout,
-    sign_cet_tx_adaptor_two_inputs, sign_refund_tx_two_inputs,
+    aggregate_internal_key, complete_signed_refund, funding_address, payout_script_pubkey,
+    side_funding_txout, sign_cet_tx_adaptor_two_inputs, sign_refund_tx_two_inputs,
 };
 use satd_vault::{adapt_cet_signature, VaultTerms};
 use secp256k1::{PublicKey, Secp256k1, SecretKey};
@@ -178,7 +178,7 @@ fn cmd_refund(args: &[String]) -> Result<(), String> {
         .map_err(|e| e.to_string())?;
     let side = side_funding_txout(&terms, &internal).map_err(|e| e.to_string())?;
 
-    let (mut tx, sigs) = sign_refund_tx_two_inputs(
+    let refund = sign_refund_tx_two_inputs(
         &secret(1),
         &secret(2),
         &terms,
@@ -192,10 +192,22 @@ fn cmd_refund(args: &[String]) -> Result<(), String> {
         [fresh_seed(), fresh_seed()],
     )
     .map_err(|e| e.to_string())?;
-    for (input, sig) in tx.input.iter_mut().zip(sigs.iter()) {
-        let sig_bytes = secp256k1::schnorr::Signature::from(sig.compact()).to_byte_array();
-        input.witness = Witness::from_slice(&[sig_bytes]);
-    }
+    // Complete through the library gate: the received refund is
+    // re-verified (outpoints, locktime, fees, both signatures)
+    // before any witness is attached.
+    let tx = complete_signed_refund(
+        &refund,
+        &terms,
+        &pubkey_of(&secret(1)),
+        &pubkey_of(&secret(2)),
+        user_outpoint,
+        hp_outpoint,
+        [&side, &side],
+        locktime,
+        fee_per_side,
+        fee_per_side,
+    )
+    .map_err(|e| e.to_string())?;
 
     println!("refund_txid={}", tx.compute_txid());
     println!("refund_vsize={}", tx.vsize());
