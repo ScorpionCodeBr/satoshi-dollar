@@ -67,7 +67,7 @@ PROPOSED -> FUNDED -> ACTIVE -> SETTLING -> SETTLED
 
 | State | Meaning | Exit condition |
 |---|---|---|
-| `PROPOSED` | Terms agreed (see §3), funding tx not yet confirmed | Funding tx confirms, or 24 h timeout -> `CANCELLED` |
+| `PROPOSED` | Terms agreed (see §3), funding tx not yet confirmed | Funding tx confirms within 24 h of `created_at`, or 24 h timeout -> `CANCELLED` (an expired proposal is re-proposed at a fresh `P0`, never funded; prototype premise check 2026-12-13: the timeout was enforced nowhere, so a vault proposed 30 days in the past funded, activated, and settled at the maturity trigger the same day, stale-`P0` collateral and no hedge period run — `Ledger.fund`/`activate` proposal-window gate, funding/activation event timestamps re-derived) |
 | `FUNDED` | Both sides locked `C` BTC in the Taproot address; lock proof submitted to the rollup | Rollup verifies lock proof -> `ACTIVE` |
 | `ACTIVE` | Vault live; SATD minted; roll clock running | Maturity (7 days), ±30% roll trigger, or user redeems -> `SETTLING` / `ROLLING` |
 | `SETTLING` | Oracle attestation requested for price `P1` | Valid 5-of-7 attestation -> payout CET broadcast -> `SETTLED` |
@@ -152,6 +152,16 @@ builder and verification gate in `tx.rs`; `Ledger._terms_mismatches`
 in `prototype/cli/ledger.py`, enforced before
 fund/activate/settle/roll/gap-default and flagged in `status` as
 `terms_mismatch_vaults`; cancelling a bad record stays allowed.)
+
+**Proposal window:** funding must land within 24 h of `created_at`
+and activation at/after funding and before `maturity_at`, on the
+clock the funding mode allows — wall time for a real (Signet)
+funding, a rehearsal clock only for an offline fixture. Backdating
+either step would move maturity into the past and mint against a
+hedge that never ran. The recorded funding/activation event
+timestamps must re-derive inside those windows. Terms are integer
+cents/seconds: a float mint truncated on store while collateral
+derived from the untruncated value is refused at proposal.
 
 **Failure modes at setup:** if only one side funds within 24 h, the funded
 side reclaims its lock after `refund_locktime` via its **partial-funding

@@ -89,6 +89,49 @@ def active_vault(led, created_at=CREATED, p0_cents=P0_CENTS):
     return led.status(vault["vault_id"])
 
 
+def aged_signet_vault(led, created_at, activate=True):
+    """A Signet vault whose funding (and activation) genuinely
+    happened at `created_at`, in the past: the record is written
+    exactly as fund()/activate() would have written it then.
+    Live fund()/activate() now refuse a backdated rehearsal clock
+    for Signet, so an aged vault can only enter a test as this
+    historical record, never by backdating a live call."""
+    vault = led.propose(user_pubkey33=USER_PK, hp_pubkey33=HP_PK,
+                        oracle_pubkey32=ORACLE_PK,
+                        mint_cents=MINT_CENTS, p0_cents=P0_CENTS,
+                        created_at=created_at)
+    vid = vault["vault_id"]
+    addr = vault["funding_address"]
+    record = led.data["vaults"][vid]
+    record["funding"] = {
+        "mode": "signet", "user_txid": "ab" * 32,
+        "hp_txid": "cd" * 32, "user_confirmations": 1,
+        "hp_confirmations": 1, "funding_address": addr,
+        "user_output": {"address": addr, "sats": 11_111_111,
+                        "vout": 0},
+        "hp_output": {"address": addr, "sats": 11_111_111,
+                      "vout": 1},
+    }
+    record["state"] = "FUNDED"
+    led.data["events"].append({
+        "ts": created_at, "vault_id": vid, "from": "PROPOSED",
+        "to": "FUNDED", "attestation": None,
+        "txids": {"user_funding": "ab" * 32,
+                  "hp_funding": "cd" * 32},
+        "detail": {"mode": "signet", "funding_address": addr}})
+    if activate:
+        record["state"] = "ACTIVE"
+        record["satd_minted_cents"] = MINT_CENTS - 1_000
+        record["fees"] = [{"kind": "mint", "fee_cents": 1_000,
+                           "to_insurance_fund_cents": 500}]
+        led.data["insurance_fund_cents"] += 500
+        led.data["events"].append({
+            "ts": created_at, "vault_id": vid, "from": "FUNDED",
+            "to": "ACTIVE", "attestation": None, "txids": {},
+            "detail": {"mint_fee_cents": 1_000}})
+    return vid
+
+
 class TestLifecycle(unittest.TestCase):
     def test_propose_terms_match_spec_section_3(self):
         led = ledger_mod.Ledger()
@@ -126,11 +169,11 @@ class TestLifecycle(unittest.TestCase):
             led.settle(vid, att, ORACLE_PK, now=CREATED + 3600)
         led.fund(vid, user_txid="fixture-u", hp_txid="fixture-h",
                  user_confirmations=1, hp_confirmations=1,
-                 mode="offline-fixture")
+                 mode="offline-fixture", now=CREATED)
         with self.assertRaises(ledger_mod.LedgerError):
             led.fund(vid, user_txid="fixture-u", hp_txid="fixture-h",
                      user_confirmations=1, hp_confirmations=1,
-                     mode="offline-fixture")  # already FUNDED
+                     mode="offline-fixture", now=CREATED)  # FUNDED
 
     def test_funding_guards(self):
         led = ledger_mod.Ledger()
@@ -143,13 +186,13 @@ class TestLifecycle(unittest.TestCase):
         with self.assertRaises(ledger_mod.LedgerError):  # unconfirmed
             led.fund(vid, user_txid="fixture-u", hp_txid="fixture-h",
                      user_confirmations=0, hp_confirmations=1,
-                     mode="offline-fixture")
+                     mode="offline-fixture", now=CREATED)
         with self.assertRaises(ledger_mod.LedgerError):  # fake Signet id
             led.fund(vid, user_txid="ab" * 32, hp_txid="cd" * 32,
-                     mode="offline-fixture", **base)
+                     mode="offline-fixture", now=CREATED, **base)
         with self.assertRaises(ledger_mod.LedgerError):  # fixture as Signet
             led.fund(vid, user_txid="fixture-u", hp_txid="fixture-h",
-                     mode="signet", **base)
+                     mode="signet", now=CREATED, **base)
         self.assertEqual(led.status(vid)["state"], "PROPOSED")
 
 
@@ -211,15 +254,18 @@ class TestFundingBinding(unittest.TestCase):
         with self.assertRaises(ledger_mod.LedgerError):  # same both sides
             led.fund(v1["vault_id"], user_txid="fixture-same",
                      hp_txid="fixture-same", user_confirmations=1,
-                     hp_confirmations=1, mode="offline-fixture")
+                     hp_confirmations=1, mode="offline-fixture",
+                     now=CREATED)
         led.fund(v1["vault_id"], user_txid="fixture-u1",
                  hp_txid="fixture-h1", user_confirmations=1,
-                 hp_confirmations=1, mode="offline-fixture")
+                 hp_confirmations=1, mode="offline-fixture",
+                 now=CREATED)
         v2 = self.propose(led, created_at=CREATED + 1)
         with self.assertRaises(ledger_mod.LedgerError):  # reuse across vaults
             led.fund(v2["vault_id"], user_txid="fixture-u1",
                      hp_txid="fixture-h2", user_confirmations=1,
-                     hp_confirmations=1, mode="offline-fixture")
+                     hp_confirmations=1, mode="offline-fixture",
+                     now=CREATED + 1)
         self.assertEqual(led.status(v2["vault_id"])["state"], "PROPOSED")
         # A funding txid cannot reappear as a CET txid.
         led.activate(v1["vault_id"], now=CREATED)
@@ -237,7 +283,9 @@ class TestFundingBinding(unittest.TestCase):
 
     def test_signet_funding_needs_bound_output_evidence(self):
         led = ledger_mod.Ledger()
-        vault = self.propose(led)
+        # Live Signet funding books against wall time inside the
+        # 24 h proposal window, so propose at wall time.
+        vault = self.propose(led, created_at=int(time.time()))
         vid = vault["vault_id"]
         good_user = {"address": self.GOLDEN_ADDRESS,
                      "sats": 11_111_111, "vout": 0}
@@ -272,7 +320,8 @@ class TestFundingBinding(unittest.TestCase):
         with self.assertRaises(ledger_mod.LedgerError):
             led.fund(vault["vault_id"], user_txid="fixture-u",
                      hp_txid="fixture-h", user_confirmations=1,
-                     hp_confirmations=1, mode="offline-fixture")
+                     hp_confirmations=1, mode="offline-fixture",
+                     now=CREATED)
         self.assertEqual(
             led.status(vault["vault_id"])["state"], "PROPOSED")
 
@@ -569,8 +618,9 @@ class TestPersistenceAndCli(unittest.TestCase):
                         "--created-at", str(CREATED))
             vid = vault["vault_id"]
             run("fund", vid, "--user-txid", "fixture-u",
-                "--hp-txid", "fixture-h", "--mode", "offline-fixture")
-            run("activate", vid)
+                "--hp-txid", "fixture-h", "--mode", "offline-fixture",
+                "--now", str(CREATED))
+            run("activate", vid, "--now", str(CREATED))
             att_path = os.path.join(tmp, "att.json")
             with open(att_path, "w") as f:
                 json.dump(attestation(vid, 9_900_000), f)
@@ -706,8 +756,9 @@ class TestGapDefault(unittest.TestCase):
                         "--created-at", str(CREATED))
             vid = vault["vault_id"]
             run("fund", vid, "--user-txid", "fixture-u",
-                "--hp-txid", "fixture-h", "--mode", "offline-fixture")
-            run("activate", vid)
+                "--hp-txid", "fixture-h", "--mode", "offline-fixture",
+                "--now", str(CREATED))
+            run("activate", vid, "--now", str(CREATED))
             seeded = run("seed-fund", "--sats", "1166667",
                          "--note", "WP6 demo seed")
             self.assertEqual(seeded["insurance_fund_sats"], 1_166_667)
@@ -818,8 +869,8 @@ class TestCetEvidence(unittest.TestCase):
                                       "sats": 11_111_111, "vout": 0},
                  hp_funding_output={"address": addr,
                                     "sats": 11_111_111, "vout": 1},
-                 now=created_at)
-        led.activate(vault["vault_id"], now=created_at)
+                 now=self.wall)
+        led.activate(vault["vault_id"], now=self.wall)
         return led.status(vault["vault_id"])
 
     def evidence(self, user_sats, hp_paid, confirmations=1):
@@ -1025,21 +1076,9 @@ class TestVerificationClock(unittest.TestCase):
     fixture-only; Signet vaults verify against wall time."""
 
     def signet_active(self, led, created_at):
-        vault = led.propose(user_pubkey33=USER_PK, hp_pubkey33=HP_PK,
-                            oracle_pubkey32=ORACLE_PK,
-                            mint_cents=MINT_CENTS, p0_cents=P0_CENTS,
-                            created_at=created_at)
-        addr = vault["funding_address"]
-        led.fund(vault["vault_id"], user_txid="ab" * 32,
-                 hp_txid="cd" * 32, user_confirmations=1,
-                 hp_confirmations=1, mode="signet",
-                 user_funding_output={"address": addr,
-                                      "sats": 11_111_111, "vout": 0},
-                 hp_funding_output={"address": addr,
-                                    "sats": 11_111_111, "vout": 1},
-                 now=created_at)
-        led.activate(vault["vault_id"], now=created_at)
-        return vault["vault_id"]
+        # Aged Signet vault: historical record (live fund/activate
+        # refuse a backdated rehearsal clock for Signet).
+        return aged_signet_vault(led, created_at)
 
     def test_stale_replay_refused_on_signet_vault(self):
         wall = int(time.time())
@@ -1208,16 +1247,9 @@ class TestFundingRecordRederivation(unittest.TestCase):
                            created_at=created_at)
 
     def signet_active(self, led):
-        vault = self.propose(led)
-        output = {"address": vault["funding_address"],
-                  "sats": vault["collateral_sats_per_side"], "vout": 0}
-        led.fund(vault["vault_id"], user_txid="a" * 64,
-                 hp_txid="b" * 64, user_confirmations=1,
-                 hp_confirmations=1, mode="signet", now=CREATED,
-                 user_funding_output=output,
-                 hp_funding_output=dict(output, vout=1))
-        led.activate(vault["vault_id"], now=CREATED)
-        return vault["vault_id"]
+        # Aged Signet vault at the fixture epoch: historical
+        # record, as live Signet funding is wall-clock only.
+        return aged_signet_vault(led, CREATED)
 
     def test_state_edited_to_funded_cannot_mint(self):
         led = ledger_mod.Ledger()
@@ -1744,20 +1776,8 @@ class TestCancelRefundGate(unittest.TestCase):
         led = ledger_mod.Ledger()
         wall = int(time.time())
         created = wall - 2 * 604_800 - 3600  # unlock an hour ago
-        vault = led.propose(user_pubkey33=USER_PK, hp_pubkey33=HP_PK,
-                            oracle_pubkey32=ORACLE_PK,
-                            mint_cents=MINT_CENTS, p0_cents=P0_CENTS,
-                            created_at=created)
-        vid = vault["vault_id"]
-        addr = vault["funding_address"]
-        led.fund(vid, user_txid="ab" * 32, hp_txid="cd" * 32,
-                 user_confirmations=1, hp_confirmations=1,
-                 mode="signet",
-                 user_funding_output={"address": addr,
-                                      "sats": 11_111_111, "vout": 0},
-                 hp_funding_output={"address": addr,
-                                    "sats": 11_111_111, "vout": 1},
-                 now=created)
+        vid = aged_signet_vault(led, created, activate=False)
+        vault = led.status(vid)
         evidence = {
             "confirmations": 1,
             "inputs": [{"txid": "ab" * 32, "vout": 0},
@@ -1779,6 +1799,134 @@ class TestCancelRefundGate(unittest.TestCase):
                                refund_evidence=evidence)
         self.assertEqual(cancelled["state"], "CANCELLED")
         self.assertEqual(led.status()["refund_mismatch_vaults"], [])
+
+
+class TestProposalWindowGate(unittest.TestCase):
+    """Premise check 2026-12-13: the spec section 2 24 h proposal
+    timeout was enforced nowhere. A vault proposed 30 days in
+    the past funded and activated today and settled at the
+    maturity trigger the same day -- stale-P0 collateral, no
+    hedge period, no stability fee -- with status() clean."""
+
+    def propose(self, led, created_at=CREATED):
+        return led.propose(user_pubkey33=USER_PK, hp_pubkey33=HP_PK,
+                           oracle_pubkey32=ORACLE_PK,
+                           mint_cents=MINT_CENTS, p0_cents=P0_CENTS,
+                           created_at=created_at)
+
+    def fund_fixture(self, led, vid, now, suffix="w"):
+        return led.fund(vid, user_txid=f"fixture-{suffix}u",
+                        hp_txid=f"fixture-{suffix}h",
+                        user_confirmations=1, hp_confirmations=1,
+                        mode="offline-fixture", now=now)
+
+    def test_funding_outside_24h_window_refused(self):
+        for now in (CREATED - 1, CREATED + 86_401,
+                    CREATED + 30 * 86_400):
+            led = ledger_mod.Ledger()
+            vault = self.propose(led)
+            with self.assertRaises(ledger_mod.LedgerError):
+                self.fund_fixture(led, vault["vault_id"], now)
+            self.assertEqual(led.status(vault["vault_id"])["state"],
+                             "PROPOSED")
+            self.assertIsNone(
+                led.status(vault["vault_id"])["funding"])
+        # Both window edges fund cleanly.
+        for now in (CREATED, CREATED + 86_400):
+            led = ledger_mod.Ledger()
+            vault = self.propose(led)
+            funded = self.fund_fixture(led, vault["vault_id"], now)
+            self.assertEqual(funded["state"], "FUNDED")
+            self.assertEqual(
+                led.status()["funding_mismatch_vaults"], [])
+
+    def test_signet_funding_refuses_rehearsal_clock(self):
+        wall = int(time.time())
+        led = ledger_mod.Ledger()
+        vault = self.propose(led, created_at=wall - 30 * 86_400)
+        addr = vault["funding_address"]
+        output = {"address": addr, "sats": 11_111_111, "vout": 0}
+        # Backdated rehearsal clock, and wall clock outside the
+        # expired window: both refused, state unchanged.
+        for now in (wall - 30 * 86_400, wall):
+            with self.assertRaises(ledger_mod.LedgerError):
+                led.fund(vault["vault_id"], user_txid="ab" * 32,
+                         hp_txid="cd" * 32, user_confirmations=1,
+                         hp_confirmations=1, mode="signet", now=now,
+                         user_funding_output=output,
+                         hp_funding_output=dict(output, vout=1))
+        self.assertEqual(led.status(vault["vault_id"])["state"],
+                         "PROPOSED")
+
+    def test_activation_window_and_clock(self):
+        led = ledger_mod.Ledger()
+        vault = self.propose(led)
+        vid = vault["vault_id"]
+        self.fund_fixture(led, vid, CREATED + 3600)
+        for now in (CREATED, CREATED + 604_800,
+                    CREATED + 30 * 86_400):
+            with self.assertRaises(ledger_mod.LedgerError):
+                led.activate(vid, now=now)
+            self.assertEqual(led.status(vid)["state"], "FUNDED")
+            self.assertEqual(
+                led.status(vid)["satd_minted_cents"], 0)
+        activated = led.activate(vid, now=CREATED + 604_799)
+        self.assertEqual(activated["state"], "ACTIVE")
+        self.assertEqual(
+            led.status()["activation_mismatch_vaults"], [])
+        # Signet activation is wall-clock only.
+        wall = int(time.time())
+        led2 = ledger_mod.Ledger()
+        vault2 = self.propose(led2, created_at=wall - 3600)
+        addr = vault2["funding_address"]
+        output = {"address": addr, "sats": 11_111_111, "vout": 0}
+        led2.fund(vault2["vault_id"], user_txid="ab" * 32,
+                  hp_txid="cd" * 32, user_confirmations=1,
+                  hp_confirmations=1, mode="signet", now=wall,
+                  user_funding_output=output,
+                  hp_funding_output=dict(output, vout=1))
+        with self.assertRaises(ledger_mod.LedgerError):
+            led2.activate(vault2["vault_id"], now=wall - 3600)
+        self.assertEqual(
+            led2.activate(vault2["vault_id"], now=wall)["state"],
+            "ACTIVE")
+
+    def test_edited_event_timestamps_are_flagged(self):
+        led = ledger_mod.Ledger()
+        vault = active_vault(led)
+        vid = vault["vault_id"]
+        for event in led.data["events"]:
+            if event["to"] == "FUNDED":
+                event["ts"] = CREATED + 86_401
+        self.assertEqual(led.status()["funding_mismatch_vaults"],
+                         [vid])
+        led2 = ledger_mod.Ledger()
+        vault2 = active_vault(led2)
+        vid2 = vault2["vault_id"]
+        for event in led2.data["events"]:
+            if event["to"] == "ACTIVE":
+                event["ts"] = CREATED + 604_800
+        self.assertEqual(
+            led2.status()["activation_mismatch_vaults"], [vid2])
+        with self.assertRaises(ledger_mod.LedgerError):
+            led2.redeem(vid2, attestation(vid2, 9_900_000),
+                        ORACLE_PK, now=CREATED + 3600)
+
+    def test_non_integer_terms_refused_at_propose(self):
+        led = ledger_mod.Ledger()
+        for kwargs in ({"mint_cents": 1_000_000.9},
+                       {"p0_cents": 9_000_000.0},
+                       {"created_at": CREATED + 0.5},
+                       {"mint_cents": True},
+                       {"created_at": -1}):
+            args = dict(user_pubkey33=USER_PK, hp_pubkey33=HP_PK,
+                        oracle_pubkey32=ORACLE_PK,
+                        mint_cents=MINT_CENTS, p0_cents=P0_CENTS,
+                        created_at=CREATED)
+            args.update(kwargs)
+            with self.assertRaises(ledger_mod.LedgerError):
+                led.propose(**args)
+        self.assertEqual(led.status()["vaults"], [])
 
 
 if __name__ == "__main__":

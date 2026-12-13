@@ -35,6 +35,7 @@ import vault_address  # noqa: E402
 SATS_PER_BTC = 100_000_000
 DAY_SECONDS = 86_400
 MATURITY_SECONDS = 604_800  # 7 days, spec section 3
+PROPOSAL_TIMEOUT_SECONDS = 86_400  # 24 h funding window, spec s.2
 # Joint/partial refund unlock: maturity + 7 days (spec 4.3/3).
 REFUND_TIMEOUT_SECONDS = 604_800
 ROLL_TRIGGER_BPS = 3_000
@@ -470,6 +471,16 @@ class Ledger:
                     or event.get("detail") != {
                         "mode": mode, "funding_address": bound}:
                 mismatches.append("funding_event")
+            # The funding must land inside the proposal window
+            # (spec section 2: 24 h timeout -> CANCELLED). A funding
+            # event stamped before creation or after the window is
+            # a backdated/stale-P0 lock the writer never books.
+            created = vault.get("created_at")
+            ts = event.get("ts")
+            if not is_int(created) or not is_int(ts) \
+                    or not created <= ts <= (
+                        created + PROPOSAL_TIMEOUT_SECONDS):
+                mismatches.append("funding_event_ts")
         booked = self._booked_txids()
         for txid in (user_txid, hp_txid):
             holders = booked.get(txid) or []
@@ -554,6 +565,25 @@ class Ledger:
                 or not is_int(activation_ts) or activation_ts < 0:
             mismatches.append("activation_event")
             activation_ts = None
+        if activation_ts is not None:
+            # Activation mints against a live hedge: at/after the
+            # funding event and before maturity (created_at + 7
+            # days). An activation stamped at/after maturity mints
+            # SATD whose vault is already settleable at the
+            # maturity trigger, with no hedge period run.
+            created = vault.get("created_at")
+            funded_ts = [
+                e.get("ts") for e in self.data.get("events") or []
+                if isinstance(e, dict)
+                and e.get("vault_id") == vault.get("vault_id")
+                and e.get("from") == "PROPOSED"
+                and e.get("to") == "FUNDED"]
+            if not is_int(created) \
+                    or activation_ts >= created + MATURITY_SECONDS \
+                    or len(funded_ts) != 1 \
+                    or not is_int(funded_ts[0]) \
+                    or activation_ts < funded_ts[0]:
+                mismatches.append("activation_event_ts")
         if vault.get("satd_minted_cents") != mint - mint_fee:
             mismatches.append("satd_minted_cents")
         if not isinstance(fees, list) or not fees:
@@ -1302,6 +1332,15 @@ class Ledger:
                 "refusing to credit or draw against an edited "
                 "balance")
 
+    @staticmethod
+    def _effective_now(now):
+        """Caller clock as a strict integer epoch, or wall time."""
+        if now is None:
+            return int(time.time())
+        if not isinstance(now, int) or isinstance(now, bool):
+            raise LedgerError("now must be an integer epoch second")
+        return now
+
     def _require_clock(self, vault, now):
         """The verification clock is not a caller declaration.
 
@@ -1319,7 +1358,7 @@ class Ledger:
         recorded with the settlement."""
         if now is None:
             return "wall"
-        skew = abs(int(now) - int(time.time()))
+        skew = abs(self._effective_now(now) - int(time.time()))
         if skew <= oracle.FRESHNESS_SECONDS:
             return "wall"
         mode = (vault.get("funding") or {}).get("mode")
@@ -1637,8 +1676,21 @@ class Ledger:
 
     def propose(self, *, user_pubkey33, hp_pubkey33, oracle_pubkey32,
                 mint_cents, p0_cents, created_at=None, rolled_from=None):
+        # Integer cents/seconds only: a float mint truncated on
+        # store while collateral derived from the untruncated
+        # value, proposing a vault whose own record immediately
+        # failed terms re-derivation (premise check 2026-12-13).
+        for field, value in (("mint_cents", mint_cents),
+                             ("p0_cents", p0_cents),
+                             ("created_at", created_at)):
+            if value is not None and (
+                    not isinstance(value, int)
+                    or isinstance(value, bool)):
+                raise LedgerError(f"{field} must be an integer")
         if mint_cents <= 0 or p0_cents <= 0:
             raise LedgerError("mint and entry price must be positive")
+        if created_at is not None and created_at < 0:
+            raise LedgerError("created_at must not be negative")
         # Keys must be real curve points, and the two vault keys must
         # differ: a 2-of-2 whose keys are one key is a 1-of-1, and a
         # non-point key can never sign its half of a CET. Length
@@ -1809,7 +1861,18 @@ class Ledger:
         {address, sats, vout} paying exactly the collateral to this
         vault's bound funding address (re-derived from the keys).
         Fixture mode may pass evidence too; if it does, it is checked
-        the same way."""
+        the same way.
+
+        Proposal-window gate (spec section 2): funding must land
+        within 24 h of `created_at`, on a clock the mode allows --
+        wall time for Signet (a supplied rehearsal clock is
+        fixture-only, as at settlement), the rehearsal clock for a
+        fixture. Premise check 2026-12-13: neither bound existed,
+        so a vault proposed 30 days in the past funded and
+        activated today and settled at the maturity trigger the
+        same day, status() clean -- stale-P0 collateral, no hedge
+        period run, no stability fee. An expired proposal is
+        cancelled and re-proposed at a fresh P0, never funded."""
         vault = self._vault(vault_id_hex)
         if vault["state"] != "PROPOSED":
             raise LedgerError(
@@ -1821,6 +1884,23 @@ class Ledger:
         self._require_refund(vault)
         if mode not in ("signet", "offline-fixture"):
             raise LedgerError(f"unknown funding mode: {mode}")
+        effective_now = self._effective_now(now)
+        if mode == "signet" and now is not None and abs(
+                effective_now - int(time.time())) \
+                > oracle.FRESHNESS_SECONDS:
+            raise LedgerError(
+                "signet funding is booked against wall time; a "
+                "rehearsal clock may only fund an offline-fixture "
+                "vault (backdating a Signet funding would move "
+                "maturity into the past)")
+        created = vault["created_at"]
+        if not created <= effective_now <= (
+                created + PROPOSAL_TIMEOUT_SECONDS):
+            raise LedgerError(
+                f"proposal window is {created}.."
+                f"{created + PROPOSAL_TIMEOUT_SECONDS} (24 h, spec "
+                f"section 2); funding at {effective_now} is outside "
+                "it -- cancel and re-propose at a fresh entry price")
         if mode == "offline-fixture" and not (
                 user_txid.startswith("fixture-")
                 and hp_txid.startswith("fixture-")):
@@ -1880,21 +1960,47 @@ class Ledger:
             vault, "FUNDED",
             txids={"user_funding": user_txid, "hp_funding": hp_txid},
             detail={"mode": mode, "funding_address": bound_address},
-            now=now)
+            now=effective_now)
         self.save()
         return vault
 
     def activate(self, vault_id_hex, now=None):
-        """FUNDED -> ACTIVE; mints M minus the 0.10% mint fee."""
+        """FUNDED -> ACTIVE; mints M minus the 0.10% mint fee.
+
+        Activation must land at/after funding and before maturity
+        on the mode's clock (wall for Signet, rehearsal only for
+        a fixture): minting at/after maturity would issue SATD
+        against a vault already settleable at the maturity
+        trigger, with no hedge period run (premise check
+        2026-12-13, with the fund() proposal window)."""
         vault = self._vault(vault_id_hex)
+        if vault["state"] != "FUNDED":
+            raise LedgerError(
+                f"activate needs a FUNDED vault, not {vault['state']}")
         self._require_terms(vault)
         self._require_funding(vault)
         self._require_activation(vault)
         self._require_settlement(vault)
         self._require_refund(vault)
         self._require_insurance_fund_cents()
+        self._require_clock(vault, now)
+        effective_now = self._effective_now(now)
+        funded_ts = next(
+            e["ts"] for e in self.data["events"]
+            if e.get("vault_id") == vault["vault_id"]
+            and e.get("from") == "PROPOSED" and e.get("to") == "FUNDED")
+        if effective_now < funded_ts:
+            raise LedgerError(
+                f"activation at {effective_now} predates funding "
+                f"at {funded_ts}")
+        if effective_now >= vault["maturity_at"]:
+            raise LedgerError(
+                f"vault matured at {vault['maturity_at']}; "
+                f"activating at {effective_now} would mint against "
+                "an already-matured hedge -- cancel through the "
+                "refund path and re-propose")
         fee_cents = vault["mint_cents"] * MINT_FEE_BPS // 10_000
-        self._transition(vault, "ACTIVE", now=now,
+        self._transition(vault, "ACTIVE", now=effective_now,
                          detail={"mint_fee_cents": fee_cents})
         vault["satd_minted_cents"] = vault["mint_cents"] - fee_cents
         self._charge_fee(vault, "mint", fee_cents,

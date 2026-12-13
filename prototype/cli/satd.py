@@ -196,9 +196,16 @@ def main(argv=None):
     p.add_argument("--hp-txid", required=True)
     p.add_argument("--mode", choices=("signet", "offline-fixture"),
                    default="signet")
+    p.add_argument("--now", type=int,
+                   help="rehearsal funding time within the 24 h "
+                        "proposal window, offline-fixture only "
+                        "(default: wall clock)")
 
     p = sub.add_parser("activate")
     p.add_argument("vault_id")
+    p.add_argument("--now", type=int,
+                   help="rehearsal activation time before maturity, "
+                        "offline-fixture only (default: wall clock)")
 
     for name in ("settle", "redeem"):
         p = sub.add_parser(name)
@@ -264,10 +271,11 @@ def main(argv=None):
                 created_at=args.created_at)
             _print(vault)
         elif args.cmd == "fund":
-            _print(ledger.fund(args.vault_id,
-                               **_funding_args(args, ledger, args.vault_id)))
+            _print(ledger.fund(
+                args.vault_id, now=args.now,
+                **_funding_args(args, ledger, args.vault_id)))
         elif args.cmd == "activate":
-            _print(ledger.activate(args.vault_id))
+            _print(ledger.activate(args.vault_id, now=args.now))
         elif args.cmd in ("settle", "redeem"):
             fn = ledger.settle if args.cmd == "settle" else ledger.redeem
             cet_txid, cet_evidence = _cet_args(

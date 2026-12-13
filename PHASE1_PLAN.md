@@ -757,6 +757,25 @@ entry flags `activation_mismatch_vaults`. 76 CLI tests (was 72).
 WP5 itself still needs faucet coins (wallets re-checked
 2026-12-13: 0 sats both sides, node at Signet block 0).
 
+**Proposal-window gate DONE 2026-12-13**
+(`prototype/cli/ledger.py` `fund`/`activate`/`propose` +
+`_funding_mismatches`/`_activation_mismatches`; spec sections
+2-3): the 24 h proposal timeout was enforced nowhere —
+reproduced, a vault proposed 30 days in the past funded and
+activated today and settled at the maturity trigger the same
+day, stale-P0 collateral with no hedge period run, `status()`
+clean; a float mint also truncated into a record that failed
+its own terms re-derivation. Funding now lands within 24 h of
+`created_at`, activation at/after funding and before maturity,
+wall-clock for Signet and rehearsal-only for offline-fixture
+(CLI `fund`/`activate --now`); an expired proposal is cancelled
+and re-proposed at a fresh P0. Edited funding/activation event
+timestamps outside the windows flag the mismatch lists;
+non-integer terms are refused at proposal. Aged Signet vaults
+in tests now enter as historical records, since live
+fund/activate refuse a backdated clock. 81 CLI tests (was 76).
+WP5 itself still needs faucet coins.
+
 ### WP6 — Gap-crash and insurance-fund draw demonstration
 
 Demonstrate the failure path that the fund exists for, on the local ledger

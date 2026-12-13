@@ -381,6 +381,17 @@ prototype/
   period-less pre-guard entry flags
   `activation_mismatch_vaults`. WP5 itself still needs faucet
   coins.
+- **Proposal-window gate: done 2026-12-13** (`cli/ledger.py`
+  `fund`/`activate`, 81 CLI tests). The spec section 2 24 h
+  proposal timeout was enforced nowhere: a vault proposed
+  30 days in the past funded, activated, and settled at the
+  maturity trigger the same day, `status()` clean. Funding now
+  lands within 24 h of `created_at`, activation at/after
+  funding and before maturity, wall-clock for Signet and
+  rehearsal-only for fixtures; edited event timestamps outside
+  the windows flag the funding/activation mismatch lists, and
+  non-integer terms are refused at proposal. WP5 itself still
+  needs faucet coins.
 
 ## Build and test
 

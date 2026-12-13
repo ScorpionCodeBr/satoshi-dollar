@@ -183,6 +183,23 @@ operation charges another fee into it. `status` flags
 Honest limit: rewriting the record and the event together still
 passes.
 
+## Proposal-window gate (2026-12-13 premise check)
+
+The spec section 2 24 h proposal timeout was enforced nowhere:
+a vault proposed 30 days in the past funded and activated
+today and settled at the maturity trigger the same day —
+stale-P0 collateral, no hedge period run, no stability fee —
+with `status()` clean. Funding now must land within 24 h of
+`created_at` and activation at/after funding and before
+maturity, on the mode's clock (wall time for Signet, rehearsal
+only for offline-fixture; CLI `fund`/`activate` take `--now`
+for fixture rehearsals). An expired proposal is cancelled and
+re-proposed at a fresh entry price. Edited funding/activation
+event timestamps outside those windows flag
+`funding_mismatch_vaults` / `activation_mismatch_vaults`, and
+non-integer mint/price/`created_at` terms are refused at
+proposal instead of truncating into a self-mismatching record.
+
 ## Stability-fee period gate (2026-12-13 premise check)
 
 `accrue_stability_fee` took a bare declared day count with no
@@ -228,7 +245,7 @@ is what the node evidence at settlement time is for.
 
 ```
 cd prototype/cli
-python3 -m unittest discover -s tests -v   # 76 tests, no network
+python3 -m unittest discover -s tests -v   # 81 tests, no network
 ```
 
 Test keys in the tests are the integers 1, 2, 3 as secrets — public,
