@@ -904,6 +904,35 @@ from the exchanged set. 59 Rust tests (was 56), clippy + fmt
 clean, `simulate.py` exit 0. WP5 itself still needs faucet
 coins.
 
+**Setup wire/storage encoding DONE 2026-12-13**
+(`prototype/satd-vault/src/tx.rs` `encode/decode_vault_pubnonces`,
+`encode/decode_vault_partial_signatures`,
+`encode/decode_presigned_setup`): premise finding — the
+two-party exchange's nonces, partials, and aggregated
+pre-signed set existed only as in-process values, so the flow
+could not cross between machines and the CET grid could not be
+persisted before funding (a restart after funding loses every
+CET and refund, leaving only the timelock with nothing
+co-signed to spend it). Exact-length `SAT1` binary bound to
+vault id and party role (nonces 40,034 B, partials 19,430 B,
+stored setup 39,615 B; DLC-spec message shape adapted to
+MuSig2/Schnorr and the two-input vault, not wire-compatible
+with the ECDSA spec); wrong vault/role, kind confusion,
+truncation/trailing bytes, invalid/repeated nonces, and zero
+or out-of-range partial scalars refused. The stored setup
+keeps only the 602 adaptor signatures, the joint-refund and
+partial-refund signatures, and the public rebuild parameters
+(announcement, funding outpoints, fees, locktime, setup
+clock); decode rebuilds from the terms and returns only after
+`verify_presigned_cets` + `verify_signed_refund` + both
+partial-refund gates accept (swapped/corrupted signatures and
+fee/locktime/outpoint/announcement header tampering refused at
+load). Whole exchange tested bytes-only; attested +10% CET
+(212 vB), joint refund, and both partial refunds complete
+from the reloaded set. 61 Rust tests (was 59). WP5 itself
+still needs faucet coins (node Signet block 0, `satd-user` /
+`satd-hp` re-checked 2026-12-13: 0 sats both sides).
+
 ### WP6 — Gap-crash and insurance-fund draw demonstration
 
 Demonstrate the failure path that the fund exists for, on the local ledger
