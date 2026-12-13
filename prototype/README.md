@@ -198,12 +198,26 @@ prototype/
   transaction. Fee is capped at the HP share, so the floor CET
   carries fee 0 and a zero-value HP output — recorded open WP5
   relay question, not silently charged to the user.
+- **CET completion: done 2026-12-13** (`satd-vault/src/tx.rs`
+  `complete_presigned_cet`, 47 Rust tests). Adapting a pre-signed
+  CET with the attestation scalar and attaching both key-path
+  witnesses existed only as ad-hoc regtest-example code; the
+  library now completes fail-closed — grid payout, rebuilt
+  transaction, announcement point and both adaptor signatures are
+  re-checked, each adapted signature must verify over its input
+  sighash under the tweaked aggregate key (a neighbouring step's
+  attestation or the oracle's long-term secret is refused), and a
+  CET that would not relay (zero fee, dust output — the floor CET
+  as built) is refused instead of handed to the operator dead.
+  The +10% CET completes at 212 vB, user 10,101,010 / HP
+  12,121,012 sats at a 200-sat fee. WP5 itself still needs faucet
+  coins.
 
 ## Build and test
 
 ```bash
 cd prototype
-cargo test --offline   # 45 tests; dependencies are in the local cargo cache
+cargo test --offline   # 47 tests; dependencies are in the local cargo cache
 cargo clippy --offline --all-targets
 cargo fmt --check
 ```

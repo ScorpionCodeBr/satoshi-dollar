@@ -508,6 +508,27 @@ in tests; a neighbouring step's attestation adapts nothing.
 45 Rust tests (was 42), clippy + fmt clean. WP5 itself still
 needs faucet coins.
 
+**CET completion DONE 2026-12-13** (`satd-vault/src/tx.rs`
+`complete_presigned_cet`): adapting a pre-signed CET with the
+attestation scalar and attaching both key-path witnesses existed
+only as ad-hoc code in the regtest example, with nothing checking
+the result before broadcast. The library now completes fail-closed:
+the payout must be exactly a grid step, the transaction must equal
+the CET rebuilt from terms/prevouts/fee (tampered payout or fee, or
+an already-witnessed transaction, is refused), the adaptor point
+must be the announcement's point for that outcome and both adaptor
+signatures must verify, and each adapted signature must verify over
+its input sighash under the Taproot-tweaked aggregate key — a
+neighbouring step's attestation or the oracle's long-term secret
+adapts to an invalid signature and is refused. A CET that would not
+relay as built (zero fee or a dust output — the floor CET, fee
+capped to 0 with a zero-value HP output) is refused here rather
+than handed to the operator dead; who pays at the floor stays the
+recorded open question. The +10% CET completes at 212 vB (user
+10,101,010; HP 12,121,212 minus the 200-sat fee). 47 Rust tests
+(was 45), clippy + fmt clean. WP5 itself still needs faucet coins
+(node restarted 2026-12-13, wallets re-checked: 0 sats both sides).
+
 ### WP6 — Gap-crash and insurance-fund draw demonstration
 
 Demonstrate the failure path that the fund exists for, on the local ledger
