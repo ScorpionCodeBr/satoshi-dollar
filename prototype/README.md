@@ -313,6 +313,16 @@ prototype/
   $82,125 as 1-hour TWAPs. Both signing paths now refuse fewer
   than 60 distinct samples or any gap over 120s. 39 oracle tests.
   WP5 itself still needs faucet coins.
+- **TWAP sample-set strictness: done 2026-12-13**
+  (`satd-oracle/oracle.py` `require_twap_density` +
+  `satd-oracle/attest.py` `_load_samples`). Density counted
+  distinct timestamps, but the trapezoid ran through both prices
+  at a repeated timestamp: one appended row at twice the price
+  moved a flat $90,000 hour to $90,750 with the gate green, and
+  the loader coerced bool/float timestamps, string prices, NaN,
+  and duplicated JSON keys. Repeated timestamps and malformed
+  samples are now refused at signing, never coerced. 42 oracle
+  tests. WP5 itself still needs faucet coins.
 - **Funding-record re-derivation: done 2026-12-13**
   (`cli/ledger.py` `_funding_mismatches`, 55 CLI tests). The state
   field and funding record were trusted as recorded: editing a

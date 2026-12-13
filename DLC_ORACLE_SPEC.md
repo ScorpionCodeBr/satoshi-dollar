@@ -330,7 +330,15 @@ already spent or never existed.
    samples attest the crash-hour $76,500 and a 25-minute hole attest
    $82,125, both as "1-hour TWAPs" — the service now refuses to sign
    with fewer than 60 distinct samples in the window or any sample gap
-   over 120 seconds, one missed minute tolerated).
+   over 120 seconds, one missed minute tolerated). The sample set
+   must also be unambiguous (premise check 2026-12-13: density
+   counted distinct timestamps, but the trapezoid ran through both
+   prices at a repeated timestamp, so one appended row at twice the
+   price moved a flat $90,000 hour to $90,750 — more than one 0.5%
+   CET step; the sample loader also coerced bool/float timestamps,
+   string prices, NaN, and duplicated JSON keys). A repeated
+   timestamp, a non-integer timestamp, or a non-finite/non-positive
+   price in the signing input is refused, never coerced.
 4. Round to the nearest USD cent. That is the attested price.
 
 Each oracle publishes its four source prices and its TWAP inputs alongside

@@ -233,6 +233,70 @@ class TestTwap(unittest.TestCase):
         with self.assertRaises(ValueError):
             oracle.require_twap_density(samples, 0, 3600)
 
+    def test_density_refuses_duplicate_timestamp_price(self):
+        # Premise check 2026-12-13: density counted distinct
+        # stamps, but twap() trapezoided through both prices at a
+        # repeated stamp — one appended row at twice the price
+        # moved a flat $90,000 hour to $90,750 (more than one
+        # 0.5% CET step). The signing gate refuses the set.
+        samples = [(i * 60, 90000.0) for i in range(61)]
+        self.assertEqual(
+            oracle.twap(sorted(samples + [(3600, 180000.0)]), 0, 3600),
+            90750.0)
+        with self.assertRaises(ValueError):
+            oracle.require_twap_density(
+                samples + [(3600, 180000.0)], 0, 3600)
+        with self.assertRaises(ValueError):
+            oracle.require_twap_density(
+                samples + [(1800, 90000.0)], 0, 3600)
+
+    def test_density_refuses_malformed_samples(self):
+        base = [(i * 60, 90000.0) for i in range(61)]
+        for bad in [(1800.0, 90000.0), (True, 90000.0),
+                    (1800, float("nan")), (1800, float("inf")),
+                    (1800, 0.0), (1800, -90000.0), (1800, True),
+                    (1800, "90000")]:
+            samples = [s for s in base if s[0] != 1800] + [bad]
+            with self.assertRaises(ValueError, msg=repr(bad)):
+                oracle.require_twap_density(samples, 0, 3600)
+
+    def test_sample_loader_refuses_coerced_rows(self):
+        # The CLI loader used to int()/float() whatever it read:
+        # bool ts -> 1, float ts truncated, string price, NaN,
+        # duplicated JSON keys keeping the last value, and a
+        # repeated timestamp carrying two prices all loaded.
+        import tempfile
+        import attest
+        good = ('{"ts": 1796000000, "median_usd": 90000, '
+                '"source": "candle-bootstrap"}')
+        bad_rows = [
+            '{"ts": true, "median_usd": 90000}',
+            '{"ts": 1796000060.9, "median_usd": 90000}',
+            '{"ts": 1796000060, "median_usd": "90000"}',
+            '{"ts": 1796000060, "median_usd": NaN}',
+            '{"ts": 1796000060, "median_usd": Infinity}',
+            '{"ts": 1796000060, "ts": 1796000120, '
+            '"median_usd": 90000}',
+            '{"ts": 1796000000, "median_usd": 180000}',
+            '[1796000060, 90000]',
+        ]
+        original = attest.SAMPLES_FILE
+        try:
+            with tempfile.TemporaryDirectory() as tmp:
+                path = os.path.join(tmp, "samples.jsonl")
+                attest.SAMPLES_FILE = path
+                with open(path, "w") as f:
+                    f.write(good + "\n")
+                self.assertEqual(
+                    attest._load_samples(), [(1796000000, 90000.0)])
+                for bad in bad_rows:
+                    with open(path, "w") as f:
+                        f.write(good + "\n" + bad + "\n")
+                    with self.assertRaises(SystemExit, msg=bad):
+                        attest._load_samples()
+        finally:
+            attest.SAMPLES_FILE = original
+
     def test_latest_full_window_skips_gappy_edges(self):
         # 90 minutes with a gap in the middle: the latest fully
         # covered hour is the 61 minutes after the gap.

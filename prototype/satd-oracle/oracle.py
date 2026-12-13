@@ -14,6 +14,7 @@
 
 import hashlib
 import json
+import math
 import statistics
 import time
 import urllib.error
@@ -219,7 +220,31 @@ def require_twap_density(samples, start, end):
     (whoever controls the two endpoint samples controls the price).
     Signing paths call this first; the pure `twap()` math stays
     usable for the logged 15-minute figure and the breaker.
+
+    The sample set itself must also be unambiguous (premise check
+    2026-12-13): one extra row repeating an existing timestamp at
+    twice the price passed the density count — distinct stamps
+    were counted, but `twap()` trapezoided through both prices —
+    and moved a flat $90,000 hour to $90,750, more than one 0.5%
+    CET step, from a single appended row. A repeated timestamp,
+    a non-integer timestamp, or a non-finite/non-positive price
+    anywhere in the signing input is refused, never coerced.
     """
+    seen = set()
+    for ts, price in samples:
+        if isinstance(ts, bool) or not isinstance(ts, int):
+            raise ValueError(f"sample timestamp {ts!r} is not an integer")
+        if ts in seen:
+            raise ValueError(
+                f"duplicate sample timestamp {ts}: one timestamp "
+                "carries exactly one median price")
+        seen.add(ts)
+        if (isinstance(price, bool)
+                or not isinstance(price, (int, float))
+                or not math.isfinite(price) or price <= 0):
+            raise ValueError(
+                f"sample price {price!r} at {ts} is not a finite "
+                "positive USD price")
     stamps = sorted({ts for ts, _ in samples if start <= ts <= end})
     needed = (end - start) // 60
     if len(stamps) < needed:

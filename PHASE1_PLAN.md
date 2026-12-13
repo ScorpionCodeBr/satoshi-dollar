@@ -741,6 +741,23 @@ than 60 distinct samples in the window or any gap over 120 seconds
 cannot inflate the count. 39 oracle tests (was 35). WP5 itself
 still needs faucet coins.
 
+**TWAP sample-set strictness DONE 2026-12-13**
+(`prototype/satd-oracle/oracle.py` `require_twap_density` +
+`prototype/satd-oracle/attest.py` `_load_samples`; spec section
+5.2): density counted distinct timestamps, but `twap()`
+trapezoided through both prices at a repeated timestamp —
+reproduced, one appended row at twice the price moved a flat
+$90,000 hour to $90,750, more than one 0.5% CET step, with the
+density gate green; the loader also coerced a bool timestamp to
+1, truncated a float timestamp, accepted a string price, NaN,
+and duplicated JSON keys keeping the last value. The signing
+gate now refuses any repeated timestamp, non-integer timestamp,
+or non-finite/non-positive price in the sample set, and the
+loader reads each row exactly as written or refuses to sign.
+42 oracle tests (was 39). WP5 itself still needs faucet coins
+(wallets re-checked 2026-12-13: 0 sats both sides, node
+restarted, Signet block 0, 0 peers).
+
 **Stability-fee period gate DONE 2026-12-13**
 (`prototype/cli/ledger.py` `accrue_stability_fee` +
 `_activation_mismatches`; spec section 7): the accrual day count

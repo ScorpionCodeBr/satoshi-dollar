@@ -45,6 +45,7 @@ Signet only. No mainnet, no token, no real funds.
 """
 import argparse
 import json
+import math
 import os
 import sys
 import time
@@ -69,15 +70,73 @@ def _load_key():
     return bytes.fromhex(data["secret_hex"])
 
 
+def _reject_json_constant(name):
+    raise ValueError(f"non-finite JSON constant {name}")
+
+
+def _strict_json_object(pairs):
+    obj = {}
+    for key, value in pairs:
+        if key in obj:
+            raise ValueError(f"duplicate JSON key {key!r}")
+        obj[key] = value
+    return obj
+
+
 def _load_samples():
+    """Samples from samples.jsonl, exactly as written or refused.
+
+    Premise check 2026-12-13: the loader coerced whatever it read
+    — `int()` turned a bool timestamp into 1 and truncated a
+    float one, `float()` accepted a string price, the JSON
+    parser accepted NaN and kept the last of duplicated keys,
+    and a repeated timestamp carried two prices into the TWAP
+    (one appended row moved a flat $90,000 hour to $90,750).
+    A signing input is never coerced: each row is one JSON
+    object with an integer `ts` and a finite positive numeric
+    `median_usd`, and no timestamp repeats."""
     samples = []
+    seen = set()
     if os.path.exists(SAMPLES_FILE):
         with open(SAMPLES_FILE) as f:
-            for line in f:
+            for lineno, line in enumerate(f, 1):
                 line = line.strip()
-                if line:
-                    row = json.loads(line)
-                    samples.append((int(row["ts"]), float(row["median_usd"])))
+                if not line:
+                    continue
+                try:
+                    row = json.loads(
+                        line,
+                        object_pairs_hook=_strict_json_object,
+                        parse_constant=_reject_json_constant)
+                except ValueError as exc:
+                    sys.exit(
+                        f"REFUSE TO SIGN: {SAMPLES_FILE} line "
+                        f"{lineno}: {exc}")
+                if not isinstance(row, dict):
+                    sys.exit(
+                        f"REFUSE TO SIGN: {SAMPLES_FILE} line "
+                        f"{lineno}: sample row is not a JSON object")
+                ts = row.get("ts")
+                price = row.get("median_usd")
+                if isinstance(ts, bool) or not isinstance(ts, int) \
+                        or ts < 0:
+                    sys.exit(
+                        f"REFUSE TO SIGN: {SAMPLES_FILE} line "
+                        f"{lineno}: ts {ts!r} is not a non-negative "
+                        "integer timestamp")
+                if isinstance(price, bool) \
+                        or not isinstance(price, (int, float)) \
+                        or not math.isfinite(price) or price <= 0:
+                    sys.exit(
+                        f"REFUSE TO SIGN: {SAMPLES_FILE} line "
+                        f"{lineno}: median_usd {price!r} is not a "
+                        "finite positive USD price")
+                if ts in seen:
+                    sys.exit(
+                        f"REFUSE TO SIGN: {SAMPLES_FILE} line "
+                        f"{lineno}: duplicate sample timestamp {ts}")
+                seen.add(ts)
+                samples.append((ts, float(price)))
     return sorted(samples)
 
 
