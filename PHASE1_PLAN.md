@@ -604,6 +604,26 @@ exit 0, rehearsal still 45/45. WP5 itself still needs faucet
 coins (node restarted 2026-12-13, Signet block 0, wallets
 re-checked: 0 sats both sides).
 
+**Terms binding DONE 2026-12-13** (`satd-vault/src/tx.rs`
+`vault_internal_key` / `vault_funding_script` /
+`vault_funding_address`): the gates above bound outpoints,
+payouts and signatures, but the funding output itself trusted a
+caller-supplied internal key — a foreign single-party key locked
+`C` to someone else at exactly the right amount (reproduced), the
+CET/refund builders only required both prevouts to share one
+script (two foreign-script prevouts built fine), and the direct
+CET signers signed under whatever secrets they were handed
+(foreign and role-swapped secrets produced well-formed adaptor
+signatures under the wrong aggregate). Funding outputs and the
+vault address now derive from the terms alone (recorded party
+keys parsed as points, identical keys refused); every CET/refund
+builder checks each prevout against the aggregate script derived
+from the party keys; and both direct CET signers refuse foreign
+or role-swapped secrets pre-signing, as the refund signer and
+the pre-signing gate already did. 50 Rust tests, clippy + fmt
+clean. WP5 itself still needs faucet coins (wallets re-checked
+2026-12-13: 0 sats both sides, node at Signet block 0).
+
 ### WP6 — Gap-crash and insurance-fund draw demonstration
 
 Demonstrate the failure path that the fund exists for, on the local ledger

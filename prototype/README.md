@@ -248,12 +248,24 @@ prototype/
   agreed funding outpoints in order and rebuild from those;
   foreign, swapped, or one-side-foreign outpoints are refused.
   WP5 itself still needs faucet coins.
+- **Terms binding: done 2026-12-13** (`satd-vault/src/tx.rs`
+  `vault_internal_key` / `vault_funding_script` /
+  `vault_funding_address`, 50 Rust tests). Funding outputs took a
+  caller-supplied internal key, so a foreign single-party key
+  locked `C` to someone else at the right amount; the CET/refund
+  builders only required both prevouts to share one script; and
+  the direct CET signers signed under whatever secrets they
+  were handed (all reproduced). Funding and the vault address
+  now derive from the terms alone, builders check each prevout
+  against the derived aggregate script, and the CET signers
+  refuse foreign or role-swapped secrets pre-signing. WP5
+  itself still needs faucet coins.
 
 ## Build and test
 
 ```bash
 cd prototype
-cargo test --offline   # 49 tests; dependencies are in the local cargo cache
+cargo test --offline   # 50 tests; dependencies are in the local cargo cache
 cargo clippy --offline --all-targets
 cargo fmt --check
 ```

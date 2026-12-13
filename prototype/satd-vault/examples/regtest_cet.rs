@@ -46,8 +46,8 @@ use bitcoin::{Address, Network, OutPoint, Txid, Witness};
 use satd_vault::cet::{cet_for_price, cet_payout};
 use satd_vault::oracle::{adaptation_secret, announce, attest, outcome_message};
 use satd_vault::tx::{
-    aggregate_internal_key, complete_signed_refund, funding_address, payout_script_pubkey,
-    side_funding_txout, sign_cet_tx_adaptor_two_inputs, sign_refund_tx_two_inputs,
+    complete_signed_refund, payout_script_pubkey, side_funding_txout,
+    sign_cet_tx_adaptor_two_inputs, sign_refund_tx_two_inputs, vault_funding_address,
 };
 use satd_vault::{adapt_cet_signature, VaultTerms};
 use secp256k1::{PublicKey, Secp256k1, SecretKey};
@@ -120,9 +120,7 @@ fn cmd_address(args: &[String]) -> Result<(), String> {
     let p0_cents = parse_cents(&args[1], "p0_cents")?;
     let p1_cents = parse_cents(&args[2], "p1_cents")?;
     let terms = terms_at(p0_cents)?;
-    let internal = aggregate_internal_key(&pubkey_of(&secret(1)), &pubkey_of(&secret(2)))
-        .map_err(|e| e.to_string())?;
-    let address = funding_address(&internal, network).map_err(|e| e.to_string())?;
+    let address = vault_funding_address(&terms, network).map_err(|e| e.to_string())?;
     // The CET that settles the attested price is the nearest grid
     // step, which is not always the attested price itself: at
     // P0 $117,000 an attested $81,000 settles on the $80,730 step.
@@ -174,9 +172,7 @@ fn cmd_refund(args: &[String]) -> Result<(), String> {
         .map_err(|e| format!("bad fee_per_side_sats {:?}: {e}", args[6]))?;
 
     let terms = terms_at(p0_cents)?;
-    let internal = aggregate_internal_key(&pubkey_of(&secret(1)), &pubkey_of(&secret(2)))
-        .map_err(|e| e.to_string())?;
-    let side = side_funding_txout(&terms, &internal).map_err(|e| e.to_string())?;
+    let side = side_funding_txout(&terms).map_err(|e| e.to_string())?;
 
     let refund = sign_refund_tx_two_inputs(
         &secret(1),
@@ -235,9 +231,7 @@ fn cmd_cet(args: &[String]) -> Result<(), String> {
         .map_err(|e| format!("bad fee_sats {:?}: {e}", args[6]))?;
 
     let terms = terms_at(p0_cents)?;
-    let internal = aggregate_internal_key(&pubkey_of(&secret(1)), &pubkey_of(&secret(2)))
-        .map_err(|e| e.to_string())?;
-    let side = side_funding_txout(&terms, &internal).map_err(|e| e.to_string())?;
+    let side = side_funding_txout(&terms).map_err(|e| e.to_string())?;
     let payout = cet_for_price(&terms, p1_cents)
         .ok_or_else(|| format!("no CET exists for price {p1_cents} cents"))?;
 

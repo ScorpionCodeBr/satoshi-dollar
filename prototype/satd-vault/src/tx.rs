@@ -204,26 +204,68 @@ pub fn p2tr_script_pubkey(internal: &XOnlyPublicKey) -> Result<ScriptBuf, TxErro
     Ok(funding_address(internal, Network::Signet)?.script_pubkey())
 }
 
+/// Parse the two party keys recorded in the terms. Terms are a
+/// plain struct, so a hand-built or edited record can carry bytes
+/// that are not curve points; every derivation from terms goes
+/// through here and fails closed instead of hashing them onward.
+fn terms_party_keys(terms: &VaultTerms) -> Result<(PublicKey, PublicKey), TxError> {
+    let user_pk = PublicKey::from_slice(&terms.user_pubkey)
+        .map_err(|e| TxError::InvalidKeys(format!("terms user key is not a point: {e}")))?;
+    let hp_pk = PublicKey::from_slice(&terms.hp_pubkey)
+        .map_err(|e| TxError::InvalidKeys(format!("terms HP key is not a point: {e}")))?;
+    if user_pk == hp_pk {
+        return Err(TxError::InvalidKeys(
+            "terms user and HP keys are the same key; the vault is a 2-of-2 of two parties".into(),
+        ));
+    }
+    Ok((user_pk, hp_pk))
+}
+
+/// The vault's Taproot internal key derived from the terms alone:
+/// the MuSig2 aggregate of the recorded user and HP keys. Funding
+/// outputs and addresses are derived this way, never from a
+/// caller-supplied internal key — a foreign or single-party key
+/// handed in here would lock the collateral to someone else while
+/// the amount still looked right (reproduced 2026-12-13).
+pub fn vault_internal_key(terms: &VaultTerms) -> Result<XOnlyPublicKey, TxError> {
+    let (user_pk, hp_pk) = terms_party_keys(terms)?;
+    aggregate_internal_key(&user_pk, &hp_pk)
+}
+
+/// The one scriptPubKey this vault's funding outputs must pay,
+/// derived from the terms alone.
+pub fn vault_funding_script(terms: &VaultTerms) -> Result<ScriptBuf, TxError> {
+    p2tr_script_pubkey(&vault_internal_key(terms)?)
+}
+
+/// The vault's funding address on `network`, derived from the
+/// terms alone (see `vault_internal_key`).
+pub fn vault_funding_address(terms: &VaultTerms, network: Network) -> Result<Address, TxError> {
+    funding_address(&vault_internal_key(terms)?, network)
+}
+
 /// One side's funding output: `C` sats locked to the Taproot output
-/// key of the vault's aggregate internal key. Spec section 3 has
-/// each side send exactly this output, in its own transaction, to
-/// the same vault address — the funded vault is two of these.
-pub fn side_funding_txout(terms: &VaultTerms, internal: &XOnlyPublicKey) -> Result<TxOut, TxError> {
+/// key of the vault's aggregate internal key, derived from the
+/// terms alone. Spec section 3 has each side send exactly this
+/// output, in its own transaction, to the same vault address — the
+/// funded vault is two of these.
+pub fn side_funding_txout(terms: &VaultTerms) -> Result<TxOut, TxError> {
     Ok(TxOut {
         value: Amount::from_sat(terms.collateral_sats),
-        script_pubkey: p2tr_script_pubkey(internal)?,
+        script_pubkey: vault_funding_script(terms)?,
     })
 }
 
 /// The joint funding output: the whole vault total (`2 * C` sats)
 /// locked to the Taproot output key of the vault's aggregate
-/// internal key. This is NOT the spec section 3 shape (two `C`
-/// outputs, see `side_funding_txout`); it is kept for the
-/// single-input CET and its pinned measurements.
-pub fn funding_txout(terms: &VaultTerms, internal: &XOnlyPublicKey) -> Result<TxOut, TxError> {
+/// internal key, derived from the terms alone. This is NOT the
+/// spec section 3 shape (two `C` outputs, see
+/// `side_funding_txout`); it is kept for the single-input CET and
+/// its pinned measurements.
+pub fn funding_txout(terms: &VaultTerms) -> Result<TxOut, TxError> {
     Ok(TxOut {
         value: Amount::from_sat(terms.total_sats()),
-        script_pubkey: p2tr_script_pubkey(internal)?,
+        script_pubkey: vault_funding_script(terms)?,
     })
 }
 
@@ -239,6 +281,27 @@ pub fn payout_script_pubkey(party_pubkey: &[u8; 33]) -> Result<ScriptBuf, TxErro
     let internal =
         parsed.map_err(|e| TxError::InvalidKeys(format!("party key is not x-only: {e}")))?;
     p2tr_script_pubkey(&internal)
+}
+
+/// The funding script for the two payout party keys: the P2TR
+/// script of their MuSig2 aggregate. CET/refund builders check
+/// every prevout against this, not merely against each other —
+/// two prevouts at one foreign script are mutually consistent
+/// and still not this vault (reproduced 2026-12-13).
+fn expected_funding_script_for(
+    user_pubkey: &[u8; 33],
+    hp_pubkey: &[u8; 33],
+) -> Result<ScriptBuf, TxError> {
+    let user_pk = PublicKey::from_slice(user_pubkey)
+        .map_err(|e| TxError::InvalidKeys(format!("user key is not a point: {e}")))?;
+    let hp_pk = PublicKey::from_slice(hp_pubkey)
+        .map_err(|e| TxError::InvalidKeys(format!("HP key is not a point: {e}")))?;
+    if user_pk == hp_pk {
+        return Err(TxError::InvalidKeys(
+            "user and HP keys are the same key; the vault is a 2-of-2 of two parties".into(),
+        ));
+    }
+    p2tr_script_pubkey(&aggregate_internal_key(&user_pk, &hp_pk)?)
 }
 
 /// Build one CET: spends the funding output and pays the settlement
@@ -259,6 +322,11 @@ pub fn cet_tx(
     hp_pubkey: &[u8; 33],
     fee_sats: u64,
 ) -> Result<Transaction, TxError> {
+    if funding_txout.script_pubkey != expected_funding_script_for(user_pubkey, hp_pubkey)? {
+        return Err(TxError::InvalidTransaction(
+            "funding output does not pay the vault aggregate address for these party keys".into(),
+        ));
+    }
     let input_value = funding_txout.value.to_sat();
     if payout.user_sats + payout.hp_sats != input_value {
         return Err(TxError::InvalidTransaction(format!(
@@ -334,8 +402,9 @@ fn cet_outputs(
 /// vault address, paying the same settlement split as `cet_tx`.
 ///
 /// Guards, all fail-closed: the two outpoints must differ (one UTXO
-/// cannot fund both sides), both prevouts must pay the same
-/// scriptPubKey (the one vault address — a CET signed by the vault
+/// cannot fund both sides), both prevouts must pay the vault
+/// aggregate script derived from the two party keys (not merely
+/// the same script as each other — a CET signed by the vault
 /// aggregate key cannot spend anything else), each prevout must be
 /// exactly half the payout total (each side locked `C`, so neither
 /// side can be under- or over-funded against the split), and the
@@ -357,10 +426,13 @@ pub fn cet_tx_two_inputs(
             "user and HP funding are the same outpoint; each side funds its own UTXO".into(),
         ));
     }
-    if funding_txouts[0].script_pubkey != funding_txouts[1].script_pubkey {
+    let expected_script = expected_funding_script_for(user_pubkey, hp_pubkey)?;
+    if funding_txouts
+        .iter()
+        .any(|o| o.script_pubkey != expected_script)
+    {
         return Err(TxError::InvalidTransaction(
-            "funding outputs pay different scriptPubKeys; both sides fund the one vault address"
-                .into(),
+            "funding outputs do not pay the vault aggregate address for these party keys".into(),
         ));
     }
     let total = payout.user_sats + payout.hp_sats;
@@ -478,6 +550,7 @@ pub fn sign_cet_tx_adaptor(
     user_nonce_seed: [u8; 32],
     hp_nonce_seed: [u8; 32],
 ) -> Result<(Transaction, AdaptorSignature), TxError> {
+    check_signers(terms, user_sk, hp_sk, &[funding_txout])?;
     let tx = cet_tx(
         funding_outpoint,
         funding_txout,
@@ -539,6 +612,7 @@ pub fn sign_cet_tx_adaptor_two_inputs(
             }
         }
     }
+    check_signers(terms, user_sk, hp_sk, &funding_txouts)?;
     let tx = cet_tx_two_inputs(
         user_funding_outpoint,
         hp_funding_outpoint,
@@ -607,10 +681,13 @@ pub fn refund_tx_two_inputs(
             "user and HP funding are the same outpoint; each side funds its own UTXO".into(),
         ));
     }
-    if funding_txouts[0].script_pubkey != funding_txouts[1].script_pubkey {
+    let expected_script = vault_funding_script(terms)?;
+    if funding_txouts
+        .iter()
+        .any(|o| o.script_pubkey != expected_script)
+    {
         return Err(TxError::InvalidTransaction(
-            "funding outputs pay different scriptPubKeys; both sides fund the one vault address"
-                .into(),
+            "funding outputs do not pay the vault aggregate address derived from the terms".into(),
         ));
     }
     for (side, txout) in ["user", "HP"].iter().zip(funding_txouts.iter()) {
@@ -727,7 +804,7 @@ pub fn sign_refund_tx_two_inputs(
     let secp = Secp256k1::new();
     let user_pk = PublicKey::from_secret_key(&secp, user_sk);
     let hp_pk = PublicKey::from_secret_key(&secp, hp_sk);
-    check_party_keys(terms, &user_pk, &hp_pk, funding_txouts)?;
+    check_party_keys(terms, &user_pk, &hp_pk, &funding_txouts)?;
     let ctx = tweaked_key_agg_context(&user_pk, &hp_pk)?;
     let tweaked_pk = PublicKey::from_slice(&tweaked_aggregate_pubkey(&user_pk, &hp_pk)?)
         .map_err(|e| TxError::InvalidKeys(format!("bad tweaked aggregate key: {e}")))?;
@@ -786,7 +863,7 @@ pub fn verify_signed_refund(
     expected_user_fee_sats: u64,
     expected_hp_fee_sats: u64,
 ) -> Result<(), TxError> {
-    check_party_keys(terms, user_pk, hp_pk, funding_txouts)?;
+    check_party_keys(terms, user_pk, hp_pk, &funding_txouts)?;
     if refund.locktime != expected_locktime
         || refund.user_fee_sats != expected_user_fee_sats
         || refund.hp_fee_sats != expected_hp_fee_sats
@@ -896,7 +973,7 @@ fn check_party_keys(
     terms: &VaultTerms,
     user_pk: &PublicKey,
     hp_pk: &PublicKey,
-    funding_txouts: [&TxOut; 2],
+    funding_txouts: &[&TxOut],
 ) -> Result<(), TxError> {
     if terms.user_pubkey != user_pk.serialize() || terms.hp_pubkey != hp_pk.serialize() {
         return Err(TxError::InvalidKeys(
@@ -910,6 +987,25 @@ fn check_party_keys(
         ));
     }
     Ok(())
+}
+
+/// The signer secrets must be exactly the terms' party keys, in
+/// role order, and every funding prevout must pay the vault
+/// script. The direct CET signers enforce this themselves (as
+/// the refund signer and the pre-signing gate already did): a
+/// foreign or role-swapped secret otherwise produced a perfectly
+/// formed adaptor signature under the wrong aggregate, over
+/// prevouts that aggregate cannot spend (reproduced 2026-12-13).
+fn check_signers(
+    terms: &VaultTerms,
+    user_sk: &SecretKey,
+    hp_sk: &SecretKey,
+    funding_txouts: &[&TxOut],
+) -> Result<(), TxError> {
+    let secp = Secp256k1::new();
+    let user_pk = PublicKey::from_secret_key(&secp, user_sk);
+    let hp_pk = PublicKey::from_secret_key(&secp, hp_sk);
+    check_party_keys(terms, &user_pk, &hp_pk, funding_txouts)
 }
 
 /// Pre-sign the whole CET grid — all 301 steps, both inputs —
@@ -972,7 +1068,7 @@ pub fn presign_all_cets_two_inputs(
     let secp = Secp256k1::new();
     let user_pk = PublicKey::from_secret_key(&secp, user_sk);
     let hp_pk = PublicKey::from_secret_key(&secp, hp_sk);
-    check_party_keys(terms, &user_pk, &hp_pk, funding_txouts)?;
+    check_party_keys(terms, &user_pk, &hp_pk, &funding_txouts)?;
     let tweaked_pk = PublicKey::from_slice(&tweaked_aggregate_pubkey(&user_pk, &hp_pk)?)
         .map_err(|e| TxError::InvalidKeys(format!("bad tweaked aggregate key: {e}")))?;
 
@@ -1076,7 +1172,7 @@ pub fn verify_presigned_cets(
             "oracle announcement nonce equals the oracle key; use a fresh nonce".into(),
         ));
     }
-    check_party_keys(terms, user_pk, hp_pk, funding_txouts)?;
+    check_party_keys(terms, user_pk, hp_pk, &funding_txouts)?;
     if presigned.len() != CET_COUNT {
         return Err(TxError::InvalidTransaction(format!(
             "pre-signed set has {} CETs, the grid has {CET_COUNT}",
@@ -1200,7 +1296,7 @@ pub fn complete_presigned_cet(
             "oracle announcement nonce equals the oracle key; use a fresh nonce".into(),
         ));
     }
-    check_party_keys(terms, user_pk, hp_pk, funding_txouts)?;
+    check_party_keys(terms, user_pk, hp_pk, &funding_txouts)?;
     let expected = all_cets(terms)
         .into_iter()
         .find(|p| p.step == cet.payout.step)
@@ -1398,9 +1494,7 @@ mod tests {
     /// exactly the §8 row (user 10,101,010 / HP 12,121,212 sats).
     fn plus_ten_percent_cet() -> (Transaction, TxOut) {
         let terms = canonical_terms();
-        let internal = aggregate_internal_key(&pubkey_of(&secret(1)), &pubkey_of(&secret(2)))
-            .expect("aggregate works");
-        let funding = funding_txout(&terms, &internal).expect("funding output works");
+        let funding = funding_txout(&terms).expect("funding output works");
         let payout = cet_payout(&terms, 120).expect("step 120 exists");
         let tx = cet_tx(
             funding_outpoint(),
@@ -1522,7 +1616,7 @@ mod tests {
             "musig2 tweaked aggregate must equal the Taproot output key"
         );
         // And the funding scriptPubKey commits to that same key.
-        let funding = funding_txout(&canonical_terms(), &internal).expect("funding works");
+        let funding = funding_txout(&canonical_terms()).expect("funding works");
         assert_eq!(
             hex::encode(funding.script_pubkey.as_bytes()),
             format!("5120{}", hex::encode(manual.serialize())),
@@ -1622,9 +1716,7 @@ mod tests {
     #[test]
     fn cet_tx_fee_comes_from_the_hp_share() {
         let terms = canonical_terms();
-        let internal = aggregate_internal_key(&pubkey_of(&secret(1)), &pubkey_of(&secret(2)))
-            .expect("aggregate works");
-        let funding = funding_txout(&terms, &internal).expect("funding works");
+        let funding = funding_txout(&terms).expect("funding works");
         let payout = cet_payout(&terms, 120).expect("step 120 exists");
 
         // A 1,000-sat fee leaves the user's output untouched.
@@ -1646,9 +1738,7 @@ mod tests {
     #[test]
     fn cet_tx_waterfall_fee_and_bad_payout() {
         let terms = canonical_terms();
-        let internal = aggregate_internal_key(&pubkey_of(&secret(1)), &pubkey_of(&secret(2)))
-            .expect("aggregate works");
-        let funding = funding_txout(&terms, &internal).expect("funding works");
+        let funding = funding_txout(&terms).expect("funding works");
         let payout = cet_payout(&terms, 120).expect("step 120 exists");
 
         // A fee above the HP share waterfalls into the user's
@@ -1691,9 +1781,7 @@ mod tests {
     #[test]
     fn all_five_section_8_cets_conserve() {
         let terms = canonical_terms();
-        let internal = aggregate_internal_key(&pubkey_of(&secret(1)), &pubkey_of(&secret(2)))
-            .expect("aggregate works");
-        let funding = funding_txout(&terms, &internal).expect("funding works");
+        let funding = funding_txout(&terms).expect("funding works");
         // Steps for the five §8 rows: -10% (80), +10% (120), floor (0),
         // cap (300), +30% (160).
         for step in [80u32, 120, 0, 300, 160] {
@@ -1738,9 +1826,7 @@ mod tests {
     #[test]
     fn sighash_binds_the_cet_payouts_fee_and_funding_outpoint() {
         let terms = canonical_terms();
-        let internal = aggregate_internal_key(&pubkey_of(&secret(1)), &pubkey_of(&secret(2)))
-            .expect("aggregate works");
-        let funding = funding_txout(&terms, &internal).expect("funding works");
+        let funding = funding_txout(&terms).expect("funding works");
         let (base_tx, _) = plus_ten_percent_cet();
         let base = cet_sighash(&base_tx, &funding).expect("sighash works");
 
@@ -1791,9 +1877,7 @@ mod tests {
     #[test]
     fn adaptor_round_trip_on_the_real_sighash() {
         let terms = canonical_terms();
-        let internal = aggregate_internal_key(&pubkey_of(&secret(1)), &pubkey_of(&secret(2)))
-            .expect("aggregate works");
-        let funding = funding_txout(&terms, &internal).expect("funding works");
+        let funding = funding_txout(&terms).expect("funding works");
         let payout = cet_payout(&terms, 120).expect("step 120 exists");
 
         let (tx, sig) = sign_cet_tx_adaptor(
@@ -1846,9 +1930,7 @@ mod tests {
     #[test]
     fn wrong_outcome_attestation_does_not_adapt_the_real_sighash() {
         let terms = canonical_terms();
-        let internal = aggregate_internal_key(&pubkey_of(&secret(1)), &pubkey_of(&secret(2)))
-            .expect("aggregate works");
-        let funding = funding_txout(&terms, &internal).expect("funding works");
+        let funding = funding_txout(&terms).expect("funding works");
         let payout = cet_payout(&terms, 120).expect("step 120 exists");
         let (tx, sig) = sign_cet_tx_adaptor(
             &secret(1),
@@ -1889,9 +1971,7 @@ mod tests {
         // formula. The bands pin the shape: a future change to the
         // CET (extra inputs, different outputs) shows up here.
         let terms = canonical_terms();
-        let internal = aggregate_internal_key(&pubkey_of(&secret(1)), &pubkey_of(&secret(2)))
-            .expect("aggregate works");
-        let funding = funding_txout(&terms, &internal).expect("funding works");
+        let funding = funding_txout(&terms).expect("funding works");
         let payout = cet_payout(&terms, 120).expect("step 120 exists");
         let (mut tx, sig) = sign_cet_tx_adaptor(
             &secret(1),
@@ -1941,14 +2021,12 @@ mod tests {
     /// same vault scriptPubKey, summing to the joint total.
     fn side_fundings() -> (TxOut, TxOut) {
         let terms = canonical_terms();
-        let internal = aggregate_internal_key(&pubkey_of(&secret(1)), &pubkey_of(&secret(2)))
-            .expect("aggregate works");
-        let side = side_funding_txout(&terms, &internal).expect("side funding works");
+        let side = side_funding_txout(&terms).expect("side funding works");
         assert_eq!(side.value.to_sat(), terms.collateral_sats);
         assert_eq!(side.value.to_sat(), 11_111_111);
         assert_eq!(
             side.script_pubkey,
-            funding_txout(&terms, &internal)
+            funding_txout(&terms)
                 .expect("joint funding works")
                 .script_pubkey,
             "both shapes pay the one vault address"
@@ -2015,9 +2093,7 @@ mod tests {
         over.value = Amount::from_sat(over.value.to_sat() + 1);
         assert!(build(funding_outpoint(), hp_funding_outpoint(), &short, &over).is_err());
         // Joint 2C output plus a C output: not two C sides.
-        let internal = aggregate_internal_key(&pubkey_of(&secret(1)), &pubkey_of(&secret(2)))
-            .expect("aggregate works");
-        let joint = funding_txout(&terms, &internal).expect("joint funding works");
+        let joint = funding_txout(&terms).expect("joint funding works");
         assert!(build(
             funding_outpoint(),
             hp_funding_outpoint(),
@@ -2036,6 +2112,122 @@ mod tests {
             &elsewhere
         )
         .is_err());
+    }
+
+    #[test]
+    fn funding_and_signing_are_bound_to_the_terms() {
+        // Premise check 2026-12-13: funding outputs took a
+        // caller-supplied internal key, so a foreign single-party
+        // key locked C to someone else at the right amount; the
+        // CET builder only required both prevouts to share one
+        // script, so two foreign-script prevouts built fine; and
+        // the direct CET signers signed under whatever secrets
+        // they were handed. All three reproduced before the fix.
+        let terms = canonical_terms();
+        let (user_funding, hp_funding) = side_fundings();
+        let payout = cet_payout(&terms, 120).expect("step 120 exists");
+
+        // Funding derives from the terms alone and lands on the
+        // golden vault address (Python ledger cross-pin).
+        assert_eq!(
+            vault_funding_address(&terms, Network::Signet)
+                .expect("vault address derives")
+                .to_string(),
+            "tb1p405nwnnqu3gcl77xrxcde0vw26jc5ffae540a50cm6cffcxxstkqnrc39g"
+        );
+        assert_eq!(
+            user_funding.script_pubkey,
+            vault_funding_script(&terms).expect("vault script derives")
+        );
+        // Terms whose party keys are one key, or not points, fail.
+        let mut same_key = terms.clone();
+        same_key.hp_pubkey = same_key.user_pubkey;
+        assert!(side_funding_txout(&same_key).is_err());
+        let mut bad_key = terms.clone();
+        // The 2026-12-10 fixture bug: x is a quadratic non-residue,
+        // so this is not a curve point at all.
+        bad_key.hp_pubkey = [
+            0x02, 0xc6, 0x04, 0x7f, 0x94, 0x41, 0xed, 0x7d, 0x6d, 0x30, 0x45, 0x9f, 0xe2, 0xa4,
+            0xb8, 0xbc, 0x72, 0x78, 0x22, 0x18, 0x31, 0x93, 0x3c, 0x76, 0x0e, 0xa8, 0xfe, 0xd2,
+            0xba, 0x35, 0x6d, 0x8f, 0x03,
+        ];
+        assert!(side_funding_txout(&bad_key).is_err());
+
+        // Two prevouts at one foreign script (secret 9 alone):
+        // mutually consistent, not this vault — CET and refund
+        // builders both refuse.
+        let foreign_internal =
+            aggregate_internal_key(&pubkey_of(&secret(9)), &pubkey_of(&secret(9)))
+                .expect("foreign aggregate works");
+        let mut foreign = user_funding.clone();
+        foreign.script_pubkey =
+            p2tr_script_pubkey(&foreign_internal).expect("foreign script works");
+        assert!(cet_tx_two_inputs(
+            funding_outpoint(),
+            hp_funding_outpoint(),
+            [&foreign, &foreign],
+            &payout,
+            &terms.user_pubkey,
+            &terms.hp_pubkey,
+            0,
+        )
+        .is_err());
+        assert!(refund_tx_two_inputs(
+            &terms,
+            funding_outpoint(),
+            hp_funding_outpoint(),
+            [&foreign, &foreign],
+            400_000,
+            500,
+            500,
+        )
+        .is_err());
+        let joint_foreign = TxOut {
+            value: Amount::from_sat(terms.total_sats()),
+            script_pubkey: foreign.script_pubkey.clone(),
+        };
+        assert!(cet_tx(
+            funding_outpoint(),
+            &joint_foreign,
+            &payout,
+            &terms.user_pubkey,
+            &terms.hp_pubkey,
+            0,
+        )
+        .is_err());
+
+        // Foreign and role-swapped signer secrets are refused
+        // pre-signing, single- and two-input alike.
+        let point = outcome_point(&terms, &payout);
+        for (user_sk, hp_sk) in [(secret(9), secret(2)), (secret(2), secret(1))] {
+            assert!(sign_cet_tx_adaptor_two_inputs(
+                &user_sk,
+                &hp_sk,
+                &point,
+                &terms,
+                &payout,
+                funding_outpoint(),
+                hp_funding_outpoint(),
+                [&user_funding, &hp_funding],
+                0,
+                [[0x11; 32], [0x12; 32]],
+                [[0x22; 32], [0x23; 32]],
+            )
+            .is_err());
+            assert!(sign_cet_tx_adaptor(
+                &user_sk,
+                &hp_sk,
+                &point,
+                &terms,
+                &payout,
+                funding_outpoint(),
+                &funding_txout(&terms).expect("joint funding works"),
+                0,
+                [0x11; 32],
+                [0x22; 32],
+            )
+            .is_err());
+        }
     }
 
     #[test]

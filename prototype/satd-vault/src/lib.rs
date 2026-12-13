@@ -31,6 +31,6 @@ pub use tx::{
     funding_txout, payout_script_pubkey, presign_all_cets_two_inputs, refund_tx_two_inputs,
     side_funding_txout, sign_cet_tx_adaptor, sign_cet_tx_adaptor_two_inputs,
     sign_refund_tx_two_inputs, tap_tweak, taproot_output_key, taproot_output_key_manual,
-    tweaked_aggregate_pubkey, verify_presigned_cets, verify_signed_refund, PresignedCet,
-    SignedRefund, TxError,
+    tweaked_aggregate_pubkey, vault_funding_address, vault_funding_script, vault_internal_key,
+    verify_presigned_cets, verify_signed_refund, PresignedCet, SignedRefund, TxError,
 };
