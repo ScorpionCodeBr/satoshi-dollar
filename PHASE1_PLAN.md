@@ -854,6 +854,30 @@ is a `LedgerError`, state unchanged. 84 CLI tests (was 82).
 WP5 itself still needs faucet coins (wallets re-checked
 2026-12-13: 0 sats both sides, node at Signet block 0).
 
+**Ledger/attestation file-loader strictness DONE 2026-12-13**
+(`prototype/cli/ledger.py` `_load_ledger_file`,
+`prototype/cli/satd.py` `_load_attestation`): both files were
+read with plain `json.load` — a ledger file carrying two
+`"vaults"` objects loaded with the second silently replacing
+the first (the file an auditor reads is not the state operated
+on, and `status()` cannot flag what the parser discarded), a
+non-object file crashed with `AttributeError`, a file missing
+`"vaults"` loaded and crashed `status()` with `KeyError`,
+version 999 — and `true`, which equals 1 — operated as version
+1, `NaN` fund balances loaded, and an attestation file with
+duplicate price keys settled at the last one (all reproduced).
+Both loaders now refuse duplicate keys at any depth and
+non-JSON constants; the ledger loader also requires the exact
+writer top-level shape (WP6 trio all-or-none, so pre-WP6 files
+still load), version exactly integer 1, and object/array
+container types, every refusal a `LedgerError` the CLI reports
+as a clean rejection instead of a traceback. Values `status()`
+can flag are still flagged there, not refused at load. 87 CLI
+tests (was 84), 44 oracle + 119 Python tests, `simulate.py`
+exit 0. WP5 itself still needs faucet coins (node restarted
+2026-12-13, Signet block 0, 0 peers, wallets re-checked:
+0 sats both sides).
+
 ### WP6 — Gap-crash and insurance-fund draw demonstration
 
 Demonstrate the failure path that the fund exists for, on the local ledger

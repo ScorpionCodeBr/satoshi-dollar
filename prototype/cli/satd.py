@@ -54,11 +54,46 @@ def _print(obj):
     print(json.dumps(obj, indent=2, sort_keys=True))
 
 
+def _strict_json_object(pairs):
+    obj = {}
+    for key, value in pairs:
+        if key in obj:
+            raise LedgerError(
+                f"duplicate JSON key in attestation file: {key}")
+        obj[key] = value
+    return obj
+
+
+def _reject_json_constant(name):
+    raise LedgerError(
+        f"non-JSON constant in attestation file: {name}")
+
+
 def _load_attestation(path):
-    with open(path) as f:
-        data = json.load(f)
+    """Read an attestation (or oracle evidence wrapper) strictly.
+
+    Premise check 2026-12-13: plain json.load accepted duplicate
+    keys last-wins, so a file showing one price to a reader and
+    settling at another loaded silently; a non-object file
+    crashed with AttributeError instead of a refusal. The oracle
+    writer never emits duplicates or non-JSON constants."""
+    try:
+        with open(path) as f:
+            data = json.load(
+                f, object_pairs_hook=_strict_json_object,
+                parse_constant=_reject_json_constant)
+    except LedgerError:
+        raise
+    except (OSError, ValueError) as exc:
+        raise LedgerError(
+            f"cannot read attestation file {path}: {exc}") from None
+    if not isinstance(data, dict):
+        raise LedgerError("attestation file is not a JSON object")
     # Accept a raw attestation or the oracle service evidence wrapper.
-    return data.get("attestation", data)
+    attestation = data.get("attestation", data)
+    if not isinstance(attestation, dict):
+        raise LedgerError("attestation is not a JSON object")
+    return attestation
 
 
 def _signet_tx(txid):
@@ -260,8 +295,10 @@ def main(argv=None):
     p.add_argument("vault_id", nargs="?")
 
     args = parser.parse_args(argv)
-    ledger = Ledger(args.ledger)
     try:
+        # Inside the try: a refused ledger file is a clean
+        # "rejected:" exit, not a traceback.
+        ledger = Ledger(args.ledger)
         if args.cmd == "propose":
             vault = ledger.propose(
                 user_pubkey33=bytes.fromhex(args.user_pubkey),

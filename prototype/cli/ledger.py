@@ -129,6 +129,90 @@ class LedgerError(Exception):
     """A rejected operation. The ledger state is left unchanged."""
 
 
+def _strict_json_object(pairs):
+    """object_pairs_hook refusing duplicate keys at any depth.
+
+    Premise check 2026-12-13: the ledger file was read with plain
+    json.load, so a file carrying two "vaults" objects loaded with
+    the second silently replacing the first -- the file an auditor
+    reads is not the state the ledger operates on, and status()
+    cannot flag what the parser already discarded. The writer
+    never emits duplicates; a file that has them is refused whole.
+    """
+    obj = {}
+    for key, value in pairs:
+        if key in obj:
+            raise LedgerError(f"duplicate JSON key in ledger file: {key}")
+        obj[key] = value
+    return obj
+
+
+def _reject_json_constant(name):
+    # NaN/Infinity/-Infinity are not JSON; Python's parser accepts
+    # them by default and a NaN fund balance then poisons every
+    # comparison the mismatch checks make.
+    raise LedgerError(f"non-JSON constant in ledger file: {name}")
+
+
+# The exact top-level shape save() writes. The WP6 trio is absent
+# in pre-WP6 files (all three or none -- a partial trio is a
+# hand-edit, not a writer shape); anything else is refused at
+# load, because a future format must bump "version", not smuggle
+# fields past a version-1 reader. Values inside the shape that
+# status() can flag (fund balances, vault records) are still
+# flagged there, not refused here.
+_LEDGER_REQUIRED_KEYS = {"version", "vaults", "events",
+                         "insurance_fund_cents"}
+_LEDGER_WP6_KEYS = {"insurance_fund_sats", "insurance_fund_seeds",
+                    "haircuts"}
+
+
+def _load_ledger_file(path):
+    """Read a ledger file strictly, or refuse it as LedgerError.
+
+    Before this, a non-object file crashed with AttributeError, a
+    file missing "vaults" loaded and crashed status() with
+    KeyError, and version 999 (or true, which equals 1) loaded
+    and operated as version 1 -- every one a traceback or a silent
+    misread instead of a refusal the CLI can report."""
+    try:
+        with open(path) as f:
+            data = json.load(
+                f, object_pairs_hook=_strict_json_object,
+                parse_constant=_reject_json_constant)
+    except LedgerError:
+        raise
+    except (OSError, ValueError) as exc:
+        raise LedgerError(f"cannot read ledger file {path}: {exc}") \
+            from None
+    if not isinstance(data, dict):
+        raise LedgerError("ledger file is not a JSON object")
+    keys = set(data)
+    if not _LEDGER_REQUIRED_KEYS <= keys:
+        missing = sorted(_LEDGER_REQUIRED_KEYS - keys)
+        raise LedgerError(
+            f"ledger file is missing top-level keys: {missing}")
+    if keys - _LEDGER_REQUIRED_KEYS - _LEDGER_WP6_KEYS:
+        extra = sorted(keys - _LEDGER_REQUIRED_KEYS - _LEDGER_WP6_KEYS)
+        raise LedgerError(
+            f"ledger file has unknown top-level keys: {extra}")
+    if keys & _LEDGER_WP6_KEYS not in (set(), _LEDGER_WP6_KEYS):
+        raise LedgerError(
+            "ledger file has a partial WP6 field set: "
+            f"{sorted(keys & _LEDGER_WP6_KEYS)}")
+    if type(data["version"]) is not int or data["version"] != 1:
+        raise LedgerError(
+            f"unsupported ledger version: {data['version']!r}")
+    if not isinstance(data["vaults"], dict):
+        raise LedgerError("ledger vaults is not a JSON object")
+    if not isinstance(data["events"], list):
+        raise LedgerError("ledger events is not a JSON array")
+    for field in ("insurance_fund_seeds", "haircuts"):
+        if field in data and not isinstance(data[field], list):
+            raise LedgerError(f"ledger {field} is not a JSON array")
+    return data
+
+
 def collateral_sats(mint_cents, p0_cents):
     """C_sats per side: floor(M_cents / P0_cents * 1e8), spec section 3."""
     return mint_cents * SATS_PER_BTC // p0_cents
@@ -203,8 +287,7 @@ class Ledger:
     def __init__(self, path=None):
         self.path = path
         if path and os.path.exists(path):
-            with open(path) as f:
-                self.data = json.load(f)
+            self.data = _load_ledger_file(path)
             # WP6 fields, absent in pre-WP6 ledger files.
             self.data.setdefault("insurance_fund_sats", 0)
             self.data.setdefault("insurance_fund_seeds", [])

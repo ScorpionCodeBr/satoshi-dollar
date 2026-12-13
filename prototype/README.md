@@ -438,6 +438,18 @@ prototype/
   only a positive integer amount, string note, and
   non-negative integer time; refusals leave the state
   unchanged. WP5 itself still needs faucet coins.
+- **File-loader strictness: done 2026-12-13** (`cli/ledger.py`
+  `_load_ledger_file`, `cli/satd.py` `_load_attestation`,
+  87 CLI tests). Plain `json.load` kept the last of two
+  `"vaults"` objects silently, crashed raw on non-object or
+  missing-key files, operated version 999 (and `true`) as
+  version 1, loaded `NaN` balances, and settled an attestation
+  file at the last of duplicate price keys. Both loaders now
+  refuse duplicate keys at any depth and non-JSON constants;
+  the ledger loader requires the exact writer top-level shape
+  (pre-WP6 files still load) and version exactly integer 1,
+  reported as a clean CLI rejection. WP5 itself still needs
+  faucet coins.
 
 ## Build and test
 

@@ -28,6 +28,7 @@ sys.path.insert(0, REPO)
 import bip340  # noqa: E402
 import ledger as ledger_mod  # noqa: E402
 import oracle  # noqa: E402
+import satd as satd_mod  # noqa: E402
 import vault_address  # noqa: E402
 import simulate  # noqa: E402
 
@@ -663,6 +664,92 @@ class TestPersistenceAndCli(unittest.TestCase):
                              "ACTIVE")
             self.assertEqual(reloaded.data["insurance_fund_cents"], 500)
             self.assertTrue(reloaded.data["events"])
+
+    def test_malformed_ledger_file_refused_at_load(self):
+        # Premise check 2026-12-13: plain json.load crashed on a
+        # non-object file (AttributeError), loaded a file missing
+        # "vaults" and crashed status() (KeyError), operated a
+        # version-999 file as version 1, and silently kept the
+        # last of two "vaults" objects. Every malformed shape is
+        # now a LedgerError at load; the pre-WP6 writer shape
+        # (no WP6 trio) still loads.
+        base = ('"version": 1, "vaults": {}, "events": [], '
+                '"insurance_fund_cents": 0')
+        wp6 = (', "insurance_fund_sats": 0, '
+               '"insurance_fund_seeds": [], "haircuts": []')
+        refused = [
+            "[1, 2, 3]",                                   # non-object
+            '{"version": 1, "events": [], '
+            '"insurance_fund_cents": 0}',                  # no vaults
+            '{"version": 999, "vaults": {}, "events": [], '
+            '"insurance_fund_cents": 0}',                  # version
+            '{"version": true, "vaults": {}, "events": [], '
+            '"insurance_fund_cents": 0}',                  # true == 1
+            "{" + base + ', "vaults": {}}',                # duplicate
+            "{" + base + wp6 + ', "backdoor": true}',      # unknown
+            "{" + base + ', "insurance_fund_sats": 0}',    # partial WP6
+            "{" + base + ', "insurance_fund_sats": NaN, '
+            '"insurance_fund_seeds": [], "haircuts": []}',
+            '{"version": 1, "vaults": [], "events": [], '
+            '"insurance_fund_cents": 0}',                  # vaults list
+            "not json at all",
+        ]
+        with tempfile.TemporaryDirectory() as tmp:
+            path = os.path.join(tmp, "ledger.json")
+            for text in refused:
+                with open(path, "w") as f:
+                    f.write(text)
+                with self.assertRaises(ledger_mod.LedgerError,
+                                       msg=text):
+                    ledger_mod.Ledger(path)
+            # Pre-WP6 shape and current shape both load clean.
+            for text in ("{" + base + "}", "{" + base + wp6 + "}"):
+                with open(path, "w") as f:
+                    f.write(text)
+                led = ledger_mod.Ledger(path)
+                self.assertEqual(led.status()["vaults"], [])
+                self.assertEqual(led.data["insurance_fund_sats"], 0)
+
+    def test_cli_refused_ledger_file_is_clean_rejection(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = os.path.join(tmp, "ledger.json")
+            with open(path, "w") as f:
+                f.write('{"version": 1, "vaults": {"hidden": {}}, '
+                        '"vaults": {}, "events": [], '
+                        '"insurance_fund_cents": 0}')
+            proc = subprocess.run(
+                [sys.executable, os.path.join(CLI_DIR, "satd.py"),
+                 "--ledger", path, "status"],
+                capture_output=True, text=True, timeout=60)
+            self.assertNotEqual(proc.returncode, 0)
+            self.assertIn("rejected:", proc.stderr)
+            self.assertNotIn("Traceback", proc.stderr)
+
+    def test_malformed_attestation_file_refused(self):
+        # Duplicate keys loaded last-wins: a file showing one
+        # price and settling at another. Non-object crashed.
+        refused = [
+            '{"price_usd_cents": 1, "price_usd_cents": 9000000}',
+            '{"attestation": {"price_usd_cents": 1, '
+            '"price_usd_cents": 9000000}}',
+            '{"attestation": [1, 2]}',
+            "[1, 2]",
+            '{"price_usd_cents": NaN}',
+            "not json at all",
+        ]
+        with tempfile.TemporaryDirectory() as tmp:
+            path = os.path.join(tmp, "att.json")
+            for text in refused:
+                with open(path, "w") as f:
+                    f.write(text)
+                with self.assertRaises(ledger_mod.LedgerError,
+                                       msg=text):
+                    satd_mod._load_attestation(path)
+            with open(path, "w") as f:
+                json.dump({"attestation": {"price_usd_cents": 5},
+                           "note": "wrapper"}, f)
+            self.assertEqual(satd_mod._load_attestation(path),
+                             {"price_usd_cents": 5})
 
     def test_cli_offline_fixture_cycle(self):
         with tempfile.TemporaryDirectory() as tmp:
