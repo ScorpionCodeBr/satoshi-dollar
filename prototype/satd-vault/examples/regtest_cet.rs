@@ -27,6 +27,15 @@
 //!       for the negative control), attach the key-path witnesses,
 //!       and print the raw transaction hex. MuSig2 nonce seeds are
 //!       fresh OS randomness per run.
+//!   regtest_cet refund <p0_cents> <user_txid> <user_vout>
+//!                      <hp_txid> <hp_vout> <locktime_height>
+//!                      <fee_per_side_sats>
+//!       Co-sign the timeout refund (spec sections 4.3/5.5) for the
+//!       vault at p0 spending those funding outpoints: plain MuSig2,
+//!       no oracle secret, each side back C minus its fee share,
+//!       valid only after the locktime height. Print the raw
+//!       transaction hex. MuSig2 nonce seeds are fresh OS randomness
+//!       per run.
 
 use std::io::Read;
 use std::process::ExitCode;
@@ -38,7 +47,7 @@ use satd_vault::cet::{cet_for_price, cet_payout};
 use satd_vault::oracle::{adaptation_secret, announce, attest, outcome_message};
 use satd_vault::tx::{
     aggregate_internal_key, funding_address, payout_script_pubkey, side_funding_txout,
-    sign_cet_tx_adaptor_two_inputs,
+    sign_cet_tx_adaptor_two_inputs, sign_refund_tx_two_inputs,
 };
 use satd_vault::{adapt_cet_signature, VaultTerms};
 use secp256k1::{PublicKey, Secp256k1, SecretKey};
@@ -140,6 +149,64 @@ fn cmd_address(args: &[String]) -> Result<(), String> {
     Ok(())
 }
 
+fn parse_outpoint(txid: &str, vout: &str) -> Result<OutPoint, String> {
+    Ok(OutPoint::new(
+        Txid::from_str(txid).map_err(|e| format!("bad txid {txid:?}: {e}"))?,
+        vout.parse::<u32>()
+            .map_err(|e| format!("bad vout {vout:?}: {e}"))?,
+    ))
+}
+
+fn cmd_refund(args: &[String]) -> Result<(), String> {
+    if args.len() < 7 {
+        return Err("usage: refund <p0_cents> <user_txid> <user_vout> \
+             <hp_txid> <hp_vout> <locktime_height> <fee_per_side_sats>"
+            .into());
+    }
+    let p0_cents = parse_cents(&args[0], "p0_cents")?;
+    let user_outpoint = parse_outpoint(&args[1], &args[2])?;
+    let hp_outpoint = parse_outpoint(&args[3], &args[4])?;
+    let locktime: u32 = args[5]
+        .parse()
+        .map_err(|e| format!("bad locktime_height {:?}: {e}", args[5]))?;
+    let fee_per_side: u64 = args[6]
+        .parse()
+        .map_err(|e| format!("bad fee_per_side_sats {:?}: {e}", args[6]))?;
+
+    let terms = terms_at(p0_cents)?;
+    let internal = aggregate_internal_key(&pubkey_of(&secret(1)), &pubkey_of(&secret(2)))
+        .map_err(|e| e.to_string())?;
+    let side = side_funding_txout(&terms, &internal).map_err(|e| e.to_string())?;
+
+    let (mut tx, sigs) = sign_refund_tx_two_inputs(
+        &secret(1),
+        &secret(2),
+        &terms,
+        user_outpoint,
+        hp_outpoint,
+        [&side, &side],
+        locktime,
+        fee_per_side,
+        fee_per_side,
+        [fresh_seed(), fresh_seed()],
+        [fresh_seed(), fresh_seed()],
+    )
+    .map_err(|e| e.to_string())?;
+    for (input, sig) in tx.input.iter_mut().zip(sigs.iter()) {
+        let sig_bytes = secp256k1::schnorr::Signature::from(sig.compact()).to_byte_array();
+        input.witness = Witness::from_slice(&[sig_bytes]);
+    }
+
+    println!("refund_txid={}", tx.compute_txid());
+    println!("refund_vsize={}", tx.vsize());
+    println!("refund_locktime={locktime}");
+    println!("refund_user_sats={}", terms.collateral_sats - fee_per_side);
+    println!("refund_hp_sats={}", terms.collateral_sats - fee_per_side);
+    println!("refund_fee_sats={}", 2 * fee_per_side);
+    println!("refund_hex={}", serialize_hex(&tx));
+    Ok(())
+}
+
 fn cmd_cet(args: &[String]) -> Result<(), String> {
     if args.len() < 7 {
         return Err("usage: cet <p0_cents> <p1_cents> <user_txid> <user_vout> \
@@ -149,13 +216,6 @@ fn cmd_cet(args: &[String]) -> Result<(), String> {
     let wrong_outcome = args.iter().any(|a| a == "--wrong-outcome");
     let p0_cents = parse_cents(&args[0], "p0_cents")?;
     let p1_cents = parse_cents(&args[1], "p1_cents")?;
-    let parse_outpoint = |txid: &str, vout: &str| -> Result<OutPoint, String> {
-        Ok(OutPoint::new(
-            Txid::from_str(txid).map_err(|e| format!("bad txid {txid:?}: {e}"))?,
-            vout.parse::<u32>()
-                .map_err(|e| format!("bad vout {vout:?}: {e}"))?,
-        ))
-    };
     let user_outpoint = parse_outpoint(&args[2], &args[3])?;
     let hp_outpoint = parse_outpoint(&args[4], &args[5])?;
     let fee_sats: u64 = args[6]
@@ -238,8 +298,9 @@ fn main() -> ExitCode {
     let result = match args.first().map(String::as_str) {
         Some("address") => cmd_address(&args[1..]),
         Some("cet") => cmd_cet(&args[1..]),
+        Some("refund") => cmd_refund(&args[1..]),
         _ => Err(
-            "usage: regtest_cet address <regtest|signet> <p0_cents> <p1_cents> | cet ...".into(),
+            "usage: regtest_cet address <regtest|signet> <p0_cents> <p1_cents> | cet ... | refund ...".into(),
         ),
     };
     match result {

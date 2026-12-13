@@ -529,6 +529,18 @@ recorded open question. The +10% CET completes at 212 vB (user
 (was 45), clippy + fmt clean. WP5 itself still needs faucet coins
 (node restarted 2026-12-13, wallets re-checked: 0 sats both sides).
 
+**Refund rehearsed under consensus 2026-12-13**
+(`prototype/regtest/rehearse_wp5.py` refund leg +
+`regtest_cet refund`): the timeout refund existed only as library
+code and unit tests; the rehearsal now runs it on the regtest node
+against vault 3's live funding UTXOs (C3 = 12,345,679 sats/side).
+Co-signed at setup with no oracle secret, locktime 5 blocks out:
+`testmempoolaccept` rejects it as `non-final` before the locktime,
+accepts it at the locktime, and it confirms returning each side
+12,345,573 sats (C3 minus the 106-sat per-side fee share, 212 vB).
+Rehearsal is now 45/45 checks. This proves the dead-oracle exit
+under real consensus rules; WP5 itself still needs faucet coins.
+
 ### WP6 — Gap-crash and insurance-fund draw demonstration
 
 Demonstrate the failure path that the fund exists for, on the local ledger

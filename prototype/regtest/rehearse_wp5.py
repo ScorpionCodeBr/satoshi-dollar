@@ -24,6 +24,12 @@ $90,000 -> $117,000 -> $81,000 (WP5 steps 1-4):
    decomposes the difference (quantization + HP-borne fees).
 4. Roll 2: each side re-locks C3 = 12,345,679 sats into vault 3
    (P0 $81,000); the HP tops up the shortfall from its wallet.
+5. Refund leg (dead-oracle timeout, spec sections 4.3/5.5): the
+   refund co-signed at setup for vault 3 must be non-final before
+   its locktime height and confirm after it, returning each side
+   C3 minus its 106-sat fee share (212 vB at 1 sat/vB, split
+   50/50). Until this leg, the refund existed only as library code
+   and unit tests — never under consensus rules.
 
 Same test keys every leg, so every vault has the same funding
 address (the MuSig2 aggregate is a pure function of the two party
@@ -67,6 +73,7 @@ LEGS = [
 ]
 C3_SATS = 12_345_679  # collateral per side at P0 $81,000
 CET_FEE_SATS = 212  # 212 vB signed CET at 1 sat/vB, from HP share
+REFUND_FEE_PER_SIDE_SATS = 106  # 212 vB signed refund, split 50/50
 RELOCK_FEE_SATS = 200  # one-input relock (payout output only)
 RELOCK_FEE_2IN_SATS = 300  # two-input relock (payout + wallet UTXO)
 
@@ -442,8 +449,55 @@ def main():
             f"${LEGS[1][4] * 81000 / 1e8:,.2f} at $81,000",
         )
 
+        # Refund leg: vault 3's funding UTXOs are live and no
+        # attestation ever arrives. The co-signed refund must be
+        # non-final until its locktime, then confirm returning
+        # C3 minus each side's fee share.
+        height_now = node.rpc("getblockchaininfo")["blocks"]
+        locktime = height_now + 5
+        refund = cargo_example(
+            "refund", 8_100_000,
+            funding["user"][0], funding["user"][1],
+            funding["hp"][0], funding["hp"][1],
+            locktime, REFUND_FEE_PER_SIDE_SATS,
+        )
+        refund_each = C3_SATS - REFUND_FEE_PER_SIDE_SATS
+        check("refund outputs are C3 minus the per-side fee share",
+              int(refund["refund_user_sats"]) == refund_each
+              and int(refund["refund_hp_sats"]) == refund_each
+              and int(refund["refund_locktime"]) == locktime,
+              f"each {refund_each} sats, locktime {locktime}, "
+              f"vsize {refund['refund_vsize']}")
+        verdict = node.rpc("testmempoolaccept",
+                           json.dumps([refund["refund_hex"]]))[0]
+        check("refund before locktime is non-final",
+              verdict["allowed"] is False
+              and "non-final" in verdict.get("reject-reason", ""),
+              verdict.get("reject-reason", ""))
+        while node.rpc("getblockchaininfo")["blocks"] < locktime:
+            mine()
+        verdict = node.rpc("testmempoolaccept",
+                           json.dumps([refund["refund_hex"]]))[0]
+        check("refund at locktime is final and accepted",
+              verdict["allowed"] is True,
+              verdict.get("reject-reason", ""))
+        refund_txid = node.cli("sendrawtransaction", refund["refund_hex"])
+        check("refund txid matches builder",
+              refund_txid == refund["refund_txid"], refund_txid)
+        mine()
+        rtx, outs = outputs_by_address(refund_txid)
+        check("refund confirmed, both collaterals returned",
+              rtx["confirmations"] >= 1
+              and outs.get(user_payout_addr, (None, None))[1] == refund_each
+              and outs.get(hp_payout_addr, (None, None))[1] == refund_each,
+              f"outputs {sorted(outs.values())}")
+        spent = {(i["txid"], i["vout"]) for i in rtx["vin"]}
+        check("refund spends both vault-3 funding UTXOs",
+              spent == {funding["user"], funding["hp"]},
+              str(sorted(spent)))
+
         height = node.rpc("getblockchaininfo")["blocks"]
-        print(f"\nRegtest roll-chain rehearsal complete at height {height}: "
+        print(f"\nRegtest roll-chain + refund rehearsal complete at height {height}: "
               f"{sum(ok for _, ok in checks)}/{len(checks)} checks passed.")
         print(f"HP withdrew {hp_withdraw_sats} sats at $117,000, topped up "
               f"{hp_topup_sats} sats at $81,000, net P&L ${hp_net_usd:,.2f} "

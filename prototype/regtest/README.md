@@ -42,7 +42,12 @@ public and worthless):
    spec section 4.2 quantization error, measured on-chain.
 7. Roll 2: both sides re-lock C3 = 12,345,679 sats into vault 3
    (P0 $81,000); the HP tops up 7,639,144 sats from its wallet.
-8. Chain accounting: HP net P&L on-chain is **-$188.19**, which
+8. Refund leg (dead-oracle timeout, spec sections 4.3/5.5): the
+   refund co-signed at setup for vault 3 is non-final before its
+   locktime height, accepted at the locktime, and confirms
+   returning each side C3 minus its 106-sat fee share
+   (12,345,573 sats, 212 vB).
+9. Chain accounting: HP net P&L on-chain is **-$188.19**, which
    decomposes as simulate.py's exact-price `roll_chain` figure
    (-$153.85) minus $33.44 CET quantization minus $0.90 HP-borne
    fees, residual $0.0028. WP5 acceptance must therefore check
@@ -50,6 +55,7 @@ public and worthless):
 
 First run 2026-12-12 (single +10% settlement): 12/12 checks.
 Full roll chain 2026-12-13: 39/39 checks, height 109.
+Roll chain + refund leg 2026-12-13: 45/45 checks, height 115.
 
 What this does not prove: anything about Signet. Different chain,
 test keys, no faucet, no public broadcast, no oracle attestation

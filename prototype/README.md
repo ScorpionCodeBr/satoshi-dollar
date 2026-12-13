@@ -212,6 +212,13 @@ prototype/
   The +10% CET completes at 212 vB, user 10,101,010 / HP
   12,121,012 sats at a 200-sat fee. WP5 itself still needs faucet
   coins.
+- **Refund rehearsed under consensus: done 2026-12-13**
+  (`regtest/rehearse_wp5.py` refund leg + `regtest_cet refund`).
+  The dead-oracle timeout refund (§4.3/§5.5) ran on the regtest
+  node against vault 3's funding UTXOs: non-final before its
+  locktime, accepted at the locktime, confirms returning each
+  side 12,345,573 sats (C3 − 106-sat fee share, 212 vB).
+  Rehearsal now 45/45 checks. WP5 itself still needs faucet coins.
 
 ## Build and test
 
