@@ -382,7 +382,13 @@ SHA-256 of this exact byte string.
 **Verification (rollup + any observer):** recompute the message hash, verify
 the aggregate signature against the set's aggregate public key, check the
 price is inside the vault range, check the TWAP window is fresh. All four
-checks must pass before a CET is broadcast.
+checks must pass before a CET is broadcast. Freshness — and the §6.1
+maturity trigger — are decided against wall time, never a caller-declared
+verification time (premise check 2026-12-13: a Signet-funded vault settled
+on a 3-day-old attestation replayed with `now=twap_end`, and another
+settled fee-free a week before maturity with `now=maturity_at`; the Phase 1
+ledger now accepts a rehearsal clock far from wall time only for
+offline-fixture vaults and records which clock verified each settlement).
 
 **Price attestation vs outcome attestation.** The §5.3 message above is
 price *evidence*; by itself it unlocks no CET. What unlocks a CET is the

@@ -15,6 +15,7 @@ import os
 import subprocess
 import sys
 import tempfile
+import time
 import unittest
 
 HERE = os.path.dirname(os.path.abspath(__file__))
@@ -797,7 +798,13 @@ class TestCetEvidence(unittest.TestCase):
     HP_PAYOUT = ("tb1pet7ep3czdu9k4wvdlz2fp5p8x2yp7t6ttyqg2c6cmh0"
                  "lgeuu9lasvfnc28")
 
-    def signet_active(self, led, created_at=CREATED):
+    def signet_active(self, led, created_at=None):
+        # Signet vaults verify against wall time (rehearsal clocks
+        # are fixture-only), so signet tests run on a wall clock:
+        # created an hour ago, attestations end at self.wall.
+        self.wall = int(time.time())
+        if created_at is None:
+            created_at = self.wall - 3600
         vault = led.propose(user_pubkey33=USER_PK, hp_pubkey33=HP_PK,
                             oracle_pubkey32=ORACLE_PK,
                             mint_cents=MINT_CENTS, p0_cents=P0_CENTS,
@@ -841,7 +848,7 @@ class TestCetEvidence(unittest.TestCase):
         led = ledger_mod.Ledger()
         vault = self.signet_active(led)
         vid = vault["vault_id"]
-        att = attestation(vid, 9_900_000)  # +10%: 10,101,010/12,121,212
+        att = attestation(vid, 9_900_000, end=self.wall)  # +10%: 10,101,010/12,121,212
         good = self.evidence(10_101_010, 12_121_212 - 212)
         bad_variants = [
             dict(),                                   # no CET at all
@@ -863,11 +870,11 @@ class TestCetEvidence(unittest.TestCase):
         ]
         for kwargs in bad_variants:
             with self.assertRaises(ledger_mod.LedgerError):
-                led.settle(vid, att, ORACLE_PK, now=CREATED + 3600,
+                led.settle(vid, att, ORACLE_PK, now=self.wall,
                            manual=True, **kwargs)
             self.assertEqual(led.status(vid)["state"], "ACTIVE")
         settled, cet = led.settle(vid, att, ORACLE_PK,
-                                  now=CREATED + 3600, manual=True,
+                                  now=self.wall, manual=True,
                                   cet_txid="ef" * 32,
                                   cet_evidence=good)
         self.assertEqual(settled["state"], "SETTLED")
@@ -889,9 +896,9 @@ class TestCetEvidence(unittest.TestCase):
         led = ledger_mod.Ledger()
         vault = self.signet_active(led)
         vid = vault["vault_id"]
-        att = attestation(vid, 4_500_000)
+        att = attestation(vid, 4_500_000, end=self.wall)
         settled, _ = led.settle(
-            vid, att, ORACLE_PK, now=CREATED + 3600, manual=True,
+            vid, att, ORACLE_PK, now=self.wall, manual=True,
             cet_txid="ef" * 32,
             cet_evidence=self.evidence(22_222_222 - 212, None))
         self.assertEqual(settled["state"], "SETTLED")
@@ -902,11 +909,11 @@ class TestCetEvidence(unittest.TestCase):
 
         led2 = ledger_mod.Ledger()
         vault2 = self.signet_active(led2)
-        att2 = attestation(vault2["vault_id"], 9_900_000)  # +10%
+        att2 = attestation(vault2["vault_id"], 9_900_000, end=self.wall)  # +10%
         with self.assertRaises(ledger_mod.LedgerError):
             # Fee taken from the user while the HP share is ample.
             led2.settle(vault2["vault_id"], att2, ORACLE_PK,
-                        now=CREATED + 3600, manual=True,
+                        now=self.wall, manual=True,
                         cet_txid="ef" * 32,
                         cet_evidence=self.evidence(10_101_010 - 212,
                                                    12_121_212))
@@ -945,25 +952,26 @@ class TestCetEvidence(unittest.TestCase):
         vault = self.signet_active(led)
         vid = vault["vault_id"]
         led.seed_insurance_fund_sats(1_166_667, note="demo")
-        att = attestation(vid, 4_000_000, attestation_type="default")
+        att = attestation(vid, 4_000_000, end=self.wall,
+                          attestation_type="default")
         with self.assertRaises(ledger_mod.LedgerError):
-            led.gap_default(vid, att, ORACLE_PK, now=CREATED + 3600,
+            led.gap_default(vid, att, ORACLE_PK, now=self.wall,
                             cet_txid="ef" * 32)
         self.assertEqual(led.status(vid)["state"], "ACTIVE")
         self.assertEqual(led.status()["insurance_fund_sats"], 1_166_667)
         # Floor CET: user takes the whole total, no HP output.
         defaulted, _ = led.gap_default(
-            vid, att, ORACLE_PK, now=CREATED + 3600,
+            vid, att, ORACLE_PK, now=self.wall,
             cet_txid="ef" * 32,
             cet_evidence=self.evidence(22_222_222, None))
         self.assertEqual(defaulted["state"], "DEFAULTED")
 
         led2 = ledger_mod.Ledger()
         vault2 = self.signet_active(led2)
-        att2 = attestation(vault2["vault_id"], 11_700_000)  # +30%
+        att2 = attestation(vault2["vault_id"], 11_700_000, end=self.wall)  # +30%
         with self.assertRaises(ledger_mod.LedgerError):
             led2.roll(vault2["vault_id"], att2, ORACLE_PK,
-                      now=CREATED + 3600, cet_txid="ef" * 32)
+                      now=self.wall, cet_txid="ef" * 32)
         self.assertEqual(led2.status(vault2["vault_id"])["state"],
                          "ACTIVE")
         self.assertEqual(len(led2.status()["vaults"]), 1)
@@ -1004,6 +1012,93 @@ class TestCetEvidence(unittest.TestCase):
         self.assertEqual(
             satd._cet_args(Args(), led, fixture["vault_id"]),
             ("fixture-cet", None))
+
+
+class TestVerificationClock(unittest.TestCase):
+    """Freshness (spec section 5.3) and maturity (section 6.1) are
+    decided against `now`, so a caller-supplied `now` decided
+    both. Premise check 2026-12-13: a Signet-funded vault settled
+    on a 3-day-old attestation replayed with now=twap_end, and
+    another settled fee-free a week before maturity with
+    now=maturity_at. A rehearsal clock far from wall time is now
+    fixture-only; Signet vaults verify against wall time."""
+
+    def signet_active(self, led, created_at):
+        vault = led.propose(user_pubkey33=USER_PK, hp_pubkey33=HP_PK,
+                            oracle_pubkey32=ORACLE_PK,
+                            mint_cents=MINT_CENTS, p0_cents=P0_CENTS,
+                            created_at=created_at)
+        addr = vault["funding_address"]
+        led.fund(vault["vault_id"], user_txid="ab" * 32,
+                 hp_txid="cd" * 32, user_confirmations=1,
+                 hp_confirmations=1, mode="signet",
+                 user_funding_output={"address": addr,
+                                      "sats": 11_111_111, "vout": 0},
+                 hp_funding_output={"address": addr,
+                                    "sats": 11_111_111, "vout": 1},
+                 now=created_at)
+        led.activate(vault["vault_id"], now=created_at)
+        return vault["vault_id"]
+
+    def test_stale_replay_refused_on_signet_vault(self):
+        wall = int(time.time())
+        led = ledger_mod.Ledger()
+        created = wall - 3 * 86_400
+        vid = self.signet_active(led, created)
+        att = attestation(vid, 9_900_000, end=created + 3600)
+        for fn, kwargs in ((led.settle, {"manual": True}),
+                           (led.redeem, {}),
+                           (led.roll, {"manual": True})):
+            with self.assertRaises(ledger_mod.LedgerError):
+                fn(vid, att, ORACLE_PK, now=created + 3600, **kwargs)
+        default = attestation(vid, 4_000_000, end=created + 3600,
+                              attestation_type="default")
+        with self.assertRaises(ledger_mod.LedgerError):
+            led.gap_default(vid, default, ORACLE_PK,
+                            now=created + 3600)
+        self.assertEqual(led.status(vid)["state"], "ACTIVE")
+
+    def test_future_maturity_refused_on_signet_vault(self):
+        wall = int(time.time())
+        led = ledger_mod.Ledger()
+        vid = self.signet_active(led, wall)
+        att = attestation(vid, 9_900_000, end=wall + 604_800,
+                          attestation_type="maturity")
+        with self.assertRaises(ledger_mod.LedgerError):
+            led.settle(vid, att, ORACLE_PK, now=wall + 604_800)
+        self.assertEqual(led.status(vid)["state"], "ACTIVE")
+
+    def test_fixture_rehearsal_clock_still_works_and_is_labelled(self):
+        led = ledger_mod.Ledger()
+        vault = active_vault(led)
+        settled, _ = led.settle(vault["vault_id"],
+                                attestation(vault["vault_id"],
+                                            9_900_000),
+                                ORACLE_PK, now=CREATED + 3600,
+                                manual=True)
+        self.assertEqual(settled["settlement"]["verification_clock"],
+                         "rehearsal-fixture")
+
+    def test_signet_wall_clock_settle_labelled_wall(self):
+        wall = int(time.time())
+        led = ledger_mod.Ledger()
+        vid = self.signet_active(led, wall - 3600)
+        evidence = {
+            "confirmations": 1,
+            "inputs": [{"txid": "ab" * 32, "vout": 0},
+                       {"txid": "cd" * 32, "vout": 1}],
+            "outputs": [
+                {"address": vault_address.payout_address(USER_PK),
+                 "sats": 10_101_010},
+                {"address": vault_address.payout_address(HP_PK),
+                 "sats": 12_121_212 - 212}],
+        }
+        settled, _ = led.settle(
+            vid, attestation(vid, 9_900_000, end=wall), ORACLE_PK,
+            now=wall, manual=True, cet_txid="ef" * 32,
+            cet_evidence=evidence)
+        self.assertEqual(settled["settlement"]["verification_clock"],
+                         "wall")
 
 
 class TestTermsRederivation(unittest.TestCase):

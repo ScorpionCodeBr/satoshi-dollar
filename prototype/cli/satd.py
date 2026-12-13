@@ -208,7 +208,9 @@ def main(argv=None):
         p.add_argument("--oracle-pubkey", required=True)
         p.add_argument("--cet-txid")
         p.add_argument("--now", type=int,
-                       help="verification time (default: wall clock)")
+                       help="rehearsal verification time, "
+                            "offline-fixture vaults only "
+                            "(default: wall clock)")
         if name == "settle":
             p.add_argument(
                 "--manual", action="store_true",
@@ -220,7 +222,9 @@ def main(argv=None):
     p.add_argument("--attestation", required=True)
     p.add_argument("--oracle-pubkey", required=True)
     p.add_argument("--cet-txid")
-    p.add_argument("--now", type=int)
+    p.add_argument("--now", type=int,
+                   help="rehearsal verification time, "
+                        "offline-fixture vaults only")
     p.add_argument("--manual", action="store_true",
                    help="label a below-trigger roll as manual "
                         "(Phase 1 WP5 acceptance only; recorded)")
@@ -241,7 +245,9 @@ def main(argv=None):
                    help="default attestation JSON (below the DLC floor)")
     p.add_argument("--oracle-pubkey", required=True)
     p.add_argument("--cet-txid")
-    p.add_argument("--now", type=int)
+    p.add_argument("--now", type=int,
+                   help="rehearsal verification time, "
+                        "offline-fixture vaults only")
 
     p = sub.add_parser("status")
     p.add_argument("vault_id", nargs="?")

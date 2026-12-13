@@ -339,6 +339,36 @@ class Ledger:
                 "refusing to fund, mint, settle, roll, or draw the "
                 "insurance fund against an edited record")
 
+    def _require_clock(self, vault, now):
+        """The verification clock is not a caller declaration.
+
+        Freshness (spec section 5.3: TWAP window ends within
+        10 minutes) and the maturity trigger (section 6.1) are both
+        decided against `now`, so a caller-supplied `now` decides
+        both: premise check 2026-12-13, a Signet-funded vault
+        settled on a 3-day-old attestation replayed with
+        now=twap_end, and another settled fee-free a week before
+        maturity with now=maturity_at and a future-dated maturity
+        attestation. A supplied clock far from wall time is a
+        rehearsal clock: it may only verify attestations for an
+        offline-fixture vault (the deterministic walkthroughs),
+        never for a Signet-funded one. Returns the clock label
+        recorded with the settlement."""
+        if now is None:
+            return "wall"
+        skew = abs(int(now) - int(time.time()))
+        if skew <= oracle.FRESHNESS_SECONDS:
+            return "wall"
+        mode = (vault.get("funding") or {}).get("mode")
+        if mode != "offline-fixture":
+            raise LedgerError(
+                f"verification time is {skew}s from wall clock; a "
+                "rehearsal clock may only settle, roll, redeem, or "
+                "default an offline-fixture vault, never a "
+                f"{mode!r}-funded one (freshness and maturity are "
+                "decided against wall time, spec sections 5.3/6.1)")
+        return "rehearsal-fixture"
+
     def _verify_attestation(self, vault, attestation, oracle_pubkey32, now,
                             allowed_types):
         # The attestation type is part of the authorization, not a
@@ -369,11 +399,13 @@ class Ledger:
         if bytes(oracle_pubkey32) != pinned:
             raise LedgerError(
                 "oracle pubkey does not match the key pinned at propose")
+        clock = self._require_clock(vault, now)
         failures = oracle.verify_attestation(
             attestation, pinned, vault["p0_cents"], now=now)
         if failures:
             raise LedgerError(
                 "attestation rejected: " + "; ".join(failures))
+        return clock
 
     def _require_trigger(self, vault, attestation, now, *, action,
                          manual=False):
@@ -591,8 +623,8 @@ class Ledger:
         self._require_terms(vault)
         allowed = ({"settlement"} if action == "redeem"
                    else {"maturity", "settlement"})
-        self._verify_attestation(vault, attestation, oracle_pubkey32, now,
-                                 allowed)
+        clock = self._verify_attestation(
+            vault, attestation, oracle_pubkey32, now, allowed)
         trigger = self._require_trigger(vault, attestation, now,
                                         action=action, manual=manual)
         p1_cents = attestation["price_usd_cents"]
@@ -609,6 +641,7 @@ class Ledger:
         vault["settlement"] = {
             "attested_price_cents": p1_cents,
             "trigger": trigger,
+            "verification_clock": clock,
             "cet": cet,
             "cet_txid": cet_txid,
             "cet_evidence": evidence,
@@ -968,8 +1001,8 @@ class Ledger:
             raise LedgerError(
                 "gap_default needs a 'default' attestation, not "
                 f"{attestation.get('attestation_type')!r}")
-        self._verify_attestation(vault, attestation, oracle_pubkey32, now,
-                                 {"default"})
+        clock = self._verify_attestation(
+            vault, attestation, oracle_pubkey32, now, {"default"})
         # The floor CET pays the user the whole vault total, HP 0;
         # the fund draw below is accounting on top of it and must
         # not happen against an unproven CET (see
@@ -992,6 +1025,7 @@ class Ledger:
         haircut_bps = -(-num // den) if remaining_sats else 0
         detail = {
             "kind": "gap_default",
+            "verification_clock": clock,
             "attested_price_cents": p1_cents,
             "owed_sats": owed,
             "vault_total_sats": vault["total_sats"],
@@ -1047,7 +1081,7 @@ class Ledger:
             raise LedgerError(
                 f"roll needs an ACTIVE vault, not {vault['state']}")
         self._require_terms(vault)
-        self._verify_attestation(
+        clock = self._verify_attestation(
             vault, attestation, oracle_pubkey32, now,
             {"roll_check", "settlement", "maturity"})
         trigger = self._require_trigger(vault, attestation, now,
@@ -1110,7 +1144,7 @@ class Ledger:
                          txids=txids, detail=detail, now=now)
         vault["settlement"] = {
             "attested_price_cents": p1_cents, "cet": cet,
-            "trigger": trigger,
+            "trigger": trigger, "verification_clock": clock,
             "cet_txid": cet_txid, "cet_evidence": evidence,
             "rolled": True,
         }

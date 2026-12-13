@@ -186,7 +186,10 @@ python3 satd.py --ledger /tmp/satd-ledger.json settle $V \
     --now 1796003600 --manual
 # --manual labels this pre-maturity fixture settle (spec section
 # 6.1 trigger gate); a maturity settle needs a maturity
-# attestation at/after maturity_at and no flag
+# attestation at/after maturity_at and no flag. --now is a
+# rehearsal clock: accepted only for offline-fixture vaults like
+# this walkthrough; a Signet-funded vault verifies freshness and
+# maturity against wall time (spec section 5.3)
 # expect: "state": "SETTLED" and cet user_sats 10101010, hp_sats 12121212
 #         (the +10% §8 row exactly)
 ```
