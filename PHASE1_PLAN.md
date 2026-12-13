@@ -1024,6 +1024,24 @@ Low-level builders keep fee 0 so the section 8 rows reproduce
 exactly. 69 Rust tests (was 68). WP5 itself still needs faucet
 coins.
 
+**Oracle keygen overwrite gate DONE 2026-12-13**
+(`prototype/satd-oracle/attest.py` `cmd_keygen` / `_load_key`):
+premise finding — the runbooks say `keygen` runs once, but
+nothing enforced it, so a second run silently replaced the
+oracle key (reproduced: two runs, two different public keys),
+orphaning every vault that pinned the old key at propose time
+and every announcement made under it; their CETs can then
+never adapt and collateral waits for the refund locktime.
+`keygen` now refuses when a key file exists — even a malformed
+one, since destroying it is an operator decision made by hand
+— creates the file exclusively (`O_EXCL`, mode 0600, directory
+0700) with an in-range secret drawn and validated before
+writing, and `_load_key` refuses anything but exactly the
+`{"secret_hex": ...}` object keygen writes (duplicate keys,
+extra fields, non-64-hex or out-of-range secrets refuse
+cleanly, never a traceback, never echoing the secret).
+45 oracle tests (was 44). WP5 itself still needs faucet coins.
+
 ### WP6 — Gap-crash and insurance-fund draw demonstration
 
 Demonstrate the failure path that the fund exists for, on the local ledger

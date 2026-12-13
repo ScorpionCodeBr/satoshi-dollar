@@ -473,6 +473,17 @@ prototype/
   carrying the whole joint-refund fee is allowed); low-level
   builders keep fee 0 for the section 8 rows. WP5 itself still
   needs faucet coins.
+- **Oracle keygen overwrite gate: done 2026-12-13**
+  (`satd-oracle/attest.py` `cmd_keygen` / `_load_key`, 45 oracle
+  tests). The runbooks said keygen runs once, but nothing
+  enforced it: a second run silently replaced the oracle key,
+  orphaning every vault that pinned the old key and every
+  announcement made under it. Keygen now refuses when a key
+  file exists (even malformed — destroying it is a manual
+  operator decision), creates it exclusively at mode 0600 with
+  an in-range secret validated before writing, and the loader
+  refuses anything but exactly the object keygen writes.
+  WP5 itself still needs faucet coins.
 
 ## Build and test
 

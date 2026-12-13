@@ -91,7 +91,8 @@ version:
 
 ```bash
 cd prototype/satd-oracle
-python3 attest.py keygen                  # once; secret stays OUTSIDE the repo
+python3 attest.py keygen                  # once only — re-runs are refused,
+                                          # never an overwrite; secret OUTSIDE repo
                                           # (~/.config/satd-oracle/, mode 0600)
 python3 attest.py bootstrap --minutes 60  # rebuild last hour from candles,
                                           # or run `sample` once a minute

@@ -48,9 +48,14 @@ nothing about settlement itself — the user still settles at the TWAP.
 
 ## 4. Keys
 
-- `python3 attest.py keygen` generates the single-oracle test key. The
-  secret lives at `~/.config/satd-oracle/oracle_key.json` (mode 0600),
-  **outside the repo** — it is never committed. Test key only.
+- `python3 attest.py keygen` generates the single-oracle test key, once.
+  The secret lives at `~/.config/satd-oracle/oracle_key.json` (mode 0600),
+  **outside the repo** — it is never committed. A second run is refused
+  and never overwrites, even a malformed key file: vaults pin this key
+  and announcements are made under it, so replacing it would orphan
+  their pre-signed CETs (premise check 2026-12-13). The loader likewise
+  refuses a key file that is not exactly the object keygen writes.
+  Test key only.
 - The oracle set id is `sha256(oracle public key)` (spec §3 requires a
   32-byte hash identifying the set and its aggregate key; the single
   signer is identified by the hash of its one public key).

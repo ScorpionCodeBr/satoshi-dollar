@@ -686,6 +686,62 @@ class TestOutcomeAttestation(unittest.TestCase):
                 evidence = f.read()
             self.assertNotIn("nonce_secret", evidence)
 
+    def test_cli_keygen_refuses_to_overwrite_oracle_key(self):
+        # Premise check 2026-12-13: keygen ran twice and silently
+        # replaced the oracle key, orphaning vaults that pinned
+        # the old key and announcements made under it. The second
+        # run must refuse and leave the key file byte-identical;
+        # a malformed key file is refused by the loader (never a
+        # traceback, never coerced) and keygen still will not
+        # destroy it.
+        import stat
+        import subprocess
+        import tempfile
+        here = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+        with tempfile.TemporaryDirectory() as tmp:
+            env = dict(os.environ, HOME=tmp,
+                       SATD_ORACLE_RUNS_DIR=os.path.join(tmp, "runs"))
+
+            def run(*argv):
+                return subprocess.run(
+                    [sys.executable, os.path.join(here, "attest.py"), *argv],
+                    capture_output=True, text=True, env=env)
+
+            self.assertEqual(run("keygen").returncode, 0)
+            key_file = os.path.join(
+                tmp, ".config", "satd-oracle", "oracle_key.json")
+            with open(key_file, "rb") as f:
+                original = f.read()
+            self.assertEqual(
+                stat.S_IMODE(os.stat(key_file).st_mode), 0o600)
+            second = run("keygen")
+            self.assertNotEqual(second.returncode, 0)
+            self.assertIn("REFUSE TO GENERATE",
+                          second.stdout + second.stderr)
+            with open(key_file, "rb") as f:
+                self.assertEqual(f.read(), original)
+            vid = self.VAULT_ID.hex()
+            for malformed in (
+                    '{"secret_hex": "%s", "secret_hex": "%s"}'
+                    % ("00" * 31 + "03", "00" * 31 + "04"),
+                    '{"secret_hex": "%s", "note": "unaudited"}'
+                    % ("00" * 31 + "03"),
+                    '{"secret_hex": "abcd"}',
+                    '{"secret_hex": "%s"}' % ("00" * 32),
+                    "not json"):
+                with open(key_file, "w") as f:
+                    f.write(malformed)
+                refused = run("announce", "--vault-id", vid)
+                self.assertNotEqual(refused.returncode, 0, malformed)
+                self.assertIn("REFUSE TO SIGN",
+                              refused.stdout + refused.stderr)
+                self.assertNotIn("Traceback",
+                                 refused.stdout + refused.stderr)
+                # Even a malformed key file is never overwritten.
+                self.assertNotEqual(run("keygen").returncode, 0)
+                with open(key_file) as f:
+                    self.assertEqual(f.read(), malformed)
+
 
 if __name__ == "__main__":
     unittest.main()

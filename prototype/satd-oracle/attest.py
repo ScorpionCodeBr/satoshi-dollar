@@ -3,9 +3,12 @@
 
 Usage (run from prototype/satd-oracle/):
   python3 attest.py keygen
-      Generate the single-oracle test key. The secret is stored OUTSIDE
-      the repo at ~/.config/satd-oracle/oracle_key.json (mode 0600) and
-      is never committed. Test key only; the oracle never holds funds.
+      Generate the single-oracle test key, once. The secret is stored
+      OUTSIDE the repo at ~/.config/satd-oracle/oracle_key.json (mode
+      0600) and is never committed. A second run is refused, never an
+      overwrite: vaults pin this key and announcements are made under
+      it, so replacing it would orphan every pre-signed CET. Test key
+      only; the oracle never holds funds.
   python3 attest.py sample
       Fetch the live spot median from the four sources and append one
       sample to samples.jsonl (the steady-state TWAP input).
@@ -63,11 +66,40 @@ EVENTS_DIR = os.path.expanduser("~/.config/satd-oracle/events")
 
 
 def _load_key():
-    if not os.path.exists(KEY_FILE):
+    """The oracle secret, exactly as `keygen` wrote it or refused.
+
+    Premise check 2026-12-13: the loader trusted the file — a
+    duplicate `secret_hex` key loaded last-wins, extra fields
+    passed, and a malformed file crashed with a traceback instead
+    of a refusal. A signing key is never coerced or guessed: one
+    JSON object, exactly the `secret_hex` field, 64 hex digits,
+    in secp256k1 range. The refusal never echoes the secret."""
+    if not os.path.lexists(KEY_FILE):
         sys.exit("no oracle key: run `python3 attest.py keygen` first")
-    with open(KEY_FILE) as f:
-        data = json.load(f)
-    return bytes.fromhex(data["secret_hex"])
+    try:
+        with open(KEY_FILE) as f:
+            data = json.load(
+                f, object_pairs_hook=_strict_json_object,
+                parse_constant=_reject_json_constant)
+    except (OSError, ValueError) as exc:
+        sys.exit(f"REFUSE TO SIGN: cannot read oracle key file "
+                 f"{KEY_FILE}: {exc}")
+    if not isinstance(data, dict) or set(data) != {"secret_hex"}:
+        sys.exit("REFUSE TO SIGN: oracle key file is not exactly "
+                 "the {\"secret_hex\": ...} object keygen writes")
+    secret_hex = data["secret_hex"]
+    if not isinstance(secret_hex, str) or len(secret_hex) != 64 \
+            or any(c not in "0123456789abcdefABCDEF"
+                   for c in secret_hex):
+        sys.exit("REFUSE TO SIGN: oracle secret_hex is not 64 hex "
+                 "digits (a 32-byte secret)")
+    secret = bytes.fromhex(secret_hex)
+    try:
+        pubkey_from_secret(secret)
+    except ValueError:
+        sys.exit("REFUSE TO SIGN: oracle secret is out of "
+                 "secp256k1 range")
+    return secret
 
 
 def _reject_json_constant(name):
@@ -141,12 +173,54 @@ def _load_samples():
 
 
 def cmd_keygen(_args):
-    secret = os.urandom(32)
-    os.makedirs(os.path.dirname(KEY_FILE), exist_ok=True)
-    with open(KEY_FILE, "w") as f:
-        json.dump({"secret_hex": secret.hex()}, f)
-    os.chmod(KEY_FILE, 0o600)
-    pub = pubkey_from_secret(secret)
+    # Premise check 2026-12-13: the runbooks say keygen runs once,
+    # but nothing enforced it — a second run silently replaced the
+    # oracle key, orphaning every vault that pinned the old key
+    # and every announcement made under it (their CETs can then
+    # never adapt; collateral waits for the refund locktime).
+    # Like `announce`, keygen refuses when its record exists, even
+    # a malformed one: destroying a key file is an operator
+    # decision made by hand, never a side effect of a re-run.
+    if os.path.lexists(KEY_FILE):
+        sys.exit(
+            "REFUSE TO GENERATE: an oracle key already exists at "
+            f"{KEY_FILE}. Vaults pin this key and announcements "
+            "are made under it; replacing it would orphan their "
+            "pre-signed CETs. Move the file aside by hand only if "
+            "no vault or announcement depends on it.")
+    # Draw until in range and derive the public key BEFORE
+    # writing, so the file can never hold an unusable secret.
+    while True:
+        secret = os.urandom(32)
+        try:
+            pub = pubkey_from_secret(secret)
+            break
+        except ValueError:
+            continue
+    key_dir = os.path.dirname(KEY_FILE)
+    os.makedirs(key_dir, exist_ok=True)
+    os.chmod(key_dir, 0o700)
+    try:
+        fd = os.open(KEY_FILE, os.O_WRONLY | os.O_CREAT | os.O_EXCL,
+                     0o600)
+    except FileExistsError:
+        sys.exit(
+            "REFUSE TO GENERATE: an oracle key already exists at "
+            f"{KEY_FILE} (created concurrently); it was not "
+            "overwritten.")
+    try:
+        with os.fdopen(fd, "w") as f:
+            json.dump({"secret_hex": secret.hex()}, f)
+            f.flush()
+            os.fsync(f.fileno())
+    except OSError as exc:
+        # Never leave a partial key file behind to block keygen
+        # forever; the file we just created exclusively is ours.
+        try:
+            os.unlink(KEY_FILE)
+        except OSError:
+            pass
+        sys.exit(f"cannot write oracle key file {KEY_FILE}: {exc}")
     print(f"oracle public key: {pub.hex()}")
     print(f"oracle_set_id:     {oracle.oracle_set_id(pub).hex()}")
     print(f"secret stored at {KEY_FILE} (mode 0600, outside the repo; test key only)")
