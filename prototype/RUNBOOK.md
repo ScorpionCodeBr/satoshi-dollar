@@ -254,8 +254,18 @@ Once coins exist, in order:
 2. Propose the vault at the live TWAP entry price (or the canonical
    $90,000 with vectors recomputed from the actual entry price);
    build the P2TR funding output to the Taproot-tweaked MuSig2
-   aggregate key (`prototype/satd-vault/src/tx.rs`); fund both sides
-   from real Signet UTXOs. CET fee rule (waterfall, spec §4.2): the
+   aggregate key (`prototype/satd-vault/src/tx.rs`). Construct both
+   funding transactions from real Signet UTXOs but do **not**
+   broadcast yet: with the two funding outpoints known, co-sign and
+   cross-verify the whole exit set first — all 301 CETs
+   (`presign_all_cets_two_inputs` / `verify_presigned_cets`), the
+   joint timeout refund (`sign_refund_tx_two_inputs` /
+   `verify_signed_refund`), and one partial-funding refund per side
+   (`sign_partial_refund_tx` / `verify_signed_partial_refund`, the
+   exit if the counterparty never funds; same locktime as the
+   joint refund). Only then broadcast both funding transactions.
+   Funding first would strand the lock in the 2-of-2 if co-signing
+   then fails or is refused. CET fee rule (waterfall, spec §4.2): the
    miner fee comes out of the HP share first — the user is paid
    exactly the §8 payout wherever that share can carry the fee — a
    dust HP remainder is omitted and folded into the fee, and any

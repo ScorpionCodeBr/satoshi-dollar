@@ -260,12 +260,24 @@ prototype/
   against the derived aggregate script, and the CET signers
   refuse foreign or role-swapped secrets pre-signing. WP5
   itself still needs faucet coins.
+- **Partial-funding refund: done 2026-12-13** (`satd-vault/src/tx.rs`
+  `partial_refund_tx` / `sign_partial_refund_tx` /
+  `verify_signed_partial_refund` /
+  `complete_signed_partial_refund`, 52 Rust tests). Spec section
+  3's one-side-never-funds failure had no exit: the joint refund
+  and every CET spend both funding UTXOs, so a lone lock could
+  never be reclaimed. Each side now co-signs a single-input
+  partial refund at setup — its own outpoint only, `C` minus fee
+  back to itself, same locktime as the joint refund, 111 vB
+  signed — with the same fail-closed verify/complete gates.
+  Regtest rehearsal covers the lone-lock leg: 52/52 checks. WP5
+  itself still needs faucet coins.
 
 ## Build and test
 
 ```bash
 cd prototype
-cargo test --offline   # 50 tests; dependencies are in the local cargo cache
+cargo test --offline   # 52 tests; dependencies are in the local cargo cache
 cargo clippy --offline --all-targets
 cargo fmt --check
 ```

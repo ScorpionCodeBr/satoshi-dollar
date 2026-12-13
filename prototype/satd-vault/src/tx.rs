@@ -948,6 +948,278 @@ pub fn complete_signed_refund(
     Ok(tx)
 }
 
+/// Which side of the vault a transaction or refund belongs to.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum VaultSide {
+    User,
+    Hp,
+}
+
+impl VaultSide {
+    fn label(self) -> &'static str {
+        match self {
+            VaultSide::User => "user",
+            VaultSide::Hp => "HP",
+        }
+    }
+
+    fn pubkey(self, terms: &VaultTerms) -> &[u8; 33] {
+        match self {
+            VaultSide::User => &terms.user_pubkey,
+            VaultSide::Hp => &terms.hp_pubkey,
+        }
+    }
+}
+
+/// Build one side's partial-funding refund (spec section 3 failure
+/// mode): spends ONLY that side's funding output and returns its
+/// `C` minus an explicit fee to that side's payout address, valid
+/// only at or after `refund_locktime`.
+///
+/// Why this exists alongside the two-input refund: if only one
+/// side ever funds, the joint refund and every CET spend a second
+/// funding UTXO that does not exist, so neither can ever confirm —
+/// the funded side's collateral would sit in the 2-of-2 forever if
+/// the counterparty then disappears or refuses to co-sign. Both
+/// partial refunds are therefore co-signed at setup, before either
+/// funding transaction is broadcast, at the SAME locktime as the
+/// joint refund: a partial refund can never unwind a live vault
+/// earlier than the joint timeout path already could, and after
+/// that height each side can reclaim its own lock even if the
+/// other side's UTXO is gone. The funded side bears the whole fee
+/// of its own refund (there is no counterparty output to split
+/// with); that is the price of the counterparty never funding.
+///
+/// Guards mirror `refund_tx_two_inputs`, fail-closed: nonzero
+/// locktime, the prevout pays the vault aggregate script derived
+/// from the terms and is exactly `C`, and the refund output stays
+/// above the P2TR dust limit.
+pub fn partial_refund_tx(
+    terms: &VaultTerms,
+    side: VaultSide,
+    funding_outpoint: OutPoint,
+    funding_txout: &TxOut,
+    refund_locktime: u32,
+    fee_sats: u64,
+) -> Result<Transaction, TxError> {
+    if refund_locktime == 0 {
+        return Err(TxError::InvalidTransaction(
+            "refund locktime must be nonzero: an immediately-valid refund unwinds the vault before maturity"
+                .into(),
+        ));
+    }
+    if funding_txout.script_pubkey != vault_funding_script(terms)? {
+        return Err(TxError::InvalidTransaction(
+            "funding output does not pay the vault aggregate address derived from the terms".into(),
+        ));
+    }
+    if funding_txout.value.to_sat() != terms.collateral_sats {
+        return Err(TxError::InvalidTransaction(format!(
+            "{} funding {} sats is not the collateral C {}; the partial refund returns C",
+            side.label(),
+            funding_txout.value.to_sat(),
+            terms.collateral_sats
+        )));
+    }
+    let refund_sats = terms
+        .collateral_sats
+        .checked_sub(fee_sats)
+        .filter(|sats| *sats > P2TR_DUST_SATS)
+        .ok_or_else(|| {
+            TxError::InvalidTransaction(format!(
+                "{} partial refund fee {fee_sats} leaves at most the P2TR dust limit {P2TR_DUST_SATS} of C {}",
+                side.label(),
+                terms.collateral_sats
+            ))
+        })?;
+    Ok(Transaction {
+        version: Version(2),
+        lock_time: LockTime::from_height(refund_locktime)
+            .map_err(|e| TxError::InvalidTransaction(format!("refund locktime: {e}")))?,
+        input: vec![TxIn {
+            previous_output: funding_outpoint,
+            script_sig: ScriptBuf::new(),
+            // ENABLE_LOCKTIME: final sequence would disable nLockTime.
+            sequence: Sequence::ENABLE_LOCKTIME_NO_RBF,
+            witness: Default::default(),
+        }],
+        output: vec![TxOut {
+            value: Amount::from_sat(refund_sats),
+            script_pubkey: payout_script_pubkey(side.pubkey(terms))?,
+        }],
+    })
+}
+
+/// A co-signed partial-funding refund: the unsigned single-input
+/// transaction, its plain MuSig2 signature under the
+/// Taproot-tweaked aggregate key, and the side, locktime and fee
+/// the signature commits to. Verified with
+/// `verify_signed_partial_refund` before funding; completed with
+/// `complete_signed_partial_refund` when the counterparty never
+/// funded (or the joint path is otherwise unavailable).
+#[derive(Debug, Clone)]
+pub struct SignedPartialRefund {
+    pub tx: Transaction,
+    pub signature: musig2::LiftedSignature,
+    pub side: VaultSide,
+    pub locktime: u32,
+    pub fee_sats: u64,
+}
+
+/// Co-sign one side's partial refund with both vault parties at
+/// setup, before either funding transaction is broadcast — after
+/// funding, a counterparty who never funded has no reason to sign
+/// and the lock is stranded. Signer keys must be the terms' party
+/// keys in role order, the prevout must pay the vault script, the
+/// two nonce seeds must differ, and the signature is verified
+/// before returning.
+#[allow(clippy::too_many_arguments)]
+pub fn sign_partial_refund_tx(
+    user_sk: &SecretKey,
+    hp_sk: &SecretKey,
+    terms: &VaultTerms,
+    side: VaultSide,
+    funding_outpoint: OutPoint,
+    funding_txout: &TxOut,
+    refund_locktime: u32,
+    fee_sats: u64,
+    user_nonce_seed: [u8; 32],
+    hp_nonce_seed: [u8; 32],
+) -> Result<SignedPartialRefund, TxError> {
+    if user_nonce_seed == hp_nonce_seed {
+        return Err(TxError::SigningFailed(
+            "nonce seeds must differ between signers".into(),
+        ));
+    }
+    let tx = partial_refund_tx(
+        terms,
+        side,
+        funding_outpoint,
+        funding_txout,
+        refund_locktime,
+        fee_sats,
+    )?;
+    let secp = Secp256k1::new();
+    let user_pk = PublicKey::from_secret_key(&secp, user_sk);
+    let hp_pk = PublicKey::from_secret_key(&secp, hp_sk);
+    check_party_keys(terms, &user_pk, &hp_pk, &[funding_txout])?;
+    let ctx = tweaked_key_agg_context(&user_pk, &hp_pk)?;
+    let tweaked_pk = PublicKey::from_slice(&tweaked_aggregate_pubkey(&user_pk, &hp_pk)?)
+        .map_err(|e| TxError::InvalidKeys(format!("bad tweaked aggregate key: {e}")))?;
+    let sighash = cet_sighash_input(&tx, &[funding_txout], 0)?;
+    let mut signers = [
+        (*user_sk, user_pk, user_nonce_seed),
+        (*hp_sk, hp_pk, hp_nonce_seed),
+    ];
+    signers.sort_by_key(|(_, pk, _)| pk.serialize());
+    let sig = sign_plain_with_context(&ctx, &signers, sighash)?;
+    verify_cet_signature(&tweaked_pk, &sig, &sighash).map_err(|e| {
+        TxError::SigningFailed(format!("partial refund signature does not verify: {e}"))
+    })?;
+    Ok(SignedPartialRefund {
+        tx,
+        signature: sig,
+        side,
+        locktime: refund_locktime,
+        fee_sats,
+    })
+}
+
+/// Independently verify a received co-signed partial refund before
+/// funding, mirroring `verify_signed_refund`. No secret keys: the
+/// recorded side, locktime and fee must equal the agreed ones, the
+/// transaction must equal the partial refund rebuilt from the
+/// terms, the agreed funding outpoint and that fee — so a refund
+/// for the other side, paying anyone else, returning less than
+/// `C` minus the agreed fee, carrying an earlier locktime, a
+/// final sequence, or a witness already attached fails — and the
+/// signature must verify over the input sighash under the
+/// Taproot-tweaked aggregate key.
+#[allow(clippy::too_many_arguments)]
+pub fn verify_signed_partial_refund(
+    refund: &SignedPartialRefund,
+    terms: &VaultTerms,
+    user_pk: &PublicKey,
+    hp_pk: &PublicKey,
+    expected_side: VaultSide,
+    funding_outpoint: OutPoint,
+    funding_txout: &TxOut,
+    expected_locktime: u32,
+    expected_fee_sats: u64,
+) -> Result<(), TxError> {
+    check_party_keys(terms, user_pk, hp_pk, &[funding_txout])?;
+    if refund.side != expected_side
+        || refund.locktime != expected_locktime
+        || refund.fee_sats != expected_fee_sats
+    {
+        return Err(TxError::InvalidTransaction(format!(
+            "partial refund records side {:?}, locktime {} and fee {} sats, agreed {expected_side:?}, {expected_locktime} and {expected_fee_sats}",
+            refund.side, refund.locktime, refund.fee_sats
+        )));
+    }
+    let rebuilt = partial_refund_tx(
+        terms,
+        expected_side,
+        funding_outpoint,
+        funding_txout,
+        expected_locktime,
+        expected_fee_sats,
+    )?;
+    if refund.tx != rebuilt {
+        return Err(TxError::InvalidTransaction(
+            "partial refund transaction does not match the rebuilt partial refund (outpoint, locktime, sequence, output or witness differs)"
+                .into(),
+        ));
+    }
+    let tweaked_pk = PublicKey::from_slice(&tweaked_aggregate_pubkey(user_pk, hp_pk)?)
+        .map_err(|e| TxError::InvalidKeys(format!("bad tweaked aggregate key: {e}")))?;
+    let sighash = cet_sighash_input(&refund.tx, &[funding_txout], 0)?;
+    verify_cet_signature(&tweaked_pk, &refund.signature, &sighash).map_err(|e| {
+        TxError::SigningFailed(format!("partial refund signature does not verify: {e}"))
+    })?;
+    Ok(())
+}
+
+/// Complete a co-signed partial refund into the broadcast-ready
+/// transaction: verify it exactly as `verify_signed_partial_refund`
+/// does, refuse a zero fee (it would not relay), and attach the
+/// signature as the input's key-path witness. Broadcasting — only
+/// at or after the locktime height — is the caller's step.
+#[allow(clippy::too_many_arguments)]
+pub fn complete_signed_partial_refund(
+    refund: &SignedPartialRefund,
+    terms: &VaultTerms,
+    user_pk: &PublicKey,
+    hp_pk: &PublicKey,
+    expected_side: VaultSide,
+    funding_outpoint: OutPoint,
+    funding_txout: &TxOut,
+    expected_locktime: u32,
+    expected_fee_sats: u64,
+) -> Result<Transaction, TxError> {
+    verify_signed_partial_refund(
+        refund,
+        terms,
+        user_pk,
+        hp_pk,
+        expected_side,
+        funding_outpoint,
+        funding_txout,
+        expected_locktime,
+        expected_fee_sats,
+    )?;
+    if expected_fee_sats == 0 {
+        return Err(TxError::InvalidTransaction(
+            "partial refund carries no fee and will not relay".into(),
+        ));
+    }
+    let mut tx = refund.tx.clone();
+    let sig_bytes: [u8; 64] =
+        secp256k1::schnorr::Signature::from(refund.signature.compact()).to_byte_array();
+    tx.input[0].witness = bitcoin::Witness::from_slice(&[sig_bytes]);
+    Ok(tx)
+}
+
 /// One pre-signed CET of the whole grid: the unsigned two-input
 /// transaction, one adaptor signature per input (both encrypted
 /// under this step's outcome point), that point, and the fee
@@ -2672,6 +2944,258 @@ mod tests {
             [&user_funding, &hp_funding],
             400_000,
             0,
+            0,
+        )
+        .is_err());
+    }
+
+    #[test]
+    fn partial_refund_reclaims_a_lone_lock() {
+        // Spec section 3 failure mode: only the user funds. The
+        // joint refund and every CET spend the HP funding UTXO
+        // that never existed, so the partial refund — co-signed at
+        // setup — is the only exit for the user's C.
+        let terms = canonical_terms();
+        let (user_funding, _hp_funding) = side_fundings();
+        let refund = sign_partial_refund_tx(
+            &secret(1),
+            &secret(2),
+            &terms,
+            VaultSide::User,
+            funding_outpoint(),
+            &user_funding,
+            400_000,
+            200,
+            [0x51; 32],
+            [0x61; 32],
+        )
+        .expect("partial refund co-signs at setup");
+        assert_eq!(refund.tx.input.len(), 1);
+        assert_eq!(refund.tx.input[0].previous_output, funding_outpoint());
+        assert_eq!(
+            refund.tx.input[0].sequence,
+            Sequence::ENABLE_LOCKTIME_NO_RBF
+        );
+        assert_eq!(refund.tx.lock_time, LockTime::from_height(400_000).unwrap());
+        assert_eq!(refund.tx.output.len(), 1);
+        assert_eq!(refund.tx.output[0].value.to_sat(), 11_111_111 - 200);
+        assert_eq!(
+            refund.tx.output[0].script_pubkey,
+            payout_script_pubkey(&terms.user_pubkey).expect("user payout script")
+        );
+        // The HP side's partial refund pays the HP, not the user.
+        let (_u, hp_funding) = side_fundings();
+        let hp_refund = sign_partial_refund_tx(
+            &secret(1),
+            &secret(2),
+            &terms,
+            VaultSide::Hp,
+            hp_funding_outpoint(),
+            &hp_funding,
+            400_000,
+            200,
+            [0x52; 32],
+            [0x62; 32],
+        )
+        .expect("HP partial refund co-signs");
+        assert_eq!(
+            hp_refund.tx.output[0].script_pubkey,
+            payout_script_pubkey(&terms.hp_pubkey).expect("HP payout script")
+        );
+        // Completion attaches the one key-path witness.
+        let completed = complete_signed_partial_refund(
+            &refund,
+            &terms,
+            &pubkey_of(&secret(1)),
+            &pubkey_of(&secret(2)),
+            VaultSide::User,
+            funding_outpoint(),
+            &user_funding,
+            400_000,
+            200,
+        )
+        .expect("partial refund completes");
+        assert_eq!(completed.input[0].witness.len(), 1);
+        // 1 P2TR input, 1 P2TR output.
+        assert_eq!(completed.vsize(), 111);
+    }
+
+    #[test]
+    fn partial_refund_verification_is_fail_closed() {
+        let terms = canonical_terms();
+        let (user_funding, hp_funding) = side_fundings();
+        let refund = sign_partial_refund_tx(
+            &secret(1),
+            &secret(2),
+            &terms,
+            VaultSide::User,
+            funding_outpoint(),
+            &user_funding,
+            400_000,
+            200,
+            [0x51; 32],
+            [0x61; 32],
+        )
+        .expect("partial refund signs");
+        let verify = |r: &SignedPartialRefund, side, locktime, fee| {
+            verify_signed_partial_refund(
+                r,
+                &terms,
+                &pubkey_of(&secret(1)),
+                &pubkey_of(&secret(2)),
+                side,
+                funding_outpoint(),
+                &user_funding,
+                locktime,
+                fee,
+            )
+        };
+        verify(&refund, VaultSide::User, 400_000, 200).expect("honest partial refund verifies");
+        // Wrong side / locktime / fee agreed values.
+        assert!(verify(&refund, VaultSide::Hp, 400_000, 200).is_err());
+        assert!(verify(&refund, VaultSide::User, 399_999, 200).is_err());
+        assert!(verify(&refund, VaultSide::User, 400_000, 201).is_err());
+        // Output skimmed by 1 sat (fee quietly larger).
+        let mut skimmed = refund.clone();
+        skimmed.tx.output[0].value = Amount::from_sat(11_111_111 - 201);
+        assert!(verify(&skimmed, VaultSide::User, 400_000, 200).is_err());
+        // Output redirected to the HP payout script.
+        let mut redirected = refund.clone();
+        redirected.tx.output[0].script_pubkey =
+            payout_script_pubkey(&terms.hp_pubkey).expect("HP payout script");
+        assert!(verify(&redirected, VaultSide::User, 400_000, 200).is_err());
+        // Earlier locktime in the transaction itself.
+        let mut early = refund.clone();
+        early.tx.lock_time = LockTime::from_height(399_999).unwrap();
+        assert!(verify(&early, VaultSide::User, 400_000, 200).is_err());
+        // Final sequence would disable the locktime.
+        let mut final_seq = refund.clone();
+        final_seq.tx.input[0].sequence = Sequence::MAX;
+        assert!(verify(&final_seq, VaultSide::User, 400_000, 200).is_err());
+        // Witness already attached: not the received shape.
+        let mut witnessed = refund.clone();
+        witnessed.tx.input[0].witness = bitcoin::Witness::from_slice(&[[7u8; 64]]);
+        assert!(verify(&witnessed, VaultSide::User, 400_000, 200).is_err());
+        // Foreign funding outpoint.
+        assert!(verify_signed_partial_refund(
+            &refund,
+            &terms,
+            &pubkey_of(&secret(1)),
+            &pubkey_of(&secret(2)),
+            VaultSide::User,
+            hp_funding_outpoint(),
+            &user_funding,
+            400_000,
+            200,
+        )
+        .is_err());
+        // Builder guards: zero locktime, dust-leaving fee, short
+        // prevout, prevout paying another script.
+        assert!(partial_refund_tx(
+            &terms,
+            VaultSide::User,
+            funding_outpoint(),
+            &user_funding,
+            0,
+            200,
+        )
+        .is_err());
+        assert!(partial_refund_tx(
+            &terms,
+            VaultSide::User,
+            funding_outpoint(),
+            &user_funding,
+            400_000,
+            11_111_111 - 330,
+        )
+        .is_err());
+        let mut short = user_funding.clone();
+        short.value = Amount::from_sat(short.value.to_sat() - 1);
+        assert!(partial_refund_tx(
+            &terms,
+            VaultSide::User,
+            funding_outpoint(),
+            &short,
+            400_000,
+            200,
+        )
+        .is_err());
+        let mut elsewhere = hp_funding.clone();
+        elsewhere.script_pubkey = payout_script_pubkey(&terms.hp_pubkey).expect("payout script");
+        assert!(partial_refund_tx(
+            &terms,
+            VaultSide::Hp,
+            hp_funding_outpoint(),
+            &elsewhere,
+            400_000,
+            200,
+        )
+        .is_err());
+        // Signing guards: foreign signer, role-swapped secrets,
+        // shared nonce seed.
+        assert!(sign_partial_refund_tx(
+            &secret(1),
+            &secret(3),
+            &terms,
+            VaultSide::User,
+            funding_outpoint(),
+            &user_funding,
+            400_000,
+            200,
+            [0x51; 32],
+            [0x61; 32],
+        )
+        .is_err());
+        assert!(sign_partial_refund_tx(
+            &secret(2),
+            &secret(1),
+            &terms,
+            VaultSide::User,
+            funding_outpoint(),
+            &user_funding,
+            400_000,
+            200,
+            [0x51; 32],
+            [0x61; 32],
+        )
+        .is_err());
+        assert!(sign_partial_refund_tx(
+            &secret(1),
+            &secret(2),
+            &terms,
+            VaultSide::User,
+            funding_outpoint(),
+            &user_funding,
+            400_000,
+            200,
+            [0x51; 32],
+            [0x51; 32],
+        )
+        .is_err());
+        // Zero-fee partial refund verifies as signed but completion
+        // refuses it: it would not relay.
+        let free = sign_partial_refund_tx(
+            &secret(1),
+            &secret(2),
+            &terms,
+            VaultSide::User,
+            funding_outpoint(),
+            &user_funding,
+            400_000,
+            0,
+            [0x53; 32],
+            [0x63; 32],
+        )
+        .expect("zero-fee partial refund signs");
+        assert!(complete_signed_partial_refund(
+            &free,
+            &terms,
+            &pubkey_of(&secret(1)),
+            &pubkey_of(&secret(2)),
+            VaultSide::User,
+            funding_outpoint(),
+            &user_funding,
+            400_000,
             0,
         )
         .is_err());

@@ -624,6 +624,28 @@ the pre-signing gate already did. 50 Rust tests, clippy + fmt
 clean. WP5 itself still needs faucet coins (wallets re-checked
 2026-12-13: 0 sats both sides, node at Signet block 0).
 
+**Partial-funding refund DONE 2026-12-13** (`satd-vault/src/tx.rs`
+`partial_refund_tx` / `sign_partial_refund_tx` /
+`verify_signed_partial_refund` / `complete_signed_partial_refund`,
+`VaultSide`): spec section 3's setup failure mode — only one side
+funds — had no transaction behind it. The joint refund and all
+301 CETs spend both funding UTXOs, so with the HP side missing
+none of them can ever confirm and the funded side's `C` would sit
+in the 2-of-2 forever if the counterparty disappears. Each side
+now also co-signs a single-input partial refund at setup (before
+either funding tx is broadcast; spec section 3 step 3 now states
+the order explicitly): spends only its own funding outpoint,
+returns `C` minus its fee to its payout address, same
+`refund_locktime` as the joint refund so it never unwinds a live
+vault earlier than the timeout path could. Verify/complete
+mirror the joint refund's fail-closed gates (side, outpoint,
+locktime, fee, output script/amount, sequence, witness shape,
+signature; zero fee refused at completion). 111 vB signed.
+Regtest rehearsal gained the lone-lock leg (user locks C3, HP
+never funds, partial refund non-final before locktime, confirms
+after returning C3 − 200 sats): 52/52 checks. 52 Rust tests,
+clippy + fmt clean. WP5 itself still needs faucet coins.
+
 ### WP6 — Gap-crash and insurance-fund draw demonstration
 
 Demonstrate the failure path that the fund exists for, on the local ledger

@@ -121,15 +121,33 @@ transaction. Both sides sign the terms before either locks funds.
    available hedge provider (or the user picks one).
 2. Both sides fetch `P0` from the oracle TWAP endpoint (§5.2) and sign the
    `VaultTerms`. Neither side may change `P0` after signing.
-3. Each side sends `C_sats` to the Taproot 2-of-2 address derived from
-   `user_pubkey` + `hp_pubkey` (MuSig2 aggregate key; see §4.1).
+3. Both sides construct (but do not yet broadcast) their funding
+   transactions, so the two funding outpoints are known, then co-sign
+   and cross-verify the full exit set against those outpoints: all
+   301 CETs (§4.2), the joint timeout refund (§4.3), and one
+   partial-funding refund per side (below). Only then does each side
+   broadcast its funding transaction, sending `C_sats` to the Taproot
+   2-of-2 address derived from `user_pubkey` + `hp_pubkey` (MuSig2
+   aggregate key; see §4.1). Funding first and co-signing after would
+   strand the lock in the 2-of-2 if the counterparty then refuses.
 4. The rollup verifies both funding transactions are confirmed (1 confirmation
    on Signet for Phase 1; 6 on mainnet later) and mints `M` SATD minus the
    mint fee. State: `ACTIVE`.
 
 **Failure modes at setup:** if only one side funds within 24 h, the funded
-side reclaims its lock via the refund path after `refund_locktime`; the vault
-goes to `CANCELLED`. No SATD is minted until both sides are confirmed.
+side reclaims its lock after `refund_locktime` via its **partial-funding
+refund**: a single-input transaction, co-signed at setup (step 3), that
+spends only that side's funding output and returns `C_sats` minus its fee
+to that side. The joint refund and every CET spend both funding outputs,
+so with one side missing neither can ever confirm — without the partial
+refund a lone lock would sit in the 2-of-2 forever if the counterparty
+disappears. Both partial refunds carry the same `refund_locktime` as the
+joint refund, so they never unwind a live vault earlier than the timeout
+path already could. The vault goes to `CANCELLED`. No SATD is minted until
+both sides are confirmed. (Prototype: `partial_refund_tx` /
+`sign_partial_refund_tx` / `verify_signed_partial_refund` /
+`complete_signed_partial_refund` in `prototype/satd-vault/src/tx.rs`;
+111 vB signed for the canonical vault, rehearsed on regtest.)
 
 ---
 
@@ -237,7 +255,10 @@ Phase 2+ generalization of the same equations).
 fallback in §5.5 applies (4-of-7 after a 48-hour timelock, settlement only).
 If still no attestation after 7 days, either party may spend via the refund
 path, splitting `T` 50/50 — a last resort that bounds the damage of a dead
-oracle set to a fair split, not a theft.
+oracle set to a fair split, not a theft. The per-side partial-funding
+refunds (§3) unlock at the same height and reclaim each side's own `C`
+independently, so a side can exit even if the other funding output is
+already spent or never existed.
 
 ---
 

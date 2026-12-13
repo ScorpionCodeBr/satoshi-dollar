@@ -36,6 +36,14 @@
 //!       valid only after the locktime height. Print the raw
 //!       transaction hex. MuSig2 nonce seeds are fresh OS randomness
 //!       per run.
+//!   regtest_cet partial-refund <p0_cents> <user|hp> <txid> <vout>
+//!                      <locktime_height> <fee_sats>
+//!       Co-sign one side's partial-funding refund (spec section 3
+//!       failure mode): spends only that side's funding output,
+//!       returns C minus the fee to that side, valid only after
+//!       the locktime. This is the exit when the counterparty
+//!       never funded — the joint refund and the CETs spend a
+//!       second UTXO that does not exist.
 
 use std::io::Read;
 use std::process::ExitCode;
@@ -46,8 +54,9 @@ use bitcoin::{Address, Network, OutPoint, Txid, Witness};
 use satd_vault::cet::{cet_for_price, cet_payout};
 use satd_vault::oracle::{adaptation_secret, announce, attest, outcome_message};
 use satd_vault::tx::{
-    complete_signed_refund, payout_script_pubkey, side_funding_txout,
-    sign_cet_tx_adaptor_two_inputs, sign_refund_tx_two_inputs, vault_funding_address,
+    complete_signed_partial_refund, complete_signed_refund, payout_script_pubkey,
+    side_funding_txout, sign_cet_tx_adaptor_two_inputs, sign_partial_refund_tx,
+    sign_refund_tx_two_inputs, vault_funding_address, VaultSide,
 };
 use satd_vault::{adapt_cet_signature, VaultTerms};
 use secp256k1::{PublicKey, Secp256k1, SecretKey};
@@ -215,6 +224,64 @@ fn cmd_refund(args: &[String]) -> Result<(), String> {
     Ok(())
 }
 
+fn cmd_partial_refund(args: &[String]) -> Result<(), String> {
+    if args.len() < 6 {
+        return Err("usage: partial-refund <p0_cents> <user|hp> <txid> <vout> \
+             <locktime_height> <fee_sats>"
+            .into());
+    }
+    let p0_cents = parse_cents(&args[0], "p0_cents")?;
+    let side = match args[1].as_str() {
+        "user" => VaultSide::User,
+        "hp" => VaultSide::Hp,
+        other => return Err(format!("bad side {other:?}: user or hp")),
+    };
+    let outpoint = parse_outpoint(&args[2], &args[3])?;
+    let locktime: u32 = args[4]
+        .parse()
+        .map_err(|e| format!("bad locktime_height {:?}: {e}", args[4]))?;
+    let fee_sats: u64 = args[5]
+        .parse()
+        .map_err(|e| format!("bad fee_sats {:?}: {e}", args[5]))?;
+
+    let terms = terms_at(p0_cents)?;
+    let funding = side_funding_txout(&terms).map_err(|e| e.to_string())?;
+    let refund = sign_partial_refund_tx(
+        &secret(1),
+        &secret(2),
+        &terms,
+        side,
+        outpoint,
+        &funding,
+        locktime,
+        fee_sats,
+        fresh_seed(),
+        fresh_seed(),
+    )
+    .map_err(|e| e.to_string())?;
+    // Complete through the library gate, as with the joint refund.
+    let tx = complete_signed_partial_refund(
+        &refund,
+        &terms,
+        &pubkey_of(&secret(1)),
+        &pubkey_of(&secret(2)),
+        side,
+        outpoint,
+        &funding,
+        locktime,
+        fee_sats,
+    )
+    .map_err(|e| e.to_string())?;
+
+    println!("partial_refund_txid={}", tx.compute_txid());
+    println!("partial_refund_vsize={}", tx.vsize());
+    println!("partial_refund_locktime={locktime}");
+    println!("partial_refund_sats={}", terms.collateral_sats - fee_sats);
+    println!("partial_refund_fee_sats={fee_sats}");
+    println!("partial_refund_hex={}", serialize_hex(&tx));
+    Ok(())
+}
+
 fn cmd_cet(args: &[String]) -> Result<(), String> {
     if args.len() < 7 {
         return Err("usage: cet <p0_cents> <p1_cents> <user_txid> <user_vout> \
@@ -305,8 +372,9 @@ fn main() -> ExitCode {
         Some("address") => cmd_address(&args[1..]),
         Some("cet") => cmd_cet(&args[1..]),
         Some("refund") => cmd_refund(&args[1..]),
+        Some("partial-refund") => cmd_partial_refund(&args[1..]),
         _ => Err(
-            "usage: regtest_cet address <regtest|signet> <p0_cents> <p1_cents> | cet ... | refund ...".into(),
+            "usage: regtest_cet address <regtest|signet> <p0_cents> <p1_cents> | cet ... | refund ... | partial-refund ...".into(),
         ),
     };
     match result {

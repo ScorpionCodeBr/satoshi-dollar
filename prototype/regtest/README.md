@@ -47,7 +47,14 @@ public and worthless):
    locktime height, accepted at the locktime, and confirms
    returning each side C3 minus its 106-sat fee share
    (12,345,573 sats, 212 vB).
-9. Chain accounting: HP net P&L on-chain is **-$188.19**, which
+9. Partial-funding leg (spec section 3 failure mode): the user
+   locks C3 alone into a fresh vault and the HP never funds, so
+   the joint refund and every CET spend a second UTXO that does
+   not exist. The user's partial refund co-signed at setup is
+   non-final before its locktime, then confirms returning
+   C3 minus its 200-sat fee (12,345,479 sats, 111 vB), spending
+   only the lone funding UTXO.
+10. Chain accounting: HP net P&L on-chain is **-$188.19**, which
    decomposes as simulate.py's exact-price `roll_chain` figure
    (-$153.85) minus $33.44 CET quantization minus $0.90 HP-borne
    fees, residual $0.0028. WP5 acceptance must therefore check
@@ -56,6 +63,7 @@ public and worthless):
 First run 2026-12-12 (single +10% settlement): 12/12 checks.
 Full roll chain 2026-12-13: 39/39 checks, height 109.
 Roll chain + refund leg 2026-12-13: 45/45 checks, height 115.
+Roll chain + refund + partial-funding leg 2026-12-13: 52/52 checks, height 123.
 
 What this does not prove: anything about Signet. Different chain,
 test keys, no faucet, no public broadcast, no oracle attestation
