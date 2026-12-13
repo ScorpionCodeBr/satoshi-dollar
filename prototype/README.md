@@ -356,6 +356,19 @@ prototype/
   `settlement_mismatch_vaults` and
   `insurance_fund_sats_mismatch`. WP5 itself still needs faucet
   coins.
+- **Cancel/refund gate: done 2026-12-13** (`cli/ledger.py`
+  `cancel` + `_refund_mismatches`, 72 CLI tests). `cancel()` was
+  unguarded: a FUNDED vault -- both collaterals locked --
+  cancelled in the second it funded, no refund transaction, no
+  timeout, `status()` clean. PROPOSED still cancels freely
+  (funding timeout / bad record, claiming no refund); FUNDED
+  cancels only at/after maturity + 7 days against joint-refund
+  evidence (both funding outpoints, each side C minus an equal
+  per-side fee share -- 11,111,005 sats a side at the 212-sat
+  refund fee), Signet evidence node-read and wall-clocked like
+  a CET. The recorded refund re-derives; a pre-guard FUNDED
+  cancellation without evidence is flagged
+  `refund_mismatch_vaults`. WP5 itself still needs faucet coins.
 
 ## Build and test
 

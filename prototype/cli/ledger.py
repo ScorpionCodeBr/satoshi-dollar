@@ -34,6 +34,8 @@ import vault_address  # noqa: E402
 
 SATS_PER_BTC = 100_000_000
 MATURITY_SECONDS = 604_800  # 7 days, spec section 3
+# Joint/partial refund unlock: maturity + 7 days (spec 4.3/3).
+REFUND_TIMEOUT_SECONDS = 604_800
 ROLL_TRIGGER_BPS = 3_000
 RANGE_MIN_BPS = 5_000
 RANGE_MAX_BPS = 20_000
@@ -631,10 +633,13 @@ class Ledger:
                 "another fee into an edited balance")
 
     def _cet_evidence_mismatches(self, vault, settlement, user_sats,
-                                 hp_sats):
-        """Recorded CET evidence re-derived from the funding record,
-        party keys, and settlement shares; [] when it is exactly
-        what _verify_cet_evidence would have stored."""
+                                 hp_sats, split="cet"):
+        """Recorded CET (or joint-refund) evidence re-derived from
+        the funding record, party keys, and shares; [] when it is
+        exactly what _verify_cet_evidence would have stored. The
+        refund split is equal per side (C minus a per-side fee
+        share, tx.rs refund_tx_two_inputs), never the CET fee
+        waterfall."""
         def is_int(value):
             return isinstance(value, int) and not isinstance(value, bool)
 
@@ -718,8 +723,12 @@ class Ledger:
                 or user_paid <= P2TR_DUST_SATS \
                 or 0 < hp_paid <= P2TR_DUST_SATS \
                 or fee_sats != user_sats + hp_sats - user_paid - hp_paid \
-                or (user_paid, hp_paid) != _cet_waterfall(
-                    user_sats, hp_sats, fee_sats):
+                or (split == "cet" and (user_paid, hp_paid)
+                    != _cet_waterfall(user_sats, hp_sats, fee_sats)) \
+                or (split == "refund" and not (
+                    user_paid == hp_paid
+                    and hp_paid > P2TR_DUST_SATS
+                    and fee_sats % 2 == 0)):
             mismatches.append("cet_outputs")
         return mismatches
 
@@ -1086,6 +1095,104 @@ class Ledger:
                 "accrue, settle, roll, or draw the insurance fund "
                 "against an edited record")
 
+    def _refund_mismatches(self, vault):
+        """Every way the recorded cancellation/refund disagrees
+        with the state, terms, funding, and transition log; []
+        when it is exactly what cancel() would have written.
+
+        Premise check 2026-12-13: cancel() was unguarded, so a
+        FUNDED vault -- both collaterals locked in the 2-of-2 --
+        cancelled in the same second it funded, with no refund
+        transaction, no timeout, and status() flagging nothing:
+        the ledger booked a terminal exit while the lock sat
+        untouched and unrecorded. Spec section 2 cancels a
+        PROPOSED vault on funding timeout; a FUNDED vault exits
+        only via activation or the joint refund after its
+        maturity + 7 day unlock (sections 3/4.3). Cancelling a
+        bad PROPOSED record stays allowed; cancelling FUNDED now
+        needs the refund evidence (both funding outpoints spent,
+        each side back C minus its fee share) at or after the
+        unlock, and the recorded refund re-derives here. A
+        pre-guard FUNDED cancellation without refund evidence is
+        flagged, never silently clean. Never raises."""
+        def is_int(value):
+            return isinstance(value, int) and not isinstance(value, bool)
+
+        state = vault.get("state")
+        if state not in TRANSITIONS:
+            return ["state"]
+        refund = vault.get("refund")
+        cancel_events = [
+            e for e in self.data.get("events") or []
+            if isinstance(e, dict)
+            and e.get("vault_id") == vault.get("vault_id")
+            and e.get("to") == "CANCELLED"]
+        if state != "CANCELLED":
+            return [] if refund is None and not cancel_events \
+                else ["refund"]
+        if len(cancel_events) != 1:
+            return ["cancel_event"]
+        event = cancel_events[0]
+        if event.get("from") == "PROPOSED":
+            # Funding timeout / bad record: nothing was locked, so
+            # no refund may be claimed.
+            if refund is not None or event.get("txids") != {} \
+                    or not isinstance(event.get("detail"), dict) \
+                    or set(event["detail"]) != {"reason"}:
+                return ["refund"]
+            return []
+        if event.get("from") != "FUNDED":
+            return ["cancel_event"]
+        mismatches = []
+        if not isinstance(refund, dict) or set(refund) != {
+                "refund_txid", "refund_evidence",
+                "verification_clock"}:
+            return ["refund"]
+        mint, p0 = vault.get("mint_cents"), vault.get("p0_cents")
+        created = vault.get("created_at")
+        if not (is_int(mint) and mint > 0 and is_int(p0) and p0 > 0
+                and is_int(created)):
+            return ["refund_terms"]
+        collateral = collateral_sats(mint, p0)
+        unlock_at = created + MATURITY_SECONDS + REFUND_TIMEOUT_SECONDS
+        if not is_int(event.get("ts")) or event["ts"] < unlock_at:
+            mismatches.append("refund_unlock")
+        if event.get("txids") != (
+                {"refund": refund.get("refund_txid")}
+                if refund.get("refund_txid") else {}):
+            mismatches.append("refund_txid")
+        detail = event.get("detail")
+        if not isinstance(detail, dict) \
+                or set(detail) != {"reason", "refund_unlock_at"} \
+                or detail.get("refund_unlock_at") != unlock_at:
+            mismatches.append("cancel_event")
+        funding_mode = (vault.get("funding") or {}).get("mode") \
+            if isinstance(vault.get("funding"), dict) else None
+        clock = refund.get("verification_clock")
+        if clock not in ("wall", "rehearsal-fixture") \
+                or (clock == "rehearsal-fixture"
+                    and funding_mode != "offline-fixture"):
+            mismatches.append("verification_clock")
+        mismatches += [
+            "refund_" + m for m in self._cet_evidence_mismatches(
+                vault,
+                {"cet_txid": refund.get("refund_txid"),
+                 "cet_evidence": refund.get("refund_evidence")},
+                collateral, collateral, split="refund")]
+        return mismatches
+
+    def _require_refund(self, vault):
+        """Refuse to move a vault whose cancellation/refund record
+        does not re-derive (see _refund_mismatches)."""
+        mismatches = self._refund_mismatches(vault)
+        if mismatches:
+            raise LedgerError(
+                "vault cancellation/refund record does not "
+                "re-derive from the state, terms, funding, and "
+                f"transition log: {', '.join(mismatches)}; "
+                "refusing to fund, mint, settle, roll, or draw "
+                "the insurance fund against an edited record")
+
     def _insurance_fund_sats_mismatch(self):
         """True when the BTC insurance-fund balance is not exactly
         the recorded seeds minus the recorded gap-default draws,
@@ -1273,7 +1380,7 @@ class Ledger:
         raise LedgerError(f"unknown trigger action {action!r}")
 
     def _verify_cet_evidence(self, vault, cet_txid, cet_evidence,
-                             user_sats, hp_sats):
+                             user_sats, hp_sats, split="cet"):
         """Bind a settlement to the CET that actually spent the lock.
 
         Premise check 2026-12-12: funding evidence was bound to the
@@ -1406,15 +1513,27 @@ class Ledger:
             raise LedgerError(
                 f"CET pays out {-fee_sats} sats more than the "
                 f"shares {user_sats} + {hp_sats}")
-        expected_user, expected_hp = _cet_waterfall(
-            user_sats, hp_sats, fee_sats)
-        if (user_paid, hp_paid) != (expected_user, expected_hp):
-            raise LedgerError(
-                f"CET pays user {user_paid} / HP {hp_paid} sats; "
-                f"the fee waterfall on shares {user_sats} / "
-                f"{hp_sats} with implied fee {fee_sats} pays "
-                f"{expected_user} / {expected_hp} -- no pre-signed "
-                "CET produces this split")
+        if split == "refund":
+            # Joint refund (tx.rs refund_tx_two_inputs): each side
+            # back C minus the same per-side fee share.
+            if user_paid != hp_paid or hp_paid <= P2TR_DUST_SATS \
+                    or fee_sats % 2:
+                raise LedgerError(
+                    f"refund pays user {user_paid} / HP {hp_paid} "
+                    f"sats on collateral {user_sats} per side; the "
+                    "pre-signed joint refund returns each side C "
+                    "minus an equal per-side fee share -- no other "
+                    "split is that refund")
+        else:
+            expected_user, expected_hp = _cet_waterfall(
+                user_sats, hp_sats, fee_sats)
+            if (user_paid, hp_paid) != (expected_user, expected_hp):
+                raise LedgerError(
+                    f"CET pays user {user_paid} / HP {hp_paid} sats; "
+                    f"the fee waterfall on shares {user_sats} / "
+                    f"{hp_sats} with implied fee {fee_sats} pays "
+                    f"{expected_user} / {expected_hp} -- no "
+                    "pre-signed CET produces this split")
         return {
             "mode": mode,
             "confirmations": confirmations,
@@ -1435,6 +1554,7 @@ class Ledger:
         self._require_funding(vault)
         self._require_activation(vault)
         self._require_settlement(vault)
+        self._require_refund(vault)
         allowed = ({"settlement"} if action == "redeem"
                    else {"maturity", "settlement"})
         clock = self._verify_attestation(
@@ -1540,6 +1660,7 @@ class Ledger:
             "satd_minted_cents": 0,
             "fees": [],
             "settlement": None,
+            "refund": None,
             "redeemable_immediately": False,
         }
         self.data["vaults"][vid] = vault
@@ -1575,6 +1696,10 @@ class Ledger:
             if settlement.get("cet_txid"):
                 booked.setdefault(settlement["cet_txid"], []).append(
                     (v.get("vault_id"), "cet_txid"))
+            refund = v.get("refund") or {}
+            if isinstance(refund, dict) and refund.get("refund_txid"):
+                booked.setdefault(refund["refund_txid"], []).append(
+                    (v.get("vault_id"), "refund_txid"))
         return booked
 
     def _check_txid_free(self, txid, role):
@@ -1648,6 +1773,7 @@ class Ledger:
         self._require_funding(vault)
         self._require_activation(vault)
         self._require_settlement(vault)
+        self._require_refund(vault)
         if mode not in ("signet", "offline-fixture"):
             raise LedgerError(f"unknown funding mode: {mode}")
         if mode == "offline-fixture" and not (
@@ -1720,6 +1846,7 @@ class Ledger:
         self._require_funding(vault)
         self._require_activation(vault)
         self._require_settlement(vault)
+        self._require_refund(vault)
         self._require_insurance_fund_cents()
         fee_cents = vault["mint_cents"] * MINT_FEE_BPS // 10_000
         self._transition(vault, "ACTIVE", now=now,
@@ -1738,6 +1865,7 @@ class Ledger:
         self._require_funding(vault)
         self._require_activation(vault)
         self._require_settlement(vault)
+        self._require_refund(vault)
         if vault["state"] != "ACTIVE":
             raise LedgerError("stability fee accrues only on an ACTIVE vault")
         if days <= 0:
@@ -1830,6 +1958,7 @@ class Ledger:
         self._require_funding(vault)
         self._require_activation(vault)
         self._require_settlement(vault)
+        self._require_refund(vault)
         self._require_insurance_fund_sats()
         if attestation.get("attestation_type") != "default":
             raise LedgerError(
@@ -1918,6 +2047,7 @@ class Ledger:
         self._require_funding(vault)
         self._require_activation(vault)
         self._require_settlement(vault)
+        self._require_refund(vault)
         clock = self._verify_attestation(
             vault, attestation, oracle_pubkey32, now,
             {"roll_check", "settlement", "maturity"})
@@ -2026,10 +2156,79 @@ class Ledger:
         self.save()
         return vault, new_vault, detail
 
-    def cancel(self, vault_id_hex, now=None, reason="funding timeout"):
+    def cancel(self, vault_id_hex, now=None, reason="funding timeout",
+               refund_txid=None, refund_evidence=None):
+        """PROPOSED -> CANCELLED (funding timeout; also the safe
+        exit for a bad record, so no re-derivation is demanded),
+        or FUNDED -> CANCELLED only through the joint refund:
+        at/after maturity + 7 days, against refund evidence
+        spending both funding outpoints and returning each side
+        C minus its fee share (spec sections 2/3/4.3). A FUNDED
+        vault cancelled without that booked a terminal exit
+        while both collaterals sat locked and unrecorded
+        (premise check 2026-12-13)."""
         vault = self._vault(vault_id_hex)
-        self._transition(vault, "CANCELLED", now=now,
-                         detail={"reason": reason})
+        if vault["state"] == "PROPOSED":
+            if refund_txid is not None or refund_evidence is not None:
+                raise LedgerError(
+                    "a PROPOSED vault locked nothing; no refund "
+                    "may be claimed for its cancellation")
+            self._transition(vault, "CANCELLED", now=now,
+                             detail={"reason": reason})
+            self.save()
+            return vault
+        if vault["state"] != "FUNDED":
+            raise LedgerError(
+                f"cancel needs a PROPOSED or FUNDED vault, not "
+                f"{vault['state']}")
+        if (self._terms_mismatches(vault)
+                or self._funding_mismatches(vault)
+                or self._activation_mismatches(vault)
+                or self._settlement_mismatches(vault)
+                or self._refund_mismatches(vault)):
+            # A record that does not re-derive books no trustworthy
+            # lock (edited FUNDED, phantom mint): cancel stays the
+            # safe exit for a bad record, and the cancellation
+            # itself is flagged refund_mismatch_vaults forever --
+            # never silently clean. An honest FUNDED record
+            # re-derives and takes the refund gate below.
+            if refund_txid is not None or refund_evidence is not None:
+                raise LedgerError(
+                    "a vault record that does not re-derive cannot "
+                    "claim a refund; cancel it plainly and it stays "
+                    "flagged")
+            self._transition(vault, "CANCELLED", now=now,
+                             detail={"reason": reason})
+            self.save()
+            return vault
+        clock = self._require_clock(vault, now)
+        effective_now = int(time.time()) if now is None else int(now)
+        unlock_at = (vault["created_at"] + MATURITY_SECONDS
+                     + REFUND_TIMEOUT_SECONDS)
+        if effective_now < unlock_at:
+            raise LedgerError(
+                f"joint refund unlocks at maturity + 7 days "
+                f"({unlock_at}); cancelling a FUNDED vault at "
+                f"{effective_now} would book an exit the locked "
+                "collateral cannot take")
+        if not refund_txid:
+            raise LedgerError(
+                "cancelling a FUNDED vault needs the joint refund "
+                "transaction id; an unrecorded refund is the "
+                "stranded lock this gate exists to prevent")
+        collateral = vault["collateral_sats_per_side"]
+        evidence = self._verify_cet_evidence(
+            vault, refund_txid, refund_evidence,
+            collateral, collateral, split="refund")
+        vault["refund"] = {
+            "refund_txid": refund_txid,
+            "refund_evidence": evidence,
+            "verification_clock": clock,
+        }
+        self._transition(
+            vault, "CANCELLED", now=now,
+            txids={"refund": refund_txid} if refund_txid else {},
+            detail={"reason": reason, "refund_unlock_at": unlock_at})
         self.save()
         return vault
 
@@ -2105,6 +2304,14 @@ class Ledger:
             "settlement_mismatch_vaults": sorted(
                 v["vault_id"] for v in self.data["vaults"].values()
                 if self._settlement_mismatches(v)),
+            # Cancellation/refund records that do not re-derive
+            # (FUNDED cancelled with no refund evidence or before
+            # the maturity + 7 day unlock, refund split edited):
+            # operations refuse these vaults (premise check
+            # 2026-12-13).
+            "refund_mismatch_vaults": sorted(
+                v["vault_id"] for v in self.data["vaults"].values()
+                if self._refund_mismatches(v)),
             "insurance_fund_cents_mismatch":
                 self._insurance_fund_cents_mismatch(),
             # BTC fund balance that is not recorded seeds minus

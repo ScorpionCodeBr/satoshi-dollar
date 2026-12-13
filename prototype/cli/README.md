@@ -209,7 +209,7 @@ is what the node evidence at settlement time is for.
 
 ```
 cd prototype/cli
-python3 -m unittest discover -s tests -v   # 68 tests, no network
+python3 -m unittest discover -s tests -v   # 72 tests, no network
 ```
 
 Test keys in the tests are the integers 1, 2, 3 as secrets — public,

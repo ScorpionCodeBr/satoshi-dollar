@@ -1555,5 +1555,160 @@ class TestSettlementRecordRederivation(unittest.TestCase):
                          [])
 
 
+
+class TestCancelRefundGate(unittest.TestCase):
+    """Premise check 2026-12-13: cancel() was unguarded.
+
+    A FUNDED vault (both collaterals locked) cancelled in the
+    second it funded, no refund, no timeout, status clean. Now
+    PROPOSED cancels freely (funding timeout / bad record) and
+    FUNDED cancels only through the joint refund at/after
+    maturity + 7 days, evidence-bound like a CET but with the
+    equal per-side fee split (212 vB refund, 106 sats per side).
+    """
+
+    UNLOCK = CREATED + 604_800 + 604_800
+
+    def funded(self, led):
+        vault = led.propose(user_pubkey33=USER_PK, hp_pubkey33=HP_PK,
+                            oracle_pubkey32=ORACLE_PK,
+                            mint_cents=MINT_CENTS, p0_cents=P0_CENTS,
+                            created_at=CREATED)
+        led.fund(vault["vault_id"], user_txid="fixture-cu",
+                 hp_txid="fixture-ch", user_confirmations=1,
+                 hp_confirmations=1, mode="offline-fixture",
+                 now=CREATED,
+                 user_funding_output={
+                     "address": vault["funding_address"],
+                     "sats": 11_111_111, "vout": 0},
+                 hp_funding_output={
+                     "address": vault["funding_address"],
+                     "sats": 11_111_111, "vout": 1})
+        return vault
+
+    def evidence(self, vault, user_sats, hp_sats):
+        return {
+            "confirmations": 1,
+            "inputs": [{"txid": "fixture-cu", "vout": 0},
+                       {"txid": "fixture-ch", "vout": 1}],
+            "outputs": [
+                {"address": vault["user_payout_address"],
+                 "sats": user_sats},
+                {"address": vault["hp_payout_address"],
+                 "sats": hp_sats}],
+        }
+
+    def test_funded_cancel_needs_unlock_and_refund_evidence(self):
+        led = ledger_mod.Ledger()
+        vault = self.funded(led)
+        vid = vault["vault_id"]
+        good = self.evidence(vault, 11_111_111 - 106,
+                             11_111_111 - 106)
+        bad = [
+            dict(now=CREATED),                       # same second
+            dict(now=self.UNLOCK - 1,                # before unlock
+                 refund_txid="fixture-refund",
+                 refund_evidence=good),
+            dict(now=self.UNLOCK),                   # no refund id
+            dict(now=self.UNLOCK, refund_txid="ef" * 32,
+                 refund_evidence=good),              # signet-looking
+            dict(now=self.UNLOCK, refund_txid="fixture-refund",
+                 refund_evidence=self.evidence(
+                     vault, 11_111_111, 11_111_111 - 212)),  # unequal
+        ]
+        for kwargs in bad:
+            with self.assertRaises(ledger_mod.LedgerError):
+                led.cancel(vid, **kwargs)
+            self.assertEqual(led.status(vid)["state"], "FUNDED")
+        cancelled = led.cancel(vid, now=self.UNLOCK,
+                               refund_txid="fixture-refund",
+                               refund_evidence=good)
+        self.assertEqual(cancelled["state"], "CANCELLED")
+        self.assertEqual(
+            cancelled["refund"]["refund_evidence"]["fee_sats"], 212)
+        self.assertEqual(led.status()["refund_mismatch_vaults"], [])
+        # The refund txid is booked: it backs no other role.
+        with self.assertRaises(ledger_mod.LedgerError):
+            led.fund(vid, user_txid="fixture-refund",
+                     hp_txid="fixture-x", user_confirmations=1,
+                     hp_confirmations=1, mode="offline-fixture")
+
+    def test_proposed_cancel_stays_free_but_claims_no_refund(self):
+        led = ledger_mod.Ledger()
+        vault = led.propose(user_pubkey33=USER_PK, hp_pubkey33=HP_PK,
+                            oracle_pubkey32=ORACLE_PK,
+                            mint_cents=MINT_CENTS, p0_cents=P0_CENTS,
+                            created_at=CREATED)
+        vid = vault["vault_id"]
+        with self.assertRaises(ledger_mod.LedgerError):
+            led.cancel(vid, now=CREATED,
+                       refund_txid="fixture-refund")
+        led.cancel(vid, now=CREATED)
+        self.assertEqual(led.status(vid)["state"], "CANCELLED")
+        self.assertEqual(led.status()["refund_mismatch_vaults"], [])
+
+    def test_edited_funded_cancellation_is_flagged(self):
+        led = ledger_mod.Ledger()
+        vault = self.funded(led)
+        vid = vault["vault_id"]
+        # Pre-guard / hand-edited: terminal with no refund record.
+        led.data["vaults"][vid]["state"] = "CANCELLED"
+        led.data["events"].append({
+            "ts": CREATED, "vault_id": vid, "from": "FUNDED",
+            "to": "CANCELLED", "attestation": None, "txids": {},
+            "detail": {"reason": "funding timeout"}})
+        self.assertEqual(led.status()["refund_mismatch_vaults"], [vid])
+        # A bad FUNDED record still cancels (safe exit), flagged.
+        led2 = ledger_mod.Ledger()
+        vault2 = self.funded(led2)
+        led2.data["vaults"][vault2["vault_id"]][
+            "satd_minted_cents"] = 999_000
+        led2.cancel(vault2["vault_id"], now=CREATED)
+        self.assertEqual(
+            led2.status(vault2["vault_id"])["state"], "CANCELLED")
+        self.assertEqual(led2.status()["refund_mismatch_vaults"],
+                         [vault2["vault_id"]])
+
+    def test_signet_funded_cancel_needs_node_evidence(self):
+        led = ledger_mod.Ledger()
+        wall = int(time.time())
+        created = wall - 2 * 604_800 - 3600  # unlock an hour ago
+        vault = led.propose(user_pubkey33=USER_PK, hp_pubkey33=HP_PK,
+                            oracle_pubkey32=ORACLE_PK,
+                            mint_cents=MINT_CENTS, p0_cents=P0_CENTS,
+                            created_at=created)
+        vid = vault["vault_id"]
+        addr = vault["funding_address"]
+        led.fund(vid, user_txid="ab" * 32, hp_txid="cd" * 32,
+                 user_confirmations=1, hp_confirmations=1,
+                 mode="signet",
+                 user_funding_output={"address": addr,
+                                      "sats": 11_111_111, "vout": 0},
+                 hp_funding_output={"address": addr,
+                                    "sats": 11_111_111, "vout": 1},
+                 now=created)
+        evidence = {
+            "confirmations": 1,
+            "inputs": [{"txid": "ab" * 32, "vout": 0},
+                       {"txid": "cd" * 32, "vout": 1}],
+            "outputs": [
+                {"address": vault["user_payout_address"],
+                 "sats": 11_111_111 - 106},
+                {"address": vault["hp_payout_address"],
+                 "sats": 11_111_111 - 106}],
+        }
+        with self.assertRaises(ledger_mod.LedgerError):
+            led.cancel(vid, now=wall)  # bare, no refund evidence
+        with self.assertRaises(ledger_mod.LedgerError):
+            led.cancel(vid, now=created + 2 * 604_800,
+                       refund_txid="ef" * 32,
+                       refund_evidence=evidence)  # rehearsal clock
+        cancelled = led.cancel(vid, now=wall,
+                               refund_txid="ef" * 32,
+                               refund_evidence=evidence)
+        self.assertEqual(cancelled["state"], "CANCELLED")
+        self.assertEqual(led.status()["refund_mismatch_vaults"], [])
+
+
 if __name__ == "__main__":
     unittest.main()

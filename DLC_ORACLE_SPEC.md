@@ -73,7 +73,7 @@ PROPOSED -> FUNDED -> ACTIVE -> SETTLING -> SETTLED
 | `SETTLING` | Oracle attestation requested for price `P1` | Valid 5-of-7 attestation -> payout CET broadcast -> `SETTLED` |
 | `ROLLING` | Settlement done; new vault opens at `P0_new = P1` | New vault `FUNDED` -> `ACTIVE`; old vault -> `SETTLED` |
 | `SETTLED` | Payout executed; vault closed | Terminal |
-| `CANCELLED` | Funding timed out or one side never locked | Terminal; any partial lock refunded by timeout path |
+| `CANCELLED` | Funding timed out or one side never locked | Terminal; any partial lock refunded by timeout path. A `FUNDED` vault (both sides locked) cancels only through the joint refund at/after maturity + 7 days, evidence-bound like a CET (both funding outpoints spent, each side back `C` minus its fee share); cancelling it earlier or without refund evidence books a terminal exit while the lock sits untouched (prototype premise check 2026-12-13: `Ledger.cancel` gate + `_refund_mismatches`, flagged as `refund_mismatch_vaults`) |
 | `DEFAULTED` | Gap crash: vault total < `M` at settlement | Insurance fund covers shortfall (§7); remainder is a pro-rata haircut; terminal |
 
 **Invariants (must hold in every state):**
