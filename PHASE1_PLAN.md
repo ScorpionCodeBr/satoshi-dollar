@@ -485,6 +485,29 @@ two-input CET. 42 Rust tests (was 39), clippy + fmt clean. WP5
 itself still needs faucet coins (wallets re-checked 2026-12-13:
 0 sats both sides).
 
+**Whole-grid CET pre-signing gate DONE 2026-12-13**
+(`satd-vault/src/tx.rs` `presign_all_cets_two_inputs` +
+`verify_presigned_cets`): until now the crate signed one CET at a
+time and nothing proved the other 300 existed or verified — after
+funding, a party refusing to co-sign a missing CET leaves only the
+refund timelock. The gate pre-signs all 301 steps (both inputs,
+each under its own outcome point), verifies every adaptor
+signature before returning, and the counterparty re-verifies the
+received set with no secret keys (exact grid order, each
+transaction rebuilt from terms/prevouts/capped fee, announcement
+points, both signatures) before broadcasting funding. Signer keys
+must match the terms and both prevouts must pay the vault
+aggregate address; zero/equal master nonce seeds and a degenerate
+announcement (nonce = oracle key) are refused; per-signing nonce
+seeds derive from the master seed bound to vault, step and input.
+Fee capped at the HP share per CET, so the floor CET (HP share 0)
+carries fee 0 and a zero-value HP output — it will not relay
+as-is; who pays at the floor is a recorded open WP5 question, not
+decided here. Floor/+10%/cap CETs adapt with their own attestation
+in tests; a neighbouring step's attestation adapts nothing.
+45 Rust tests (was 42), clippy + fmt clean. WP5 itself still
+needs faucet coins.
+
 ### WP6 — Gap-crash and insurance-fund draw demonstration
 
 Demonstrate the failure path that the fund exists for, on the local ledger

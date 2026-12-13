@@ -56,8 +56,11 @@ use musig2::{AdaptorSignature, KeyAggContext};
 use secp256k1::{PublicKey, Secp256k1, SecretKey, XOnlyPublicKey};
 use sha2::{Digest, Sha256};
 
-use crate::adaptor::{sign_adaptor_with_context, sign_plain_with_context, AdaptorError};
-use crate::cet::CetPayout;
+use crate::adaptor::{
+    sign_adaptor_with_context, sign_plain_with_context, verify_cet_adaptor, AdaptorError,
+};
+use crate::cet::{all_cets, CetPayout, CET_COUNT};
+use crate::oracle::{outcome_message, OracleAnnouncement};
 use crate::terms::VaultTerms;
 
 /// Error building a CET transaction or its sighash.
@@ -682,6 +685,266 @@ pub fn sign_refund_tx_two_inputs(
         sigs.push(sign_plain_with_context(&ctx, &signers, sighash)?);
     }
     Ok((tx, [sigs[0], sigs[1]]))
+}
+
+/// One pre-signed CET of the whole grid: the unsigned two-input
+/// transaction, one adaptor signature per input (both encrypted
+/// under this step's outcome point), that point, and the fee
+/// actually taken from the HP share (see `presign_all_cets_two_inputs`).
+#[derive(Debug, Clone)]
+pub struct PresignedCet {
+    pub payout: CetPayout,
+    pub tx: Transaction,
+    pub adaptor_sigs: [AdaptorSignature; 2],
+    pub adaptor_point: [u8; 33],
+    pub fee_sats: u64,
+}
+
+/// The funding script both prevouts must pay: the P2TR script of
+/// the two signers' aggregate internal key. A CET signed by that
+/// aggregate can spend nothing else, so a funding output paying
+/// any other script would strand the vault on the refund timelock.
+fn expected_funding_script(user_pk: &PublicKey, hp_pk: &PublicKey) -> Result<ScriptBuf, TxError> {
+    p2tr_script_pubkey(&aggregate_internal_key(user_pk, hp_pk)?)
+}
+
+fn check_party_keys(
+    terms: &VaultTerms,
+    user_pk: &PublicKey,
+    hp_pk: &PublicKey,
+    funding_txouts: [&TxOut; 2],
+) -> Result<(), TxError> {
+    if terms.user_pubkey != user_pk.serialize() || terms.hp_pubkey != hp_pk.serialize() {
+        return Err(TxError::InvalidKeys(
+            "signer keys do not match the vault terms' party keys".into(),
+        ));
+    }
+    let expected = expected_funding_script(user_pk, hp_pk)?;
+    if funding_txouts.iter().any(|o| o.script_pubkey != expected) {
+        return Err(TxError::InvalidTransaction(
+            "funding outputs do not pay the vault aggregate address".into(),
+        ));
+    }
+    Ok(())
+}
+
+/// Pre-sign the whole CET grid — all 301 steps, both inputs —
+/// before funding, and verify every adaptor signature before
+/// returning.
+///
+/// This is the setup gate WP5 cannot skip: once either funding
+/// transaction is broadcast, a party that has not yet co-signed a
+/// CET can refuse, and the other side's only exit is the refund
+/// timelock (7 days past maturity). Until now the crate could sign
+/// one CET at a time and nothing proved the other 300 existed or
+/// verified. Here a missing, mis-priced or bad-signature CET fails
+/// at setup, while walking away is still free. The receiving party
+/// re-checks the set independently with `verify_presigned_cets`
+/// before broadcasting its funding transaction.
+///
+/// Each step is encrypted under its own outcome point
+/// `T(m) = R + e(m)*P` from the oracle's announcement, so the
+/// attestation scalar for the settled step adapts that CET's two
+/// input signatures and no other step's. An announcement whose
+/// nonce key equals the oracle key is refused: the nonce must be
+/// fresh per vault event (see `crate::oracle`).
+///
+/// Nonce seeds: one secret master seed per signer, fresh per
+/// vault; the per-signing seed is
+/// `SHA-256(domain || seed || vault_id || step || input_index)`,
+/// so no MuSig2 secret nonce repeats across the 602 signings
+/// (reuse across messages leaks the signer's key). Zero or equal
+/// master seeds are refused — a predictable seed makes the nonce
+/// predictable, which leaks the key from a single partial.
+///
+/// Fee: `fee_sats` comes out of the HP share per CET, capped at
+/// that share. At the floor step the HP share is 0, so that CET
+/// carries no fee and a zero-value HP output as built; it will
+/// not relay as-is. Who pays at the floor (user share, CPFP from
+/// the user's output, or a fee-bump reserve) is a recorded open
+/// question for WP5, not silently decided here. The fee actually
+/// taken is recorded per CET in `PresignedCet::fee_sats`.
+#[allow(clippy::too_many_arguments)]
+pub fn presign_all_cets_two_inputs(
+    user_sk: &SecretKey,
+    hp_sk: &SecretKey,
+    announcement: &OracleAnnouncement,
+    terms: &VaultTerms,
+    user_funding_outpoint: OutPoint,
+    hp_funding_outpoint: OutPoint,
+    funding_txouts: [&TxOut; 2],
+    fee_sats: u64,
+    user_seed: [u8; 32],
+    hp_seed: [u8; 32],
+) -> Result<Vec<PresignedCet>, TxError> {
+    if user_seed == [0u8; 32] || hp_seed == [0u8; 32] || user_seed == hp_seed {
+        return Err(TxError::SigningFailed(
+            "master nonce seeds must be nonzero, distinct secret randomness".into(),
+        ));
+    }
+    if announcement.oracle_xonly == announcement.nonce_xonly {
+        return Err(TxError::InvalidKeys(
+            "oracle announcement nonce equals the oracle key; use a fresh nonce".into(),
+        ));
+    }
+    let secp = Secp256k1::new();
+    let user_pk = PublicKey::from_secret_key(&secp, user_sk);
+    let hp_pk = PublicKey::from_secret_key(&secp, hp_sk);
+    check_party_keys(terms, &user_pk, &hp_pk, funding_txouts)?;
+    let tweaked_pk = PublicKey::from_slice(&tweaked_aggregate_pubkey(&user_pk, &hp_pk)?)
+        .map_err(|e| TxError::InvalidKeys(format!("bad tweaked aggregate key: {e}")))?;
+
+    let derive_seed = |seed: &[u8; 32], step: u32, input_index: u32| -> [u8; 32] {
+        let mut hasher = Sha256::new();
+        hasher.update(b"SATD-CET-NONCE-SEED-v1");
+        hasher.update(seed);
+        hasher.update(terms.vault_id);
+        hasher.update(step.to_be_bytes());
+        hasher.update(input_index.to_be_bytes());
+        hasher.finalize().into()
+    };
+
+    let mut presigned = Vec::with_capacity(CET_COUNT);
+    for payout in all_cets(terms) {
+        let adaptor_point = announcement
+            .adaptor_point(&outcome_message(terms, &payout))
+            .map_err(|e| TxError::InvalidKeys(format!("step {}: {e}", payout.step)))?;
+        let fee = fee_sats.min(payout.hp_sats);
+        let (tx, adaptor_sigs) = sign_cet_tx_adaptor_two_inputs(
+            user_sk,
+            hp_sk,
+            &adaptor_point,
+            terms,
+            &payout,
+            user_funding_outpoint,
+            hp_funding_outpoint,
+            funding_txouts,
+            fee,
+            [
+                derive_seed(&user_seed, payout.step, 0),
+                derive_seed(&user_seed, payout.step, 1),
+            ],
+            [
+                derive_seed(&hp_seed, payout.step, 0),
+                derive_seed(&hp_seed, payout.step, 1),
+            ],
+        )?;
+        for (input_index, sig) in adaptor_sigs.iter().enumerate() {
+            let sighash = cet_sighash_input(&tx, &funding_txouts, input_index)?;
+            verify_cet_adaptor(&tweaked_pk, sig, &sighash, &adaptor_point).map_err(|e| {
+                TxError::SigningFailed(format!(
+                    "step {} input {input_index} adaptor signature does not verify: {e}",
+                    payout.step
+                ))
+            })?;
+        }
+        presigned.push(PresignedCet {
+            payout,
+            tx,
+            adaptor_sigs,
+            adaptor_point,
+            fee_sats: fee,
+        });
+    }
+    if presigned.len() != CET_COUNT {
+        return Err(TxError::SigningFailed(format!(
+            "pre-signed {} CETs, the grid has {CET_COUNT}",
+            presigned.len()
+        )));
+    }
+    Ok(presigned)
+}
+
+/// Independently verify a received whole-grid pre-signed set
+/// before funding — the counterparty check. No secret keys: the
+/// set must contain exactly the 301 grid steps in order, each
+/// transaction must equal the CET rebuilt from the terms, the
+/// funding prevouts and the capped fee (same outpoints, outputs
+/// and amounts — a tampered payout or fee fails), each adaptor
+/// point must be the announcement's point for that step's outcome
+/// message, and both adaptor signatures must verify against the
+/// Taproot-tweaked aggregate key and their input sighashes.
+/// Anything else is refused, so funding is never broadcast
+/// against a set that cannot settle some outcome.
+pub fn verify_presigned_cets(
+    presigned: &[PresignedCet],
+    announcement: &OracleAnnouncement,
+    terms: &VaultTerms,
+    user_pk: &PublicKey,
+    hp_pk: &PublicKey,
+    funding_txouts: [&TxOut; 2],
+    fee_sats: u64,
+) -> Result<(), TxError> {
+    if announcement.oracle_xonly == announcement.nonce_xonly {
+        return Err(TxError::InvalidKeys(
+            "oracle announcement nonce equals the oracle key; use a fresh nonce".into(),
+        ));
+    }
+    check_party_keys(terms, user_pk, hp_pk, funding_txouts)?;
+    if presigned.len() != CET_COUNT {
+        return Err(TxError::InvalidTransaction(format!(
+            "pre-signed set has {} CETs, the grid has {CET_COUNT}",
+            presigned.len()
+        )));
+    }
+    let tweaked_pk = PublicKey::from_slice(&tweaked_aggregate_pubkey(user_pk, hp_pk)?)
+        .map_err(|e| TxError::InvalidKeys(format!("bad tweaked aggregate key: {e}")))?;
+    for (expected, cet) in all_cets(terms).iter().zip(presigned.iter()) {
+        if cet.payout != *expected {
+            return Err(TxError::InvalidTransaction(format!(
+                "pre-signed CET step {} is not grid step {}",
+                cet.payout.step, expected.step
+            )));
+        }
+        let fee = fee_sats.min(expected.hp_sats);
+        if cet.fee_sats != fee {
+            return Err(TxError::InvalidTransaction(format!(
+                "step {} fee {} is not the capped fee {fee}",
+                expected.step, cet.fee_sats
+            )));
+        }
+        if cet.tx.input.len() != 2 {
+            return Err(TxError::InvalidTransaction(format!(
+                "step {} CET has {} inputs, expected 2",
+                expected.step,
+                cet.tx.input.len()
+            )));
+        }
+        let rebuilt = cet_tx_two_inputs(
+            cet.tx.input[0].previous_output,
+            cet.tx.input[1].previous_output,
+            funding_txouts,
+            expected,
+            &terms.user_pubkey,
+            &terms.hp_pubkey,
+            fee,
+        )?;
+        if cet.tx != rebuilt {
+            return Err(TxError::InvalidTransaction(format!(
+                "step {} CET transaction does not match the rebuilt CET",
+                expected.step
+            )));
+        }
+        let point = announcement
+            .adaptor_point(&outcome_message(terms, expected))
+            .map_err(|e| TxError::InvalidKeys(format!("step {}: {e}", expected.step)))?;
+        if cet.adaptor_point != point {
+            return Err(TxError::InvalidTransaction(format!(
+                "step {} adaptor point is not the announcement's outcome point",
+                expected.step
+            )));
+        }
+        for (input_index, sig) in cet.adaptor_sigs.iter().enumerate() {
+            let sighash = cet_sighash_input(&cet.tx, &funding_txouts, input_index)?;
+            verify_cet_adaptor(&tweaked_pk, sig, &sighash, &point).map_err(|e| {
+                TxError::SigningFailed(format!(
+                    "step {} input {input_index} adaptor signature does not verify: {e}",
+                    expected.step
+                ))
+            })?;
+        }
+    }
+    Ok(())
 }
 
 /// Adaptor-sign one sighash under the Taproot-tweaked aggregate key.
@@ -1675,6 +1938,198 @@ mod tests {
             0,
             [[0x31; 32], [0x31; 32]],
             [[0x41; 32], [0x42; 32]],
+        )
+        .is_err());
+    }
+
+    fn presign_canonical_grid(fee_sats: u64) -> Vec<PresignedCet> {
+        let terms = canonical_terms();
+        let (user_funding, hp_funding) = side_fundings();
+        let announcement = crate::oracle::announce(&secret(3), &secret(5));
+        presign_all_cets_two_inputs(
+            &secret(1),
+            &secret(2),
+            &announcement,
+            &terms,
+            funding_outpoint(),
+            hp_funding_outpoint(),
+            [&user_funding, &hp_funding],
+            fee_sats,
+            [0x51; 32],
+            [0x52; 32],
+        )
+        .expect("whole grid pre-signs")
+    }
+
+    #[test]
+    fn whole_grid_presigns_verifies_and_only_the_attested_step_adapts() {
+        let terms = canonical_terms();
+        let (user_funding, hp_funding) = side_fundings();
+        let announcement = crate::oracle::announce(&secret(3), &secret(5));
+        let presigned = presign_canonical_grid(200);
+        assert_eq!(presigned.len(), CET_COUNT);
+        for (i, cet) in presigned.iter().enumerate() {
+            assert_eq!(cet.payout.step, i as u32);
+            assert_eq!(cet.fee_sats, 200.min(cet.payout.hp_sats));
+            assert_eq!(cet.tx.input.len(), 2);
+            assert_eq!(cet.tx.output[0].value.to_sat(), cet.payout.user_sats);
+            assert_eq!(
+                cet.tx.output[1].value.to_sat(),
+                cet.payout.hp_sats - cet.fee_sats
+            );
+        }
+        // Floor CET: HP share 0, so the capped fee is 0 (recorded
+        // open WP5 relay question, not silently charged to the user).
+        assert_eq!(presigned[0].fee_sats, 0);
+        assert_eq!(presigned[0].tx.output[1].value.to_sat(), 0);
+        assert_eq!(presigned[120].fee_sats, 200);
+
+        // The counterparty check passes with no secret keys.
+        verify_presigned_cets(
+            &presigned,
+            &announcement,
+            &terms,
+            &pubkey_of(&secret(1)),
+            &pubkey_of(&secret(2)),
+            [&user_funding, &hp_funding],
+            200,
+        )
+        .expect("received set verifies");
+
+        // Floor, +10% and cap CETs adapt with their own attestation
+        // into valid witnesses under the tweaked aggregate key; a
+        // neighbouring step's attestation adapts nothing.
+        let tweaked_pk = PublicKey::from_slice(
+            &tweaked_aggregate_pubkey(&pubkey_of(&secret(1)), &pubkey_of(&secret(2)))
+                .expect("tweaked key"),
+        )
+        .expect("valid tweaked key");
+        for step in [0usize, 120, 300] {
+            let cet = &presigned[step];
+            let s = attestation_secret(&terms, &cet.payout);
+            for (input_index, sig) in cet.adaptor_sigs.iter().enumerate() {
+                let sighash =
+                    cet_sighash_input(&cet.tx, &[&user_funding, &hp_funding], input_index)
+                        .expect("sighash");
+                let adapted = crate::adaptor::adapt_cet_signature(sig, &s).expect("adapts");
+                crate::adaptor::verify_cet_signature(&tweaked_pk, &adapted, &sighash)
+                    .expect("adapted witness verifies");
+            }
+        }
+        let cet = &presigned[120];
+        let wrong_s = attestation_secret(&terms, &presigned[121].payout);
+        let sighash =
+            cet_sighash_input(&cet.tx, &[&user_funding, &hp_funding], 0).expect("sighash");
+        let wrong = crate::adaptor::adapt_cet_signature(&cet.adaptor_sigs[0], &wrong_s)
+            .expect("adapt returns a signature");
+        assert!(crate::adaptor::verify_cet_signature(&tweaked_pk, &wrong, &sighash).is_err());
+    }
+
+    #[test]
+    fn verify_presigned_cets_rejects_incomplete_or_tampered_sets() {
+        let terms = canonical_terms();
+        let (user_funding, hp_funding) = side_fundings();
+        let announcement = crate::oracle::announce(&secret(3), &secret(5));
+        let presigned = presign_canonical_grid(200);
+        let verify = |set: &[PresignedCet]| {
+            verify_presigned_cets(
+                set,
+                &announcement,
+                &terms,
+                &pubkey_of(&secret(1)),
+                &pubkey_of(&secret(2)),
+                [&user_funding, &hp_funding],
+                200,
+            )
+        };
+        // One CET missing: that outcome could not settle.
+        assert!(verify(&presigned[..CET_COUNT - 1]).is_err());
+        // Two steps swapped.
+        let mut swapped = presigned.clone();
+        swapped.swap(10, 11);
+        assert!(verify(&swapped).is_err());
+        // A satoshi moved from user to HP in one CET.
+        let mut moved = presigned.clone();
+        moved[120].tx.output[0].value =
+            Amount::from_sat(moved[120].tx.output[0].value.to_sat() - 1);
+        moved[120].tx.output[1].value =
+            Amount::from_sat(moved[120].tx.output[1].value.to_sat() + 1);
+        assert!(verify(&moved).is_err());
+        // Fee understated in the record.
+        let mut fee = presigned.clone();
+        fee[120].fee_sats = 0;
+        assert!(verify(&fee).is_err());
+        // Adaptor point from a different announcement (fresh nonce).
+        let other = crate::oracle::announce(&secret(3), &secret(6));
+        assert!(verify_presigned_cets(
+            &presigned,
+            &other,
+            &terms,
+            &pubkey_of(&secret(1)),
+            &pubkey_of(&secret(2)),
+            [&user_funding, &hp_funding],
+            200,
+        )
+        .is_err());
+    }
+
+    #[test]
+    fn presign_all_cets_rejects_bad_seeds_announcement_and_funding() {
+        let terms = canonical_terms();
+        let (user_funding, hp_funding) = side_fundings();
+        let announcement = crate::oracle::announce(&secret(3), &secret(5));
+        let attempt = |ann: &OracleAnnouncement,
+                       funding: [&TxOut; 2],
+                       user_seed: [u8; 32],
+                       hp_seed: [u8; 32]| {
+            presign_all_cets_two_inputs(
+                &secret(1),
+                &secret(2),
+                ann,
+                &terms,
+                funding_outpoint(),
+                hp_funding_outpoint(),
+                funding,
+                200,
+                user_seed,
+                hp_seed,
+            )
+        };
+        // Zero or equal master seeds: predictable/repeated nonces.
+        assert!(attempt(
+            &announcement,
+            [&user_funding, &hp_funding],
+            [0u8; 32],
+            [0x52; 32]
+        )
+        .is_err());
+        assert!(attempt(
+            &announcement,
+            [&user_funding, &hp_funding],
+            [0x51; 32],
+            [0x51; 32]
+        )
+        .is_err());
+        // Announcement nonce equal to the oracle key.
+        let degenerate = OracleAnnouncement {
+            oracle_xonly: announcement.oracle_xonly,
+            nonce_xonly: announcement.oracle_xonly,
+        };
+        assert!(attempt(
+            &degenerate,
+            [&user_funding, &hp_funding],
+            [0x51; 32],
+            [0x52; 32]
+        )
+        .is_err());
+        // Funding paying some other script: the aggregate cannot spend it.
+        let mut wrong_script = user_funding.clone();
+        wrong_script.script_pubkey = payout_script_pubkey(&terms.user_pubkey).expect("script");
+        assert!(attempt(
+            &announcement,
+            [&wrong_script, &hp_funding],
+            [0x51; 32],
+            [0x52; 32]
         )
         .is_err());
     }

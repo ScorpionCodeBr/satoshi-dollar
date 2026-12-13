@@ -188,12 +188,22 @@ prototype/
   net P&L −$188.19 = simulate.py exact-price −$153.85 − $33.44
   quantization − $0.90 fees. Regtest only — Signet WP5 still needs
   faucet coins.
+- **Whole-grid CET pre-signing gate: done 2026-12-13**
+  (`satd-vault/src/tx.rs`, 45 Rust tests). All 301 CETs (both
+  inputs, each under its own outcome point) are pre-signed and
+  verified before funding; `verify_presigned_cets` lets the
+  counterparty re-check the received set with no secret keys
+  (grid order, rebuilt transactions, capped fee, announcement
+  points, both signatures) before broadcasting its funding
+  transaction. Fee is capped at the HP share, so the floor CET
+  carries fee 0 and a zero-value HP output — recorded open WP5
+  relay question, not silently charged to the user.
 
 ## Build and test
 
 ```bash
 cd prototype
-cargo test --offline   # 36 tests; dependencies are in the local cargo cache
+cargo test --offline   # 45 tests; dependencies are in the local cargo cache
 cargo clippy --offline --all-targets
 cargo fmt --check
 ```
