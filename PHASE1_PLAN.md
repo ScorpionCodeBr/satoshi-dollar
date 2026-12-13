@@ -933,6 +933,34 @@ from the reloaded set. 61 Rust tests (was 59). WP5 itself
 still needs faucet coins (node Signet block 0, `satd-user` /
 `satd-hp` re-checked 2026-12-13: 0 sats both sides).
 
+**Per-side funding transaction builder + gates DONE 2026-12-13**
+(`prototype/satd-vault/src/tx.rs` `side_funding_psbt` /
+`verify_side_funding_psbt` / `verify_final_side_funding_tx`):
+premise finding — the runbook constructs both funding
+transactions, co-signs the exit set against their outpoints, and
+only then broadcasts, but no code built or checked a funding
+transaction, so a wallet rebuild after co-signing (different
+inputs, change, or fee) would change the txid and strand the
+broadcast `C` output with no pre-signed CET or refund spending
+it. Each side's funding transaction is now built as a BIP 174
+PSBT before co-signing: output 0 exactly `C` to the vault script
+derived from the terms alone, explicit non-zero fee, final
+sequence (no RBF), change exact and above dust, duplicate/short/
+vault-locked inputs refused. The counterparty verifies the
+handed-over PSBT secret-free by exact re-derivation (redirected
+change, 1-sat shave, extra output, RBF, inflated witness UTXO,
+weaker sighash type, unknown fields refused), and the finalized
+transaction is gated again before broadcast — witness-stripped
+equality with the agreed transaction plus every witness verified
+spending its agreed UTXO under a full-commitment sighash
+(P2WPKH BIP 143 low-S, P2TR BIP 341; weaker sighash byte, P2WSH,
+unsigned, foreign pubkey refused) — returning the funding
+outpoint (txid, vout 0) the exit set and the ledger evidence
+must match. Honest limit: agreed inputs are public claims; the
+gates cannot prove UTXOs exist or are unspent. 66 Rust tests
+(was 61). WP5 itself still needs faucet coins (`satd-user` /
+`satd-hp` re-checked 2026-12-13: 0 sats both sides).
+
 ### WP6 — Gap-crash and insurance-fund draw demonstration
 
 Demonstrate the failure path that the fund exists for, on the local ledger

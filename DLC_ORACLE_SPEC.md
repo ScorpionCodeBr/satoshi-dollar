@@ -130,6 +130,19 @@ transaction. Both sides sign the terms before either locks funds.
    2-of-2 address derived from `user_pubkey` + `hp_pubkey` (MuSig2
    aggregate key; see §4.1). Funding first and co-signing after would
    strand the lock in the 2-of-2 if the counterparty then refuses.
+   Each funding transaction is fixed before co-signing — output 0
+   exactly `C_sats` to the vault address, explicit fee, no RBF
+   signalling — the counterparty verifies the unsigned transaction
+   against the agreed inputs/change/fee, and the finalized
+   transaction is verified again before broadcast: any rebuild
+   (different inputs, change, or fee) changes the txid, and the
+   pre-signed exit set spends the old outpoint, leaving the
+   broadcast lock with no unilateral exit. (Prototype:
+   `side_funding_psbt` / `verify_side_funding_psbt` /
+   `verify_final_side_funding_tx` in
+   `prototype/satd-vault/src/tx.rs`; the gates prove the agreed
+   shape and signatures, not that the inputs exist or are
+   unspent.)
 4. The rollup verifies both funding transactions are confirmed (1 confirmation
    on Signet for Phase 1; 6 on mainnet later) and mints `M` SATD minus the
    mint fee. State: `ACTIVE`.

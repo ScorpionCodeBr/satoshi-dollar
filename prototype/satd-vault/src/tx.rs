@@ -52,9 +52,10 @@
 //! Signet only. No mainnet transaction, no real BTC, no token.
 
 use bitcoin::address::KnownHrp;
-use bitcoin::hashes::Hash;
+use bitcoin::hashes::{hash160, Hash};
 use bitcoin::key::UntweakedPublicKey;
-use bitcoin::sighash::{Prevouts, SighashCache, TapSighashType};
+use bitcoin::psbt::Psbt;
+use bitcoin::sighash::{EcdsaSighashType, Prevouts, SighashCache, TapSighashType};
 use bitcoin::taproot::TaprootSpendInfo;
 use bitcoin::{absolute::LockTime, transaction::Version};
 use bitcoin::{Address, Amount, Network, OutPoint, ScriptBuf, Sequence, Transaction, TxIn, TxOut};
@@ -283,6 +284,520 @@ pub fn funding_txout(terms: &VaultTerms) -> Result<TxOut, TxError> {
         value: Amount::from_sat(terms.total_sats()),
         script_pubkey: vault_funding_script(terms)?,
     })
+}
+
+/// One wallet UTXO offered as a side's funding input: the outpoint
+/// it spends and the output being spent (value + scriptPubKey). The
+/// pair is what a BIP 174 PSBT carries as `witness_utxo`, so the
+/// funding wallet can verify what it is signing without chain access.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FundingInput {
+    /// The UTXO being spent.
+    pub outpoint: OutPoint,
+    /// The spent output (value + scriptPubKey).
+    pub txout: TxOut,
+}
+
+/// Bitcoin Core's default dust threshold for a change output, in
+/// satoshis (relay policy at the 3 sat/vB dust relay fee, not a
+/// consensus rule): P2WPKH 294, P2WSH/P2TR 330, P2PKH 546, P2SH 540.
+/// `None` for a non-standard script — change must go to a standard
+/// wallet output whose relayability this builder can judge.
+fn dust_threshold_sats(script: &ScriptBuf) -> Option<u64> {
+    if script.is_p2wpkh() {
+        Some(294)
+    } else if script.is_p2wsh() || script.is_p2tr() {
+        Some(330)
+    } else if script.is_p2pkh() {
+        Some(546)
+    } else if script.is_p2sh() {
+        Some(540)
+    } else {
+        None
+    }
+}
+
+/// One side's funding arithmetic: the side must cover its own
+/// collateral `C` plus its own explicit fee, and whatever is left
+/// is its change. Dust change is refused rather than built: a
+/// change output below the relay dust threshold makes the whole
+/// funding transaction non-relayable, and folding it into the fee
+/// silently would change the fee the side stated; the caller
+/// adjusts the input selection or the fee instead. An input at the
+/// vault script is refused: that output is locked to the 2-of-2
+/// aggregate key, so counting it as one side's wallet coin would
+/// fund the vault with collateral already locked in a vault.
+fn funding_change_sats(
+    side: VaultSide,
+    inputs: &[FundingInput],
+    terms: &VaultTerms,
+    fee_sats: u64,
+    change_script: &ScriptBuf,
+    funding_script: &ScriptBuf,
+) -> Result<u64, TxError> {
+    let label = side.label();
+    if inputs.is_empty() {
+        return Err(TxError::InvalidTransaction(format!(
+            "{label} side offers no funding inputs"
+        )));
+    }
+    let mut total: u64 = 0;
+    for input in inputs {
+        if !input.txout.script_pubkey.is_witness_program() {
+            return Err(TxError::InvalidTransaction(format!(
+                "{label} input {} is not a SegWit output; the funding \
+                 PSBT carries witness UTXOs only",
+                input.outpoint
+            )));
+        }
+        if input.txout.script_pubkey == *funding_script {
+            return Err(TxError::InvalidTransaction(format!(
+                "{label} input {} already pays the vault funding \
+                 script; locked 2-of-2 collateral is not a wallet coin",
+                input.outpoint
+            )));
+        }
+        if input.txout.value.to_sat() == 0 {
+            return Err(TxError::InvalidTransaction(format!(
+                "{label} input {} is worth 0 sats",
+                input.outpoint
+            )));
+        }
+        total = total
+            .checked_add(input.txout.value.to_sat())
+            .ok_or_else(|| TxError::InvalidTransaction(format!("{label} inputs overflow")))?;
+    }
+    let needed = terms
+        .collateral_sats
+        .checked_add(fee_sats)
+        .ok_or_else(|| TxError::InvalidTransaction(format!("{label} collateral + fee overflow")))?;
+    if total < needed {
+        return Err(TxError::InvalidTransaction(format!(
+            "{label} inputs total {total} sats, below its collateral \
+             {} + fee {fee_sats} = {needed}",
+            terms.collateral_sats
+        )));
+    }
+    let change = total - needed;
+    if change > 0 {
+        if change_script == funding_script {
+            return Err(TxError::InvalidTransaction(format!(
+                "{label} change script is the vault funding script; \
+                 change would lock into the vault key as a second, \
+                 unaccounted output"
+            )));
+        }
+        match dust_threshold_sats(change_script) {
+            None => {
+                return Err(TxError::InvalidTransaction(format!(
+                    "{label} change script is not a standard wallet output"
+                )))
+            }
+            Some(dust) if change < dust => {
+                return Err(TxError::InvalidTransaction(format!(
+                    "{label} change {change} sats is below the {dust}-sat \
+                     dust threshold for its script; adjust the inputs \
+                     or the fee"
+                )))
+            }
+            _ => {}
+        }
+    }
+    Ok(change)
+}
+
+/// Build one side's unsigned funding transaction as a BIP 174 PSBT
+/// (spec section 3, PHASE1_PLAN.md WP5): that side's inputs, output
+/// 0 exactly `C` sats to the vault script derived from the terms
+/// alone, then the side's change output when it has change.
+///
+/// Premise check 2026-12-13: the runbook says to construct both
+/// funding transactions, co-sign the whole exit set against their
+/// outpoints, and only then broadcast — but no code built or
+/// checked a funding transaction, so the wallet was free to rebuild
+/// it (different inputs, change, or fee) after co-signing. Any such
+/// rebuild changes the txid, and the pre-signed CET grid, joint
+/// refund, and partial refunds all spend the old outpoint: the
+/// broadcast funding output would have no unilateral exit at all.
+/// This builder fixes the shape before co-signing — output 0 is the
+/// funding outpoint every exit spends, inputs carry final sequence
+/// (no RBF: a replacement would invalidate the exit set the same
+/// way), the fee is the side's explicit stated choice (never zero:
+/// a zero-fee funding transaction would not relay), and each input
+/// carries its `witness_utxo` for the wallet. It signs and
+/// broadcasts nothing; `verify_side_funding_psbt` gates the copy
+/// handed to the counterparty and `verify_final_side_funding_tx`
+/// gates the finalized transaction before broadcast.
+pub fn side_funding_psbt(
+    terms: &VaultTerms,
+    side: VaultSide,
+    inputs: &[FundingInput],
+    change_script: &ScriptBuf,
+    fee_sats: u64,
+) -> Result<Psbt, TxError> {
+    // Terms are re-derived (inside `side_funding_txout`), never
+    // trusted: an edited collateral must fail before any funding
+    // output is built from it.
+    let funding = side_funding_txout(terms)?;
+    if terms.collateral_sats == 0 {
+        return Err(TxError::InvalidTransaction(
+            "collateral is 0 sats; mint too small to fund".to_string(),
+        ));
+    }
+    if fee_sats == 0 {
+        return Err(TxError::InvalidTransaction(
+            "funding fee is 0 sats; a zero-fee funding transaction \
+             would not relay"
+                .to_string(),
+        ));
+    }
+    // The same UTXO offered twice would be counted twice toward
+    // the collateral and produce a transaction that spends it
+    // twice — invalid on chain, while the side looks funded.
+    let mut seen: Vec<OutPoint> = Vec::new();
+    for input in inputs {
+        if seen.contains(&input.outpoint) {
+            return Err(TxError::InvalidTransaction(format!(
+                "{} funding input {} is offered more than once",
+                side.label(),
+                input.outpoint
+            )));
+        }
+        seen.push(input.outpoint);
+    }
+    let change = funding_change_sats(
+        side,
+        inputs,
+        terms,
+        fee_sats,
+        change_script,
+        &funding.script_pubkey,
+    )?;
+    let mut output = vec![funding];
+    if change > 0 {
+        output.push(TxOut {
+            value: Amount::from_sat(change),
+            script_pubkey: change_script.clone(),
+        });
+    }
+    let tx = Transaction {
+        version: Version(2),
+        lock_time: LockTime::ZERO,
+        input: inputs
+            .iter()
+            .map(|input| TxIn {
+                previous_output: input.outpoint,
+                script_sig: ScriptBuf::new(),
+                sequence: Sequence::MAX,
+                witness: Default::default(),
+            })
+            .collect(),
+        output,
+    };
+    let mut psbt = Psbt::from_unsigned_tx(tx)
+        .map_err(|e| TxError::InvalidTransaction(format!("funding PSBT failed: {e}")))?;
+    for (psbt_input, input) in psbt.inputs.iter_mut().zip(inputs.iter()) {
+        psbt_input.witness_utxo = Some(input.txout.clone());
+    }
+    // Conservation, checked the way a signer checks it: the PSBT's
+    // own fee (inputs minus outputs, from the witness UTXOs) must
+    // equal the stated fee exactly.
+    let fee = psbt
+        .fee()
+        .map_err(|e| TxError::InvalidTransaction(format!("funding PSBT fee failed: {e}")))?
+        .to_sat();
+    if fee != fee_sats {
+        return Err(TxError::InvalidTransaction(format!(
+            "funding PSBT fee {fee} != stated fee {fee_sats}"
+        )));
+    }
+    Ok(psbt)
+}
+
+/// The counterparty's gate for one side's funding PSBT, mirroring
+/// `verify_presigned_cets` for the CET set: each side builds its
+/// own funding transaction and hands the other the PSBT (its txid
+/// and output 0 are what the exit set is co-signed against), and
+/// until now nothing checked that handed-over copy — a redirected
+/// change output, a one-satoshi shave folded into the fee, an
+/// extra output, an RBF-signalling sequence, or a `SIGHASH_SINGLE`
+/// type asking the wallet to sign something weaker than the whole
+/// transaction would all pass unchallenged, and any of them moves
+/// the txid off the outpoint the exits spend.
+///
+/// With no secrets, the expected PSBT is re-derived from the agreed
+/// terms, side, inputs, change script, and fee (the same builder
+/// the sender used, so every builder refusal applies here too) and
+/// the received PSBT must equal it exactly: same unsigned
+/// transaction, each input map carrying only the agreed
+/// `witness_utxo`, output maps empty, no global fields beyond the
+/// unsigned transaction. A field this gate does not understand
+/// (partial signature, sighash type, redeem/witness script,
+/// derivation path, proprietary or unknown key-value) is refused
+/// rather than ignored, so this is a pre-signing gate: verify the
+/// unsigned PSBT, then the owning wallet signs its own copy.
+///
+/// Honest limit: the agreed inputs are public claims. The gate
+/// proves the PSBT spends exactly the UTXOs, amounts, and scripts
+/// the caller supplied — it cannot prove those UTXOs exist or are
+/// unspent. The counterparty must take the funding side's inputs
+/// from the chain view, never copy them out of the received PSBT,
+/// or the check is vacuous for amounts. The transaction itself is
+/// side-agnostic (both sides lock the same `C` to the same
+/// script); which side funded is bound by the agreed inputs, and
+/// the ledger refuses one txid booked as both sides.
+pub fn verify_side_funding_psbt(
+    psbt: &Psbt,
+    terms: &VaultTerms,
+    side: VaultSide,
+    inputs: &[FundingInput],
+    change_script: &ScriptBuf,
+    fee_sats: u64,
+) -> Result<(), TxError> {
+    let expected = side_funding_psbt(terms, side, inputs, change_script, fee_sats)?;
+    if psbt.version != expected.version
+        || !psbt.xpub.is_empty()
+        || !psbt.proprietary.is_empty()
+        || !psbt.unknown.is_empty()
+    {
+        return Err(TxError::InvalidTransaction(
+            "funding PSBT carries global fields beyond the unsigned \
+             transaction (version, xpubs, proprietary or unknown \
+             key-values)"
+                .to_string(),
+        ));
+    }
+    if psbt.unsigned_tx != expected.unsigned_tx {
+        return Err(TxError::InvalidTransaction(
+            "funding PSBT unsigned transaction is not the agreed \
+             funding transaction (inputs, sequences, funding output, \
+             change, or fee differ)"
+                .to_string(),
+        ));
+    }
+    if psbt.inputs.len() != expected.inputs.len() {
+        return Err(TxError::InvalidTransaction(format!(
+            "funding PSBT carries {} input maps for {} agreed inputs",
+            psbt.inputs.len(),
+            expected.inputs.len()
+        )));
+    }
+    for (index, (received, agreed)) in psbt.inputs.iter().zip(expected.inputs.iter()).enumerate() {
+        if received.witness_utxo != agreed.witness_utxo {
+            return Err(TxError::InvalidTransaction(format!(
+                "funding PSBT input {index} witness UTXO is not the \
+                 agreed spent output"
+            )));
+        }
+        if received != agreed {
+            return Err(TxError::InvalidTransaction(format!(
+                "funding PSBT input {index} carries fields beyond \
+                 its witness UTXO (partial signature, sighash type, \
+                 scripts, derivations, or unknown key-values); \
+                 verify the unsigned PSBT before any wallet signs"
+            )));
+        }
+    }
+    if psbt.outputs.len() != expected.outputs.len()
+        || psbt
+            .outputs
+            .iter()
+            .any(|output| *output != Default::default())
+    {
+        return Err(TxError::InvalidTransaction(
+            "funding PSBT output maps are not empty (scripts, \
+             derivations, or unknown key-values the parties never \
+             agreed)"
+                .to_string(),
+        ));
+    }
+    Ok(())
+}
+
+/// The pre-broadcast gate for one side's finalized funding
+/// transaction, closing the flow `side_funding_psbt` opens: the
+/// transaction that actually gets broadcast comes back from the
+/// wallet's signing/finalizing step, and until now nothing checked
+/// that return path. A redirected change output, a satoshi shaved
+/// into the fee, an RBF sequence, or a signature made over a
+/// different transaction would either fund an outpoint no
+/// pre-signed exit spends (the txid excludes witnesses, so any
+/// change to inputs/outputs/sequences breaks it) or fail only at
+/// broadcast, after both parties believe funding is done.
+///
+/// With no secrets, the agreed unsigned transaction is re-derived
+/// through `side_funding_psbt` (every builder refusal applies) and
+/// the received transaction, witnesses stripped, must equal it
+/// exactly. Every input must then carry a witness that actually
+/// spends its agreed UTXO under a full-commitment sighash: P2WPKH
+/// inputs (the WP1 wallets' `tb1q...` shape) need exactly
+/// `[DER signature || 0x01, compressed pubkey]`, the pubkey hashing
+/// to the spent program, the signature low-S and verifying over
+/// the BIP 143 sighash; P2TR inputs need exactly one 64-byte
+/// `SIGHASH_DEFAULT` signature verifying over the BIP 341 sighash
+/// under the spent output key. A weaker sighash byte is refused by
+/// name even when the signature verifies, because it does not
+/// commit to the whole funding transaction. Any other witness
+/// program (P2WSH, future versions) is refused as unsupported
+/// rather than waved through unverified. On success it returns
+/// the funding outpoint (this txid, vout 0) — the exact outpoint
+/// the CET grid and refunds must be co-signed against, and the one
+/// the ledger's funding evidence must later report.
+///
+/// Honest limit, same as `verify_side_funding_psbt`: this proves
+/// the final transaction spends exactly the agreed UTXOs into the
+/// agreed outputs with valid signatures; it cannot prove the UTXOs
+/// exist or are unspent. Broadcasts nothing.
+pub fn verify_final_side_funding_tx(
+    tx: &Transaction,
+    terms: &VaultTerms,
+    side: VaultSide,
+    inputs: &[FundingInput],
+    change_script: &ScriptBuf,
+    fee_sats: u64,
+) -> Result<OutPoint, TxError> {
+    let expected = side_funding_psbt(terms, side, inputs, change_script, fee_sats)?.unsigned_tx;
+    let mut stripped = tx.clone();
+    for input in &mut stripped.input {
+        input.witness = Default::default();
+    }
+    if stripped != expected {
+        return Err(TxError::InvalidTransaction(
+            "final funding transaction is not the agreed funding \
+             transaction (inputs, sequences, funding output, change, \
+             or fee differ); its txid is not the outpoint the CET set \
+             and refunds were pre-signed against"
+                .to_string(),
+        ));
+    }
+    let prevouts: Vec<TxOut> = inputs.iter().map(|input| input.txout.clone()).collect();
+    let secp = Secp256k1::new();
+    let mut cache = SighashCache::new(tx);
+    for (index, prevout) in prevouts.iter().enumerate() {
+        let witness = &tx.input[index].witness;
+        let script = &prevout.script_pubkey;
+        if script.is_p2wpkh() {
+            if witness.len() != 2 {
+                return Err(TxError::InvalidTransaction(format!(
+                    "final funding input {index} is P2WPKH but its \
+                     witness is not exactly [signature, pubkey]"
+                )));
+            }
+            let (sig_item, pubkey_item) = (&witness[0], &witness[1]);
+            if sig_item.last() != Some(&0x01) {
+                return Err(TxError::InvalidTransaction(format!(
+                    "final funding input {index} signature does not \
+                     carry SIGHASH_ALL (0x01); a weaker sighash does \
+                     not commit to the whole funding transaction"
+                )));
+            }
+            let pubkey = PublicKey::from_slice(pubkey_item).map_err(|e| {
+                TxError::InvalidTransaction(format!(
+                    "final funding input {index} witness pubkey is not \
+                     a compressed public key: {e}"
+                ))
+            })?;
+            if pubkey.serialize().as_slice() != pubkey_item {
+                return Err(TxError::InvalidTransaction(format!(
+                    "final funding input {index} witness pubkey is not \
+                     in compressed form"
+                )));
+            }
+            let program = &script.as_bytes()[2..22];
+            if hash160::Hash::hash(pubkey_item).to_byte_array().as_slice() != program {
+                return Err(TxError::InvalidTransaction(format!(
+                    "final funding input {index} witness pubkey does \
+                     not hash to the spent P2WPKH program"
+                )));
+            }
+            let sig = secp256k1::ecdsa::Signature::from_der(&sig_item[..sig_item.len() - 1])
+                .map_err(|e| {
+                    TxError::InvalidTransaction(format!(
+                        "final funding input {index} signature is not \
+                         DER: {e}"
+                    ))
+                })?;
+            let mut normalized = sig;
+            normalized.normalize_s();
+            if normalized != sig {
+                return Err(TxError::InvalidTransaction(format!(
+                    "final funding input {index} signature is not \
+                     low-S (non-standard, would not relay)"
+                )));
+            }
+            let sighash = cache
+                .p2wpkh_signature_hash(index, script, prevout.value, EcdsaSighashType::All)
+                .map_err(|e| {
+                    TxError::InvalidTransaction(format!(
+                        "final funding input {index} BIP 143 sighash \
+                         failed: {e}"
+                    ))
+                })?;
+            secp.verify_ecdsa(
+                secp256k1::Message::from_digest(*sighash.as_ref()),
+                &sig,
+                &pubkey,
+            )
+            .map_err(|e| {
+                TxError::SigningFailed(format!(
+                    "final funding input {index} signature does not \
+                     verify over the agreed transaction: {e}"
+                ))
+            })?;
+        } else if script.is_p2tr() {
+            if witness.len() != 1 || witness[0].len() != 64 {
+                return Err(TxError::InvalidTransaction(format!(
+                    "final funding input {index} is P2TR but its \
+                     witness is not exactly one 64-byte \
+                     SIGHASH_DEFAULT signature"
+                )));
+            }
+            let output_key = XOnlyPublicKey::from_byte_array(
+                script.as_bytes()[2..34]
+                    .try_into()
+                    .expect("P2TR program is 32 bytes"),
+            )
+            .map_err(|e| {
+                TxError::InvalidTransaction(format!(
+                    "final funding input {index} P2TR program is not \
+                     an x-only key: {e}"
+                ))
+            })?;
+            let sighash = cache
+                .taproot_key_spend_signature_hash(
+                    index,
+                    &Prevouts::All(&prevouts),
+                    TapSighashType::Default,
+                )
+                .map_err(|e| {
+                    TxError::InvalidTransaction(format!(
+                        "final funding input {index} BIP 341 sighash \
+                         failed: {e}"
+                    ))
+                })?;
+            let sig_bytes: [u8; 64] = witness[0][..]
+                .try_into()
+                .expect("witness item length checked above");
+            secp.verify_schnorr(
+                &secp256k1::schnorr::Signature::from_byte_array(sig_bytes),
+                sighash.as_ref(),
+                &output_key,
+            )
+            .map_err(|e| {
+                TxError::SigningFailed(format!(
+                    "final funding input {index} signature does not \
+                     verify over the agreed transaction: {e}"
+                ))
+            })?;
+        } else {
+            return Err(TxError::InvalidTransaction(format!(
+                "final funding input {index} spends a witness program \
+                 this gate cannot verify (only P2WPKH and P2TR key-path \
+                 are supported); refusing to wave it through"
+            )));
+        }
+    }
+    Ok(OutPoint::new(tx.compute_txid(), 0))
 }
 
 /// P2TR scriptPubKey paying one party's share to that party alone:
@@ -5603,5 +6118,402 @@ mod tests {
         edited_terms.collateral_sats /= 10;
         assert!(encode_vault_pubnonces(VaultSide::User, &edited_terms, &user_nonces).is_err());
         assert!(decode_vault_pubnonces(&nonce_bytes, VaultSide::User, &edited_terms).is_err());
+    }
+    /// A P2WPKH wallet input owned by `sk` (the WP1 wallet shape).
+    fn owned_p2wpkh_input(sk: &SecretKey, tag: u8, sats: u64) -> FundingInput {
+        let pk = pubkey_of(sk).serialize();
+        FundingInput {
+            outpoint: OutPoint::new(
+                Txid::from_raw_hash(sha256d::Hash::from_byte_array([tag; 32])),
+                0,
+            ),
+            txout: TxOut {
+                value: Amount::from_sat(sats),
+                script_pubkey: ScriptBuf::new_p2wpkh(&bitcoin::WPubkeyHash::from_byte_array(
+                    hash160::Hash::hash(&pk).to_byte_array(),
+                )),
+            },
+        }
+    }
+
+    /// A P2TR wallet input owned by `sk` at its payout script.
+    fn owned_p2tr_input(sk: &SecretKey, tag: u8, sats: u64) -> FundingInput {
+        FundingInput {
+            outpoint: OutPoint::new(
+                Txid::from_raw_hash(sha256d::Hash::from_byte_array([tag; 32])),
+                1,
+            ),
+            txout: TxOut {
+                value: Amount::from_sat(sats),
+                script_pubkey: payout_script_pubkey(&pubkey_of(sk).serialize())
+                    .expect("payout script works"),
+            },
+        }
+    }
+
+    fn change_script(tag: u8) -> ScriptBuf {
+        payout_script_pubkey(&pubkey_of(&secret(tag)).serialize()).expect("change script works")
+    }
+
+    /// The tweaked secret spending a party's own payout script.
+    fn payout_secret(sk: &SecretKey) -> SecretKey {
+        let pk = pubkey_of(sk);
+        let base = if pk.serialize()[0] == 0x02 {
+            *sk
+        } else {
+            sk.negate()
+        };
+        let xonly: [u8; 32] = pk.serialize()[1..].try_into().expect("x-only half");
+        let tweak = secp256k1::Scalar::from_be_bytes(tap_tweak(&xonly)).expect("tweak is a scalar");
+        base.add_tweak(&tweak).expect("tweak applies")
+    }
+
+    /// Sign every input of a side funding tx the way its wallet
+    /// would: P2WPKH via BIP 143, P2TR key-path via BIP 341.
+    fn sign_side_funding(tx: &mut Transaction, inputs: &[FundingInput], sks: &[&SecretKey]) {
+        let secp = Secp256k1::new();
+        let prevouts: Vec<TxOut> = inputs.iter().map(|i| i.txout.clone()).collect();
+        let mut cache = SighashCache::new(&*tx);
+        let mut witnesses = Vec::new();
+        for (index, (input, sk)) in inputs.iter().zip(sks.iter()).enumerate() {
+            if input.txout.script_pubkey.is_p2wpkh() {
+                let sighash = cache
+                    .p2wpkh_signature_hash(
+                        index,
+                        &input.txout.script_pubkey,
+                        input.txout.value,
+                        EcdsaSighashType::All,
+                    )
+                    .expect("BIP 143 sighash works");
+                let sig = secp.sign_ecdsa(secp256k1::Message::from_digest(*sighash.as_ref()), sk);
+                let mut sig_item = sig.serialize_der().to_vec();
+                sig_item.push(0x01);
+                witnesses.push(bitcoin::Witness::from_slice(&[
+                    sig_item,
+                    pubkey_of(sk).serialize().to_vec(),
+                ]));
+            } else {
+                let sighash = cache
+                    .taproot_key_spend_signature_hash(
+                        index,
+                        &Prevouts::All(&prevouts),
+                        TapSighashType::Default,
+                    )
+                    .expect("BIP 341 sighash works");
+                let keypair = secp256k1::Keypair::from_secret_key(&secp, &payout_secret(sk));
+                let sig = secp.sign_schnorr(sighash.as_ref(), &keypair);
+                witnesses.push(bitcoin::Witness::from_slice(&[sig.to_byte_array()]));
+            }
+        }
+        for (txin, witness) in tx.input.iter_mut().zip(witnesses) {
+            txin.witness = witness;
+        }
+    }
+
+    #[test]
+    fn side_funding_psbt_builds_and_verifies_both_sides() {
+        let terms = canonical_terms();
+        for (side, sk, tag) in [
+            (VaultSide::User, secret(11), 0x51),
+            (VaultSide::Hp, secret(12), 0x52),
+        ] {
+            let input = owned_p2wpkh_input(&sk, tag, terms.collateral_sats + 10_500);
+            let psbt = side_funding_psbt(
+                &terms,
+                side,
+                std::slice::from_ref(&input),
+                &change_script(0x33),
+                500,
+            )
+            .expect("side funding PSBT builds");
+            // Output 0 is exactly C to the vault script — the
+            // outpoint the exit set is co-signed against.
+            assert_eq!(psbt.unsigned_tx.output.len(), 2);
+            assert_eq!(
+                psbt.unsigned_tx.output[0],
+                side_funding_txout(&terms).expect("side funding output")
+            );
+            assert_eq!(psbt.unsigned_tx.output[0].value.to_sat(), 11_111_111);
+            assert_eq!(psbt.unsigned_tx.output[1].value.to_sat(), 10_000);
+            assert_eq!(psbt.unsigned_tx.input[0].sequence, Sequence::MAX);
+            assert_eq!(psbt.fee().expect("fee").to_sat(), 500);
+            // The bytes handed to the counterparty verify secret-free.
+            let received = Psbt::deserialize(&psbt.serialize()).expect("PSBT round-trips");
+            verify_side_funding_psbt(
+                &received,
+                &terms,
+                side,
+                std::slice::from_ref(&input),
+                &change_script(0x33),
+                500,
+            )
+            .expect("received side funding PSBT verifies");
+        }
+        // Exact-cover input: no change output at all.
+        let exact = owned_p2wpkh_input(&secret(11), 0x53, terms.collateral_sats + 500);
+        let psbt = side_funding_psbt(
+            &terms,
+            VaultSide::User,
+            std::slice::from_ref(&exact),
+            &change_script(0x33),
+            500,
+        )
+        .expect("exact-cover PSBT builds");
+        assert_eq!(psbt.unsigned_tx.output.len(), 1);
+    }
+
+    #[test]
+    fn side_funding_psbt_builder_refusals() {
+        let terms = canonical_terms();
+        let input = owned_p2wpkh_input(&secret(11), 0x51, terms.collateral_sats + 10_500);
+        let build = |inputs: &[FundingInput], change: &ScriptBuf, fee: u64| {
+            side_funding_psbt(&terms, VaultSide::User, inputs, change, fee)
+        };
+        assert!(build(std::slice::from_ref(&input), &change_script(0x33), 500).is_ok());
+        // Zero fee would not relay.
+        assert!(build(std::slice::from_ref(&input), &change_script(0x33), 0).is_err());
+        // Short side, duplicate UTXO, no inputs.
+        let short = owned_p2wpkh_input(&secret(11), 0x54, terms.collateral_sats);
+        assert!(build(std::slice::from_ref(&short), &change_script(0x33), 500).is_err());
+        assert!(build(&[input.clone(), input.clone()], &change_script(0x33), 500).is_err());
+        assert!(build(&[], &change_script(0x33), 500).is_err());
+        // Dust change and change into the vault script.
+        let dusty = owned_p2wpkh_input(&secret(11), 0x55, terms.collateral_sats + 600);
+        assert!(build(std::slice::from_ref(&dusty), &change_script(0x33), 500).is_err());
+        let vault_script = vault_funding_script(&terms).expect("vault script");
+        assert!(build(std::slice::from_ref(&input), &vault_script, 500).is_err());
+        // An input already locked in the vault is not a wallet coin.
+        let locked = FundingInput {
+            outpoint: funding_outpoint(),
+            txout: side_funding_txout(&terms).expect("side funding output"),
+        };
+        assert!(build(&[locked, input.clone()], &change_script(0x33), 500).is_err());
+        // Edited terms do not re-derive.
+        let mut edited = terms.clone();
+        edited.collateral_sats /= 10;
+        assert!(side_funding_psbt(
+            &edited,
+            VaultSide::User,
+            std::slice::from_ref(&input),
+            &change_script(0x33),
+            500,
+        )
+        .is_err());
+    }
+
+    #[test]
+    fn verify_side_funding_psbt_refuses_tampered_psbts() {
+        let terms = canonical_terms();
+        let input = owned_p2wpkh_input(&secret(11), 0x51, terms.collateral_sats + 10_500);
+        let agreed = side_funding_psbt(
+            &terms,
+            VaultSide::User,
+            std::slice::from_ref(&input),
+            &change_script(0x33),
+            500,
+        )
+        .expect("side funding PSBT builds");
+        let verify = |psbt: &Psbt| {
+            verify_side_funding_psbt(
+                psbt,
+                &terms,
+                VaultSide::User,
+                std::slice::from_ref(&input),
+                &change_script(0x33),
+                500,
+            )
+        };
+        assert!(verify(&agreed).is_ok());
+        // Change redirected, 1 sat shaved into the fee, extra output.
+        let mut tampered = agreed.clone();
+        tampered.unsigned_tx.output[1].script_pubkey = change_script(0x55);
+        assert!(verify(&tampered).is_err());
+        let mut tampered = agreed.clone();
+        tampered.unsigned_tx.output[1].value = Amount::from_sat(9_999);
+        assert!(verify(&tampered).is_err());
+        let mut tampered = agreed.clone();
+        tampered.unsigned_tx.output.push(TxOut {
+            value: Amount::from_sat(1_000),
+            script_pubkey: change_script(0x55),
+        });
+        tampered.outputs.push(Default::default());
+        assert!(verify(&tampered).is_err());
+        // Funding output itself moved off C / off the vault script.
+        let mut tampered = agreed.clone();
+        tampered.unsigned_tx.output[0].value = Amount::from_sat(terms.collateral_sats - 1);
+        assert!(verify(&tampered).is_err());
+        // RBF signalling.
+        let mut tampered = agreed.clone();
+        tampered.unsigned_tx.input[0].sequence = Sequence(0xFFFFFFFD);
+        assert!(verify(&tampered).is_err());
+        // Witness UTXO amount inflated.
+        let mut tampered = agreed.clone();
+        tampered.inputs[0]
+            .witness_utxo
+            .as_mut()
+            .expect("witness UTXO")
+            .value = Amount::from_sat(terms.collateral_sats + 110_500);
+        assert!(verify(&tampered).is_err());
+        // Sighash type weaker than the whole transaction.
+        let mut tampered = agreed.clone();
+        tampered.inputs[0].sighash_type =
+            Some(bitcoin::sighash::EcdsaSighashType::SinglePlusAnyoneCanPay.into());
+        assert!(verify(&tampered).is_err());
+        // Unknown global key-value.
+        let mut tampered = agreed.clone();
+        tampered.unknown.insert(
+            bitcoin::psbt::raw::Key {
+                type_value: 0x99,
+                key: vec![0x01],
+            },
+            vec![0x02],
+        );
+        assert!(verify(&tampered).is_err());
+        // The transaction itself is side-agnostic (both sides lock
+        // the same C to the same script); the side is bound by the
+        // agreed inputs, and the ledger refuses one txid booked as
+        // both sides. A wrong agreed fee still refuses.
+        assert!(verify_side_funding_psbt(
+            &agreed,
+            &terms,
+            VaultSide::User,
+            std::slice::from_ref(&input),
+            &change_script(0x33),
+            501,
+        )
+        .is_err());
+    }
+
+    #[test]
+    fn verify_final_side_funding_tx_accepts_wallet_signed_both_sides() {
+        let terms = canonical_terms();
+        // User funds from a P2WPKH wallet UTXO, HP from P2TR: both
+        // wallet shapes, each in its own transaction (spec §3).
+        let (user_sk, hp_sk) = (secret(11), secret(12));
+        let cases = [
+            (
+                VaultSide::User,
+                owned_p2wpkh_input(&user_sk, 0x51, terms.collateral_sats + 10_500),
+                &user_sk,
+            ),
+            (
+                VaultSide::Hp,
+                owned_p2tr_input(&hp_sk, 0x52, terms.collateral_sats + 20_500),
+                &hp_sk,
+            ),
+        ];
+        for (side, input, sk) in cases {
+            let mut tx = side_funding_psbt(
+                &terms,
+                side,
+                std::slice::from_ref(&input),
+                &change_script(0x33),
+                500,
+            )
+            .expect("side funding PSBT builds")
+            .unsigned_tx;
+            let agreed_txid = tx.compute_txid();
+            sign_side_funding(&mut tx, std::slice::from_ref(&input), &[sk]);
+            assert_eq!(
+                tx.compute_txid(),
+                agreed_txid,
+                "witnesses do not move the txid"
+            );
+            let outpoint = verify_final_side_funding_tx(
+                &tx,
+                &terms,
+                side,
+                std::slice::from_ref(&input),
+                &change_script(0x33),
+                500,
+            )
+            .expect("wallet-signed final funding tx verifies");
+            assert_eq!(outpoint, OutPoint::new(agreed_txid, 0));
+        }
+    }
+
+    #[test]
+    fn verify_final_side_funding_tx_refuses_tampered_or_unsigned() {
+        let terms = canonical_terms();
+        let user_sk = secret(11);
+        let input = owned_p2wpkh_input(&user_sk, 0x51, terms.collateral_sats + 10_500);
+        let unsigned = side_funding_psbt(
+            &terms,
+            VaultSide::User,
+            std::slice::from_ref(&input),
+            &change_script(0x33),
+            500,
+        )
+        .expect("side funding PSBT builds")
+        .unsigned_tx;
+        let check = |tx: &Transaction| {
+            verify_final_side_funding_tx(
+                tx,
+                &terms,
+                VaultSide::User,
+                std::slice::from_ref(&input),
+                &change_script(0x33),
+                500,
+            )
+        };
+        let mut signed = unsigned.clone();
+        sign_side_funding(&mut signed, std::slice::from_ref(&input), &[&user_sk]);
+        assert!(check(&signed).is_ok());
+        // Unsigned, redirected change, 1-sat shave, RBF.
+        assert!(check(&unsigned).is_err());
+        let mut redirected = signed.clone();
+        redirected.output[1].script_pubkey = change_script(0x99);
+        assert!(check(&redirected).is_err());
+        let mut shaved = signed.clone();
+        shaved.output[1].value -= Amount::from_sat(1);
+        assert!(check(&shaved).is_err());
+        let mut rbf = signed.clone();
+        rbf.input[0].sequence = Sequence(0xFFFFFFFD);
+        assert!(check(&rbf).is_err());
+        // Foreign pubkey and a weaker sighash byte.
+        let mut foreign = signed.clone();
+        foreign.input[0].witness = bitcoin::Witness::from_slice(&[
+            signed.input[0].witness[0].to_vec(),
+            pubkey_of(&secret(13)).serialize().to_vec(),
+        ]);
+        assert!(check(&foreign).is_err());
+        let mut weak = signed.clone();
+        let mut weak_sig = signed.input[0].witness[0].to_vec();
+        *weak_sig.last_mut().expect("sig item nonempty") = 0x83;
+        weak.input[0].witness =
+            bitcoin::Witness::from_slice(&[weak_sig, signed.input[0].witness[1].to_vec()]);
+        assert!(check(&weak).is_err());
+        // A P2WSH input is refused as unsupported, never waved through.
+        let p2wsh = FundingInput {
+            outpoint: OutPoint::new(
+                Txid::from_raw_hash(sha256d::Hash::from_byte_array([0x56; 32])),
+                0,
+            ),
+            txout: TxOut {
+                value: Amount::from_sat(terms.collateral_sats + 10_500),
+                script_pubkey: ScriptBuf::new_p2wsh(&bitcoin::WScriptHash::from_byte_array(
+                    [0x77; 32],
+                )),
+            },
+        };
+        let mut tx = side_funding_psbt(
+            &terms,
+            VaultSide::User,
+            std::slice::from_ref(&p2wsh),
+            &change_script(0x33),
+            500,
+        )
+        .expect("P2WSH-input PSBT builds")
+        .unsigned_tx;
+        tx.input[0].witness = bitcoin::Witness::from_slice(&[vec![0x30; 71], vec![0x51]]);
+        assert!(verify_final_side_funding_tx(
+            &tx,
+            &terms,
+            VaultSide::User,
+            std::slice::from_ref(&p2wsh),
+            &change_script(0x33),
+            500,
+        )
+        .is_err());
     }
 }
