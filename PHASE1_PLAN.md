@@ -1003,6 +1003,27 @@ cannot claim a refund). 89 CLI tests (was 87). WP5 itself
 still needs faucet coins (node Signet block 0, `satd-user` /
 `satd-hp` re-checked 2026-12-13: 0 sats both sides).
 
+**Zero-fee exit gate DONE 2026-12-13**
+(`prototype/satd-vault/src/tx.rs` `VaultSetupParams::validate` /
+`presign_all_cets_two_inputs` / `verify_presigned_cets` /
+`sign_refund_tx_two_inputs` / `verify_signed_refund` /
+`sign_partial_refund_tx` / `verify_signed_partial_refund`):
+premise finding — the completion gates refused a zero fee (it
+would not relay), but every earlier gate accepted one: a setup
+with a zero CET, joint-refund, or partial-refund fee co-signed,
+verified, stored, and could be funded against exits that can
+never relay, leaving the timelock — or, for a lone lock, nothing
+— as the only way out (reproduced: the test suite itself asserted
+zero-fee refunds sign and verify). The funding PSBT builder
+already refused a zero fee before broadcast; the exits now do
+the same at signing, at the pre-funding receiving gates, and in
+`VaultSetupParams::validate`, which also covers session start,
+aggregation, storage encode, and stored-set decode. One side
+carrying the whole joint-refund fee still relays and is allowed.
+Low-level builders keep fee 0 so the section 8 rows reproduce
+exactly. 69 Rust tests (was 68). WP5 itself still needs faucet
+coins.
+
 ### WP6 — Gap-crash and insurance-fund draw demonstration
 
 Demonstrate the failure path that the fund exists for, on the local ledger

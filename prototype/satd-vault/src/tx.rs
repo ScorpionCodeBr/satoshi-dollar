@@ -1482,6 +1482,12 @@ pub fn sign_refund_tx_two_inputs(
     user_nonce_seeds: [[u8; 32]; 2],
     hp_nonce_seeds: [[u8; 32]; 2],
 ) -> Result<SignedRefund, TxError> {
+    if user_fee_sats == 0 && hp_fee_sats == 0 {
+        return Err(TxError::InvalidTransaction(
+            "refund carries no fee and will not relay; refuse it at setup,              before funding is broadcast against a dead exit"
+                .into(),
+        ));
+    }
     let seeds = [
         user_nonce_seeds[0],
         user_nonce_seeds[1],
@@ -1576,6 +1582,12 @@ pub fn verify_signed_refund(
     // timeout, not merely match what was signed: both parties
     // agreeing on height 1 would otherwise verify.
     validate_refund_locktime(terms, expected_locktime, current_height, now)?;
+    if expected_user_fee_sats == 0 && expected_hp_fee_sats == 0 {
+        return Err(TxError::InvalidTransaction(
+            "refund carries no fee and will not relay; refuse it before              funding is broadcast against a dead exit"
+                .into(),
+        ));
+    }
     verify_signed_refund_inner(
         refund,
         terms,
@@ -1832,6 +1844,12 @@ pub fn sign_partial_refund_tx(
     user_nonce_seed: [u8; 32],
     hp_nonce_seed: [u8; 32],
 ) -> Result<SignedPartialRefund, TxError> {
+    if fee_sats == 0 {
+        return Err(TxError::InvalidTransaction(
+            "partial refund carries no fee and will not relay; refuse it              at setup, before funding is broadcast against a dead exit"
+                .into(),
+        ));
+    }
     if user_nonce_seed == hp_nonce_seed {
         return Err(TxError::SigningFailed(
             "nonce seeds must differ between signers".into(),
@@ -1897,6 +1915,12 @@ pub fn verify_signed_partial_refund(
     now: u64,
 ) -> Result<(), TxError> {
     validate_refund_locktime(terms, expected_locktime, current_height, now)?;
+    if expected_fee_sats == 0 {
+        return Err(TxError::InvalidTransaction(
+            "partial refund carries no fee and will not relay; refuse it              before funding is broadcast against a dead exit"
+                .into(),
+        ));
+    }
     verify_signed_partial_refund_inner(
         refund,
         terms,
@@ -2108,6 +2132,12 @@ pub fn presign_all_cets_two_inputs(
     user_seed: [u8; 32],
     hp_seed: [u8; 32],
 ) -> Result<Vec<PresignedCet>, TxError> {
+    if fee_sats == 0 {
+        return Err(TxError::InvalidTransaction(
+            "CET grid carries no fee and will not relay; refuse it at              setup, before funding is broadcast against a dead exit"
+                .into(),
+        ));
+    }
     if user_seed == [0u8; 32] || hp_seed == [0u8; 32] || user_seed == hp_seed {
         return Err(TxError::SigningFailed(
             "master nonce seeds must be nonzero, distinct secret randomness".into(),
@@ -2220,6 +2250,12 @@ pub fn verify_presigned_cets(
     funding_txouts: [&TxOut; 2],
     fee_sats: u64,
 ) -> Result<(), TxError> {
+    if fee_sats == 0 {
+        return Err(TxError::InvalidTransaction(
+            "CET grid carries no fee and will not relay; refuse it before              funding is broadcast against a dead exit"
+                .into(),
+        ));
+    }
     if announcement.oracle_xonly == announcement.nonce_xonly {
         return Err(TxError::InvalidKeys(
             "oracle announcement nonce equals the oracle key; use a fresh nonce".into(),
@@ -2503,6 +2539,27 @@ impl VaultSetupParams {
     /// section 4.3 timeout, and every transaction of the exchange
     /// buildable under the agreed fees.
     fn validate(&self) -> Result<(PublicKey, PublicKey), TxError> {
+        // Every exit of the exchange must relay as signed. The
+        // completion gates already refuse a zero fee, but by then
+        // funding is locked in the 2-of-2 and the dead exit is the
+        // only one there is; refuse here, before any nonce exists
+        // (and on decode, before a stored dead set is trusted).
+        for (what, fee) in [
+            ("CET grid", self.cet_fee_sats),
+            (
+                "joint refund",
+                self.refund_user_fee_sats
+                    .saturating_add(self.refund_hp_fee_sats),
+            ),
+            ("user partial refund", self.partial_refund_user_fee_sats),
+            ("HP partial refund", self.partial_refund_hp_fee_sats),
+        ] {
+            if fee == 0 {
+                return Err(TxError::InvalidTransaction(format!(
+                    "{what} carries no fee and will not relay; refuse the                      setup before funding is broadcast against a dead exit"
+                )));
+            }
+        }
         if self.announcement.oracle_xonly == self.announcement.nonce_xonly {
             return Err(TxError::InvalidKeys(
                 "oracle announcement nonce equals the oracle key; use a fresh nonce".into(),
@@ -4726,8 +4783,8 @@ mod tests {
             hp_funding_outpoint(),
             [&user_funding, &hp_funding],
             400_000,
-            0,
-            0,
+            106,
+            106,
             SETUP_HEIGHT,
             SETUP_NOW,
             [[0x31; 32], [0x32; 32]],
@@ -4965,11 +5022,28 @@ mod tests {
             [[0x41; 32], [0x42; 32]],
         )
         .is_err());
-        // A zero-fee refund verifies as signed but will not relay,
-        // so completion refuses it.
-        let free = signed_canonical_refund(400_000, 0);
-        verify_signed_refund(
-            &free,
+        // A zero-fee refund will not relay, so it is refused at
+        // signing and at the pre-funding receiving gate — not only
+        // at completion, when funding is already locked against it.
+        assert!(sign_refund_tx_two_inputs(
+            &secret(1),
+            &secret(2),
+            &terms,
+            funding_outpoint(),
+            hp_funding_outpoint(),
+            [&user_funding, &hp_funding],
+            400_000,
+            0,
+            0,
+            SETUP_HEIGHT,
+            SETUP_NOW,
+            [[0x33; 32], [0x34; 32]],
+            [[0x43; 32], [0x44; 32]],
+        )
+        .is_err());
+        let signed = signed_canonical_refund(400_000, 106);
+        assert!(verify_signed_refund(
+            &signed,
             &terms,
             &pubkey_of(&secret(1)),
             &pubkey_of(&secret(2)),
@@ -4982,9 +5056,9 @@ mod tests {
             SETUP_HEIGHT,
             SETUP_NOW,
         )
-        .expect("zero-fee refund is validly signed");
+        .is_err());
         assert!(complete_signed_refund(
-            &free,
+            &signed,
             &terms,
             &pubkey_of(&secret(1)),
             &pubkey_of(&secret(2)),
@@ -5322,9 +5396,10 @@ mod tests {
             [0x51; 32],
         )
         .is_err());
-        // Zero-fee partial refund verifies as signed but completion
-        // refuses it: it would not relay.
-        let free = sign_partial_refund_tx(
+        // A zero-fee partial refund will not relay, so signing and
+        // the pre-funding receiving gate refuse it — not only
+        // completion, when the lone lock is already stranded.
+        assert!(sign_partial_refund_tx(
             &secret(1),
             &secret(2),
             &terms,
@@ -5338,9 +5413,38 @@ mod tests {
             [0x53; 32],
             [0x63; 32],
         )
-        .expect("zero-fee partial refund signs");
+        .is_err());
+        let signed = sign_partial_refund_tx(
+            &secret(1),
+            &secret(2),
+            &terms,
+            VaultSide::User,
+            funding_outpoint(),
+            &user_funding,
+            400_000,
+            200,
+            SETUP_HEIGHT,
+            SETUP_NOW,
+            [0x53; 32],
+            [0x63; 32],
+        )
+        .expect("partial refund signs");
+        assert!(verify_signed_partial_refund(
+            &signed,
+            &terms,
+            &pubkey_of(&secret(1)),
+            &pubkey_of(&secret(2)),
+            VaultSide::User,
+            funding_outpoint(),
+            &user_funding,
+            400_000,
+            0,
+            SETUP_HEIGHT,
+            SETUP_NOW,
+        )
+        .is_err());
         assert!(complete_signed_partial_refund(
-            &free,
+            &signed,
             &terms,
             &pubkey_of(&secret(1)),
             &pubkey_of(&secret(2)),
@@ -5761,11 +5865,34 @@ mod tests {
         assert_eq!(floor_tx.output.len(), 1);
         assert_eq!(floor_tx.output[0].value.to_sat(), 22_222_222 - 200);
         assert_eq!(floor_tx.vsize(), 169);
-        // A set pre-signed with a zero requested fee still refuses:
-        // the waterfall cannot invent a fee nobody agreed to.
-        let free = presign_canonical_grid(0);
-        let free_s = attestation_secret(&terms, &free[120].payout);
-        assert!(complete(&free[120], &free_s).is_err());
+        // A zero-fee CET still refuses at completion: the setup
+        // gates now refuse to pre-sign one, so build it through the
+        // low-level signer to prove completion stays fail-closed
+        // against a set that somehow exists. The waterfall cannot
+        // invent a fee nobody agreed to.
+        let free_point = outcome_point(&terms, &cet.payout);
+        let (free_tx, free_sigs) = sign_cet_tx_adaptor_two_inputs(
+            &secret(1),
+            &secret(2),
+            &free_point,
+            &terms,
+            &cet.payout,
+            funding_outpoint(),
+            hp_funding_outpoint(),
+            [&user_funding, &hp_funding],
+            0,
+            [[0x91; 32], [0x92; 32]],
+            [[0xa1; 32], [0xa2; 32]],
+        )
+        .expect("low-level signer builds the zero-fee CET");
+        let free = PresignedCet {
+            payout: cet.payout,
+            tx: free_tx,
+            adaptor_sigs: free_sigs,
+            adaptor_point: free_point,
+            fee_sats: 0,
+        };
+        assert!(complete(&free, &s).is_err());
         // Fee eating the HP output down to dust: the dust remainder
         // is omitted and folded into the fee, the user is paid in
         // full, and the CET relays as a single output.
@@ -5796,6 +5923,66 @@ mod tests {
             current_height: SETUP_HEIGHT,
             now: SETUP_NOW,
         }
+    }
+
+    #[test]
+    fn zero_fee_exit_refuses_setup_before_any_nonce() {
+        // Every exit of the exchange must relay as signed. The
+        // completion gates refused a zero fee, but signing,
+        // receiving verification, storage and the two-party session
+        // all accepted one — funding could be broadcast against a
+        // CET grid / refund / partial refund that can never relay,
+        // leaving the timelock (or nothing) as the only exit.
+        for zero in [
+            |p: &mut VaultSetupParams| p.cet_fee_sats = 0,
+            |p: &mut VaultSetupParams| {
+                p.refund_user_fee_sats = 0;
+                p.refund_hp_fee_sats = 0;
+            },
+            |p: &mut VaultSetupParams| p.partial_refund_user_fee_sats = 0,
+            |p: &mut VaultSetupParams| p.partial_refund_hp_fee_sats = 0,
+        ] {
+            let mut params = setup_params();
+            zero(&mut params);
+            assert!(begin_vault_signing(VaultSide::User, &secret(1), params, [0x71; 32],).is_err());
+        }
+        // One side carrying the whole joint-refund fee still relays.
+        let mut params = setup_params();
+        params.refund_user_fee_sats = 0;
+        params.refund_hp_fee_sats = 200;
+        assert!(begin_vault_signing(VaultSide::User, &secret(1), params, [0x71; 32]).is_ok());
+
+        // The both-secrets grid helper and its receiving gate refuse
+        // a zero fee directly, not only via the setup params.
+        let terms = canonical_terms();
+        let (user_funding, hp_funding) = side_fundings();
+        let announcement = crate::oracle::announce(&secret(3), &secret(5));
+        assert!(presign_all_cets_two_inputs(
+            &secret(1),
+            &secret(2),
+            &announcement,
+            &terms,
+            funding_outpoint(),
+            hp_funding_outpoint(),
+            [&user_funding, &hp_funding],
+            0,
+            [0x51; 32],
+            [0x52; 32],
+        )
+        .is_err());
+        let presigned = presign_canonical_grid(200);
+        assert!(verify_presigned_cets(
+            &presigned,
+            &announcement,
+            &terms,
+            &pubkey_of(&secret(1)),
+            &pubkey_of(&secret(2)),
+            funding_outpoint(),
+            hp_funding_outpoint(),
+            [&user_funding, &hp_funding],
+            0,
+        )
+        .is_err());
     }
 
     #[test]

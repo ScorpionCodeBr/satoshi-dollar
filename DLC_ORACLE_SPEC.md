@@ -246,7 +246,12 @@ any fee beyond the whole HP share comes out of the user's share: the
 floor CET pays the user `T_sats - fee` in a single output (169 vB
 signed for the canonical vault, vs 212 vB for two-output CETs) and
 relays. The ledger's CET-evidence check mirrors the same waterfall, so
-a split no pre-signed CET could produce is refused at settlement.
+a split no pre-signed CET could produce is refused at settlement. The
+agreed fee itself must be nonzero — for the CET grid, the joint
+refund (in total), and each partial refund: a zero-fee exit does not
+relay, so the prototype refuses it at co-signing, at the pre-funding
+receiving gates, and on stored-setup decode, never only at
+completion when funding is already locked against it.
 
 The payout function is the only logic the CETs encode:
 

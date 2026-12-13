@@ -463,6 +463,16 @@ prototype/
   `unaudited_events`, operations refuse while unaudited
   content stands, and cancel stays the flagged safe exit.
   WP5 itself still needs faucet coins.
+- **Zero-fee exit gate: done 2026-12-13** (`satd-vault/src/tx.rs`
+  setup signing/verification/params gates, 69 Rust tests). The
+  completion gates refused a zero fee, but signing, receiving
+  verification, storage, and the two-party session accepted one,
+  so funding could be broadcast against a CET grid, joint
+  refund, or partial refund that can never relay. All setup
+  gates now refuse a zero exit fee before funding (one side
+  carrying the whole joint-refund fee is allowed); low-level
+  builders keep fee 0 for the section 8 rows. WP5 itself still
+  needs faucet coins.
 
 ## Build and test
 
