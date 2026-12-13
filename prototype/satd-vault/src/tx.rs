@@ -58,8 +58,16 @@ use bitcoin::sighash::{Prevouts, SighashCache, TapSighashType};
 use bitcoin::taproot::TaprootSpendInfo;
 use bitcoin::{absolute::LockTime, transaction::Version};
 use bitcoin::{Address, Amount, Network, OutPoint, ScriptBuf, Sequence, Transaction, TxIn, TxOut};
-use musig2::secp::Point;
-use musig2::{AdaptorSignature, KeyAggContext};
+use musig2::adaptor::{
+    aggregate_partial_signatures as aggregate_adaptor_partials,
+    sign_partial as sign_partial_adaptor, verify_partial as verify_partial_adaptor,
+};
+use musig2::secp::{MaybeScalar, Point, Scalar};
+use musig2::{
+    aggregate_partial_signatures as aggregate_plain_partials, sign_partial as sign_partial_plain,
+    verify_partial as verify_partial_plain, AdaptorSignature, AggNonce, KeyAggContext,
+    LiftedSignature, PartialSignature, PubNonce, SecNonce,
+};
 use secp256k1::{PublicKey, Secp256k1, SecretKey, XOnlyPublicKey};
 use sha2::{Digest, Sha256};
 
@@ -1786,6 +1794,652 @@ pub fn complete_presigned_cet(
         tx.input[input_index].witness = bitcoin::Witness::from_slice(&[sig_bytes]);
     }
     Ok(tx)
+}
+
+/// Signings in one vault-setup exchange, per party: both inputs of
+/// all 301 CETs, both inputs of the joint refund, and the two
+/// partial-funding refunds (user side, then HP side).
+pub const SETUP_SIGNING_COUNT: usize = CET_COUNT * 2 + 4;
+
+/// One party's public nonces for the setup exchange, in signing
+/// order: CET step 0 input 0, step 0 input 1, ..., step 300
+/// input 1, joint refund inputs 0 and 1, user partial refund,
+/// HP partial refund. Sent to the counterparty; contains no secret.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct VaultPubNonces {
+    pub nonces: Vec<[u8; 66]>,
+}
+
+/// One party's partial signatures for the setup exchange, in the
+/// same order as `VaultPubNonces`. Sent to the counterparty (or a
+/// coordinator) for `aggregate_vault_signatures`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct VaultPartialSignatures {
+    pub partials: Vec<[u8; 32]>,
+}
+
+/// The agreed setup parameters both sessions and the aggregator
+/// bind to. Every sighash and outcome point is re-derived from
+/// these, never taken from counterparty bytes.
+#[derive(Debug, Clone)]
+pub struct VaultSetupParams {
+    pub announcement: OracleAnnouncement,
+    pub terms: VaultTerms,
+    pub user_funding_outpoint: OutPoint,
+    pub hp_funding_outpoint: OutPoint,
+    pub user_funding_txout: TxOut,
+    pub hp_funding_txout: TxOut,
+    pub cet_fee_sats: u64,
+    pub refund_locktime: u32,
+    pub refund_user_fee_sats: u64,
+    pub refund_hp_fee_sats: u64,
+    pub partial_refund_user_fee_sats: u64,
+    pub partial_refund_hp_fee_sats: u64,
+    pub current_height: u32,
+    pub now: u64,
+}
+
+/// One setup signing: sighash plus outcome adaptor point for CET
+/// jobs (`None` for the plain refund jobs).
+type SigningJob = ([u8; 32], Option<[u8; 33]>);
+
+impl VaultSetupParams {
+    fn funding_txouts(&self) -> [&TxOut; 2] {
+        [&self.user_funding_txout, &self.hp_funding_txout]
+    }
+
+    fn party_keys(&self) -> Result<(PublicKey, PublicKey), TxError> {
+        let user_pk = PublicKey::from_slice(&self.terms.user_pubkey)
+            .map_err(|e| TxError::InvalidKeys(format!("terms user key: {e}")))?;
+        let hp_pk = PublicKey::from_slice(&self.terms.hp_pubkey)
+            .map_err(|e| TxError::InvalidKeys(format!("terms HP key: {e}")))?;
+        Ok((user_pk, hp_pk))
+    }
+
+    /// Everything that must hold before any nonce exists: a
+    /// non-degenerate announcement, party keys and funding scripts
+    /// matching the terms, the refund locktime meaning the spec
+    /// section 4.3 timeout, and every transaction of the exchange
+    /// buildable under the agreed fees.
+    fn validate(&self) -> Result<(PublicKey, PublicKey), TxError> {
+        if self.announcement.oracle_xonly == self.announcement.nonce_xonly {
+            return Err(TxError::InvalidKeys(
+                "oracle announcement nonce equals the oracle key; use a fresh nonce".into(),
+            ));
+        }
+        let (user_pk, hp_pk) = self.party_keys()?;
+        check_party_keys(&self.terms, &user_pk, &hp_pk, &self.funding_txouts())?;
+        validate_refund_locktime(
+            &self.terms,
+            self.refund_locktime,
+            self.current_height,
+            self.now,
+        )?;
+        refund_tx_two_inputs(
+            &self.terms,
+            self.user_funding_outpoint,
+            self.hp_funding_outpoint,
+            self.funding_txouts(),
+            self.refund_locktime,
+            self.refund_user_fee_sats,
+            self.refund_hp_fee_sats,
+        )?;
+        partial_refund_tx(
+            &self.terms,
+            VaultSide::User,
+            self.user_funding_outpoint,
+            &self.user_funding_txout,
+            self.refund_locktime,
+            self.partial_refund_user_fee_sats,
+        )?;
+        partial_refund_tx(
+            &self.terms,
+            VaultSide::Hp,
+            self.hp_funding_outpoint,
+            &self.hp_funding_txout,
+            self.refund_locktime,
+            self.partial_refund_hp_fee_sats,
+        )?;
+        Ok((user_pk, hp_pk))
+    }
+
+    /// The 606 (sighash, adaptor point) jobs in signing order.
+    /// CET jobs carry their step's outcome point; refund jobs are
+    /// plain (`None`).
+    fn signing_jobs(&self) -> Result<Vec<SigningJob>, TxError> {
+        let mut jobs = Vec::with_capacity(SETUP_SIGNING_COUNT);
+        for payout in all_cets(&self.terms) {
+            let tx = cet_tx_two_inputs(
+                self.user_funding_outpoint,
+                self.hp_funding_outpoint,
+                self.funding_txouts(),
+                &payout,
+                &self.terms.user_pubkey,
+                &self.terms.hp_pubkey,
+                self.cet_fee_sats,
+            )?;
+            let point = self
+                .announcement
+                .adaptor_point(&outcome_message(&self.terms, &payout))
+                .map_err(|e| TxError::InvalidKeys(format!("step {}: {e}", payout.step)))?;
+            for input_index in 0..2 {
+                jobs.push((
+                    cet_sighash_input(&tx, &self.funding_txouts(), input_index)?,
+                    Some(point),
+                ));
+            }
+        }
+        let refund = refund_tx_two_inputs(
+            &self.terms,
+            self.user_funding_outpoint,
+            self.hp_funding_outpoint,
+            self.funding_txouts(),
+            self.refund_locktime,
+            self.refund_user_fee_sats,
+            self.refund_hp_fee_sats,
+        )?;
+        for input_index in 0..2 {
+            jobs.push((
+                cet_sighash_input(&refund, &self.funding_txouts(), input_index)?,
+                None,
+            ));
+        }
+        for (side, outpoint, txout, fee) in [
+            (
+                VaultSide::User,
+                self.user_funding_outpoint,
+                &self.user_funding_txout,
+                self.partial_refund_user_fee_sats,
+            ),
+            (
+                VaultSide::Hp,
+                self.hp_funding_outpoint,
+                &self.hp_funding_txout,
+                self.partial_refund_hp_fee_sats,
+            ),
+        ] {
+            let tx = partial_refund_tx(
+                &self.terms,
+                side,
+                outpoint,
+                txout,
+                self.refund_locktime,
+                fee,
+            )?;
+            jobs.push((cet_sighash_input(&tx, &[txout], 0)?, None));
+        }
+        Ok(jobs)
+    }
+}
+
+/// Parse and sanity-check a received public-nonce set: exactly the
+/// 606 setup signings, every nonce a valid pair of points, and no
+/// nonce repeated inside the set (a repeated public nonce across
+/// two messages is the classic MuSig2 key-leak shape; refuse to
+/// sign or aggregate next to it rather than help complete it).
+fn parse_pubnonces(nonces: &VaultPubNonces, whose: &str) -> Result<Vec<PubNonce>, TxError> {
+    if nonces.nonces.len() != SETUP_SIGNING_COUNT {
+        return Err(TxError::InvalidTransaction(format!(
+            "{whose} public nonces hold {} nonces, the setup exchange needs {SETUP_SIGNING_COUNT}",
+            nonces.nonces.len()
+        )));
+    }
+    let mut seen = std::collections::HashSet::new();
+    let mut parsed = Vec::with_capacity(nonces.nonces.len());
+    for (index, bytes) in nonces.nonces.iter().enumerate() {
+        if !seen.insert(*bytes) {
+            return Err(TxError::InvalidKeys(format!(
+                "{whose} public nonce at signing {index} repeats an earlier nonce"
+            )));
+        }
+        parsed.push(PubNonce::from_bytes(bytes).map_err(|e| {
+            TxError::InvalidKeys(format!(
+                "{whose} public nonce at signing {index} is invalid: {e}"
+            ))
+        })?);
+    }
+    Ok(parsed)
+}
+
+/// One party's half of the vault-setup co-signing: the real
+/// two-party flow the both-secrets helpers
+/// (`presign_all_cets_two_inputs`, `sign_refund_tx_two_inputs`,
+/// `sign_partial_refund_tx`) shortcut by holding both party
+/// secrets in one process. In the real setup neither side ever
+/// holds the other's secret, so until now the setup exchange had
+/// no code path at all — only the receiving gates
+/// (`verify_presigned_cets`, `verify_signed_refund`,
+/// `verify_signed_partial_refund`) assumed a set signed somehow.
+///
+/// Flow: each party calls `begin_vault_signing` with only its own
+/// secret and sends the returned `VaultPubNonces` to the other;
+/// each then calls `sign` with the counterparty's public nonces
+/// and sends back its `VaultPartialSignatures`; either side (or a
+/// coordinator holding neither key) calls
+/// `aggregate_vault_signatures` to obtain the pre-signed CET grid,
+/// the co-signed joint refund, and both partial refunds, already
+/// passed through the secret-free receiving gates.
+///
+/// The session is bound at creation to the agreed
+/// `VaultSetupParams`: `sign` re-derives every sighash and outcome
+/// point from those, so a counterparty cannot get this party to
+/// partial-sign a different split, fee, or refund by handing it
+/// different bytes — the only counterparty input is public
+/// nonces, and a copied or repeated nonce is refused. `sign`
+/// consumes the session, so its secret nonces can never sign
+/// twice. The seed must still be fresh secret randomness per
+/// vault/session: restarting a session with the same seed against
+/// a different counterparty nonce set would reuse secret nonces
+/// across different aggregate nonces.
+pub struct VaultSigningSession {
+    party: VaultSide,
+    sk: SecretKey,
+    params: VaultSetupParams,
+    secnonces: Vec<SecNonce>,
+    own_pubnonces: VaultPubNonces,
+}
+
+/// Begin one party's vault-setup signing session (see
+/// `VaultSigningSession`). Returns the session and the public
+/// nonces to send to the counterparty. The secret must be the
+/// terms' key for the claimed role and the parameters must pass
+/// `VaultSetupParams::validate` — all checked before any nonce is
+/// generated, so a session that exists is bound to an agreed,
+/// signable setup. A zero seed is refused: a predictable seed
+/// makes the nonces predictable, which leaks the key from a
+/// single partial.
+pub fn begin_vault_signing(
+    party: VaultSide,
+    sk: &SecretKey,
+    params: VaultSetupParams,
+    seed: [u8; 32],
+) -> Result<(VaultSigningSession, VaultPubNonces), TxError> {
+    if seed == [0u8; 32] {
+        return Err(TxError::SigningFailed(
+            "master nonce seed must be nonzero secret randomness".into(),
+        ));
+    }
+    params.validate()?;
+    let own_pk = PublicKey::from_secret_key(&Secp256k1::new(), sk);
+    if own_pk.serialize() != *party.pubkey(&params.terms) {
+        return Err(TxError::InvalidKeys(format!(
+            "{} secret does not match the {} key in the terms",
+            party.label(),
+            party.label()
+        )));
+    }
+    let mut secnonces = Vec::with_capacity(SETUP_SIGNING_COUNT);
+    let mut pubnonces = Vec::with_capacity(SETUP_SIGNING_COUNT);
+    for index in 0..SETUP_SIGNING_COUNT {
+        let mut hasher = Sha256::new();
+        hasher.update(b"SATD-SETUP-NONCE-SEED-v1");
+        hasher.update(seed);
+        hasher.update(params.terms.vault_id);
+        hasher.update((index as u32).to_be_bytes());
+        let derived: [u8; 32] = hasher.finalize().into();
+        let secnonce = SecNonce::build_with_pubkey(derived, own_pk).build();
+        pubnonces.push(secnonce.public_nonce().serialize());
+        secnonces.push(secnonce);
+    }
+    let own_pubnonces = VaultPubNonces { nonces: pubnonces };
+    let session = VaultSigningSession {
+        party,
+        sk: *sk,
+        params,
+        secnonces,
+        own_pubnonces: own_pubnonces.clone(),
+    };
+    Ok((session, own_pubnonces))
+}
+
+impl VaultSigningSession {
+    /// This party's public nonces, as sent to the counterparty.
+    pub fn pubnonces(&self) -> VaultPubNonces {
+        self.own_pubnonces.clone()
+    }
+
+    /// Produce this party's partial signatures against the
+    /// counterparty's public nonces, consuming the session (its
+    /// secret nonces sign exactly once). Every sighash and oracle
+    /// outcome point is re-derived from the parameters the session
+    /// was bound to at creation; the counterparty's nonces must be
+    /// the full 606-signing set, valid, unrepeated, and not a copy
+    /// of this party's own. Each partial is verified before it is
+    /// returned, so a bad partial fails here, named by signing
+    /// index.
+    pub fn sign(self, counterparty: &VaultPubNonces) -> Result<VaultPartialSignatures, TxError> {
+        let counter = parse_pubnonces(counterparty, "counterparty")?;
+        let own_set: std::collections::HashSet<[u8; 66]> =
+            self.own_pubnonces.nonces.iter().copied().collect();
+        for (index, bytes) in counterparty.nonces.iter().enumerate() {
+            if own_set.contains(bytes) {
+                return Err(TxError::InvalidKeys(format!(
+                    "counterparty public nonce at signing {index} copies this party's own nonce"
+                )));
+            }
+        }
+        let (user_pk, hp_pk) = self.params.validate()?;
+        let own_pk = match self.party {
+            VaultSide::User => user_pk,
+            VaultSide::Hp => hp_pk,
+        };
+        let ctx = tweaked_key_agg_context(&user_pk, &hp_pk)?;
+        let scalar: Scalar = self.sk.into();
+        let jobs = self.params.signing_jobs()?;
+        let mut partials = Vec::with_capacity(jobs.len());
+        for (index, ((sighash, point), (secnonce, counter_nonce))) in jobs
+            .into_iter()
+            .zip(self.secnonces.into_iter().zip(counter.iter()))
+            .enumerate()
+        {
+            let own_nonce = secnonce.public_nonce();
+            let aggnonce = AggNonce::sum([&own_nonce, counter_nonce]);
+            let partial: PartialSignature = match point {
+                Some(point_bytes) => {
+                    let adaptor_point = Point::from_slice(&point_bytes).map_err(|e| {
+                        TxError::InvalidKeys(format!("bad adaptor point at signing {index}: {e:?}"))
+                    })?;
+                    let partial = sign_partial_adaptor(
+                        &ctx,
+                        scalar,
+                        secnonce,
+                        &aggnonce,
+                        adaptor_point,
+                        sighash,
+                    )
+                    .map_err(|e| {
+                        TxError::SigningFailed(format!(
+                            "partial signing failed at signing {index}: {e:?}"
+                        ))
+                    })?;
+                    verify_partial_adaptor(
+                        &ctx,
+                        partial,
+                        &aggnonce,
+                        adaptor_point,
+                        own_pk,
+                        &own_nonce,
+                        sighash,
+                    )
+                    .map_err(|e| {
+                        TxError::SigningFailed(format!(
+                            "own partial rejected at signing {index}: {e:?}"
+                        ))
+                    })?;
+                    partial
+                }
+                None => {
+                    let partial = sign_partial_plain(&ctx, scalar, secnonce, &aggnonce, sighash)
+                        .map_err(|e| {
+                            TxError::SigningFailed(format!(
+                                "partial signing failed at signing {index}: {e:?}"
+                            ))
+                        })?;
+                    verify_partial_plain(&ctx, partial, &aggnonce, own_pk, &own_nonce, sighash)
+                        .map_err(|e| {
+                            TxError::SigningFailed(format!(
+                                "own partial rejected at signing {index}: {e:?}"
+                            ))
+                        })?;
+                    partial
+                }
+            };
+            partials.push(partial.serialize());
+        }
+        Ok(VaultPartialSignatures { partials })
+    }
+}
+
+/// Aggregate both parties' partial signatures into the pre-signed
+/// CET grid, the co-signed joint refund, and both partial
+/// refunds — with no secrets at all, so either party (or a
+/// coordinator holding neither key) can run it. Every partial is
+/// verified against its party's key and public nonce before
+/// aggregation, so a forged or misattributed partial is refused
+/// by party and signing index instead of surfacing as a bad
+/// aggregate; the two nonce sets must be complete, unrepeated,
+/// and disjoint. The result is passed through
+/// `verify_presigned_cets`, `verify_signed_refund`, and
+/// `verify_signed_partial_refund` (both sides) before it is
+/// returned: what comes back is exactly the set the receiving
+/// gates accept, ready to hold before either funding transaction
+/// is broadcast.
+pub fn aggregate_vault_signatures(
+    params: &VaultSetupParams,
+    user_pubnonces: &VaultPubNonces,
+    hp_pubnonces: &VaultPubNonces,
+    user_partials: &VaultPartialSignatures,
+    hp_partials: &VaultPartialSignatures,
+) -> Result<(Vec<PresignedCet>, SignedRefund, [SignedPartialRefund; 2]), TxError> {
+    let (user_pk, hp_pk) = params.validate()?;
+    let user_nonces = parse_pubnonces(user_pubnonces, "user")?;
+    let hp_nonces = parse_pubnonces(hp_pubnonces, "HP")?;
+    let user_set: std::collections::HashSet<[u8; 66]> =
+        user_pubnonces.nonces.iter().copied().collect();
+    for bytes in hp_pubnonces.nonces.iter() {
+        if user_set.contains(bytes) {
+            return Err(TxError::InvalidKeys(
+                "HP public nonce copies a user public nonce".into(),
+            ));
+        }
+    }
+    for (whose, partials) in [("user", user_partials), ("HP", hp_partials)] {
+        if partials.partials.len() != SETUP_SIGNING_COUNT {
+            return Err(TxError::InvalidTransaction(format!(
+                "{whose} partial signatures hold {} partials, the setup exchange needs {SETUP_SIGNING_COUNT}",
+                partials.partials.len()
+            )));
+        }
+    }
+    let ctx = tweaked_key_agg_context(&user_pk, &hp_pk)?;
+    let jobs = params.signing_jobs()?;
+    // Aggregate every signing first, in order; the structures
+    // below only slice the verified aggregates.
+    let mut adaptor_sigs: Vec<AdaptorSignature> = Vec::with_capacity(CET_COUNT * 2);
+    let mut plain_sigs: Vec<LiftedSignature> = Vec::with_capacity(4);
+    for (index, (sighash, point)) in jobs.into_iter().enumerate() {
+        let aggnonce = AggNonce::sum([&user_nonces[index], &hp_nonces[index]]);
+        let mut partials = Vec::with_capacity(2);
+        for (whose, pk, nonce, bytes) in [
+            (
+                "user",
+                user_pk,
+                &user_nonces[index],
+                &user_partials.partials[index],
+            ),
+            ("HP", hp_pk, &hp_nonces[index], &hp_partials.partials[index]),
+        ] {
+            let partial: PartialSignature = MaybeScalar::from_slice(bytes).map_err(|e| {
+                TxError::InvalidKeys(format!(
+                    "{whose} partial signature at signing {index} is invalid: {e}"
+                ))
+            })?;
+            match point {
+                Some(point_bytes) => {
+                    let adaptor_point = Point::from_slice(&point_bytes).map_err(|e| {
+                        TxError::InvalidKeys(format!("bad adaptor point at signing {index}: {e:?}"))
+                    })?;
+                    verify_partial_adaptor(
+                        &ctx,
+                        partial,
+                        &aggnonce,
+                        adaptor_point,
+                        pk,
+                        nonce,
+                        sighash,
+                    )
+                    .map_err(|e| {
+                        TxError::SigningFailed(format!(
+                            "{whose} partial rejected at signing {index}: {e:?}"
+                        ))
+                    })?;
+                }
+                None => {
+                    verify_partial_plain(&ctx, partial, &aggnonce, pk, nonce, sighash).map_err(
+                        |e| {
+                            TxError::SigningFailed(format!(
+                                "{whose} partial rejected at signing {index}: {e:?}"
+                            ))
+                        },
+                    )?;
+                }
+            }
+            partials.push(partial);
+        }
+        match point {
+            Some(point_bytes) => {
+                let adaptor_point = Point::from_slice(&point_bytes).map_err(|e| {
+                    TxError::InvalidKeys(format!("bad adaptor point at signing {index}: {e:?}"))
+                })?;
+                adaptor_sigs.push(
+                    aggregate_adaptor_partials(&ctx, &aggnonce, adaptor_point, partials, sighash)
+                        .map_err(|e| {
+                        TxError::SigningFailed(format!(
+                            "aggregation failed at signing {index}: {e:?}"
+                        ))
+                    })?,
+                );
+            }
+            None => {
+                plain_sigs.push(
+                    aggregate_plain_partials::<_, LiftedSignature>(
+                        &ctx, &aggnonce, partials, sighash,
+                    )
+                    .map_err(|e| {
+                        TxError::SigningFailed(format!(
+                            "aggregation failed at signing {index}: {e:?}"
+                        ))
+                    })?,
+                );
+            }
+        }
+    }
+
+    let mut presigned = Vec::with_capacity(CET_COUNT);
+    for (i, payout) in all_cets(&params.terms).into_iter().enumerate() {
+        let tx = cet_tx_two_inputs(
+            params.user_funding_outpoint,
+            params.hp_funding_outpoint,
+            params.funding_txouts(),
+            &payout,
+            &params.terms.user_pubkey,
+            &params.terms.hp_pubkey,
+            params.cet_fee_sats,
+        )?;
+        let point = params
+            .announcement
+            .adaptor_point(&outcome_message(&params.terms, &payout))
+            .map_err(|e| TxError::InvalidKeys(format!("step {}: {e}", payout.step)))?;
+        presigned.push(PresignedCet {
+            payout,
+            tx,
+            adaptor_sigs: [adaptor_sigs[2 * i], adaptor_sigs[2 * i + 1]],
+            adaptor_point: point,
+            fee_sats: cet_fee_sats(&payout, params.cet_fee_sats),
+        });
+    }
+    let refund = SignedRefund {
+        tx: refund_tx_two_inputs(
+            &params.terms,
+            params.user_funding_outpoint,
+            params.hp_funding_outpoint,
+            params.funding_txouts(),
+            params.refund_locktime,
+            params.refund_user_fee_sats,
+            params.refund_hp_fee_sats,
+        )?,
+        signatures: [plain_sigs[0], plain_sigs[1]],
+        locktime: params.refund_locktime,
+        user_fee_sats: params.refund_user_fee_sats,
+        hp_fee_sats: params.refund_hp_fee_sats,
+    };
+    let partial_refunds = [
+        SignedPartialRefund {
+            tx: partial_refund_tx(
+                &params.terms,
+                VaultSide::User,
+                params.user_funding_outpoint,
+                &params.user_funding_txout,
+                params.refund_locktime,
+                params.partial_refund_user_fee_sats,
+            )?,
+            signature: plain_sigs[2],
+            side: VaultSide::User,
+            locktime: params.refund_locktime,
+            fee_sats: params.partial_refund_user_fee_sats,
+        },
+        SignedPartialRefund {
+            tx: partial_refund_tx(
+                &params.terms,
+                VaultSide::Hp,
+                params.hp_funding_outpoint,
+                &params.hp_funding_txout,
+                params.refund_locktime,
+                params.partial_refund_hp_fee_sats,
+            )?,
+            signature: plain_sigs[3],
+            side: VaultSide::Hp,
+            locktime: params.refund_locktime,
+            fee_sats: params.partial_refund_hp_fee_sats,
+        },
+    ];
+
+    verify_presigned_cets(
+        &presigned,
+        &params.announcement,
+        &params.terms,
+        &user_pk,
+        &hp_pk,
+        params.user_funding_outpoint,
+        params.hp_funding_outpoint,
+        params.funding_txouts(),
+        params.cet_fee_sats,
+    )?;
+    verify_signed_refund(
+        &refund,
+        &params.terms,
+        &user_pk,
+        &hp_pk,
+        params.user_funding_outpoint,
+        params.hp_funding_outpoint,
+        params.funding_txouts(),
+        params.refund_locktime,
+        params.refund_user_fee_sats,
+        params.refund_hp_fee_sats,
+        params.current_height,
+        params.now,
+    )?;
+    for (partial, side, outpoint, txout, fee) in [
+        (
+            &partial_refunds[0],
+            VaultSide::User,
+            params.user_funding_outpoint,
+            &params.user_funding_txout,
+            params.partial_refund_user_fee_sats,
+        ),
+        (
+            &partial_refunds[1],
+            VaultSide::Hp,
+            params.hp_funding_outpoint,
+            &params.hp_funding_txout,
+            params.partial_refund_hp_fee_sats,
+        ),
+    ] {
+        verify_signed_partial_refund(
+            partial,
+            &params.terms,
+            &user_pk,
+            &hp_pk,
+            side,
+            outpoint,
+            txout,
+            params.refund_locktime,
+            fee,
+            params.current_height,
+            params.now,
+        )?;
+    }
+    Ok((presigned, refund, partial_refunds))
 }
 
 /// Adaptor-sign one sighash under the Taproot-tweaked aggregate key.
@@ -3914,5 +4568,217 @@ mod tests {
         assert_eq!(dusty_cet.fee_sats, 12_121_212);
         let dusty_tx = complete(dusty_cet, &s).expect("dust-folded CET completes");
         assert_eq!(dusty_tx.output[0].value.to_sat(), 10_101_010);
+    }
+
+    fn setup_params() -> VaultSetupParams {
+        let terms = canonical_terms();
+        let (user_funding, hp_funding) = side_fundings();
+        VaultSetupParams {
+            announcement: crate::oracle::announce(&secret(3), &secret(5)),
+            terms,
+            user_funding_outpoint: funding_outpoint(),
+            hp_funding_outpoint: hp_funding_outpoint(),
+            user_funding_txout: user_funding,
+            hp_funding_txout: hp_funding,
+            cet_fee_sats: 200,
+            refund_locktime: 400_000,
+            refund_user_fee_sats: 100,
+            refund_hp_fee_sats: 100,
+            partial_refund_user_fee_sats: 200,
+            partial_refund_hp_fee_sats: 200,
+            current_height: SETUP_HEIGHT,
+            now: SETUP_NOW,
+        }
+    }
+
+    #[test]
+    fn two_party_setup_exchange_signs_grid_refund_and_partial_refunds() {
+        // Neither session ever holds the other party's secret:
+        // each begins with only its own, they exchange public
+        // nonces, partial-sign, and a secret-free aggregation
+        // returns the whole setup set.
+        let params = setup_params();
+        let (user_session, user_nonces) =
+            begin_vault_signing(VaultSide::User, &secret(1), params.clone(), [0x71; 32])
+                .expect("user session begins");
+        let (hp_session, hp_nonces) =
+            begin_vault_signing(VaultSide::Hp, &secret(2), params.clone(), [0x72; 32])
+                .expect("HP session begins");
+        assert_eq!(user_nonces.nonces.len(), SETUP_SIGNING_COUNT);
+        assert_eq!(SETUP_SIGNING_COUNT, 606);
+        assert_eq!(user_session.pubnonces(), user_nonces);
+        let user_partials = user_session.sign(&hp_nonces).expect("user partial-signs");
+        let hp_partials = hp_session.sign(&user_nonces).expect("HP partial-signs");
+        assert_eq!(user_partials.partials.len(), SETUP_SIGNING_COUNT);
+
+        let (presigned, refund, partial_refunds) = aggregate_vault_signatures(
+            &params,
+            &user_nonces,
+            &hp_nonces,
+            &user_partials,
+            &hp_partials,
+        )
+        .expect("secret-free aggregation passes the receiving gates");
+        assert_eq!(presigned.len(), CET_COUNT);
+
+        // The attested +10% CET completes from the exchanged set.
+        let terms = canonical_terms();
+        let (user_funding, hp_funding) = side_fundings();
+        let cet = &presigned[120];
+        let completed = complete_presigned_cet(
+            cet,
+            &params.announcement,
+            &terms,
+            &pubkey_of(&secret(1)),
+            &pubkey_of(&secret(2)),
+            funding_outpoint(),
+            hp_funding_outpoint(),
+            [&user_funding, &hp_funding],
+            &attestation_secret(&terms, &cet.payout),
+        )
+        .expect("attested CET completes");
+        assert_eq!(completed.vsize(), 212);
+        assert_eq!(completed.output[0].value.to_sat(), 10_101_010);
+        assert_eq!(completed.output[1].value.to_sat(), 12_121_212 - 200);
+
+        // Joint refund: C - 100 back per side at the locktime.
+        let refund_tx = complete_signed_refund(
+            &refund,
+            &terms,
+            &pubkey_of(&secret(1)),
+            &pubkey_of(&secret(2)),
+            funding_outpoint(),
+            hp_funding_outpoint(),
+            [&user_funding, &hp_funding],
+            400_000,
+            100,
+            100,
+        )
+        .expect("joint refund completes");
+        assert_eq!(refund_tx.lock_time.to_consensus_u32(), 400_000);
+        assert!(refund_tx
+            .output
+            .iter()
+            .all(|o| o.value.to_sat() == terms.collateral_sats - 100));
+
+        // Partial refunds: each side's own C - 200, one input.
+        for (partial, side, outpoint, txout) in [
+            (
+                &partial_refunds[0],
+                VaultSide::User,
+                funding_outpoint(),
+                &user_funding,
+            ),
+            (
+                &partial_refunds[1],
+                VaultSide::Hp,
+                hp_funding_outpoint(),
+                &hp_funding,
+            ),
+        ] {
+            let tx = complete_signed_partial_refund(
+                partial,
+                &terms,
+                &pubkey_of(&secret(1)),
+                &pubkey_of(&secret(2)),
+                side,
+                outpoint,
+                txout,
+                400_000,
+                200,
+            )
+            .expect("partial refund completes");
+            assert_eq!(tx.input.len(), 1);
+            assert_eq!(tx.output[0].value.to_sat(), terms.collateral_sats - 200);
+        }
+    }
+
+    #[test]
+    fn setup_session_refuses_wrong_role_zero_seed_and_bad_counterparty_nonces() {
+        let params = setup_params();
+        // Role-swapped secret: the HP session cannot begin on the
+        // user's key.
+        assert!(
+            begin_vault_signing(VaultSide::Hp, &secret(1), params.clone(), [0x71; 32]).is_err()
+        );
+        assert!(
+            begin_vault_signing(VaultSide::User, &secret(1), params.clone(), [0u8; 32]).is_err()
+        );
+        // Degenerate announcement refused before nonces exist.
+        let mut degenerate = params.clone();
+        degenerate.announcement = crate::oracle::announce(&secret(3), &secret(3));
+        assert!(begin_vault_signing(VaultSide::User, &secret(1), degenerate, [0x71; 32]).is_err());
+        // A refund locktime that does not mean maturity + 7 days
+        // is refused at session creation, not after signing.
+        let mut early = params.clone();
+        early.refund_locktime = SETUP_HEIGHT + 1;
+        assert!(begin_vault_signing(VaultSide::User, &secret(1), early, [0x71; 32]).is_err());
+
+        let begin = || {
+            begin_vault_signing(VaultSide::User, &secret(1), params.clone(), [0x71; 32])
+                .expect("session begins")
+        };
+        let (_hp, hp_nonces) =
+            begin_vault_signing(VaultSide::Hp, &secret(2), params.clone(), [0x72; 32])
+                .expect("HP session begins");
+        // Copied own nonces, a repeated nonce, a truncated set,
+        // and garbage bytes are all refused by sign().
+        let (session, own) = begin();
+        assert!(session.sign(&own).is_err());
+        let mut repeated = hp_nonces.clone();
+        repeated.nonces[10] = repeated.nonces[9];
+        let (session, _) = begin();
+        assert!(session.sign(&repeated).is_err());
+        let mut truncated = hp_nonces.clone();
+        truncated.nonces.pop();
+        let (session, _) = begin();
+        assert!(session.sign(&truncated).is_err());
+        let mut garbage = hp_nonces.clone();
+        garbage.nonces[0] = [0u8; 66];
+        let (session, _) = begin();
+        assert!(session.sign(&garbage).is_err());
+    }
+
+    #[test]
+    fn setup_aggregation_refuses_forged_or_misattributed_partials() {
+        let params = setup_params();
+        let (user_session, user_nonces) =
+            begin_vault_signing(VaultSide::User, &secret(1), params.clone(), [0x71; 32])
+                .expect("user session begins");
+        let (hp_session, hp_nonces) =
+            begin_vault_signing(VaultSide::Hp, &secret(2), params.clone(), [0x72; 32])
+                .expect("HP session begins");
+        let user_partials = user_session.sign(&hp_nonces).expect("user partial-signs");
+        let hp_partials = hp_session.sign(&user_nonces).expect("HP partial-signs");
+        let aggregate = |un: &VaultPubNonces,
+                         hn: &VaultPubNonces,
+                         up: &VaultPartialSignatures,
+                         hp: &VaultPartialSignatures| {
+            aggregate_vault_signatures(&params, un, hn, up, hp)
+        };
+        // Misattributed: each party's partials presented as the
+        // other's.
+        assert!(aggregate(&user_nonces, &hp_nonces, &hp_partials, &user_partials).is_err());
+        // Forged scalar and truncated partial set.
+        let mut forged = user_partials.clone();
+        forged.partials[0] = [0xff; 32];
+        assert!(aggregate(&user_nonces, &hp_nonces, &forged, &hp_partials).is_err());
+        let mut truncated = hp_partials.clone();
+        truncated.partials.pop();
+        assert!(aggregate(&user_nonces, &hp_nonces, &user_partials, &truncated).is_err());
+        // HP nonce set copied from the user's.
+        assert!(aggregate(&user_nonces, &user_nonces, &user_partials, &hp_partials).is_err());
+        // Parameters moved after signing (a different CET fee)
+        // cannot aggregate the partials into a different split.
+        let mut moved = params.clone();
+        moved.cet_fee_sats = 201;
+        assert!(aggregate_vault_signatures(
+            &moved,
+            &user_nonces,
+            &hp_nonces,
+            &user_partials,
+            &hp_partials
+        )
+        .is_err());
     }
 }

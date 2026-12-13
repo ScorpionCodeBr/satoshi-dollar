@@ -878,6 +878,32 @@ exit 0. WP5 itself still needs faucet coins (node restarted
 2026-12-13, Signet block 0, 0 peers, wallets re-checked:
 0 sats both sides).
 
+**Two-party setup co-signing DONE 2026-12-13**
+(`prototype/satd-vault/src/tx.rs` `begin_vault_signing` /
+`VaultSigningSession::sign` / `aggregate_vault_signatures`):
+premise finding — `presign_all_cets_two_inputs` +
+`sign_refund_tx_two_inputs` + `sign_partial_refund_tx` held both
+party secrets in one process, so the real setup exchange
+(neither side holds the other's secret) had no code path, only
+receiving gates for a set signed somehow. Each party now
+sessions with only its own secret (role, announcement parity,
+funding scripts, refund locktime window, and every transaction
+validated before nonces exist; zero seed refused), exchanges
+606 public nonces (both inputs of all 301 CETs, both joint
+refund inputs, both partial refunds), and partial-signs
+against the counterparty's nonces with every sighash/outcome
+point re-derived from the agreed `VaultSetupParams`; `sign`
+consumes the session, copied/repeated/truncated/garbage nonce
+sets refused. Secret-free aggregation verifies every partial
+by party and signing index (forged/misattributed refused),
+then passes the result through `verify_presigned_cets`,
+`verify_signed_refund`, and both
+`verify_signed_partial_refund` gates; the attested +10% CET
+(212 vB), joint refund, and both partial refunds complete
+from the exchanged set. 59 Rust tests (was 56), clippy + fmt
+clean, `simulate.py` exit 0. WP5 itself still needs faucet
+coins.
+
 ### WP6 — Gap-crash and insurance-fund draw demonstration
 
 Demonstrate the failure path that the fund exists for, on the local ledger
