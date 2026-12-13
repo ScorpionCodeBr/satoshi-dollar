@@ -5,7 +5,7 @@ at block 0, all six wallets loaded; faucet coins still the blocker), WP2
 steps 1–4 done (vault terms, CET grid, MuSig2 aggregation, adaptor-signature
 prototype, and the hand-rolled CET builder with the real BIP-341 sighash —
 31 Rust tests, clippy clean; outcome-bound adaptor points corrected
-2026-12-13, 39 Rust tests — see WP2), WP3 done 2026-12-11 (single-oracle attestation
+2026-12-13, 42 Rust tests — see WP2), WP3 done 2026-12-11 (single-oracle attestation
 service, Python stdlib only, 25 tests: live 1-hour TWAP $46,620.23 attested
 and verified, §8 staleness vectors reproduce exactly — crash-hour TWAP
 $76,500, implied payout $8,235.29; Binance region-blocked, attestation
@@ -466,6 +466,24 @@ satoshi flows under real consensus rules; it proves nothing about
 Signet — WP5 itself still needs faucet coins, and the same builder
 produces the CET for the real Signet funding outpoints when they
 arrive.
+
+**Refund transaction DONE 2026-12-13** (`satd-vault/src/tx.rs`
+`refund_tx_two_inputs` + `sign_refund_tx_two_inputs`, plain MuSig2
+co-signing in `adaptor.rs`): the spec's timeout path (section 4.3,
+7 days without attestation; section 5.5) had no transaction behind
+it — a dead oracle would have locked both collaterals in the 2-of-2
+forever. The refund spends both funding UTXOs and returns each side
+its `C` minus an explicit per-side fee share (the 50/50 split),
+co-signed at setup with no oracle secret; `nLockTime` is the
+caller-chosen `refund_locktime` height (zero refused — an
+immediately-valid refund would unwind the vault before maturity),
+input sequences are ENABLE_LOCKTIME_NO_RBF (final sequence would
+disable the locktime), and the sighashes commit to the locktime so
+neither party can move it earlier (tested). Dust outputs refused
+(P2TR 330 sats). Signed refund measures 212 vB, same shape as the
+two-input CET. 42 Rust tests (was 39), clippy + fmt clean. WP5
+itself still needs faucet coins (wallets re-checked 2026-12-13:
+0 sats both sides).
 
 ### WP6 — Gap-crash and insurance-fund draw demonstration
 

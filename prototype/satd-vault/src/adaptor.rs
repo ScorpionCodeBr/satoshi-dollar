@@ -37,8 +37,10 @@ use musig2::{
         aggregate_partial_signatures, sign_partial, verify_partial as verify_partial_adaptor,
         verify_single as verify_adaptor,
     },
+    aggregate_partial_signatures as aggregate_plain,
     secp::{MaybeScalar, Point, Scalar},
-    AdaptorSignature, AggNonce, KeyAggContext, LiftedSignature, PartialSignature, SecNonce,
+    sign_partial as sign_partial_plain, verify_partial as verify_partial_plain, AdaptorSignature,
+    AggNonce, KeyAggContext, LiftedSignature, PartialSignature, SecNonce,
 };
 use secp256k1::{PublicKey, SecretKey};
 use sha2::{Digest, Sha256};
@@ -182,6 +184,45 @@ pub(crate) fn sign_adaptor_with_context(
     }
 
     aggregate_partial_signatures(ctx, &aggnonce, adaptor_point, partials, message)
+        .map_err(|e| AdaptorError::SigningFailed(format!("{e:?}")))
+}
+
+/// Plain MuSig2 co-signing of one 32-byte message under a pre-built
+/// `KeyAggContext` — no adaptor point, no oracle. This is the refund
+/// path (spec section 4.3 timeout / section 5.5): both parties
+/// pre-sign the timelocked refund at setup, so a dead oracle cannot
+/// lock the collateral forever. The signature is valid immediately;
+/// only the transaction's `nLockTime` delays its broadcast, which is
+/// why the refund locktime must be chosen at setup and can never be
+/// moved earlier by either party (the sighash commits to it).
+///
+/// `signers` must be in the same order as the keys the context was
+/// built from. Each partial signature is verified before aggregation.
+pub(crate) fn sign_plain_with_context(
+    ctx: &KeyAggContext,
+    signers: &[(SecretKey, PublicKey, [u8; 32])],
+    message: [u8; 32],
+) -> Result<LiftedSignature, AdaptorError> {
+    let secnonces: Vec<SecNonce> = signers
+        .iter()
+        .map(|(_, pk, seed)| SecNonce::build_with_pubkey(*seed, *pk).build())
+        .collect();
+    let pubnonces: Vec<_> = secnonces.iter().map(SecNonce::public_nonce).collect();
+    let aggnonce = AggNonce::sum(&pubnonces);
+
+    let mut partials = Vec::with_capacity(signers.len());
+    for ((sk, pk, _), secnonce) in signers.iter().zip(secnonces) {
+        let scalar: Scalar = (*sk).into();
+        let pubnonce = secnonce.public_nonce();
+        let partial: PartialSignature =
+            sign_partial_plain(ctx, scalar, secnonce, &aggnonce, message)
+                .map_err(|e| AdaptorError::SigningFailed(format!("{e:?}")))?;
+        verify_partial_plain(ctx, partial, &aggnonce, *pk, &pubnonce, message)
+            .map_err(|e| AdaptorError::SigningFailed(format!("partial rejected: {e:?}")))?;
+        partials.push(partial);
+    }
+
+    aggregate_plain::<_, LiftedSignature>(ctx, &aggnonce, partials, message)
         .map_err(|e| AdaptorError::SigningFailed(format!("{e:?}")))
 }
 
