@@ -1,0 +1,335 @@
+#!/usr/bin/env python3
+"""WP3 tests (PHASE1_PLAN.md WP3; DLC_ORACLE_SPEC.md sections 5.2-5.4, 8).
+
+Every number here is a spec section 8 vector or a cross-check against
+`simulate.py`. Standard library only; run with:
+
+    python3 -m unittest discover -s tests -v
+
+No network calls, no keys, no funds.
+"""
+import hashlib
+import json
+import os
+import sys
+import unittest
+
+sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+sys.path.insert(
+    0,
+    os.path.join(
+        os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__)))),
+        "..",
+    ),
+)
+
+import bip340  # noqa: E402
+import oracle  # noqa: E402
+import simulate  # noqa: E402
+
+ZERO32 = bytes(32)
+SECRET_3 = bytes.fromhex("00" * 31 + "03")
+SECRET_1 = bytes.fromhex("00" * 31 + "01")
+SECRET_2 = bytes.fromhex("00" * 31 + "02")
+
+
+def _demo_vault():
+    user_pk = bip340.compressed_pubkey(SECRET_1)
+    hp_pk = bip340.compressed_pubkey(SECRET_2)
+    created_at = 1796000000
+    p0_cents = 9_000_000
+    mint_cents = 1_000_000
+    vid = oracle.vault_id(user_pk, hp_pk, p0_cents, mint_cents, created_at)
+    return vid.hex(), p0_cents
+
+
+def _demo_attestation(price_cents=7_650_000,
+                      attestation_type="settlement"):
+    vid, p0 = _demo_vault()
+    secret = bytes.fromhex("11" * 32)
+    pub = bip340.pubkey_from_secret(secret)
+    att = oracle.build_attestation(
+        oracle_secret=secret,
+        oracle_set_id_hex=oracle.oracle_set_id(pub).hex(),
+        vault_id_hex=vid,
+        attestation_type=attestation_type,
+        price_cents=price_cents,
+        twap_start=1796000000,
+        twap_end=1796003600,
+        sources=["binance", "coinbase", "kraken", "bitstamp"],
+    )
+    return att, pub, p0, 1796003600
+
+
+class TestBip340(unittest.TestCase):
+    """BIP340, cross-checked against the Rust `secp256k1` 0.31 crate;
+    vector 0 is also the official BIP340 test vector."""
+
+    def test_vector_0_matches_rust_secp256k1(self):
+        self.assertEqual(
+            bip340.pubkey_from_secret(SECRET_3).hex(),
+            "f9308a019258c31049344f85f89d5229b531c845836f99b08601f113bce036f9",
+        )
+        sig = bip340.schnorr_sign(SECRET_3, ZERO32, ZERO32)
+        self.assertEqual(
+            sig.hex(),
+            "e907831f80848d1069a5371b402410364bdf1c5f8307b0084c55f1ce2dca8215"
+            "25f66a4a85ea8b71e482a74f382d2ce5ebeee8fdb2172f477df4900d310536c0",
+        )
+        self.assertTrue(
+            bip340.schnorr_verify(bip340.pubkey_from_secret(SECRET_3), ZERO32, sig)
+        )
+
+    def test_second_vector_matches_rust_secp256k1(self):
+        msg = bytes.fromhex(
+            "9f86d081884c7d659a2feaa0c55ad015a3bf4f1b2b0b822cd15d6c15b0f00a08"
+        )
+        self.assertEqual(
+            bip340.pubkey_from_secret(SECRET_1).hex(),
+            "79be667ef9dcbbac55a06295ce870b07029bfcdb2dce28d959f2815b16f81798",
+        )
+        sig = bip340.schnorr_sign(SECRET_1, msg, ZERO32)
+        self.assertEqual(
+            sig.hex(),
+            "75f4035bd711ea0a2ddfe38eb0fee4b9448dcbd09e92cb78d559401452c1edf4ed"
+            "5af808fc7c1669c13b5f4ee60f94732d9a2985dad43692cf14474cd7839576",
+        )
+        self.assertTrue(
+            bip340.schnorr_verify(bip340.pubkey_from_secret(SECRET_1), msg, sig)
+        )
+
+    def test_verify_rejects_tampered_signature_and_message(self):
+        msg = hashlib.sha256(b"attestation").digest()
+        sig = bip340.schnorr_sign(SECRET_1, msg, ZERO32)
+        pub = bip340.pubkey_from_secret(SECRET_1)
+        self.assertTrue(bip340.schnorr_verify(pub, msg, sig))
+        bad = bytearray(sig)
+        bad[63] ^= 1
+        self.assertFalse(bip340.schnorr_verify(pub, msg, bytes(bad)))
+        self.assertFalse(
+            bip340.schnorr_verify(pub, hashlib.sha256(b"other").digest(), sig)
+        )
+        self.assertFalse(bip340.schnorr_verify(pub, msg, b"\x00" * 64))
+
+    def test_random_aux_rand_still_verifies(self):
+        msg = hashlib.sha256(b"live").digest()
+        sig = bip340.schnorr_sign(SECRET_2, msg)  # fresh randomness
+        self.assertTrue(
+            bip340.schnorr_verify(bip340.pubkey_from_secret(SECRET_2), msg, sig)
+        )
+
+
+class TestMedian(unittest.TestCase):
+    """Median + discard, spec sections 5.2 / 8, vs simulate.py."""
+
+    def test_vectors_match_simulate_py(self):
+        cases = [
+            ({"binance": 90000, "coinbase": 90000, "kraken": 90000,
+              "bitstamp": 94500}, 90000),
+            ({"binance": 90000, "coinbase": 90000, "kraken": 91800,
+              "bitstamp": 91800}, 90900),
+            ({"binance": 90000, "coinbase": 90000, "kraken": 88200,
+              "bitstamp": 88200}, 89100),
+            ({"binance": 90000, "coinbase": 90000, "kraken": 94500,
+              "bitstamp": 94500}, 92250),
+            ({"binance": 90000, "coinbase": 91800, "kraken": 91800,
+              "bitstamp": 91800}, 91800),
+        ]
+        for prices, expected in cases:
+            price, _, _, fallback = oracle.attested_median(prices)
+            sim_price, _, sim_fallback = simulate.attested_median(
+                list(prices.values())
+            )
+            self.assertEqual(price, expected)
+            self.assertEqual(price, sim_price)
+            self.assertEqual(fallback, sim_fallback)
+
+    def test_frozen_sources_crash_case(self):
+        # Two frozen at $90,000, two honest at $63,000: 2-2 split,
+        # discard empties the set, fallback attests $76,500 (+21.43%).
+        prices = {"binance": 90000, "coinbase": 90000,
+                  "kraken": 63000, "bitstamp": 63000}
+        price, kept, discarded, fallback = oracle.attested_median(prices)
+        self.assertEqual(price, 76500)
+        self.assertTrue(fallback)
+        self.assertEqual(kept, [])
+        self.assertEqual(discarded, ["binance", "bitstamp", "coinbase", "kraken"])
+
+    def test_one_frozen_source_is_harmless(self):
+        prices = {"binance": 90000, "coinbase": 63000,
+                  "kraken": 63000, "bitstamp": 63000}
+        price, _, discarded, fallback = oracle.attested_median(prices)
+        self.assertEqual(price, 63000)
+        self.assertFalse(fallback)
+        self.assertEqual(discarded, ["binance"])
+
+    def test_spread_amplification_case(self):
+        # Honest $89,000/$90,000/$91,000, middle pushed +0.56%:
+        # attests +0.84%.
+        prices = {"binance": 89000, "coinbase": 90504, "kraken": 91000}
+        price, _, _, _ = oracle.attested_median(prices)
+        self.assertEqual(price, 90752)  # median of survivors {90504, 91000}
+        self.assertAlmostEqual(price / 90000 - 1, 0.0084, places=4)
+
+    def test_requires_at_least_one_source(self):
+        with self.assertRaises(ValueError):
+            oracle.attested_median({})
+
+
+class TestTwap(unittest.TestCase):
+    """TWAP, spec sections 5.2 / 8, vs simulate.py."""
+
+    @staticmethod
+    def _crash_hour_samples():
+        # Linear crash $90,000 -> $63,000, one sample per minute, 61 points.
+        return [(i * 60, 90000 - 450 * i) for i in range(61)]
+
+    def test_crash_hour_attests_76500(self):
+        samples = self._crash_hour_samples()
+        self.assertEqual(oracle.twap(samples, 0, 3600), 76500)
+        self.assertEqual(
+            oracle.twap(samples, 0, 3600),
+            simulate.twap_of_linear_move(90000, 63000),
+        )
+
+    def test_15_minute_twap_is_66375(self):
+        self.assertEqual(oracle.twap(self._crash_hour_samples(), 2700, 3600), 66375)
+
+    def test_flat_price_is_the_price(self):
+        samples = [(i * 60, 46500) for i in range(61)]
+        self.assertEqual(oracle.twap(samples, 0, 3600), 46500)
+
+    def test_rejects_uncovered_window(self):
+        samples = [(i * 60, 90000) for i in range(30)]
+        with self.assertRaises(ValueError):
+            oracle.twap(samples, 0, 3600)
+
+    def test_latest_full_window_skips_gappy_edges(self):
+        # 90 minutes with a gap in the middle: the latest fully
+        # covered hour is the 61 minutes after the gap.
+        samples = [(i * 60, 46000.0) for i in range(30)]
+        samples += [(i * 60, 47000.0) for i in range(31, 92)]
+        found = oracle.latest_full_window(samples)
+        self.assertIsNotNone(found)
+        start, end, window = found
+        self.assertEqual(end - start, 3600)
+        self.assertEqual(len(window), 61)
+        self.assertEqual(window[0][0], 31 * 60)
+        self.assertEqual(window[-1][0], 91 * 60)
+
+    def test_settle_at_attested_crash_hour_pays_8235_29(self):
+        # Section 8 staleness vector: attested $76,500, true $63,000.
+        result = simulate.settle_at_attested(10000, 90000, 76500, 63000)
+        self.assertEqual(round(result["user_usd"], 2), 8235.29)
+        self.assertAlmostEqual(result["user_loss_frac"], 0.1765, places=4)
+
+
+class TestAttestation(unittest.TestCase):
+    """Attestation build + verify, spec section 5.3."""
+
+    def test_canonical_and_verifies(self):
+        att, pub, p0, now = _demo_attestation()
+        self.assertEqual(oracle.verify_attestation(att, pub, p0, now=now), [])
+        raw = oracle.canonical_message(att)
+        unsigned = {k: v for k, v in att.items() if k != "signature"}
+        self.assertEqual(
+            raw,
+            json.dumps(unsigned, sort_keys=True, separators=(",", ":")).encode(),
+        )
+        self.assertNotIn(b" ", raw)
+
+    def test_rejects_tampered_price(self):
+        att, pub, p0, now = _demo_attestation()
+        att["price_usd_cents"] = 7_700_000
+        failures = oracle.verify_attestation(att, pub, p0, now=now)
+        self.assertTrue(any("signature" in f for f in failures))
+
+    def test_rejects_out_of_range_price(self):
+        att, pub, p0, now = _demo_attestation(price_cents=4_400_000)  # below 0.5x
+        failures = oracle.verify_attestation(att, pub, p0, now=now)
+        self.assertTrue(any("outside vault range" in f for f in failures))
+        self.assertFalse(any("signature" in f for f in failures))
+
+    def test_default_attestation_price_domain(self):
+        # WP6: `default` attests a gap price below the floor and only
+        # that; settlement types keep the in-range domain. The domains
+        # are disjoint, so neither can be replayed as the other.
+        att, pub, p0, now = _demo_attestation(
+            price_cents=4_275_000, attestation_type="default")
+        self.assertEqual(oracle.verify_attestation(att, pub, p0, now=now), [])
+        for price in (4_500_000, 9_900_000):  # at floor / in range
+            att, pub, p0, now = _demo_attestation(
+                price_cents=price, attestation_type="default")
+            failures = oracle.verify_attestation(att, pub, p0, now=now)
+            self.assertTrue(any("not below the vault floor" in f
+                                for f in failures), price)
+
+    def test_rejects_stale_window(self):
+        att, pub, p0, _ = _demo_attestation()
+        failures = oracle.verify_attestation(att, pub, p0, now=1796003600 + 601)
+        self.assertTrue(any("freshness" in f for f in failures))
+
+    def test_rejects_too_few_sources(self):
+        att, pub, p0, now = _demo_attestation()
+        att["sources"] = ["binance", "coinbase"]
+        # Re-sign so the signature check passes and only the source
+        # check fires.
+        secret = bytes.fromhex("11" * 32)
+        msg = hashlib.sha256(oracle.canonical_message(att)).digest()
+        att["signature"] = bip340.schnorr_sign(secret, msg, ZERO32).hex()
+        failures = oracle.verify_attestation(att, pub, p0, now=now)
+        self.assertTrue(any("sources" in f for f in failures))
+
+    def test_rejects_wrong_oracle_key(self):
+        att, _, p0, now = _demo_attestation()
+        other_pub = bip340.pubkey_from_secret(bytes.fromhex("22" * 32))
+        failures = oracle.verify_attestation(att, other_pub, p0, now=now)
+        self.assertTrue(any("signature" in f for f in failures))
+
+    def test_vault_id_encoding(self):
+        # Same inputs as satd-vault's VaultTerms test (secrets 1 and 2,
+        # P0 $90,000, M $10,000, created_at 1796000000). The Rust crate
+        # hashes 33-byte compressed pubkeys + BE u64s.
+        vid, _ = _demo_vault()
+        self.assertEqual(len(vid), 64)
+        user_pk = bip340.compressed_pubkey(SECRET_1)
+        hp_pk = bip340.compressed_pubkey(SECRET_2)
+        self.assertEqual(
+            user_pk.hex(),
+            "0279be667ef9dcbbac55a06295ce870b07029bfcdb2dce28d959f2815b16f81798",
+        )
+        self.assertTrue(hp_pk.hex().startswith("02"))
+        self.assertEqual(len(hp_pk), 33)
+        vid2 = oracle.vault_id(user_pk, hp_pk, 9_000_000, 1_000_000, 1796000000).hex()
+        self.assertEqual(vid2, vid)
+
+
+class TestBreaker(unittest.TestCase):
+    """Circuit breaker, spec section 5.4, vs simulate.py."""
+
+    def test_minus30_hour(self):
+        # -30%/h crash: hour 1 TWAP $76,500 (from $90,000), hour 2 TWAP
+        # $53,550 (window starts at $63,000). Reading (b) fires at the
+        # second hourly check; reading (a) stays silent.
+        reading = oracle.breaker_reading(76500, 53550, 63000)
+        # (a) within-window: -15%, silent. (b) hour-over-hour: -30%, fires.
+        self.assertAlmostEqual(reading["within_window_move_frac"], -0.15)
+        self.assertFalse(reading["within_window_fires"])
+        self.assertAlmostEqual(reading["hour_over_hour_move_frac"], -0.30)
+        self.assertTrue(reading["hour_over_hour_fires"])
+        self.assertTrue(reading["fires"])
+        self.assertEqual(reading["reading"], "hour-over-hour")
+        self.assertFalse(simulate.breaker_fires_within_window(-0.30))
+        self.assertTrue(simulate.breaker_fires_hour_over_hour(-0.30))
+
+    def test_exact_20_percent_does_not_fire(self):
+        reading = oracle.breaker_reading(90000, 72000, 90000)
+        self.assertAlmostEqual(reading["hour_over_hour_move_frac"], -0.20)
+        self.assertFalse(reading["fires"])  # strict `>`
+
+    def test_flat_market_silent(self):
+        self.assertFalse(oracle.breaker_reading(90000, 90000, 90000)["fires"])
+
+
+if __name__ == "__main__":
+    unittest.main()

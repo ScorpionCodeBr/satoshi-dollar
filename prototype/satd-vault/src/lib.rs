@@ -1,0 +1,29 @@
+//! SATD Phase 1 vault crate (PHASE1_PLAN.md WP2).
+//!
+//! Integer-satoshi implementation of the vault terms (spec section 3)
+//! and the CET payout grid (spec section 4.2). The Python simulation
+//! (`simulate.py`) is the reference: every payout here must match
+//! `settle()` within 1 satoshi. All money math is integer arithmetic
+//! in cents (prices, notional) and satoshis (collateral); no floats.
+//!
+//! Signet only. No mainnet transaction, no real BTC, no token.
+
+pub mod adaptor;
+pub mod cet;
+pub mod keys;
+pub mod terms;
+pub mod tx;
+
+pub use adaptor::{
+    adapt_cet_signature, cet_message, oracle_adaptor_point, reveal_oracle_secret, sign_cet_adaptor,
+    verify_cet_adaptor, verify_cet_signature, AdaptorError,
+};
+pub use cet::{cet_payout, CetPayout, CET_COUNT, CET_STEP_BPS};
+pub use keys::{aggregate_keys, KeyAggError};
+pub use terms::{VaultTerms, RANGE_MAX_BPS, RANGE_MIN_BPS};
+pub use tx::{
+    aggregate_internal_key, cet_sighash, cet_sighash_input, cet_tx, cet_tx_two_inputs,
+    funding_address, funding_txout, payout_script_pubkey, side_funding_txout, sign_cet_tx_adaptor,
+    sign_cet_tx_adaptor_two_inputs, tap_tweak, taproot_output_key, taproot_output_key_manual,
+    tweaked_aggregate_pubkey, TxError,
+};

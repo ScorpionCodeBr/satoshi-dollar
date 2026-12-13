@@ -7,6 +7,7 @@ them. No network calls, no keys, no funds.
 """
 import io
 import os
+import shutil
 import sys
 import unittest
 from contextlib import redirect_stdout
@@ -20,11 +21,27 @@ import check_signet_env  # noqa: E402
 class TestSignetEnvCheck(unittest.TestCase):
     def test_python3_is_present(self):
         """The interpreter running the suite is, by definition, found."""
-        self.assertTrue(check_signet_env.check_tool("python3"))
+        present, where = check_signet_env.check_tool("python3")
+        self.assertTrue(present)
+        self.assertTrue(where)
 
     def test_nonsense_tool_is_absent(self):
-        self.assertFalse(
-            check_signet_env.check_tool("definitely-not-a-real-tool-xyz"))
+        present, where = check_signet_env.check_tool(
+            "definitely-not-a-real-tool-xyz")
+        self.assertFalse(present)
+        self.assertIsNone(where)
+
+    def test_persistent_dir_is_a_fallback(self):
+        """A tool present only in a persistent toolchain dir still
+        counts — /usr/local/bin is ephemeral on this VM (wiped
+        2026-12-10), so the check must not depend on it alone."""
+        present, where = check_signet_env.check_tool("bitcoind")
+        self.assertTrue(present)
+        self.assertTrue(where)
+        allowed = [os.path.join(d, "bitcoind")
+                   for d in check_signet_env.PERSISTENT_BINS]
+        allowed.append(shutil.which("bitcoind"))
+        self.assertIn(where, allowed)
 
     def test_report_lists_all_wp1_tools(self):
         """The report covers every WP1 prerequisite from PHASE1_PLAN.md

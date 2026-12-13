@@ -1,0 +1,305 @@
+#!/usr/bin/env python3
+"""SATD Phase 1 CLI lifecycle driver (PHASE1_PLAN.md WP4).
+
+Commands: propose, fund, activate, settle, roll, redeem, seed-fund,
+gap-default, status. gap-default is the WP6 failure path: a `default`
+attestation below the DLC floor defaults the vault, the BTC insurance
+fund pays the shortfall first, and the remainder is a recorded haircut.
+Each moves a vault through exactly the spec section 2 states; the
+local ledger (ledger.py) is the rollup stub of spec section 9 and
+never holds BTC.
+
+Settlement verification follows the vault's recorded funding mode:
+a Signet-funded vault settles/redeems/rolls/defaults only against a
+broadcast CET read back from the node (`--cet-txid` required; the CET
+must spend exactly the two funding outpoints and pay the user exactly
+the CET payout at the user payout address, the HP at most its share
+at the HP payout address, fee from the HP share). A fixture vault
+records at most a `fixture-` CET id and never touches the node.
+
+Funding verification has two modes, and they are never confused:
+  --mode signet           confirmations AND the funding output
+                          (address + amount + vout) are read from
+                          the local Signet node (bitcoin-cli
+                          getrawtransaction; needs the tx in a
+                          wallet or txindex). The output must pay
+                          exactly the collateral to the vault's bound
+                          funding address, derived at propose time
+                          from the two party keys; a confirmed tx
+                          paying anywhere else is refused.
+  --mode offline-fixture  no chain is involved; txids must start with
+                          "fixture-". This exists so the lifecycle can
+                          be exercised before faucet coins arrive. A
+                          fixture run is NOT a Signet run and proves
+                          nothing on-chain (that is WP5).
+
+Signet only. No mainnet, no token, no real funds.
+"""
+import argparse
+import json
+import os
+import shutil
+import subprocess
+import sys
+
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+
+from decimal import Decimal  # noqa: E402
+
+from ledger import Ledger, LedgerError, collateral_sats  # noqa: E402
+import vault_address  # noqa: E402
+
+
+def _print(obj):
+    print(json.dumps(obj, indent=2, sort_keys=True))
+
+
+def _load_attestation(path):
+    with open(path) as f:
+        data = json.load(f)
+    # Accept a raw attestation or the oracle service evidence wrapper.
+    return data.get("attestation", data)
+
+
+def _signet_tx(txid):
+    cli = shutil.which("bitcoin-cli") or os.path.expanduser(
+        "~/.local/bin/bitcoin-cli")
+    proc = subprocess.run(
+        [cli, "-signet", "getrawtransaction", txid, "true"],
+        capture_output=True, text=True, timeout=30)
+    if proc.returncode != 0:
+        raise LedgerError(
+            f"Signet node cannot report tx {txid}: "
+            f"{proc.stderr.strip() or proc.stdout.strip()}")
+    return json.loads(proc.stdout)
+
+
+def _signet_funding_evidence(txid, address, sats):
+    """(confirmations, output evidence) for one funding tx.
+
+    The tx must contain exactly one output paying `sats` to the
+    vault's bound funding `address`. Zero matches means the lock
+    went somewhere else (or for the wrong amount); more than one
+    means the evidence is ambiguous. Both are refused here, before
+    the ledger is touched."""
+    tx = _signet_tx(txid)
+    matches = []
+    for vout in tx.get("vout", []):
+        script = vout.get("scriptPubKey", {})
+        value_sats = Decimal(str(vout.get("value", 0))) * 100_000_000
+        if script.get("address") == address and value_sats == sats:
+            matches.append(vout["n"])
+    if len(matches) != 1:
+        raise LedgerError(
+            f"funding tx {txid} has {len(matches)} outputs paying "
+            f"{sats} sats to the vault funding address {address}; "
+            "exactly one is required")
+    return int(tx.get("confirmations", 0)), {
+        "address": address, "sats": sats, "vout": matches[0]}
+
+
+def _cet_evidence_from_tx(tx):
+    """CET evidence {confirmations, inputs, outputs} from a node tx.
+
+    Pure extraction; the ledger checks it against the vault's
+    funding outpoints, payout addresses, and CET split."""
+    return {
+        "confirmations": int(tx.get("confirmations", 0)),
+        "inputs": [{"txid": vin.get("txid"), "vout": vin.get("vout")}
+                   for vin in tx.get("vin", [])],
+        "outputs": [
+            {"address": vout.get("scriptPubKey", {}).get("address"),
+             "sats": int(Decimal(str(vout.get("value", 0)))
+                         * 100_000_000)}
+            for vout in tx.get("vout", [])],
+    }
+
+
+def _cet_args(args, ledger, vault_id):
+    """(cet_txid, cet_evidence) for settle/redeem/roll/gap-default.
+
+    The mode comes from the vault's recorded funding, never from a
+    caller flag: a Signet-funded vault settles only against a CET
+    read back from the node, and a fixture vault never touches the
+    node. The ledger re-checks all of it."""
+    vault = ledger.status(vault_id)
+    mode = (vault.get("funding") or {}).get("mode")
+    if mode == "signet":
+        if not args.cet_txid:
+            raise LedgerError(
+                "signet-funded vault settles only against a "
+                "broadcast CET: --cet-txid is required")
+        return args.cet_txid, _cet_evidence_from_tx(
+            _signet_tx(args.cet_txid))
+    return args.cet_txid, None
+
+
+def _expected_funding(ledger, vault_id, attestation=None):
+    """(funding address, per-side sats) a funding tx must pay.
+
+    For a roll the successor vault has the same party keys (hence
+    the same funding address) and locks M / P1 per side."""
+    vault = ledger.status(vault_id)
+    address = vault.get("funding_address")
+    if not address:  # pre-binding record: derive from the keys
+        address = vault_address.funding_address(
+            bytes.fromhex(vault["user_pubkey"]),
+            bytes.fromhex(vault["hp_pubkey"]))["address"]
+    if attestation is not None:
+        sats = collateral_sats(vault["mint_cents"],
+                               attestation["price_usd_cents"])
+    else:
+        sats = vault["collateral_sats_per_side"]
+    return address, sats
+
+
+def _funding_args(args, ledger, vault_id, prefix="", attestation=None):
+    user_txid = getattr(args, prefix + "user_txid")
+    hp_txid = getattr(args, prefix + "hp_txid")
+    if args.mode == "signet":
+        address, sats = _expected_funding(ledger, vault_id, attestation)
+        user_conf, user_out = _signet_funding_evidence(
+            user_txid, address, sats)
+        hp_conf, hp_out = _signet_funding_evidence(hp_txid, address, sats)
+        return {
+            "user_txid": user_txid, "hp_txid": hp_txid,
+            "user_confirmations": user_conf,
+            "hp_confirmations": hp_conf,
+            "user_funding_output": user_out,
+            "hp_funding_output": hp_out,
+            "mode": "signet",
+        }
+    return {
+        "user_txid": user_txid, "hp_txid": hp_txid,
+        "user_confirmations": 1, "hp_confirmations": 1,
+        "mode": "offline-fixture",
+    }
+
+
+def main(argv=None):
+    parser = argparse.ArgumentParser(description="SATD Phase 1 CLI (WP4)")
+    parser.add_argument("--ledger", default="satd-ledger.json",
+                        help="ledger JSON file (default: %(default)s)")
+    sub = parser.add_subparsers(dest="cmd", required=True)
+
+    p = sub.add_parser("propose")
+    p.add_argument("--user-pubkey", required=True, help="33-byte compressed hex")
+    p.add_argument("--hp-pubkey", required=True, help="33-byte compressed hex")
+    p.add_argument("--oracle-pubkey", required=True, help="32-byte x-only hex")
+    p.add_argument("--mint-cents", type=int, default=1_000_000)
+    p.add_argument("--p0-cents", type=int, default=9_000_000)
+    p.add_argument("--created-at", type=int)
+
+    p = sub.add_parser("fund")
+    p.add_argument("vault_id")
+    p.add_argument("--user-txid", required=True)
+    p.add_argument("--hp-txid", required=True)
+    p.add_argument("--mode", choices=("signet", "offline-fixture"),
+                   default="signet")
+
+    p = sub.add_parser("activate")
+    p.add_argument("vault_id")
+
+    for name in ("settle", "redeem"):
+        p = sub.add_parser(name)
+        p.add_argument("vault_id")
+        p.add_argument("--attestation", required=True,
+                       help="attestation JSON (or oracle evidence file)")
+        p.add_argument("--oracle-pubkey", required=True)
+        p.add_argument("--cet-txid")
+        p.add_argument("--now", type=int,
+                       help="verification time (default: wall clock)")
+
+    p = sub.add_parser("roll")
+    p.add_argument("vault_id")
+    p.add_argument("--attestation", required=True)
+    p.add_argument("--oracle-pubkey", required=True)
+    p.add_argument("--cet-txid")
+    p.add_argument("--now", type=int)
+    p.add_argument("--hp-available-topup-sats", type=int,
+                   help="fail closed if the top-up exceeds this")
+    p.add_argument("--new-user-txid")
+    p.add_argument("--new-hp-txid")
+    p.add_argument("--mode", choices=("signet", "offline-fixture"),
+                   default="signet")
+
+    p = sub.add_parser("seed-fund")
+    p.add_argument("--sats", type=int, required=True)
+    p.add_argument("--note", default="")
+
+    p = sub.add_parser("gap-default")
+    p.add_argument("vault_id")
+    p.add_argument("--attestation", required=True,
+                   help="default attestation JSON (below the DLC floor)")
+    p.add_argument("--oracle-pubkey", required=True)
+    p.add_argument("--cet-txid")
+    p.add_argument("--now", type=int)
+
+    p = sub.add_parser("status")
+    p.add_argument("vault_id", nargs="?")
+
+    args = parser.parse_args(argv)
+    ledger = Ledger(args.ledger)
+    try:
+        if args.cmd == "propose":
+            vault = ledger.propose(
+                user_pubkey33=bytes.fromhex(args.user_pubkey),
+                hp_pubkey33=bytes.fromhex(args.hp_pubkey),
+                oracle_pubkey32=bytes.fromhex(args.oracle_pubkey),
+                mint_cents=args.mint_cents, p0_cents=args.p0_cents,
+                created_at=args.created_at)
+            _print(vault)
+        elif args.cmd == "fund":
+            _print(ledger.fund(args.vault_id,
+                               **_funding_args(args, ledger, args.vault_id)))
+        elif args.cmd == "activate":
+            _print(ledger.activate(args.vault_id))
+        elif args.cmd in ("settle", "redeem"):
+            fn = ledger.settle if args.cmd == "settle" else ledger.redeem
+            cet_txid, cet_evidence = _cet_args(
+                args, ledger, args.vault_id)
+            vault, cet = fn(
+                args.vault_id, _load_attestation(args.attestation),
+                bytes.fromhex(args.oracle_pubkey), now=args.now,
+                cet_txid=cet_txid, cet_evidence=cet_evidence)
+            _print({"vault": vault, "cet": cet})
+        elif args.cmd == "roll":
+            attestation = _load_attestation(args.attestation)
+            new_funding = None
+            if args.new_user_txid or args.new_hp_txid:
+                if not (args.new_user_txid and args.new_hp_txid):
+                    raise LedgerError(
+                        "roll funding needs both --new-user-txid and "
+                        "--new-hp-txid")
+                new_funding = _funding_args(
+                    args, ledger, args.vault_id, prefix="new_",
+                    attestation=attestation)
+            cet_txid, cet_evidence = _cet_args(
+                args, ledger, args.vault_id)
+            old, new, detail = ledger.roll(
+                args.vault_id, attestation,
+                bytes.fromhex(args.oracle_pubkey), now=args.now,
+                cet_txid=cet_txid, cet_evidence=cet_evidence,
+                hp_available_topup_sats=args.hp_available_topup_sats,
+                new_funding=new_funding)
+            _print({"old_vault": old, "new_vault": new, "detail": detail})
+        elif args.cmd == "seed-fund":
+            _print({"insurance_fund_sats": ledger.seed_insurance_fund_sats(
+                args.sats, note=args.note)})
+        elif args.cmd == "gap-default":
+            cet_txid, cet_evidence = _cet_args(
+                args, ledger, args.vault_id)
+            vault, detail = ledger.gap_default(
+                args.vault_id, _load_attestation(args.attestation),
+                bytes.fromhex(args.oracle_pubkey), now=args.now,
+                cet_txid=cet_txid, cet_evidence=cet_evidence)
+            _print({"vault": vault, "detail": detail})
+        elif args.cmd == "status":
+            _print(ledger.status(args.vault_id))
+    except LedgerError as exc:
+        sys.exit(f"rejected: {exc}")
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

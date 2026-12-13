@@ -1,0 +1,193 @@
+# SATD Signet prototype — Rust workspace (PHASE1_PLAN.md)
+
+Phase 1 is the smallest end-to-end slice of SATD: one DLC vault on
+Bitcoin Signet, one oracle, manual roll, no real value. This workspace
+holds the Rust vault code plus the Python oracle service (WP3) and CLI
+driver with local ledger (WP4), reusing `simulate.py` as the reference
+implementation.
+
+Signet only. No mainnet transaction, no real BTC, no token.
+
+## Layout
+
+```
+prototype/
+  Cargo.toml                 # workspace
+  satd-vault/                # WP2: vault terms, CET payouts, MuSig2 keys
+    src/
+      lib.rs
+      terms.rs               # VaultTerms (spec section 3)
+      cet.rs                 # 301-CET payout grid (spec section 4.2)
+      keys.rs                # MuSig2 aggregation (spec section 4.1)
+      adaptor.rs             # Schnorr adaptor signatures (spec section 4.2)
+      tx.rs                  # funding output + CET transactions + BIP-341 sighash (spec section 4.2)
+  cli/                       # WP4: CLI lifecycle driver + local ledger (Python)
+    satd.py                  # propose / fund / activate / settle / roll / redeem / status
+    ledger.py                # spec section 2 state machine + fee/fund accounting
+    vault_address.py         # MuSig2/Taproot funding + payout address derivation (WP4/WP5 binding)
+    tests/test_cli.py        # 35 tests
+  satd-oracle/               # WP3: single-oracle attestation service (Python)
+    bip340.py                # pure-Python BIP340 Schnorr sign/verify
+    oracle.py                # fetchers, median/discard, TWAP, attestation, breaker
+    attest.py                # CLI: keygen, sample, bootstrap, attest, verify
+    tests/test_oracle.py     # 26 tests
+    RUNBOOK.md               # WP3 runbook (breaker reading, keys, live run)
+  RUNBOOK.md                 # WP7 operator runbook (repeat WP5/WP6; WP5 txid table pending faucet coins)
+  RUST_DLC_EVALUATION.md     # rust-dlc 0.8 evaluation (WP2, plan section 7 risk 1)
+  WP1_ENVIRONMENT.md         # Signet environment record (WP1)
+  SIGNET_ENV_SETUP.md        # dated field log of the first env survey
+  tools/                     # SOCKS5 bridge (HTTPS only; cannot carry P2P)
+```
+
+## Status (2026-12-11)
+
+- **WP1 environment: green, node not syncing.** All tools present
+  (`bitcoind`/`bitcoin-cli` 32.1.0, `cargo`/`rustc` 1.100.1); node
+  running, Signet, block 0, 0 peers (structural egress block — see
+  `WP1_ENVIRONMENT.md` section 5); wallets `satd-user` / `satd-hp`
+  loaded, balances 0. **Faucet coins are the WP1 blocker:** the
+  Turnstile captcha on the alt faucet failed 5 times on 2026-12-10
+  and Mutinynet needs a GitHub sign-in; do not retry the automated
+  attempts. See `WP1_ENVIRONMENT.md` section 7.
+- **WP2 steps 1–2 done, step 3 prototyped.** `VaultTerms` (integer
+  satoshis, `vault_id = sha256(...)`) and the 301-CET payout grid
+  reproduce the five section 8 settlement rows within 1 satoshi of
+  `simulate.py`; MuSig2 aggregation is order-independent and rejects
+  empty key sets. **Adaptor signatures prototyped 2026-12-10** in
+  `satd-vault/src/adaptor.rs` (6 tests, 18 Rust tests total): both
+  parties adaptor-sign one CET (the +10% row) under the MuSig2
+  aggregate key, encrypted under the oracle point; the adaptor
+  signature verifies, adapting with the oracle secret yields a valid
+  Schnorr signature, and the pair reveals the oracle secret. The
+  signed message is the prototype CET message (SHA-256 of the
+  canonical CET encoding) — the next step is the hand-rolled CET
+  builder that signs the real BIP-341 sighash (see
+  `RUST_DLC_EVALUATION.md` addendum).
+- **WP2 step 4 done 2026-12-10 (this run).** `satd-vault/src/tx.rs`
+  (12 tests, 31 Rust tests total): the hand-rolled CET builder on
+  `rust-bitcoin` 0.32 — P2TR funding output to the Taproot-tweaked
+  MuSig2 aggregate key (Signet `tb1p…` address), CET transactions
+  spending it with the §8 payouts, and the real BIP-341 sighash
+  (key-path spend, `SIGHASH_DEFAULT`) as the adaptor-signed message.
+  The sighash is verified two ways — the `bitcoin` crate's
+  `SighashCache` and a hand-built BIP 341 preimage from the
+  transaction's consensus serialization — and they agree; the
+  adaptor round trip runs over the real sighash under the tweaked
+  aggregate key, and the adapted signature is a valid key-path
+  witness for the CET. The tweak is computed three ways (manual
+  tagged-hash, `bitcoin` crate, `musig2` taproot tweak) and all three
+  agree, pinned to the BIP 341 wallet test vector. Fee rule
+  (prototype decision): the CET pays the user exactly the §8 payout
+  and the miner fee comes out of the HP's share, so with fee 0 the
+  CET reproduces the §8 rows exactly. Measured CET size: **137 vB
+  unsigned, 154 vB signed** (1 key-path input, 2 P2TR outputs) —
+  the plan's ~370 vB/roll estimate now has its CET leg measured; the
+  funding leg is still estimated until a funding transaction is
+  built from real Signet UTXOs. Fixture fix found by this step:
+  the `HP_PK` test constant was not a curve point at all (its
+  x-coordinate is a quadratic non-residue) — corrected to the real
+  2G and pinned by a regression test that derives both test keys
+  from secrets 1 and 2.
+
+- **WP3 oracle service: done 2026-12-11** (`satd-oracle/`, Python
+  stdlib only, 25 tests). Pure-Python BIP340 Schnorr, cross-checked
+  against the Rust `secp256k1` 0.31 crate (reproduces BIP340 test
+  vector 0 exactly). Median + 1% discard with the empty-set fallback,
+  trapezoid 1-hour TWAP, canonical §5.3 attestation with all four
+  verifier checks, circuit breaker reading (b) hour-over-hour (see
+  `satd-oracle/RUNBOOK.md` §3). First live attestation: 1-hour TWAP
+  **$46,620.23**, 15-minute TWAP $46,543.61, all four checks pass
+  (`satd-oracle/runs/attestation-2026-12-11T061400Z.json`). §8
+  staleness vectors reproduce exactly: crash-hour TWAP $76,500,
+  15-minute TWAP $66,375, implied payout $8,235.29 at a true $63,000.
+  Binance is region-blocked, so live attestations stand on Coinbase +
+  Kraken + Bitstamp.
+- **WP4 CLI + ledger: done 2026-12-11** (`cli/`, Python stdlib only,
+  15 tests). The spec section 2 state machine with no other
+  transitions, nearest-CET settlement reproducing the five section 8
+  rows exactly, roll top-up/withdrawal in satoshis (+30%: HP withdraws
+  5,128,205 sats; -30%: HP tops up 9,523,809 sats) with the
+  fail-closed path, and mint/redeem/stability fee accounting with the
+  insurance-fund shares. No roll fee is charged (open question 11.7
+  stays undecided). Funding confirmations are read from the local
+  Signet node in `--mode signet`; the tests use a clearly labelled
+  `--mode offline-fixture` whose `fixture-` txids can never pass as
+  Signet transactions. Next: WP5 on Signet once faucet coins arrive;
+  the funding transaction still needs faucet coins.
+- **WP6 gap-crash demo: done 2026-12-11** (`cli/` + `satd-oracle/`,
+  20 CLI tests, 26 oracle tests). A new `default` attestation type
+  attests a gap price strictly below the DLC floor (disjoint from the
+  settlement price domain, so neither replays as the other); the
+  ledger moves the vault to `DEFAULTED`, pays the shortfall from the
+  BTC insurance fund first, and records the remainder as
+  `haircut_bps` (ceil, exact satoshis alongside). Per $10,000 vault
+  at $90,000 with the fund at its 10.5% target (1,166,667 sats):
+  gaps to $42,750 / $40,000 / $30,000 leave haircuts of 2 / 645 /
+  2,984 bps (0.0125% / 6.44% / 29.83% exact), matching
+  `simulate.py`'s $10,000,000-supply rows scaled by 1/1000. CLI:
+  `seed-fund` + `gap-default`. Ledger accounting only; no BTC moved.
+- **Two-input CET done 2026-12-12.** Spec §3 funds each side in its
+  own transaction (two `C` UTXOs at the vault address), but the CET
+  builder only spent one joint `2C` output — WP5 could not have
+  settled. `tx.rs` now builds and adaptor-signs the two-input CET
+  (`cet_tx_two_inputs`, `sign_cet_tx_adaptor_two_inputs`; 5 new
+  tests, 36 Rust total, clippy clean): §8 split exact at fee 0,
+  guards against a shared outpoint / unequal sides / joint prevout /
+  foreign scriptPubKey, per-input sighashes cross-checked against
+  the hand-built BIP 341 preimage, one oracle secret adapts both
+  inputs, and four distinct nonce seeds are enforced (nonce reuse
+  across the two sighashes would leak a signer's key). Measured
+  178 vB unsigned / 212 vB signed. WP5 remains blocked only on
+  faucet coins (both wallets 0 BTC, re-checked 2026-12-12).
+- **WP7 runbook: drafted 2026-12-11** (`RUNBOOK.md`). Repeatable
+  procedure for everything except WP5: environment check, test suites
+  with observed counts (119 + 20 CLI + 26 oracle + 31 Rust), oracle
+  operation, a deterministic offline-fixture walkthrough run while
+  writing it (+10% §8 row: user 10,101,010 / HP 12,121,212 sats; WP6
+  gap-default haircut 2 bps), known limitations, and the Phase 2
+  handover naming the files Phase 2 replaces (`cli/satd.py`,
+  `cli/ledger.py`). The WP5 expected-vs-actual txid table is empty
+  until faucet coins arrive — WP5 is the only Phase 1 package left.
+- **WP5 regtest rehearsal: done 2026-12-12** (`regtest/rehearse_wp5.py`
+  + `satd-vault/examples/regtest_cet.rs`). The full WP5 on-chain leg
+  on a throwaway local regtest node: both sides lock C = 11,111,111
+  sats to the vault address in confirmed transactions, the two-input
+  +10% §8 CET is adaptor-signed, adapted, broadcast, mined, and
+  verified output by output (user 10,101,010; HP 12,121,212 − 212 fee);
+  a wrong-oracle adaptation is rejected by consensus validation.
+  12/12 checks. Regtest only — Signet WP5 still needs faucet coins.
+
+## Build and test
+
+```bash
+cd prototype
+cargo test --offline   # 36 tests; dependencies are in the local cargo cache
+cargo clippy --offline --all-targets
+cargo fmt --check
+```
+
+Builds that pull new crates must set `CARGO_TARGET_DIR` under `$HOME`:
+`/tmp` is a 512 MB tmpfs and a dependency-heavy build exhausts it
+(see `RUST_DLC_EVALUATION.md`). `/usr/local/bin` is ephemeral on this
+VM — installs live in `$HOME` (`~/.local/bin`,
+`~/workspace/.toolchain/bin`, `~/.cargo/bin`).
+
+## Numbers
+
+Every figure in this workspace comes from `simulate.py` (run
+`python3 simulate.py` in the repo root). The Rust code uses integer
+satoshis; the Python simulation uses floats and is the reference, not
+the implementation. The five section 8 rows, in satoshis:
+
+| P1 | User | HP |
+|---|---|---|
+| $81,000 (−10%) | 12,345,679 | 9,876,543 |
+| $99,000 (+10%) | 10,101,010 | 12,121,212 |
+| $45,000 (−50%, floor) | 22,222,222 | 0 |
+| $180,000 (+100%, cap) | 5,555,556 | 16,666,666 |
+| $117,000 (+30%) | 8,547,009 | 13,675,213 |
+
+Each side locks 11,111,111 sats at entry ($10,000 at $90,000); total
+22,222,222 sats. The CET grid is 301 steps at 0.5% across
+[0.5x, 2.0x]; the nearest CET is within half a step of the price —
+0.25% at the peg, 0.50% at the floor (whitepaper section 5.5).

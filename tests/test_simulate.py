@@ -24,6 +24,7 @@ from simulate import (  # noqa: E402
     MINT,
     P0,
     apply_insurance_fund,
+    apply_insurance_fund_btc,
     attested_median,
     breaker_fires_hour_over_hour,
     breaker_fires_within_window,
@@ -38,7 +39,11 @@ from simulate import (  # noqa: E402
     floor_before_twap_roll,
     floor_crossing_hours,
     fund_annual_income_frac,
+    fund_btc_value,
     fund_break_even_price,
+    fund_break_even_price_btc,
+    fund_frac_needed_for_gap,
+    fund_target_btc,
     fund_income_with_roll_fees,
     hold_mean_return_closed_form,
     holding_cost_apy,
@@ -184,32 +189,129 @@ class TestGapCrashAndInsuranceFund(unittest.TestCase):
                 shortfall(MINT, P0, p1) / MINT, 1 - 2 * (p1 / P0), places=9)
 
     def test_fund_break_even_price(self):
-        """A 5% fund exactly covers a gap crash down to $42,750 (-52.5%)."""
+        """USD-denominated helper: a 5% USD fund covers a gap to $42,750.
+
+        This is the hypothetical constant-dollar case only. The real fund
+        is held in BTC — see TestInsuranceFundInBTC: a 5% BTC fund breaks
+        even at $43,902, not $42,750 (adversarial review C2)."""
         price = fund_break_even_price(P0, 0.05)
         self.assertAlmostEqual(price, 42_750.0, places=2)
         self.assertAlmostEqual(shortfall(MINT, P0, price), 500.0, places=2)
         self.assertAlmostEqual(shortfall(MINT, P0, price) / MINT, 0.05, places=9)
 
     def test_insurance_fund_whitepaper_examples(self):
-        """WHITEPAPER.md section 8: $200k covered, $700k -> 2% haircut."""
-        supply, fund = 10_000_000.0, 500_000.0
-        paid, remaining, haircut = apply_insurance_fund(supply, fund, 200_000.0)
-        self.assertAlmostEqual(paid, 200_000.0, places=2)
-        self.assertAlmostEqual(remaining, 0.0, places=2)
-        self.assertAlmostEqual(haircut, 0.0, places=9)
-        paid, remaining, haircut = apply_insurance_fund(supply, fund, 700_000.0)
-        self.assertAlmostEqual(paid, 500_000.0, places=2)
-        self.assertAlmostEqual(remaining, 200_000.0, places=2)
-        self.assertAlmostEqual(haircut, 0.02, places=9)
+        """WHITEPAPER.md section 8: 10.5% BTC fund on a $10M supply.
+
+        Gap to $42,750: shortfall $500,000, fund pays $498,750 (11.67 BTC
+        at $42,750), haircut $1,250 = 0.01%. Gap to $40,000: shortfall
+        $1,111,111.11, fund pays $466,666.67, haircut $644,444.44 = 6.44%."""
+        supply = 10_000_000.0
+        fund_btc = fund_target_btc(supply, 0.105, P0)
+        self.assertAlmostEqual(fund_btc, 11.6666667, places=4)
+        sf_total = shortfall(MINT, P0, 42_750) / MINT * supply
+        paid, remaining, haircut = apply_insurance_fund_btc(
+            supply, fund_btc, 42_750, sf_total)
+        self.assertAlmostEqual(paid, 498_750.0, places=2)
+        self.assertAlmostEqual(remaining, 1_250.0, places=2)
+        self.assertAlmostEqual(haircut, 0.000125, places=9)
+        sf_total = shortfall(MINT, P0, 40_000) / MINT * supply
+        paid, remaining, haircut = apply_insurance_fund_btc(
+            supply, fund_btc, 40_000, sf_total)
+        self.assertAlmostEqual(paid, 466_666.67, places=2)
+        self.assertAlmostEqual(remaining, 644_444.44, places=2)
+        self.assertAlmostEqual(haircut, 0.064444, places=4)
 
     def test_insurance_fund_gap_crashes(self):
-        """Gap to $40k -> 6.11% haircut; gap to $30k -> 28.33% haircut."""
-        supply, fund = 10_000_000.0, 500_000.0
-        for p1, expected_haircut in [(40_000, 0.0611), (30_000, 0.2833)]:
+        """Gap to $40k -> 6.44% haircut; gap to $30k -> 29.83% haircut
+        with the 10.5% BTC fund (was 6.11% / 28.33% under the v0.1
+        constant-USD fund model)."""
+        supply = 10_000_000.0
+        fund_btc = fund_target_btc(supply, 0.105, P0)
+        for p1, expected_haircut in [(40_000, 0.0644), (30_000, 0.2983)]:
             sf_total = shortfall(MINT, P0, p1) / MINT * supply
-            paid, remaining, haircut = apply_insurance_fund(supply, fund, sf_total)
-            self.assertAlmostEqual(paid, 500_000.0, places=2)
+            paid, remaining, haircut = apply_insurance_fund_btc(
+                supply, fund_btc, p1, sf_total)
             self.assertAlmostEqual(haircut, expected_haircut, places=4)
+
+
+class TestInsuranceFundInBTC(unittest.TestCase):
+    """Adversarial review C2: the fund is held in BTC, not dollars.
+
+    v0.1 treated the fund as a constant USD amount. A fund of F BTC bought
+    at P0 is worth F * P1 at the crash price, so its coverage shrinks
+    exactly when it is needed. Every number here is the corrected one."""
+
+    def test_fund_btc_value_falls_with_price(self):
+        """11.67 BTC bought at $90,000 ($1,050,000) is worth $498,750 at
+        $42,750 — the fund loses 52.5% of its USD value in the crash it
+        insures."""
+        fund_btc = fund_target_btc(10_000_000.0, 0.105, P0)
+        self.assertAlmostEqual(fund_btc_value(fund_btc, P0), 1_050_000.0,
+                               places=2)
+        self.assertAlmostEqual(fund_btc_value(fund_btc, 42_750), 498_750.0,
+                               places=2)
+        self.assertAlmostEqual(fund_btc_value(fund_btc, 40_000), 466_666.67,
+                               places=2)
+
+    def test_fund_target_btc_quantity(self):
+        """10.5% of a $10M supply at $90,000 is 11.67 BTC; 5% is 5.56 BTC."""
+        self.assertAlmostEqual(fund_target_btc(10_000_000.0, 0.105, P0),
+                               11.6666667, places=4)
+        self.assertAlmostEqual(fund_target_btc(10_000_000.0, 0.05, P0),
+                               5.5555556, places=4)
+
+    def test_btc_fund_break_even_price(self):
+        """A 5% BTC fund breaks even at $43,902.44, not $42,750; a 10.5%
+        BTC fund at $42,755.34. At the break-even price the shortfall
+        equals exactly what the fund's BTC is worth there."""
+        price_5 = fund_break_even_price_btc(P0, 0.05)
+        self.assertAlmostEqual(price_5, 43_902.44, places=2)
+        self.assertAlmostEqual(
+            shortfall(MINT, P0, price_5) / MINT,
+            0.05 * (price_5 / P0), places=9)
+        price_105 = fund_break_even_price_btc(P0, 0.105)
+        self.assertAlmostEqual(price_105, 42_755.34, places=2)
+        self.assertAlmostEqual(
+            shortfall(MINT, P0, price_105) / MINT,
+            0.105 * (price_105 / P0), places=9)
+
+    def test_fund_frac_needed_for_gap(self):
+        """Covering a gap to $42,750 needs 10.53% of supply in BTC at
+        entry prices (not 5%). A gap to $30,000 needs 100% — no fund
+        covers that; a gap to the floor needs nothing."""
+        self.assertAlmostEqual(fund_frac_needed_for_gap(P0, 42_750),
+                               0.105263, places=6)
+        self.assertAlmostEqual(fund_frac_needed_for_gap(P0, 40_000),
+                               0.25, places=9)
+        self.assertAlmostEqual(fund_frac_needed_for_gap(P0, 30_000),
+                               1.0, places=9)
+        self.assertAlmostEqual(fund_frac_needed_for_gap(P0, 45_000),
+                               0.0, places=9)
+
+    def test_corrected_haircuts_5pct_btc_fund(self):
+        """The v0.1 5% fund, correctly modelled in BTC: gap to $42,750
+        leaves a 2.63% haircut (paper claimed 0%), $40,000 leaves 8.89%
+        (claimed 6.11%), $30,000 leaves 31.67% (claimed 28.33%)."""
+        supply = 10_000_000.0
+        fund_btc = fund_target_btc(supply, 0.05, P0)
+        for p1, expected in [(42_750, 0.02625), (40_000, 0.088889),
+                             (30_000, 0.316667)]:
+            sf_total = shortfall(MINT, P0, p1) / MINT * supply
+            paid, remaining, haircut = apply_insurance_fund_btc(
+                supply, fund_btc, p1, sf_total)
+            self.assertAlmostEqual(haircut, expected, places=4)
+            self.assertAlmostEqual(paid, fund_btc * p1, places=2)
+
+    def test_no_shortfall_no_fund_payout_at_floor(self):
+        """At $45,000 (the floor) there is no shortfall, so the fund pays
+        nothing even though it holds 11.67 BTC."""
+        supply = 10_000_000.0
+        fund_btc = fund_target_btc(supply, 0.105, P0)
+        paid, remaining, haircut = apply_insurance_fund_btc(
+            supply, fund_btc, 45_000, shortfall(MINT, P0, 45_000))
+        self.assertAlmostEqual(paid, 0.0, places=9)
+        self.assertAlmostEqual(remaining, 0.0, places=9)
+        self.assertAlmostEqual(haircut, 0.0, places=9)
 
 
 class TestRollChain(unittest.TestCase):
@@ -270,18 +372,23 @@ class TestFundBuildup(unittest.TestCase):
             self.assertAlmostEqual(
                 fund_annual_income_frac(0.03, churn), expected, places=9)
 
-    def test_years_to_5pct_target_from_zero(self):
-        """$10M supply: 8.33 yrs at zero churn, 2.78 yrs at 12x churn."""
-        for churn, expected in [(0, 8.33), (1, 7.14), (5, 4.55), (12, 2.78)]:
+    def test_years_to_10_5pct_target_from_zero(self):
+        """$10M supply: 17.50 yrs at zero churn, 5.83 yrs at 12x churn to
+        reach the 10.5% BTC-fund target (was 8.33 / 2.78 yrs to the old
+        5% target)."""
+        for churn, expected in [(0, 17.50), (1, 15.00), (5, 9.55),
+                                (12, 5.83)]:
             years = years_to_fund_target(
-                0.0, 0.05, fund_annual_income_frac(0.03, churn))
+                0.0, 0.105, fund_annual_income_frac(0.03, churn))
             self.assertAlmostEqual(years, expected, places=2)
 
     def test_refill_after_200k_draw(self):
-        """Refilling $200k (fund 3% -> 5% of a $10M supply) takes years."""
+        """Refilling $200k (fund 8.5% -> 10.5% of a $10M supply) takes
+        the same years as before — the draw size is unchanged, only the
+        target moved."""
         for churn, expected in [(0, 3.33), (1, 2.86), (5, 1.82), (12, 1.11)]:
             years = years_to_fund_target(
-                0.03, 0.05, fund_annual_income_frac(0.03, churn))
+                0.085, 0.105, fund_annual_income_frac(0.03, churn))
             self.assertAlmostEqual(years, expected, places=2)
 
     def test_no_income_never_reaches_target(self):
@@ -1254,17 +1361,17 @@ class TestRollCost(unittest.TestCase):
 
     def test_fund_income_with_roll_fees(self):
         """Roll fees are the fund's main income under the charged
-        readings: at zero churn the fund grows 0.60%/yr (free, 5%
-        target in 8.33 yr), 3.21%/yr ('mint', 1.56 yr) and 5.81%/yr
-        ('both', 0.86 yr)."""
+        readings: at zero churn the fund grows 0.60%/yr (free, 10.5%
+        target in 17.50 yr), 3.21%/yr ('mint', 3.27 yr) and 5.81%/yr
+        ('both', 1.81 yr)."""
         rolls = maturity_rolls_per_year()
-        for reading, rate, years in [("free", 0.006, 8.33),
-                                     ("mint", 0.0321, 1.56),
-                                     ("both", 0.0581, 0.86)]:
+        for reading, rate, years in [("free", 0.006, 17.50),
+                                     ("mint", 0.0321, 3.27),
+                                     ("both", 0.0581, 1.81)]:
             income = fund_income_with_roll_fees(rolls, reading)
             self.assertAlmostEqual(income, rate, places=4)
             self.assertAlmostEqual(
-                years_to_fund_target(0.0, 0.05, income), years, places=2)
+                years_to_fund_target(0.0, 0.105, income), years, places=2)
 
     def test_roll_onchain_cost(self):
         """~370 vB per roll (1 CET + 1 funding tx): 7,400 sats at

@@ -1,0 +1,368 @@
+# SATD Phase 1 — Operator Runbook (PHASE1_PLAN.md WP7)
+
+Step-by-step procedure to repeat the Phase 1 acceptance work: one DLC
+vault, one oracle, manual roll, no real value. Written so a builder who
+did not write the code can repeat it from this file alone.
+
+**Status 2026-12-11:** everything except the on-chain leg (WP5) is
+repeatable today and was re-run while writing this runbook (see §2 and
+§4). WP5 — funding and settling from real Signet UTXOs — is still
+blocked on faucet coins (see §5); its transaction-id table is empty on
+purpose and must only be filled from a real Signet run.
+
+Signet only. No mainnet transaction, no real BTC, no token, no real
+funds at any step. Human-readable text in American English. Every
+number below comes from `simulate.py` or from a command actually run;
+reproduce with the commands shown.
+
+Companion docs: [../PHASE1_PLAN.md](../PHASE1_PLAN.md) (work packages
+WP1–WP7), [../DLC_ORACLE_SPEC.md](../DLC_ORACLE_SPEC.md) (interfaces),
+[WP1_ENVIRONMENT.md](WP1_ENVIRONMENT.md) (environment record),
+[satd-oracle/RUNBOOK.md](satd-oracle/RUNBOOK.md) (oracle details),
+[cli/README.md](cli/README.md) (CLI reference).
+
+## 1. Prerequisites
+
+| Need | Phase 1 choice |
+|---|---|
+| Python | 3.12+ (standard library only for oracle + CLI) |
+| Bitcoin node | `bitcoind` in Signet mode, or a public Signet RPC/API |
+| Rust | `cargo` / `rustc` for `satd-vault` (offline build) |
+| Test coins | Signet faucet (WP5 only; §5) |
+| Keys | Fresh testnet keys, generated locally, never reused on mainnet |
+
+Check the environment first; it must be green before anything else:
+
+```bash
+cd <repo root>
+python3 scripts/check_signet_env.py
+# SATD Signet environment (PHASE1_PLAN.md WP1)
+#   python3: 3.12.3 (present)
+#   bitcoind: present (...)
+#   bitcoin-cli: present (...)
+#   cargo: present (...)
+#   rustc: present (...)
+#   All WP1 tools present.
+```
+
+Known environment facts on the original build machine (details in
+WP1_ENVIRONMENT.md): the local node runs Signet at block 0 with 0 peers
+— sandbox egress blocks Bitcoin P2P, so it cannot sync; it is still
+useful offline for wallets, keys, and signing, and chain data/broadcast
+go through the public Signet API (`https://mempool.space/signet/api/`).
+Installs must live under `$HOME` (`~/.local/bin`,
+`~/workspace/.toolchain/bin`): `/usr/local/bin` is ephemeral on this VM.
+If `cargo` is not on `PATH`, add the toolchain dir first:
+`export PATH="$HOME/workspace/.toolchain/bin:$HOME/.local/bin:$PATH"`.
+
+## 2. Verify the reference numbers and test suites
+
+Run all of these before any vault work. Expected results are the ones
+observed on 2026-12-11 while writing this runbook.
+
+```bash
+python3 simulate.py            # exit 0; last line: "All rows match
+                               # WHITEPAPER.md sections 4.3, ... 8, 8.1."
+python3 -m unittest discover -s tests            # 119 tests, OK
+cd prototype/cli        && python3 -m unittest discover -s tests   # 35 tests, OK
+cd ../satd-oracle       && python3 -m unittest discover -s tests   # 26 tests, OK
+cd ..                   && cargo test --offline  # 36 tests passed
+```
+
+The five spec §8 settlement rows (canonical vault: mint $10,000 at
+P0 $90,000; each side locks 11,111,111 sats, total 22,222,222 sats)
+must reproduce in integer satoshis, within 1 satoshi of `simulate.py`:
+
+| P1 | User sats | HP sats |
+|---|---|---|
+| $81,000 (−10%) | 12,345,679 | 9,876,543 |
+| $99,000 (+10%) | 10,101,010 | 12,121,212 |
+| $45,000 (−50%, floor) | 22,222,222 | 0 |
+| $180,000 (+100%, cap) | 5,555,556 | 16,666,666 |
+| $117,000 (+30%) | 8,547,009 | 13,675,213 |
+
+If any suite fails, stop and fix that first; do not proceed to a vault
+run on a red tree.
+
+## 3. Oracle: key, samples, attestation
+
+Full detail in [satd-oracle/RUNBOOK.md](satd-oracle/RUNBOOK.md). Short
+version:
+
+```bash
+cd prototype/satd-oracle
+python3 attest.py keygen                  # once; secret stays OUTSIDE the repo
+                                          # (~/.config/satd-oracle/, mode 0600)
+python3 attest.py bootstrap --minutes 60  # rebuild last hour from candles,
+                                          # or run `sample` once a minute
+python3 attest.py attest --vault-id <hex> --p0-cents <cents>
+python3 attest.py verify --file runs/<attestation>.json \
+  --oracle-pubkey <hex> --p0-cents <cents>
+```
+
+Rules that must never be bent:
+
+- The oracle secret never enters the repo, chat, or any shared file.
+- Attestations sign the canonical §5.3 JSON; the verifier checks all
+  four: signature, price inside the vault's [0.5x, 2.0x] range, TWAP
+  window fresh (ends within 10 minutes), at least 3 of 4 sources.
+- Circuit breaker is reading **(b) hour-over-hour** (this hour's TWAP
+  vs the previous hour's; fires at |move| > 20%, at the second hourly
+  check). Reading (a) within-window is logged alongside, never used.
+- Binance is region-blocked from this environment; live attestations
+  stand on Coinbase + Kraken + Bitstamp. Log the missing source; do
+  not retry Binance automatically and do not fabricate its price.
+- The 15-minute TWAP is logged on every attestation for the Phase 2
+  staleness decision (spec §11.6); it is never used for settlement.
+- First live attestation on record (2026-12-11): 1-hour TWAP
+  $46,620.23, 15-minute TWAP $46,543.61, all four checks pass
+  (`satd-oracle/runs/attestation-2026-12-11T061400Z.json`).
+
+## 4. Vault lifecycle on the local ledger (offline fixture)
+
+This exercises the full state machine and math with no chain involved.
+It proves WP4/WP6, **not** WP5: `--mode offline-fixture` transaction
+ids must start with `fixture-`, the ledger records the mode, and a
+fixture run can never pass as a Signet run.
+
+Test keys below are the integers 1, 2, 3 as secrets — public,
+worthless, for this walkthrough only, never anywhere else. Their
+public keys and the resulting vault id are deterministic:
+
+- user (secret 1): `0279be667ef9dcbbac55a06295ce870b07029bfcdb2dce28d959f2815b16f81798`
+- HP (secret 2): `02c6047f9441ed7d6d3045406e95c07cd85c778e4b8cef3ca7abac09b95c709ee5`
+- oracle (secret 3, x-only): `f9308a019258c31049344f85f89d5229b531c845836f99b08601f113bce036f9`
+- vault id for mint $10,000, P0 $90,000, created_at 1796000000:
+  `5f1088fbf97c975895b2dce427e5c59875a5003ff9b295c6266bf4ef07e75519`
+
+```bash
+cd prototype/cli
+U=0279be667ef9dcbbac55a06295ce870b07029bfcdb2dce28d959f2815b16f81798
+H=02c6047f9441ed7d6d3045406e95c07cd85c778e4b8cef3ca7abac09b95c709ee5
+O=f9308a019258c31049344f85f89d5229b531c845836f99b08601f113bce036f9
+V=5f1088fbf97c975895b2dce427e5c59875a5003ff9b295c6266bf4ef07e75519
+
+python3 satd.py --ledger /tmp/satd-ledger.json propose \
+    --user-pubkey $U --hp-pubkey $H --oracle-pubkey $O \
+    --mint-cents 1000000 --p0-cents 9000000 --created-at 1796000000
+# expect: "state": "PROPOSED", "collateral_sats_per_side": 11111111,
+#         "total_sats": 22222222, "vault_id": "$V"
+
+python3 satd.py --ledger /tmp/satd-ledger.json fund $V \
+    --user-txid fixture-user --hp-txid fixture-hp --mode offline-fixture
+# expect: "state": "FUNDED"
+
+python3 satd.py --ledger /tmp/satd-ledger.json activate $V
+# expect: "state": "ACTIVE", "satd_minted_cents": 999000
+#         ($10,000 minus the 0.10% mint fee; 50% of the fee to the fund)
+```
+
+Settlement needs a signed attestation for this vault. In a real run it
+comes from §3 (`attest.py attest`); for the deterministic walkthrough,
+craft one with the test oracle key (labelled test data — the live
+service never uses crafted prices):
+
+```bash
+cd ../..   # repo root
+python3 - <<'PY'
+import sys, json
+sys.path.insert(0, 'prototype/satd-oracle')
+import bip340, oracle
+secret3 = (3).to_bytes(32, 'big')
+oracle_pk = bip340.pubkey_from_secret(secret3)
+vid = '5f1088fbf97c975895b2dce427e5c59875a5003ff9b295c6266bf4ef07e75519'
+att = oracle.build_attestation(
+    oracle_secret=secret3,
+    oracle_set_id_hex=oracle.oracle_set_id(oracle_pk).hex(),
+    vault_id_hex=vid, attestation_type='settlement',
+    price_cents=9900000,            # $99,000, the +10% §8 row
+    twap_start=1796000000, twap_end=1796003600,
+    sources=['binance', 'coinbase', 'kraken', 'bitstamp'])
+json.dump(att, open('/tmp/settle-99000.json', 'w'))
+PY
+cd prototype/cli
+python3 satd.py --ledger /tmp/satd-ledger.json settle $V \
+    --attestation /tmp/settle-99000.json --oracle-pubkey $O \
+    --now 1796003600
+# expect: "state": "SETTLED" and cet user_sats 10101010, hp_sats 12121212
+#         (the +10% §8 row exactly)
+```
+
+Other lifecycle commands (see [cli/README.md](cli/README.md) for the
+full reference): `roll` settles at the attested P1 and opens a new
+vault at P0_new = P1, recording the HP difference in satoshis (+30%:
+HP withdraws 5,128,205 sats; −30%: HP tops up 9,523,809 sats) and
+failing closed — vault settles, no new vault, SATD redeemable
+immediately — if the HP cannot top up. No roll fee is charged; whether
+a roll charges mint/redeem fees is open question 11.7, undecided, and
+the recorded zero must stay explicit. `redeem` charges the 0.10%
+redeem fee (50% to the fund). `status [vault_id]` prints the ledger
+state; every transition is logged with vault id, attestation, and the
+transaction ids known at that point. Any transition outside the spec
+§2 state machine is rejected and leaves the ledger unchanged — if a
+command is rejected, read the error, do not hand-edit the ledger JSON.
+
+### Gap-crash / insurance-fund draw (WP6)
+
+On a fresh ledger, repeat propose → fund → activate as above, then:
+
+```bash
+python3 satd.py --ledger /tmp/satd-ledger2.json seed-fund \
+    --sats 1166667 --note "WP6 demo seed: 10.5% target"
+# expect: {"insurance_fund_sats": 1166667}
+```
+
+Craft a `default` attestation at $42,750 (same snippet as above with
+`attestation_type='default'`, `price_cents=4275000`), then:
+
+```bash
+python3 satd.py --ledger /tmp/satd-ledger2.json gap-default $V \
+    --attestation /tmp/gap-42750.json --oracle-pubkey $O \
+    --now 1796003600
+# expect: state DEFAULTED; detail shortfall_sats 1169591,
+#         fund_paid_sats 1166667, remaining_shortfall_sats 2924,
+#         haircut_bps 2, hp_sats 0, user_sats 23388889
+```
+
+Reference rows (fund at the 10.5% BTC target, per $10,000 vault at
+$90,000; percentages match `simulate.py`'s $10,000,000-supply rows):
+gap to $42,750 → haircut 2 bps (0.0125% exact); $40,000 → 645 bps
+(6.44%); $30,000 → 2,984 bps (29.83%). Guards: a settlement attestation
+cannot default a vault, a default attestation at/above the floor is
+rejected, a tampered attestation is rejected, and state/fund are
+unchanged on every rejection. This is ledger accounting only; no BTC
+moves.
+
+## 5. WP5 — on-chain acceptance run on Signet (BLOCKED: faucet coins)
+
+Do not start this section until both wallets actually hold Signet
+coins, verified on-chain (public API address lookup), not assumed.
+
+Current blocker (2026-12-10/11, WP1_ENVIRONMENT.md §7): the alt faucet's
+Cloudflare Turnstile failed 5 automated attempts and Mutinynet
+requires GitHub sign-in. Do **not** retry the automated Turnstile
+attempts. Unblocking needs a human: solve the Turnstile manually, or
+sign in to Mutinynet with GitHub. Reference amount: the canonical
+vault needs 0.111111 BTC per side (0.222222 BTC total), far above one
+faucet request — expect several requests/days or a smaller-notional
+first run, clearly labelled as such with vectors recomputed.
+
+Once coins exist, in order:
+
+1. Confirm both wallet balances and one plain user → HP test payment
+   confirming on Signet (WP1 acceptance). Record the txid below.
+2. Propose the vault at the live TWAP entry price (or the canonical
+   $90,000 with vectors recomputed from the actual entry price);
+   build the P2TR funding output to the Taproot-tweaked MuSig2
+   aggregate key (`prototype/satd-vault/src/tx.rs`); fund both sides
+   from real Signet UTXOs. CET fee rule: the user is paid exactly the
+   §8 payout and the miner fee comes out of the HP share, so fee-0
+   CETs reproduce §8 exactly; the CET to broadcast is the two-input
+   form spending both funding UTXOs (`cet_tx_two_inputs`), measured
+   178 vB unsigned / 212 vB signed, adaptor-signed per input with
+   four distinct nonce seeds.
+3. `fund` with `--mode signet` (confirmations and funding output read
+   from the local node via `bitcoin-cli getrawtransaction`; both
+   funding txs need ≥1 confirmation and exactly one output each
+   paying the collateral to the vault's bound funding address —
+   printed by `propose`, re-derived by the ledger — or funding is
+   refused), then `activate`. The funding-model divergence recorded
+   here earlier is resolved (2026-12-12): the Rust builder now
+   spends both C outputs in one two-input CET, matching spec §3 —
+   no joint funding transaction is needed.
+4. Attest the live TWAP (§3), broadcast the CET, wait for >= 1
+   confirmation, then `settle` with the attestation and the CET txid
+   (`--cet-txid`, required for a Signet-funded vault): the CLI reads
+   the CET back from the node and the ledger refuses it unless it
+   spends exactly the two funding outpoints and pays the user
+   exactly the CET payout at the user payout address (printed by
+   `propose`), the HP at most its share at the HP payout address,
+   fee from the HP share. Verify the on-chain split against
+   `simulate.py` within 1 satoshi.
+5. Execute a roll (manual roll at a smaller move for the first run,
+   labelled manual, not trigger): new vault at P0_new = P1, each side
+   locks M / P1 BTC, HP withdrawal/top-up matches the simulation.
+   Reference: +30% from $90,000 → new vault at $117,000, each side
+   0.085470 BTC, HP withdraws 0.051282 BTC. Two-leg chain
+   $90,000 → $117,000 → $81,000: HP net P&L −$153.85 on $10,000
+   notional (injected $16,153.85, withdrew $6,000).
+6. Fill the table below from the actual run. Expected vs actual split
+   for every transaction; any Signet reorg is logged as an incident,
+   never silently retried.
+
+| Step | Expected | Actual txid | Actual split / notes |
+|---|---|---|---|
+| WP1 test payment user → HP | confirms, ≥1 conf | — pending faucet coins — | |
+| Funding (user side) | 11,111,111 sats to P2TR vault output (canonical) | — | |
+| Funding (HP side) | 11,111,111 sats to P2TR vault output (canonical) | — | |
+| Settlement CET | §8 row for attested P1, within 1 sat | — | |
+| Roll: new funding + HP top-up/withdrawal | M / P1 per side; HP diff per §4 | — | |
+| Roll-chain second leg | HP net P&L −$153.85 (canonical prices) | — | |
+
+## 6. Known limitations (Phase 1, by design)
+
+- **Single oracle**, not the 5-of-7 FROST threshold set. One signer can
+  attest a wrong price; Phase 1 proves mechanics, not oracle security.
+- **Manual roll**, manual settle/redeem, operator broadcasts CETs from
+  their own wallet. No keeper network; keeper incentives are spec §11
+  open question 5.
+- **Local ledger instead of a rollup.** It is accounting only, holds no
+  BTC, mints no token, and is replaced wholesale in Phase 2.
+- **No audit, no formal verification, no bug bounty.** Nothing here may
+  hold real value.
+- CET grid is 301 steps at 0.5% across [0.5x, 2.0x]; nearest-CET
+  quantization is up to 0.25% at the peg and 0.50% at the floor
+  (whitepaper §5.5). Finer granularity is Phase 2.
+- The insurance fund's fee income is tracked in USD cents in the
+  ledger; converting it to BTC through the redeem path (spec §7) is
+  not modelled in Phase 1. The WP6 seed is explicit (`seed-fund` with
+  a note) so a demo seed can never pass as fee income.
+- `rust-dlc` 0.8 was evaluated and not used: `dlc` is
+  ECDSA/channel-oriented and `dlc-manager` does not build on
+  rustc 1.100.1; the adaptor prototype is hand-rolled on the `musig2`
+  adaptor module (see RUST_DLC_EVALUATION.md).
+- Local node cannot sync on this VM (egress block, §1); public API is
+  a third-party dependency acceptable for the prototype only.
+
+## 7. Phase 2 handover
+
+What changes, and exactly which files it touches:
+
+- **Rollup (decision pending — the project owner's: Alpen Strata vs Citrea vs
+  custom BitVM2).** The spec §9 engine replaces the CLI/ledger:
+  `prototype/cli/satd.py` and `prototype/cli/ledger.py` are the files
+  Phase 2 retires. The vault code (`prototype/satd-vault/`) and the
+  oracle message format do not change.
+- **BULL2 tradable vs internal accounting (decision pending —
+  the project owner's).** Phase 1 treats the HP position as an accounting entry;
+  nothing in this runbook presumes the answer.
+- **FROST 5-of-7 oracle.** The §5.3 attestation format is already
+  threshold-ready; only the signer changes
+  (`prototype/satd-oracle/attest.py` key handling and the signing call
+  in `oracle.py`). Verifiers, vault, and CETs are untouched.
+- **Staleness decision (spec §11.6)** must be made from the logged
+  1-hour vs 15-minute TWAP pairs in real attestation runs, not only
+  from the simulation.
+- **Roll fee (spec §11.7)** must be decided before any production
+  costing: 30-day holding cost is $44.66 (free rolls) vs $87.51
+  (mint-only) vs $130.37 (mint+redeem) on $10,000, from `simulate.py`.
+- **HP economics (whitepaper §7.5) is a Phase 2 input, not a Signet
+  result:** the 1–8% stability-fee band does not hold HPs in a deep
+  bear (break-even fee +18.9% APY at −50% log drift; HPs walk away
+  below about −34% drift/yr). Phase 2 must widen the band, recruit
+  reserve-backed HPs, or accept mint pauses in bear years. The Signet
+  run cannot test this: its single HP is the team.
+- Phase 2 starts only after the Phase 1 exit criteria
+  (PHASE1_PLAN.md §8) all hold **and** the rollup decision is made.
+
+## 8. Incident notes
+
+- A rejected CLI transition or attestation is information, not an
+  obstacle to route around: record the error, check state with
+  `status`, and never hand-edit ledger JSON to force a transition.
+- If a funding confirmation is undone by a reorg, log it here with
+  both txids and depths; do not silently rebroadcast.
+- If an exchange source is down, the attestation logs it missing
+  (3-of-4 minimum). Below 3 sources, do not attest.
+- Test keys that ever touch a shared machine are burned for any other
+  purpose. They must never hold real value.

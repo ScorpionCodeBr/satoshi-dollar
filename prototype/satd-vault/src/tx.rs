@@ -1,0 +1,1363 @@
+//! Hand-rolled CET transaction builder (PHASE1_PLAN.md WP2 step 4).
+//!
+//! Builds the funding output and the CET transactions on `rust-bitcoin`
+//! and computes the real BIP-341 Taproot sighash that the adaptor
+//! signatures sign. This replaces the prototype CET message
+//! (`adaptor::cet_message`, SHA-256 of the canonical CET encoding)
+//! with the sighash of an actual transaction spending the funding
+//! output — the signature the CET needs on Signet.
+//!
+//! Vaults are key-path-only Taproot outputs: no script tree, so the
+//! BIP 341 tweak is `hash_TapTweak(internal_key)` and the output key
+//! is `internal + tweak*G`. The tweak is computed three independent
+//! ways and the tests require them to agree:
+//!
+//! * the `bitcoin` crate's `TaprootSpendInfo` (library path),
+//! * a manual tagged-hash + `secp256k1` tweak-add (reference path),
+//! * `musig2`'s `KeyAggContext::with_unspendable_taproot_tweak`
+//!   (signing path — the context the adaptor signatures are made
+//!   under, so the key that signs is the key that spends).
+//!
+//! All three are also pinned against the BIP 341 wallet test vector
+//! for the key-path-only case (bitcoin/bips
+//! `bip-0341/wallet-test-vectors.json`, first entry).
+//!
+//! Fee rule (prototype decision, recorded for the plan): the CET pays
+//! the user exactly the §8 payout, and the miner fee comes out of the
+//! HP's share. The acceptance criterion is that the on-chain split
+//! matches `user = M / P1` within 1 satoshi, so the user's output must
+//! not carry the fee. With `fee_sats = 0` the CET reproduces the §8
+//! rows exactly.
+//!
+//! Funding shape (spec section 3): each side sends its own `C_sats`
+//! to the same Taproot vault address in its own transaction, so a
+//! funded vault is TWO UTXOs of `C` each at one scriptPubKey — not
+//! one joint `2C` output. The CET that settles it therefore spends
+//! both inputs (`cet_tx_two_inputs`), and each input needs its own
+//! adaptor signature: the BIP-341 sighash commits to the input
+//! index, so the two sighashes differ even though both inputs are
+//! spent by the same aggregate key. Both adaptor signatures are
+//! encrypted under the same oracle point, so one attestation adapts
+//! both. The single-input `cet_tx` remains for the joint-output
+//! shape and its pinned size measurements; WP5 uses the two-input
+//! form, matching the ledger's two funding transactions.
+//!
+//! Signet only. No mainnet transaction, no real BTC, no token.
+
+use bitcoin::address::KnownHrp;
+use bitcoin::hashes::Hash;
+use bitcoin::key::UntweakedPublicKey;
+use bitcoin::sighash::{Prevouts, SighashCache, TapSighashType};
+use bitcoin::taproot::TaprootSpendInfo;
+use bitcoin::{absolute::LockTime, transaction::Version};
+use bitcoin::{Address, Amount, Network, OutPoint, ScriptBuf, Sequence, Transaction, TxIn, TxOut};
+use musig2::secp::{Point, Scalar};
+use musig2::{AdaptorSignature, KeyAggContext};
+use secp256k1::{PublicKey, Secp256k1, SecretKey, XOnlyPublicKey};
+use sha2::{Digest, Sha256};
+
+use crate::adaptor::{sign_adaptor_with_context, AdaptorError};
+use crate::cet::CetPayout;
+use crate::terms::VaultTerms;
+
+/// Error building a CET transaction or its sighash.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum TxError {
+    /// The keys could not be aggregated or tweaked.
+    InvalidKeys(String),
+    /// The CET transaction could not be built (bad payout, fee, or outpoint).
+    InvalidTransaction(String),
+    /// Adaptor signing of the sighash failed.
+    SigningFailed(String),
+}
+
+impl std::fmt::Display for TxError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            TxError::InvalidKeys(e) => write!(f, "key error: {e}"),
+            TxError::InvalidTransaction(e) => write!(f, "invalid CET transaction: {e}"),
+            TxError::SigningFailed(e) => write!(f, "adaptor signing failed: {e}"),
+        }
+    }
+}
+
+impl std::error::Error for TxError {}
+
+impl From<AdaptorError> for TxError {
+    fn from(e: AdaptorError) -> Self {
+        match e {
+            AdaptorError::InvalidKeys(msg) => TxError::InvalidKeys(msg),
+            AdaptorError::SigningFailed(msg) => TxError::SigningFailed(msg),
+            AdaptorError::VerificationFailed(msg) => TxError::SigningFailed(msg),
+        }
+    }
+}
+
+/// BIP 340/341 tagged hash: `SHA256(SHA256(tag) || SHA256(tag) || msg)`.
+pub(crate) fn tagged_hash(tag: &str, msg: &[u8]) -> [u8; 32] {
+    let tag_hash = Sha256::digest(tag.as_bytes());
+    let mut hasher = Sha256::new();
+    hasher.update(tag_hash);
+    hasher.update(tag_hash);
+    hasher.update(msg);
+    hasher.finalize().into()
+}
+
+/// BIP 341 TapTweak for a key-path-only vault (no script tree):
+/// `hash_TapTweak(internal_key_bytes)`.
+pub fn tap_tweak(internal_xonly: &[u8; 32]) -> [u8; 32] {
+    tagged_hash("TapTweak", internal_xonly)
+}
+
+/// Taproot output key computed manually: `internal + tweak*G`, via
+/// secp256k1 0.31. Independent of the `bitcoin` crate — the tests
+/// cross-check it against the crate's `TaprootSpendInfo` and the
+/// BIP 341 wallet test vector.
+pub fn taproot_output_key_manual(
+    secp: &Secp256k1<secp256k1::All>,
+    internal: &XOnlyPublicKey,
+) -> Result<XOnlyPublicKey, TxError> {
+    let tweak = tap_tweak(&internal.serialize());
+    // secp256k1 0.31's Scalar (the `add_tweak` below takes it); the
+    // `musig2` Scalar imported above is a different type.
+    let scalar = secp256k1::Scalar::from_be_bytes(tweak)
+        .map_err(|e| format!("tap tweak is not a valid scalar: {e}"))
+        .map_err(TxError::InvalidKeys)?;
+    let (tweaked, _parity) = internal
+        .add_tweak(secp, &scalar)
+        .map_err(|e| format!("taproot tweak failed: {e}"))
+        .map_err(TxError::InvalidKeys)?;
+    Ok(tweaked)
+}
+
+/// Convert our secp256k1 0.31 x-only key into the `bitcoin` crate's
+/// untweaked key. The crates pin different secp256k1 versions (0.31
+/// vs 0.29), so the conversion goes through the 32-byte x-only
+/// serialization — an x-only key is just its 32-byte x coordinate
+/// in both versions.
+pub fn to_untweaked(key: &XOnlyPublicKey) -> Result<UntweakedPublicKey, TxError> {
+    // secp256k1 0.29 (the `bitcoin` crate's version) parses x-only
+    // keys with `from_slice`; 0.31 renamed it `from_byte_array`.
+    UntweakedPublicKey::from_slice(&key.serialize())
+        .map_err(|e| format!("untweaked key conversion failed: {e}"))
+        .map_err(TxError::InvalidKeys)
+}
+
+/// Taproot output key via the `bitcoin` crate (key-path-only, no
+/// script tree), returned as our secp256k1 0.31 x-only key.
+pub fn taproot_output_key(internal: &XOnlyPublicKey) -> Result<XOnlyPublicKey, TxError> {
+    let secp = bitcoin::secp256k1::Secp256k1::new();
+    let untweaked = to_untweaked(internal)?;
+    let info = TaprootSpendInfo::new_key_spend(&secp, untweaked, None);
+    let tweaked = info.output_key().to_x_only_public_key();
+    XOnlyPublicKey::from_byte_array(tweaked.serialize())
+        .map_err(|e| format!("tweaked key conversion failed: {e}"))
+        .map_err(TxError::InvalidKeys)
+}
+
+/// The vault's Taproot internal key: the x-only form of the MuSig2
+/// aggregate of the two parties' keys (order-independent, as in
+/// `keys::aggregate_keys`). The parity byte of the compressed aggregate
+/// is dropped — a Taproot internal key is x-only by definition.
+pub fn aggregate_internal_key(
+    user_pk: &PublicKey,
+    hp_pk: &PublicKey,
+) -> Result<XOnlyPublicKey, TxError> {
+    let agg = crate::keys::aggregate_keys(&[*user_pk, *hp_pk])
+        .map_err(|e| TxError::InvalidKeys(e.to_string()))?;
+    XOnlyPublicKey::from_byte_array(agg[1..].try_into().expect("33-byte key minus prefix"))
+        .map_err(|e| TxError::InvalidKeys(format!("aggregate key is not x-only: {e}")))
+}
+
+/// Human-readable part for a network: Signet and testnet share "tb".
+fn hrp_for(network: Network) -> KnownHrp {
+    match network {
+        Network::Bitcoin => KnownHrp::Mainnet,
+        Network::Testnet | Network::Testnet4 | Network::Signet => KnownHrp::Testnets,
+        Network::Regtest => KnownHrp::Regtest,
+    }
+}
+
+/// Bech32m P2TR funding address for a vault internal key on the
+/// given network (Signet for Phase 1).
+pub fn funding_address(internal: &XOnlyPublicKey, network: Network) -> Result<Address, TxError> {
+    let secp = bitcoin::secp256k1::Secp256k1::new();
+    let untweaked = to_untweaked(internal)?;
+    Ok(Address::p2tr(&secp, untweaked, None, hrp_for(network)))
+}
+
+/// P2TR scriptPubKey for a key-path-only output keyed to `internal`.
+/// The witness program is network-independent; only the address hrp
+/// changes between networks.
+pub fn p2tr_script_pubkey(internal: &XOnlyPublicKey) -> Result<ScriptBuf, TxError> {
+    Ok(funding_address(internal, Network::Signet)?.script_pubkey())
+}
+
+/// One side's funding output: `C` sats locked to the Taproot output
+/// key of the vault's aggregate internal key. Spec section 3 has
+/// each side send exactly this output, in its own transaction, to
+/// the same vault address — the funded vault is two of these.
+pub fn side_funding_txout(terms: &VaultTerms, internal: &XOnlyPublicKey) -> Result<TxOut, TxError> {
+    Ok(TxOut {
+        value: Amount::from_sat(terms.collateral_sats),
+        script_pubkey: p2tr_script_pubkey(internal)?,
+    })
+}
+
+/// The joint funding output: the whole vault total (`2 * C` sats)
+/// locked to the Taproot output key of the vault's aggregate
+/// internal key. This is NOT the spec section 3 shape (two `C`
+/// outputs, see `side_funding_txout`); it is kept for the
+/// single-input CET and its pinned measurements.
+pub fn funding_txout(terms: &VaultTerms, internal: &XOnlyPublicKey) -> Result<TxOut, TxError> {
+    Ok(TxOut {
+        value: Amount::from_sat(terms.total_sats()),
+        script_pubkey: p2tr_script_pubkey(internal)?,
+    })
+}
+
+/// P2TR scriptPubKey paying one party's share to that party alone:
+/// a key-path-only output tweaked from the party's own compressed
+/// pubkey. The party spends it with its own key; the vault does not
+/// need to know how.
+pub fn payout_script_pubkey(party_pubkey: &[u8; 33]) -> Result<ScriptBuf, TxError> {
+    let xonly: [u8; 32] = party_pubkey[1..]
+        .try_into()
+        .expect("33-byte key minus prefix");
+    let parsed = XOnlyPublicKey::from_byte_array(xonly);
+    let internal =
+        parsed.map_err(|e| TxError::InvalidKeys(format!("party key is not x-only: {e}")))?;
+    p2tr_script_pubkey(&internal)
+}
+
+/// Build one CET: spends the funding output and pays the settlement
+/// split — `user_sats` to the user, `hp_sats - fee_sats` to the HP.
+/// The fee comes out of the HP's share (see the module docs), so with
+/// `fee_sats = 0` the outputs reproduce the §8 rows exactly.
+///
+/// The transaction is version 2, locktime 0, one input with final
+/// sequence (no relative locktime, no RBF signalling). It is unsigned:
+/// the witness is filled in by adapting the pre-signed adaptor
+/// signature once the oracle attests (see `sign_cet_tx_adaptor`).
+pub fn cet_tx(
+    funding_outpoint: OutPoint,
+    funding_txout: &TxOut,
+    payout: &CetPayout,
+    user_pubkey: &[u8; 33],
+    hp_pubkey: &[u8; 33],
+    fee_sats: u64,
+) -> Result<Transaction, TxError> {
+    let input_value = funding_txout.value.to_sat();
+    if payout.user_sats + payout.hp_sats != input_value {
+        return Err(TxError::InvalidTransaction(format!(
+            "CET payout {} + {} != funding value {input_value}",
+            payout.user_sats, payout.hp_sats
+        )));
+    }
+    Ok(Transaction {
+        version: Version(2),
+        lock_time: LockTime::ZERO,
+        input: vec![TxIn {
+            previous_output: funding_outpoint,
+            script_sig: ScriptBuf::new(),
+            sequence: Sequence::MAX,
+            witness: Default::default(),
+        }],
+        output: cet_outputs(payout, user_pubkey, hp_pubkey, fee_sats)?,
+    })
+}
+
+fn cet_outputs(
+    payout: &CetPayout,
+    user_pubkey: &[u8; 33],
+    hp_pubkey: &[u8; 33],
+    fee_sats: u64,
+) -> Result<Vec<TxOut>, TxError> {
+    if fee_sats > payout.hp_sats {
+        return Err(TxError::InvalidTransaction(format!(
+            "fee {fee_sats} exceeds the HP share {}",
+            payout.hp_sats
+        )));
+    }
+    Ok(vec![
+        TxOut {
+            value: Amount::from_sat(payout.user_sats),
+            script_pubkey: payout_script_pubkey(user_pubkey)?,
+        },
+        TxOut {
+            value: Amount::from_sat(payout.hp_sats - fee_sats),
+            script_pubkey: payout_script_pubkey(hp_pubkey)?,
+        },
+    ])
+}
+
+/// Build one CET spending BOTH funding outputs (spec sections 3
+/// and 4.2): the user's `C` UTXO and the HP's `C` UTXO, both at the
+/// vault address, paying the same settlement split as `cet_tx`.
+///
+/// Guards, all fail-closed: the two outpoints must differ (one UTXO
+/// cannot fund both sides), both prevouts must pay the same
+/// scriptPubKey (the one vault address — a CET signed by the vault
+/// aggregate key cannot spend anything else), each prevout must be
+/// exactly half the payout total (each side locked `C`, so neither
+/// side can be under- or over-funded against the split), and the
+/// payout must conserve. Input order is [user funding, HP funding]
+/// and is part of the sighash, so it must match the order the
+/// adaptor signatures were made for.
+#[allow(clippy::too_many_arguments)]
+pub fn cet_tx_two_inputs(
+    user_funding_outpoint: OutPoint,
+    hp_funding_outpoint: OutPoint,
+    funding_txouts: [&TxOut; 2],
+    payout: &CetPayout,
+    user_pubkey: &[u8; 33],
+    hp_pubkey: &[u8; 33],
+    fee_sats: u64,
+) -> Result<Transaction, TxError> {
+    if user_funding_outpoint == hp_funding_outpoint {
+        return Err(TxError::InvalidTransaction(
+            "user and HP funding are the same outpoint; each side funds its own UTXO".into(),
+        ));
+    }
+    if funding_txouts[0].script_pubkey != funding_txouts[1].script_pubkey {
+        return Err(TxError::InvalidTransaction(
+            "funding outputs pay different scriptPubKeys; both sides fund the one vault address"
+                .into(),
+        ));
+    }
+    let total = payout.user_sats + payout.hp_sats;
+    for (side, txout) in ["user", "HP"].iter().zip(funding_txouts.iter()) {
+        if txout.value.to_sat() * 2 != total {
+            return Err(TxError::InvalidTransaction(format!(
+                "{side} funding {} sats is not half the CET total {total}; each side locks C",
+                txout.value.to_sat()
+            )));
+        }
+    }
+    Ok(Transaction {
+        version: Version(2),
+        lock_time: LockTime::ZERO,
+        input: [user_funding_outpoint, hp_funding_outpoint]
+            .into_iter()
+            .map(|previous_output| TxIn {
+                previous_output,
+                script_sig: ScriptBuf::new(),
+                sequence: Sequence::MAX,
+                witness: Default::default(),
+            })
+            .collect(),
+        output: cet_outputs(payout, user_pubkey, hp_pubkey, fee_sats)?,
+    })
+}
+
+/// The BIP-341 Taproot sighash of a CET spending the funding output:
+/// key-path spend, `SIGHASH_DEFAULT`, input 0. This is the message
+/// the adaptor signatures sign — the CET can only be spent once the
+/// oracle attests the price its payouts encode.
+pub fn cet_sighash(tx: &Transaction, funding_txout: &TxOut) -> Result<[u8; 32], TxError> {
+    cet_sighash_input(tx, &[funding_txout], 0)
+}
+
+/// The BIP-341 Taproot sighash for one input of a CET, given every
+/// prevout the CET spends (BIP 341 commits to all of them, plus the
+/// input index — so the two inputs of a two-input CET have
+/// different sighashes and need different signatures).
+pub fn cet_sighash_input(
+    tx: &Transaction,
+    funding_txouts: &[&TxOut],
+    input_index: usize,
+) -> Result<[u8; 32], TxError> {
+    if funding_txouts.len() != tx.input.len() {
+        return Err(TxError::InvalidTransaction(format!(
+            "sighash needs {} prevouts, got {}",
+            tx.input.len(),
+            funding_txouts.len()
+        )));
+    }
+    let mut cache = SighashCache::new(tx);
+    let sighash = cache
+        .taproot_key_spend_signature_hash(
+            input_index,
+            &Prevouts::All(funding_txouts),
+            TapSighashType::Default,
+        )
+        .map_err(|e| TxError::InvalidTransaction(format!("sighash failed: {e}")))?;
+    Ok(*sighash.as_byte_array())
+}
+
+/// The tweaked MuSig2 aggregate key: the key that spends the funding
+/// output (the Taproot output key), as a 33-byte compressed pubkey.
+/// Built from the same sorted keys as `keys::aggregate_keys`, with
+/// the key-path-only Taproot tweak applied through `musig2` — the
+/// tweak accumulator and parity are carried by the context, so the
+/// signers' plain secrets sign under this key (see
+/// `sign_cet_tx_adaptor`).
+pub fn tweaked_aggregate_pubkey(
+    user_pk: &PublicKey,
+    hp_pk: &PublicKey,
+) -> Result<[u8; 33], TxError> {
+    let ctx = tweaked_key_agg_context(user_pk, hp_pk)?;
+    let agg: PublicKey = ctx.aggregated_pubkey();
+    Ok(agg.serialize())
+}
+
+/// The `KeyAggContext` the CET adaptor signatures are made under:
+/// the two parties' keys, sorted as in `keys::aggregate_keys`, with
+/// the key-path-only (empty-merkle-root) Taproot tweak applied.
+fn tweaked_key_agg_context(
+    user_pk: &PublicKey,
+    hp_pk: &PublicKey,
+) -> Result<KeyAggContext, TxError> {
+    let mut sorted = [*user_pk, *hp_pk];
+    sorted.sort_by_key(|k| k.serialize());
+    let ctx = KeyAggContext::new(sorted)
+        .map_err(|e| TxError::InvalidKeys(format!("key aggregation failed: {e:?}")))?;
+    ctx.with_unspendable_taproot_tweak()
+        .map_err(|e| TxError::InvalidKeys(format!("taproot tweak failed: {e:?}")))
+}
+
+/// Adaptor-sign a CET transaction with both vault parties.
+///
+/// Builds the CET (see `cet_tx`), computes its real BIP-341 sighash,
+/// and adaptor-signs that sighash under the Taproot-tweaked aggregate
+/// key, encrypted under the oracle adaptor point. Returns the
+/// unsigned CET and the aggregate adaptor signature: adapting the
+/// signature with the oracle secret yields a valid Schnorr signature
+/// over the sighash under the tweaked aggregate key — a valid
+/// key-path witness for the CET. The oracle secret is needed only to
+/// derive the adaptor point; pass the oracle's secret here for the
+/// prototype — in production the signers receive the point, not the
+/// secret.
+#[allow(clippy::too_many_arguments)]
+pub fn sign_cet_tx_adaptor(
+    user_sk: &SecretKey,
+    hp_sk: &SecretKey,
+    oracle_sk: &SecretKey,
+    terms: &VaultTerms,
+    payout: &CetPayout,
+    funding_outpoint: OutPoint,
+    funding_txout: &TxOut,
+    fee_sats: u64,
+    user_nonce_seed: [u8; 32],
+    hp_nonce_seed: [u8; 32],
+) -> Result<(Transaction, AdaptorSignature), TxError> {
+    let tx = cet_tx(
+        funding_outpoint,
+        funding_txout,
+        payout,
+        &terms.user_pubkey,
+        &terms.hp_pubkey,
+        fee_sats,
+    )?;
+    let sighash = cet_sighash(&tx, funding_txout)?;
+    let sig = sign_sighash_adaptor(
+        user_sk,
+        hp_sk,
+        oracle_sk,
+        sighash,
+        user_nonce_seed,
+        hp_nonce_seed,
+    )?;
+    Ok((tx, sig))
+}
+
+/// Adaptor-sign the two-input CET (spec sections 3 and 4.2) with
+/// both vault parties: one adaptor signature per input, both
+/// encrypted under the same oracle point, so the single attestation
+/// adapts both into the two key-path witnesses.
+///
+/// Nonce seeds: FOUR distinct seeds, one per signer per input.
+/// Reusing a MuSig2 secret nonce across two different messages
+/// leaks the signer's secret key, and the two input sighashes are
+/// different messages — so identical seeds anywhere in the four are
+/// rejected, not merely discouraged. Production seeds must be fresh
+/// OS randomness per signing session (see `crate::adaptor`).
+#[allow(clippy::too_many_arguments)]
+pub fn sign_cet_tx_adaptor_two_inputs(
+    user_sk: &SecretKey,
+    hp_sk: &SecretKey,
+    oracle_sk: &SecretKey,
+    terms: &VaultTerms,
+    payout: &CetPayout,
+    user_funding_outpoint: OutPoint,
+    hp_funding_outpoint: OutPoint,
+    funding_txouts: [&TxOut; 2],
+    fee_sats: u64,
+    user_nonce_seeds: [[u8; 32]; 2],
+    hp_nonce_seeds: [[u8; 32]; 2],
+) -> Result<(Transaction, [AdaptorSignature; 2]), TxError> {
+    let seeds = [
+        user_nonce_seeds[0],
+        user_nonce_seeds[1],
+        hp_nonce_seeds[0],
+        hp_nonce_seeds[1],
+    ];
+    for i in 0..seeds.len() {
+        for j in (i + 1)..seeds.len() {
+            if seeds[i] == seeds[j] {
+                return Err(TxError::SigningFailed(
+                    "nonce seeds must all differ: reusing a MuSig2 nonce across the two                      input sighashes leaks the signer's secret key"
+                        .into(),
+                ));
+            }
+        }
+    }
+    let tx = cet_tx_two_inputs(
+        user_funding_outpoint,
+        hp_funding_outpoint,
+        funding_txouts,
+        payout,
+        &terms.user_pubkey,
+        &terms.hp_pubkey,
+        fee_sats,
+    )?;
+    let mut sigs = Vec::with_capacity(2);
+    for input_index in 0..2 {
+        let sighash = cet_sighash_input(&tx, &funding_txouts, input_index)?;
+        sigs.push(sign_sighash_adaptor(
+            user_sk,
+            hp_sk,
+            oracle_sk,
+            sighash,
+            user_nonce_seeds[input_index],
+            hp_nonce_seeds[input_index],
+        )?);
+    }
+    Ok((tx, [sigs[0], sigs[1]]))
+}
+
+/// Adaptor-sign one sighash under the Taproot-tweaked aggregate key.
+fn sign_sighash_adaptor(
+    user_sk: &SecretKey,
+    hp_sk: &SecretKey,
+    oracle_sk: &SecretKey,
+    sighash: [u8; 32],
+    user_nonce_seed: [u8; 32],
+    hp_nonce_seed: [u8; 32],
+) -> Result<AdaptorSignature, TxError> {
+    let secp = Secp256k1::new();
+    let user_pk = PublicKey::from_secret_key(&secp, user_sk);
+    let hp_pk = PublicKey::from_secret_key(&secp, hp_sk);
+    let adaptor_point: Point = {
+        let t: Scalar = (*oracle_sk).into();
+        t.base_point_mul()
+    };
+
+    // Sort the parties by compressed pubkey, as `aggregate_keys` does,
+    // and keep each secret and nonce seed with its own pubkey.
+    let mut signers = [
+        (*user_sk, user_pk, user_nonce_seed),
+        (*hp_sk, hp_pk, hp_nonce_seed),
+    ];
+    signers.sort_by_key(|(_, pk, _)| pk.serialize());
+
+    let ctx = tweaked_key_agg_context(&user_pk, &hp_pk)?;
+    Ok(sign_adaptor_with_context(
+        &ctx,
+        &signers,
+        adaptor_point,
+        sighash,
+    )?)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::cet::cet_payout;
+    use crate::terms::tests::canonical_terms;
+    use bitcoin::consensus::encode::serialize;
+    use bitcoin::hashes::sha256d;
+    use bitcoin::Txid;
+    use secp256k1::Secp256k1;
+    use std::str::FromStr;
+
+    fn secret(byte: u8) -> SecretKey {
+        let mut b = [0u8; 32];
+        b[31] = byte;
+        SecretKey::from_byte_array(b).expect("valid test secret")
+    }
+
+    fn pubkey_of(sk: &SecretKey) -> PublicKey {
+        PublicKey::from_secret_key(&Secp256k1::new(), sk)
+    }
+
+    fn xonly_from_hex(s: &str) -> XOnlyPublicKey {
+        let bytes: [u8; 32] = hex::decode(s)
+            .expect("fixed hex")
+            .try_into()
+            .expect("32 bytes");
+        XOnlyPublicKey::from_byte_array(bytes).expect("fixed x-only key")
+    }
+
+    fn hex32(s: &str) -> [u8; 32] {
+        hex::decode(s)
+            .expect("fixed hex")
+            .try_into()
+            .expect("32 bytes")
+    }
+
+    /// BIP 341 wallet test vector, first entry (key-path-only,
+    /// `scriptTree: null`). Source: bitcoin/bips
+    /// `bip-0341/wallet-test-vectors.json`.
+    const VECTOR_INTERNAL: &str =
+        "d6889cb081036e0faefa3a35157ad71086b123b2b144b649798b494c300a961d";
+    const VECTOR_TWEAK: &str = "b86e7be8f39bab32a6f2c0443abbc210f0edac0e2c53d501b36b64437d9c6c70";
+    const VECTOR_TWEAKED: &str = "53a1f6e454df1aa2776a2814a721372d6258050de330b3c6d10ee8f4e0dda343";
+    const VECTOR_SCRIPT_PUBKEY: &str =
+        "512053a1f6e454df1aa2776a2814a721372d6258050de330b3c6d10ee8f4e0dda343";
+    const VECTOR_MAINNET_ADDRESS: &str =
+        "bc1p2wsldez5mud2yam29q22wgfh9439spgduvct83k3pm50fcxa5dps59h4z5";
+
+    /// Canonical funding outpoint for the tests: a fixed fake txid
+    /// (the CETs here are built offline and never broadcast).
+    fn funding_outpoint() -> OutPoint {
+        OutPoint::new(
+            Txid::from_raw_hash(sha256d::Hash::from_byte_array([0xab; 32])),
+            0,
+        )
+    }
+
+    /// The +10% §8 CET as a transaction: fee 0, so the outputs are
+    /// exactly the §8 row (user 10,101,010 / HP 12,121,212 sats).
+    fn plus_ten_percent_cet() -> (Transaction, TxOut) {
+        let terms = canonical_terms();
+        let internal = aggregate_internal_key(&pubkey_of(&secret(1)), &pubkey_of(&secret(2)))
+            .expect("aggregate works");
+        let funding = funding_txout(&terms, &internal).expect("funding output works");
+        let payout = cet_payout(&terms, 120).expect("step 120 exists");
+        let tx = cet_tx(
+            funding_outpoint(),
+            &funding,
+            &payout,
+            &terms.user_pubkey,
+            &terms.hp_pubkey,
+            0,
+        )
+        .expect("CET builds");
+        (tx, funding)
+    }
+
+    /// Independent BIP 341 sighash: the tagged hash "TapSighash" over
+    /// the preimage the BIP specifies for a key-path spend with
+    /// SIGHASH_DEFAULT, built from the transaction's consensus
+    /// serialization — no sighash code from the `bitcoin` crate is
+    /// used, so agreement with `cet_sighash` cross-checks the crate.
+    fn manual_taproot_sighash(tx: &Transaction, prevout: &TxOut) -> [u8; 32] {
+        manual_taproot_sighash_input(tx, &[prevout], 0)
+    }
+
+    fn manual_taproot_sighash_input(
+        tx: &Transaction,
+        spent: &[&TxOut],
+        input_index: usize,
+    ) -> [u8; 32] {
+        let mut preimage = Vec::new();
+        preimage.push(0u8); // epoch
+        preimage.push(0u8); // hash_type = SIGHASH_DEFAULT
+        preimage.extend_from_slice(&serialize(&tx.version));
+        preimage.extend_from_slice(&serialize(&tx.lock_time));
+        // sha_prevouts: SHA256 of the concatenation of all input outpoints.
+        let mut prevouts = Vec::new();
+        for input in &tx.input {
+            prevouts.extend_from_slice(&serialize(&input.previous_output));
+        }
+        preimage.extend_from_slice(&Sha256::digest(&prevouts));
+        // sha_amounts: SHA256 of the concatenation of all spent amounts.
+        let mut amounts = Vec::new();
+        for prevout in spent {
+            amounts.extend_from_slice(&serialize(&prevout.value));
+        }
+        preimage.extend_from_slice(&Sha256::digest(&amounts));
+        // sha_scriptpubkeys: SHA256 of the concatenation of all spent
+        // scriptPubKeys, each serialized as a script (compact-size prefix).
+        let mut spks = Vec::new();
+        for prevout in spent {
+            spks.extend_from_slice(&serialize(&prevout.script_pubkey));
+        }
+        preimage.extend_from_slice(&Sha256::digest(&spks));
+        // sha_sequences: SHA256 of the concatenation of all input sequences.
+        let mut seqs = Vec::new();
+        for input in &tx.input {
+            seqs.extend_from_slice(&serialize(&input.sequence));
+        }
+        preimage.extend_from_slice(&Sha256::digest(&seqs));
+        // sha_outputs: SHA256 of the concatenation of all outputs.
+        let mut outputs = Vec::new();
+        for output in &tx.output {
+            outputs.extend_from_slice(&serialize(output));
+        }
+        preimage.extend_from_slice(&Sha256::digest(&outputs));
+        preimage.push(0u8); // spend_type: key-path, no annex
+        preimage.extend_from_slice(&(input_index as u32).to_le_bytes()); // input index
+        tagged_hash("TapSighash", &preimage)
+    }
+
+    #[test]
+    fn bip341_key_path_only_vector() {
+        let internal = xonly_from_hex(VECTOR_INTERNAL);
+
+        // The tweak itself reproduces the vector's intermediary value.
+        assert_eq!(tap_tweak(&internal.serialize()), hex32(VECTOR_TWEAK));
+
+        // Both tweak implementations reproduce the vector's output key.
+        let expected = xonly_from_hex(VECTOR_TWEAKED);
+        let secp = Secp256k1::new();
+        assert_eq!(
+            taproot_output_key_manual(&secp, &internal).expect("manual tweak works"),
+            expected,
+            "manual tweak must match the BIP 341 vector"
+        );
+        assert_eq!(
+            taproot_output_key(&internal).expect("bitcoin-crate tweak works"),
+            expected,
+            "bitcoin-crate tweak must match the BIP 341 vector"
+        );
+
+        // The mainnet address and scriptPubKey reproduce the vector.
+        let address = funding_address(&internal, Network::Bitcoin).expect("address works");
+        assert_eq!(address.to_string(), VECTOR_MAINNET_ADDRESS);
+        assert_eq!(
+            hex::encode(address.script_pubkey().as_bytes()),
+            VECTOR_SCRIPT_PUBKEY,
+            "scriptPubKey is OP_1 <32-byte output key>"
+        );
+    }
+
+    #[test]
+    fn all_three_tweak_paths_agree_on_the_musig_aggregate() {
+        let user_pk = pubkey_of(&secret(1));
+        let hp_pk = pubkey_of(&secret(2));
+        let internal = aggregate_internal_key(&user_pk, &hp_pk).expect("aggregate works");
+
+        // Manual and bitcoin-crate tweaks agree.
+        let secp = Secp256k1::new();
+        let manual = taproot_output_key_manual(&secp, &internal).expect("manual tweak works");
+        let via_crate = taproot_output_key(&internal).expect("bitcoin-crate tweak works");
+        assert_eq!(manual, via_crate, "manual and crate tweaks must agree");
+        assert_ne!(manual, internal, "tweaking must change the key");
+
+        // The musig2 tweaked aggregate is the same output key: the
+        // signing context spends exactly the funding output built here.
+        let tweaked_bytes = tweaked_aggregate_pubkey(&user_pk, &hp_pk).expect("tweak works");
+        assert_eq!(
+            &tweaked_bytes[1..],
+            manual.serialize(),
+            "musig2 tweaked aggregate must equal the Taproot output key"
+        );
+        // And the funding scriptPubKey commits to that same key.
+        let funding = funding_txout(&canonical_terms(), &internal).expect("funding works");
+        assert_eq!(
+            hex::encode(funding.script_pubkey.as_bytes()),
+            format!("5120{}", hex::encode(manual.serialize())),
+            "funding output is OP_1 <tweaked output key>"
+        );
+    }
+
+    #[test]
+    fn funding_address_is_signet_bech32m_and_round_trips() {
+        let internal = aggregate_internal_key(&pubkey_of(&secret(1)), &pubkey_of(&secret(2)))
+            .expect("aggregate works");
+        let signet = funding_address(&internal, Network::Signet).expect("address works");
+        let signet_str = signet.to_string();
+        assert!(
+            signet_str.starts_with("tb1p"),
+            "Signet P2TR address starts tb1p"
+        );
+        assert_eq!(signet_str.len(), 62, "bech32m P2TR address is 62 chars");
+        // Golden pinned byte-for-byte against the Python ledger's
+        // derivation (prototype/cli/vault_address.py, premise check
+        // 2026-12-12): secret-1/secret-2 keys aggregate to
+        // 023b46d262... and fund at this address in both languages.
+        assert_eq!(
+            signet_str, "tb1p405nwnnqu3gcl77xrxcde0vw26jc5ffae540a50cm6cffcxxstkqnrc39g",
+            "funding address golden (Python vault_address.py)"
+        );
+
+        // The same vault on mainnet differs only in the human-readable part.
+        let mainnet = funding_address(&internal, Network::Bitcoin).expect("address works");
+        assert!(mainnet.to_string().starts_with("bc1p"));
+        assert_eq!(
+            signet.script_pubkey().as_bytes(),
+            mainnet.script_pubkey().as_bytes(),
+            "the witness program is network-independent; only the hrp changes"
+        );
+
+        // The address parses back to the same scriptPubKey.
+        let parsed = Address::from_str(&signet_str)
+            .expect("address parses")
+            .assume_checked();
+        assert_eq!(parsed.script_pubkey(), signet.script_pubkey());
+
+        // The scriptPubKey is a v1 witness program: OP_1 + 32 bytes.
+        let spk = signet.script_pubkey();
+        assert_eq!(spk.as_bytes()[0], 0x51, "OP_1");
+        assert_eq!(spk.as_bytes()[1], 0x20, "32-byte push");
+        assert_eq!(spk.as_bytes().len(), 34);
+    }
+
+    #[test]
+    fn cet_tx_plus_ten_percent_row_matches_section_8() {
+        let terms = canonical_terms();
+        let (tx, funding) = plus_ten_percent_cet();
+
+        assert_eq!(tx.version, Version(2));
+        assert_eq!(tx.lock_time, LockTime::ZERO);
+        assert_eq!(tx.input.len(), 1);
+        assert_eq!(tx.input[0].previous_output, funding_outpoint());
+        assert_eq!(tx.input[0].sequence, Sequence::MAX);
+        assert!(tx.input[0].script_sig.is_empty());
+        assert!(tx.input[0].witness.is_empty());
+
+        // Fee 0: the outputs are exactly the §8 row.
+        assert_eq!(tx.output.len(), 2);
+        assert_eq!(tx.output[0].value.to_sat(), 10_101_010);
+        assert_eq!(tx.output[1].value.to_sat(), 12_121_212);
+        // Conservation: outputs sum to the funding value.
+        let out_sum: u64 = tx.output.iter().map(|o| o.value.to_sat()).sum();
+        assert_eq!(out_sum, funding.value.to_sat());
+        assert_eq!(out_sum, terms.total_sats());
+
+        // The payout outputs are P2TR to each party's own key.
+        assert_eq!(
+            tx.output[0].script_pubkey,
+            payout_script_pubkey(&terms.user_pubkey).expect("user payout output works")
+        );
+        assert_eq!(
+            tx.output[1].script_pubkey,
+            payout_script_pubkey(&terms.hp_pubkey).expect("hp payout output works")
+        );
+        // Cross-pinned against the Python ledger's payout_address
+        // (prototype/cli/vault_address.py) for the secret-1/2 keys:
+        // tb1pmfr3p9j00pfxjh0zmgp99y8zftmd3s5pmedqhyptwy6lm87hf5ssk79hv2
+        // tb1pet7ep3czdu9k4wvdlz2fp5p8x2yp7t6ttyqg2c6cmh0lgeuu9lasvfnc28
+        // The ledger verifies CET evidence against those addresses,
+        // so the two derivations must never drift apart.
+        assert_eq!(
+            hex::encode(tx.output[0].script_pubkey.as_bytes()),
+            "5120da4710964f7852695de2da025290e24af6d8c281de5a0b902b7135fd9fd74d21"
+        );
+        assert_eq!(
+            hex::encode(tx.output[1].script_pubkey.as_bytes()),
+            "5120cafd90c7026f0b6ab98df89490d02732881f2f4b5900856358dddff4679c2ffb"
+        );
+    }
+
+    #[test]
+    fn cet_tx_fee_comes_from_the_hp_share() {
+        let terms = canonical_terms();
+        let internal = aggregate_internal_key(&pubkey_of(&secret(1)), &pubkey_of(&secret(2)))
+            .expect("aggregate works");
+        let funding = funding_txout(&terms, &internal).expect("funding works");
+        let payout = cet_payout(&terms, 120).expect("step 120 exists");
+
+        // A 1,000-sat fee leaves the user's output untouched.
+        let tx = cet_tx(
+            funding_outpoint(),
+            &funding,
+            &payout,
+            &terms.user_pubkey,
+            &terms.hp_pubkey,
+            1_000,
+        )
+        .expect("CET builds with a fee");
+        assert_eq!(tx.output[0].value.to_sat(), 10_101_010);
+        assert_eq!(tx.output[1].value.to_sat(), 12_121_212 - 1_000);
+        let out_sum: u64 = tx.output.iter().map(|o| o.value.to_sat()).sum();
+        assert_eq!(out_sum + 1_000, funding.value.to_sat());
+    }
+
+    #[test]
+    fn cet_tx_rejects_a_fee_above_the_hp_share_and_a_bad_payout() {
+        let terms = canonical_terms();
+        let internal = aggregate_internal_key(&pubkey_of(&secret(1)), &pubkey_of(&secret(2)))
+            .expect("aggregate works");
+        let funding = funding_txout(&terms, &internal).expect("funding works");
+        let payout = cet_payout(&terms, 120).expect("step 120 exists");
+
+        // The fee cannot exceed the HP's share.
+        assert!(cet_tx(
+            funding_outpoint(),
+            &funding,
+            &payout,
+            &terms.user_pubkey,
+            &terms.hp_pubkey,
+            12_121_213,
+        )
+        .is_err());
+        // A payout that does not sum to the funding value is rejected.
+        let mut bad = payout;
+        bad.user_sats += 1;
+        assert!(cet_tx(
+            funding_outpoint(),
+            &funding,
+            &bad,
+            &terms.user_pubkey,
+            &terms.hp_pubkey,
+            0,
+        )
+        .is_err());
+    }
+
+    #[test]
+    fn all_five_section_8_cets_conserve() {
+        let terms = canonical_terms();
+        let internal = aggregate_internal_key(&pubkey_of(&secret(1)), &pubkey_of(&secret(2)))
+            .expect("aggregate works");
+        let funding = funding_txout(&terms, &internal).expect("funding works");
+        // Steps for the five §8 rows: -10% (80), +10% (120), floor (0),
+        // cap (300), +30% (160).
+        for step in [80u32, 120, 0, 300, 160] {
+            let payout = cet_payout(&terms, step).expect("step exists");
+            let tx = cet_tx(
+                funding_outpoint(),
+                &funding,
+                &payout,
+                &terms.user_pubkey,
+                &terms.hp_pubkey,
+                0,
+            )
+            .expect("CET builds");
+            assert_eq!(tx.output[0].value.to_sat(), payout.user_sats);
+            assert_eq!(tx.output[1].value.to_sat(), payout.hp_sats);
+            let out_sum: u64 = tx.output.iter().map(|o| o.value.to_sat()).sum();
+            assert_eq!(out_sum, terms.total_sats(), "step {step}");
+        }
+    }
+
+    #[test]
+    fn sighash_matches_the_manual_bip341_preimage() {
+        let (tx, funding) = plus_ten_percent_cet();
+        let via_crate = cet_sighash(&tx, &funding).expect("sighash works");
+        let manual = manual_taproot_sighash(&tx, &funding);
+        assert_eq!(
+            via_crate, manual,
+            "the bitcoin crate's sighash must equal the hand-built BIP 341 preimage"
+        );
+        // Deterministic: same transaction, same sighash.
+        assert_eq!(
+            via_crate,
+            cet_sighash(&tx, &funding).expect("sighash works")
+        );
+    }
+
+    #[test]
+    fn sighash_binds_the_cet_payouts_fee_and_funding_outpoint() {
+        let terms = canonical_terms();
+        let internal = aggregate_internal_key(&pubkey_of(&secret(1)), &pubkey_of(&secret(2)))
+            .expect("aggregate works");
+        let funding = funding_txout(&terms, &internal).expect("funding works");
+        let (base_tx, _) = plus_ten_percent_cet();
+        let base = cet_sighash(&base_tx, &funding).expect("sighash works");
+
+        // A different CET step (different payouts) has a different sighash.
+        let other_payout = cet_payout(&terms, 80).expect("-10% CET");
+        let other_tx = cet_tx(
+            funding_outpoint(),
+            &funding,
+            &other_payout,
+            &terms.user_pubkey,
+            &terms.hp_pubkey,
+            0,
+        )
+        .expect("CET builds");
+        assert_ne!(
+            base,
+            cet_sighash(&other_tx, &funding).expect("sighash works")
+        );
+
+        // The same CET with a fee has a different sighash.
+        let fee_tx = cet_tx(
+            funding_outpoint(),
+            &funding,
+            &cet_payout(&terms, 120).expect("step 120 exists"),
+            &terms.user_pubkey,
+            &terms.hp_pubkey,
+            1_000,
+        )
+        .expect("CET builds");
+        assert_ne!(base, cet_sighash(&fee_tx, &funding).expect("sighash works"));
+
+        // The same CET spending a different funding outpoint differs.
+        let moved = cet_tx(
+            OutPoint::new(
+                Txid::from_raw_hash(sha256d::Hash::from_byte_array([0xcd; 32])),
+                1,
+            ),
+            &funding,
+            &cet_payout(&terms, 120).expect("step 120 exists"),
+            &terms.user_pubkey,
+            &terms.hp_pubkey,
+            0,
+        )
+        .expect("CET builds");
+        assert_ne!(base, cet_sighash(&moved, &funding).expect("sighash works"));
+    }
+
+    #[test]
+    fn adaptor_round_trip_on_the_real_sighash() {
+        let terms = canonical_terms();
+        let internal = aggregate_internal_key(&pubkey_of(&secret(1)), &pubkey_of(&secret(2)))
+            .expect("aggregate works");
+        let funding = funding_txout(&terms, &internal).expect("funding works");
+        let payout = cet_payout(&terms, 120).expect("step 120 exists");
+
+        let (tx, sig) = sign_cet_tx_adaptor(
+            &secret(1),
+            &secret(2),
+            &secret(3),
+            &terms,
+            &payout,
+            funding_outpoint(),
+            &funding,
+            0,
+            [0x11; 32],
+            [0x22; 32],
+        )
+        .expect("adaptor signing works");
+        assert_eq!(tx.output[0].value.to_sat(), 10_101_010);
+        assert_eq!(tx.output[1].value.to_sat(), 12_121_212);
+
+        let sighash = cet_sighash(&tx, &funding).expect("sighash works");
+        let tweaked_bytes =
+            tweaked_aggregate_pubkey(&pubkey_of(&secret(1)), &pubkey_of(&secret(2)))
+                .expect("tweaked key works");
+        let tweaked_pk = PublicKey::from_slice(&tweaked_bytes).expect("valid tweaked key");
+        let oracle_pk = pubkey_of(&secret(3));
+
+        // The adaptor signature verifies against the tweaked aggregate
+        // key (the Taproot output key), the real sighash, and the
+        // oracle adaptor point.
+        crate::adaptor::verify_cet_adaptor(&tweaked_pk, &sig, &sighash, &oracle_pk)
+            .expect("adaptor verifies over the sighash");
+
+        // Adapting with the oracle secret yields a valid Schnorr
+        // signature over the sighash under the tweaked key — a valid
+        // key-path witness for the CET.
+        let adapted =
+            crate::adaptor::adapt_cet_signature(&sig, &secret(3)).expect("adapts with the secret");
+        crate::adaptor::verify_cet_signature(&tweaked_pk, &adapted, &sighash)
+            .expect("adapted signature verifies over the sighash");
+
+        // The pair reveals the oracle secret, as in the prototype flow.
+        assert_eq!(
+            crate::adaptor::reveal_oracle_secret(&sig, &adapted),
+            Some(secret(3).secret_bytes())
+        );
+    }
+
+    #[test]
+    fn wrong_oracle_secret_does_not_adapt_the_real_sighash() {
+        let terms = canonical_terms();
+        let internal = aggregate_internal_key(&pubkey_of(&secret(1)), &pubkey_of(&secret(2)))
+            .expect("aggregate works");
+        let funding = funding_txout(&terms, &internal).expect("funding works");
+        let payout = cet_payout(&terms, 120).expect("step 120 exists");
+        let (tx, sig) = sign_cet_tx_adaptor(
+            &secret(1),
+            &secret(2),
+            &secret(3),
+            &terms,
+            &payout,
+            funding_outpoint(),
+            &funding,
+            0,
+            [0x11; 32],
+            [0x22; 32],
+        )
+        .expect("signs");
+        let sighash = cet_sighash(&tx, &funding).expect("sighash works");
+        let tweaked_bytes =
+            tweaked_aggregate_pubkey(&pubkey_of(&secret(1)), &pubkey_of(&secret(2)))
+                .expect("tweaked key works");
+        let tweaked_pk = PublicKey::from_slice(&tweaked_bytes).expect("valid tweaked key");
+        // Adapting with a different secret produces a signature that
+        // does not verify over the sighash under the tweaked key.
+        let wrong = crate::adaptor::adapt_cet_signature(&sig, &secret(4))
+            .expect("adapt returns a signature");
+        assert!(crate::adaptor::verify_cet_signature(&tweaked_pk, &wrong, &sighash).is_err());
+    }
+
+    #[test]
+    fn cet_size_is_measured_for_the_roll_cost_estimate() {
+        // The plan's ~370 vB/roll on-chain estimate (§9) is a budget
+        // figure; the CET leg is now measured, not estimated. This
+        // test builds the +10% CET, adaptor-signs it, adapts the
+        // signature with the oracle secret, and attaches the resulting
+        // Schnorr signature as the key-path witness — so the signed
+        // size is a real measurement of a spendable CET, not a
+        // formula. The bands pin the shape: a future change to the
+        // CET (extra inputs, different outputs) shows up here.
+        let terms = canonical_terms();
+        let internal = aggregate_internal_key(&pubkey_of(&secret(1)), &pubkey_of(&secret(2)))
+            .expect("aggregate works");
+        let funding = funding_txout(&terms, &internal).expect("funding works");
+        let payout = cet_payout(&terms, 120).expect("step 120 exists");
+        let (mut tx, sig) = sign_cet_tx_adaptor(
+            &secret(1),
+            &secret(2),
+            &secret(3),
+            &terms,
+            &payout,
+            funding_outpoint(),
+            &funding,
+            0,
+            [0x11; 32],
+            [0x22; 32],
+        )
+        .expect("adaptor signing works");
+
+        let unsigned_vsize = tx.vsize();
+        assert_eq!(
+            unsigned_vsize, 137,
+            "unsigned CET vsize must stay 137 vB (1 key-path input, 2 P2TR outputs)"
+        );
+
+        let adapted =
+            crate::adaptor::adapt_cet_signature(&sig, &secret(3)).expect("adapts with the secret");
+        let sig_bytes: [u8; 64] =
+            secp256k1::schnorr::Signature::from(adapted.compact()).to_byte_array();
+        tx.input[0].witness = bitcoin::Witness::from_slice(&[sig_bytes]);
+
+        let signed_vsize = tx.vsize();
+        assert_eq!(
+            signed_vsize, 154,
+            "signed CET vsize must stay 154 vB (137 + 17 for the key-path witness)"
+        );
+        // The signed CET is one key-path input + two P2TR outputs;
+        // the witness costs 17 vB over the unsigned form.
+        assert_eq!(signed_vsize - unsigned_vsize, 17);
+    }
+
+    fn hp_funding_outpoint() -> OutPoint {
+        OutPoint::new(
+            Txid::from_raw_hash(sha256d::Hash::from_byte_array([0xcd; 32])),
+            1,
+        )
+    }
+
+    /// The two side funding outputs of the canonical vault: C each,
+    /// same vault scriptPubKey, summing to the joint total.
+    fn side_fundings() -> (TxOut, TxOut) {
+        let terms = canonical_terms();
+        let internal = aggregate_internal_key(&pubkey_of(&secret(1)), &pubkey_of(&secret(2)))
+            .expect("aggregate works");
+        let side = side_funding_txout(&terms, &internal).expect("side funding works");
+        assert_eq!(side.value.to_sat(), terms.collateral_sats);
+        assert_eq!(side.value.to_sat(), 11_111_111);
+        assert_eq!(
+            side.script_pubkey,
+            funding_txout(&terms, &internal)
+                .expect("joint funding works")
+                .script_pubkey,
+            "both shapes pay the one vault address"
+        );
+        (side.clone(), side)
+    }
+
+    #[test]
+    fn two_input_cet_plus_ten_percent_row_matches_section_8() {
+        let terms = canonical_terms();
+        let (user_funding, hp_funding) = side_fundings();
+        let payout = cet_payout(&terms, 120).expect("step 120 exists");
+        let tx = cet_tx_two_inputs(
+            funding_outpoint(),
+            hp_funding_outpoint(),
+            [&user_funding, &hp_funding],
+            &payout,
+            &terms.user_pubkey,
+            &terms.hp_pubkey,
+            0,
+        )
+        .expect("two-input CET builds");
+        assert_eq!(tx.input.len(), 2);
+        assert_eq!(tx.input[0].previous_output, funding_outpoint());
+        assert_eq!(tx.input[1].previous_output, hp_funding_outpoint());
+        // Fee 0: outputs are exactly the +10% section 8 row, and the
+        // two C inputs conserve against them.
+        assert_eq!(tx.output[0].value.to_sat(), 10_101_010);
+        assert_eq!(tx.output[1].value.to_sat(), 12_121_212);
+        let in_sum = user_funding.value.to_sat() + hp_funding.value.to_sat();
+        let out_sum: u64 = tx.output.iter().map(|o| o.value.to_sat()).sum();
+        assert_eq!(in_sum, terms.total_sats());
+        assert_eq!(out_sum, in_sum);
+    }
+
+    #[test]
+    fn two_input_cet_rejects_bad_funding() {
+        let terms = canonical_terms();
+        let (user_funding, hp_funding) = side_fundings();
+        let payout = cet_payout(&terms, 120).expect("step 120 exists");
+        let build = |u_op, h_op, u: &TxOut, h: &TxOut| {
+            cet_tx_two_inputs(
+                u_op,
+                h_op,
+                [u, h],
+                &payout,
+                &terms.user_pubkey,
+                &terms.hp_pubkey,
+                0,
+            )
+        };
+        // Same UTXO for both sides.
+        assert!(build(
+            funding_outpoint(),
+            funding_outpoint(),
+            &user_funding,
+            &hp_funding
+        )
+        .is_err());
+        // Unequal sides summing to the total (one side under-funded).
+        let mut short = user_funding.clone();
+        short.value = Amount::from_sat(short.value.to_sat() - 1);
+        let mut over = hp_funding.clone();
+        over.value = Amount::from_sat(over.value.to_sat() + 1);
+        assert!(build(funding_outpoint(), hp_funding_outpoint(), &short, &over).is_err());
+        // Joint 2C output plus a C output: not two C sides.
+        let internal = aggregate_internal_key(&pubkey_of(&secret(1)), &pubkey_of(&secret(2)))
+            .expect("aggregate works");
+        let joint = funding_txout(&terms, &internal).expect("joint funding works");
+        assert!(build(
+            funding_outpoint(),
+            hp_funding_outpoint(),
+            &joint,
+            &hp_funding
+        )
+        .is_err());
+        // A prevout paying somewhere else (not the vault address).
+        let mut elsewhere = hp_funding.clone();
+        elsewhere.script_pubkey =
+            payout_script_pubkey(&terms.hp_pubkey).expect("payout script works");
+        assert!(build(
+            funding_outpoint(),
+            hp_funding_outpoint(),
+            &user_funding,
+            &elsewhere
+        )
+        .is_err());
+    }
+
+    #[test]
+    fn two_input_sighashes_differ_and_match_manual_preimage() {
+        let terms = canonical_terms();
+        let (user_funding, hp_funding) = side_fundings();
+        let payout = cet_payout(&terms, 120).expect("step 120 exists");
+        let tx = cet_tx_two_inputs(
+            funding_outpoint(),
+            hp_funding_outpoint(),
+            [&user_funding, &hp_funding],
+            &payout,
+            &terms.user_pubkey,
+            &terms.hp_pubkey,
+            0,
+        )
+        .expect("two-input CET builds");
+        let prevouts = [&user_funding, &hp_funding];
+        let sighashes: Vec<[u8; 32]> = (0..2)
+            .map(|i| cet_sighash_input(&tx, &prevouts, i).expect("sighash works"))
+            .collect();
+        // Same key, same outputs — but the input index is committed,
+        // so each input needs its own signature.
+        assert_ne!(sighashes[0], sighashes[1]);
+        for (i, sighash) in sighashes.iter().enumerate() {
+            assert_eq!(
+                *sighash,
+                manual_taproot_sighash_input(&tx, &prevouts, i),
+                "crate sighash must equal hand-built BIP 341 preimage for input {i}"
+            );
+        }
+        // Wrong prevout count fails closed.
+        assert!(cet_sighash_input(&tx, &[&user_funding], 0).is_err());
+    }
+
+    #[test]
+    fn two_input_adaptor_round_trip_and_size() {
+        let terms = canonical_terms();
+        let (user_funding, hp_funding) = side_fundings();
+        let payout = cet_payout(&terms, 120).expect("step 120 exists");
+        let (mut tx, sigs) = sign_cet_tx_adaptor_two_inputs(
+            &secret(1),
+            &secret(2),
+            &secret(3),
+            &terms,
+            &payout,
+            funding_outpoint(),
+            hp_funding_outpoint(),
+            [&user_funding, &hp_funding],
+            0,
+            [[0x11; 32], [0x12; 32]],
+            [[0x22; 32], [0x23; 32]],
+        )
+        .expect("two-input adaptor signing works");
+        let prevouts = [&user_funding, &hp_funding];
+        let tweaked_bytes =
+            tweaked_aggregate_pubkey(&pubkey_of(&secret(1)), &pubkey_of(&secret(2)))
+                .expect("tweaked key works");
+        let tweaked_pk = PublicKey::from_slice(&tweaked_bytes).expect("valid tweaked key");
+        let oracle_pk = pubkey_of(&secret(3));
+
+        let unsigned_vsize = tx.vsize();
+        for i in 0..2 {
+            let sighash = cet_sighash_input(&tx, &prevouts, i).expect("sighash works");
+            crate::adaptor::verify_cet_adaptor(&tweaked_pk, &sigs[i], &sighash, &oracle_pk)
+                .expect("adaptor verifies for its input");
+            // The other input's signature does not verify here.
+            let other = cet_sighash_input(&tx, &prevouts, 1 - i).expect("sighash works");
+            assert!(
+                crate::adaptor::verify_cet_adaptor(&tweaked_pk, &sigs[i], &other, &oracle_pk)
+                    .is_err(),
+                "input {i} signature must not verify for the other input"
+            );
+            // One attestation (the oracle secret) adapts both.
+            let adapted = crate::adaptor::adapt_cet_signature(&sigs[i], &secret(3))
+                .expect("adapts with the secret");
+            crate::adaptor::verify_cet_signature(&tweaked_pk, &adapted, &sighash)
+                .expect("adapted signature verifies for its input");
+            let sig_bytes: [u8; 64] =
+                secp256k1::schnorr::Signature::from(adapted.compact()).to_byte_array();
+            tx.input[i].witness = bitcoin::Witness::from_slice(&[sig_bytes]);
+        }
+        // Measured, pinned: two key-path inputs + two P2TR outputs.
+        // This is the CET WP5 will broadcast; the single-input
+        // 137/154 vB figures do not describe it.
+        assert_eq!(unsigned_vsize, 178, "unsigned two-input CET vsize");
+        assert_eq!(tx.vsize(), 212, "signed two-input CET vsize");
+    }
+
+    #[test]
+    fn two_input_signer_rejects_reused_nonce_seeds() {
+        let terms = canonical_terms();
+        let (user_funding, hp_funding) = side_fundings();
+        let payout = cet_payout(&terms, 120).expect("step 120 exists");
+        // Same user seed for both inputs: nonce reuse across two
+        // different sighashes would leak the user's secret key.
+        assert!(sign_cet_tx_adaptor_two_inputs(
+            &secret(1),
+            &secret(2),
+            &secret(3),
+            &terms,
+            &payout,
+            funding_outpoint(),
+            hp_funding_outpoint(),
+            [&user_funding, &hp_funding],
+            0,
+            [[0x11; 32], [0x11; 32]],
+            [[0x22; 32], [0x23; 32]],
+        )
+        .is_err());
+        // A seed shared between the two signers is rejected too.
+        assert!(sign_cet_tx_adaptor_two_inputs(
+            &secret(1),
+            &secret(2),
+            &secret(3),
+            &terms,
+            &payout,
+            funding_outpoint(),
+            hp_funding_outpoint(),
+            [&user_funding, &hp_funding],
+            0,
+            [[0x11; 32], [0x12; 32]],
+            [[0x11; 32], [0x23; 32]],
+        )
+        .is_err());
+    }
+}

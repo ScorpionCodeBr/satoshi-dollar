@@ -61,8 +61,66 @@ def fund_break_even_price(p0, fund_frac):
 
     Shortfall fraction is 1 - 2 * (P1 / P0); set it equal to fund_frac
     and solve: P1 = P0 * (1 - fund_frac) / 2.
+
+    NOTE: this is the USD-denominated (hypothetical) case. The real fund
+    is held in BTC, so use fund_break_even_price_btc below; a 5% fund in
+    BTC breaks even at $43,902, not $42,750 (adversarial review C2).
     """
     return p0 * (1 - fund_frac) / 2
+
+# ---------------------------------------------------------------------------
+# Insurance fund held in BTC (WHITEPAPER.md section 8, adversarial review C2)
+#
+# v0.1 modelled the fund as a constant USD amount, but the fund is held in
+# BTC: in a gap crash its USD value falls in proportion to the price,
+# exactly when it is needed. A fund of F BTC bought when the price was P0
+# is worth F * P1 at the crash price P1, so its coverage is
+# fund_frac * (P1 / P0) of supply against a shortfall of
+# (1 - 2 * P1 / P0). The coverage condition fund_frac * r = 1 - 2r gives
+# r = 1 / (2 + fund_frac): a 5% BTC fund breaks even only at
+# $90,000 / 2.05 = $43,902, not $42,750, and leaves a 2.63% haircut at
+# $42,750. To fully cover a gap to r = 0.475 the fund must hold
+# (1 - 2r) / r = 10.53% of supply in BTC at entry prices; the design
+# target is 10.5% (break-even $42,755, residual haircut 0.01% at $42,750).
+# ---------------------------------------------------------------------------
+
+def fund_btc_value(fund_btc, p1):
+    """USD value of the fund's BTC at price p1."""
+    return fund_btc * p1
+
+def fund_target_btc(supply, fund_frac, p0):
+    """BTC the fund holds when its target is fund_frac of supply at price p0."""
+    return fund_frac * supply / p0
+
+def fund_break_even_price_btc(p0, fund_frac):
+    """Deepest gap-crash price a BTC-denominated fund fully covers.
+
+    Coverage: fund_frac * r = 1 - 2r with r = P1 / P0, so
+    P1 = P0 / (2 + fund_frac).
+    """
+    return p0 / (2 + fund_frac)
+
+def fund_frac_needed_for_gap(p0, p1):
+    """Fund fraction (BTC at entry price) needed to fully cover a gap to p1.
+
+    Solve fund_frac * r = 1 - 2r: fund_frac = (1 - 2r) / r.
+    A gap to the floor (r = 0.5) needs nothing; a gap to $30,000
+    (r = 1/3) needs 100% of supply — no fund can cover that.
+    """
+    r = p1 / p0
+    return (1 - 2 * r) / r
+
+def apply_insurance_fund_btc(supply, fund_btc, p1, shortfall_usd):
+    """Split a shortfall between a BTC-denominated fund and a haircut.
+
+    The fund pays in BTC, so what it pays in USD is fund_btc * p1 at the
+    crash price p1 — less than its entry-price value, exactly when it is
+    needed. Returns (fund_paid_usd, remaining_shortfall, haircut_pct).
+    """
+    fund_paid = min(fund_btc * p1, shortfall_usd)
+    remaining = shortfall_usd - fund_paid
+    haircut_pct = remaining / supply if supply else 0.0
+    return fund_paid, remaining, haircut_pct
 
 def roll_chain(mint, p0, prices):
     """Simulate consecutive rolls at each price in `prices`.
@@ -913,8 +971,8 @@ def fund_income_with_roll_fees(rolls_per_year, reading,
     of the redeem fee under "both" — charged on every roll, if the
     whole supply rolls. Roll fees are the fund's main income under
     readings "mint" and "both": at 52.14 rolls/yr the fund grows
-    3.21%/yr ("mint", 5% target in 1.56 years) or 5.81%/yr ("both",
-    0.86 years), against 0.60%/yr and 8.33 years with fee-free rolls
+    3.21%/yr ("mint", 10.5% target in 3.27 years) or 5.81%/yr ("both",
+    1.81 years), against 0.60%/yr and 17.50 years with fee-free rolls
     at zero churn. The same fees that bleed the holder build the
     fund — the trade-off is one number, not two.
     """
@@ -997,20 +1055,37 @@ if __name__ == "__main__":
         sf = shortfall(MINT, P0, p1)
         print(f"  P ${p1:,.0f} ({(p1/P0-1)*100:+.1f}%): total ${total_usd:,.0f}, "
               f"shortfall ${sf:,.0f} ({sf/MINT*100:.2f}% of supply)")
-    print(f"  Fund break-even price (5% fund): "
+    print(f"  Fund break-even price (5% fund, USD-denominated): "
           f"${fund_break_even_price(P0, 0.05):,.0f} "
           f"(-{(1 - fund_break_even_price(P0, 0.05)/P0)*100:.1f}%)")
-    print("\n-- Insurance fund on $10,000,000 supply (fund 5% = $500,000) --")
-    supply, fund = 10_000_000.0, 500_000.0
+    print(f"  Fund break-even price (5% fund, held in BTC): "
+          f"${fund_break_even_price_btc(P0, 0.05):,.0f} "
+          f"(-{(1 - fund_break_even_price_btc(P0, 0.05)/P0)*100:.1f}%)")
+    print(f"  Fund fraction (BTC at entry) needed to cover a gap to "
+          f"$42,750: {fund_frac_needed_for_gap(P0, 42_750)*100:.2f}% "
+          f"of supply")
+    print(f"  Fund break-even price (10.5% fund, held in BTC): "
+          f"${fund_break_even_price_btc(P0, 0.105):,.0f} "
+          f"(-{(1 - fund_break_even_price_btc(P0, 0.105)/P0)*100:.1f}%)")
+    print("\n-- Insurance fund on $10,000,000 supply --")
+    print("  (fund 10.5% of supply in BTC at $90,000 = 11.67 BTC; its USD")
+    print("   value at the crash price is what pays the shortfall)")
+    supply = 10_000_000.0
+    fund_btc = fund_target_btc(supply, 0.105, P0)
     for p1 in [42_750, 40_000, 30_000]:
         sf_total = shortfall(MINT, P0, p1) / MINT * supply
-        paid, remaining, haircut = apply_insurance_fund(supply, fund, sf_total)
+        paid, remaining, haircut = apply_insurance_fund_btc(
+            supply, fund_btc, p1, sf_total)
         print(f"  Gap to ${p1:,.0f}: shortfall ${sf_total:,.0f} -> "
               f"fund pays ${paid:,.0f}, haircut ${remaining:,.0f} "
               f"({haircut*100:.2f}%)")
-    for sf_example in [200_000.0, 700_000.0]:
-        paid, remaining, haircut = apply_insurance_fund(supply, fund, sf_example)
-        print(f"  Whitepaper example: shortfall ${sf_example:,.0f} -> "
+    print("  The v0.1 claim, corrected — a 5% fund held in BTC (5.56 BTC):")
+    fund_btc_5 = fund_target_btc(supply, 0.05, P0)
+    for p1 in [42_750, 40_000, 30_000]:
+        sf_total = shortfall(MINT, P0, p1) / MINT * supply
+        paid, remaining, haircut = apply_insurance_fund_btc(
+            supply, fund_btc_5, p1, sf_total)
+        print(f"  Gap to ${p1:,.0f}: shortfall ${sf_total:,.0f} -> "
               f"fund pays ${paid:,.0f}, haircut ${remaining:,.0f} "
               f"({haircut*100:.2f}%)")
     print("\n-- Roll-trigger lag: the TWAP roll vs the floor --")
@@ -1109,13 +1184,13 @@ if __name__ == "__main__":
           "fees; churn = fraction of supply minted AND redeemed per year)")
     for churn in [0, 1, 5, 12]:
         rate = fund_annual_income_frac(0.03, churn)
-        years = years_to_fund_target(0.0, 0.05, rate)
+        years = years_to_fund_target(0.0, 0.105, rate)
         print(f"  Churn {churn}x/yr: income {rate*100:.2f}% of supply/yr "
-              f"(${rate*supply:,.0f}/yr) -> 5% target in {years:.2f} years")
-    print("\n-- Fund refill after a $200,000 draw (fund $500,000 -> $300,000) --")
+              f"(${rate*supply:,.0f}/yr) -> 10.5% target in {years:.2f} years")
+    print("\n-- Fund refill after a $200,000 draw (fund $1,050,000 -> $850,000) --")
     for churn in [0, 1, 5, 12]:
         rate = fund_annual_income_frac(0.03, churn)
-        years = years_to_fund_target(0.03, 0.05, rate)
+        years = years_to_fund_target(0.085, 0.105, rate)
         print(f"  Churn {churn}x/yr: refill in {years:.2f} years")
     print("\n-- Oracle staleness: TWAP lag inside the 1-hour window --")
     print("  (linear move across the window; attested = midpoint; user BTC")
@@ -1336,11 +1411,11 @@ if __name__ == "__main__":
               f"{holding_cost_apy(rolls_yr, reading)*100:.2f}% APY | "
               f"fund income "
               f"{fund_income_with_roll_fees(rolls_yr, reading)*100:.2f}%/yr "
-              f"-> 5% target in "
-              f"{years_to_fund_target(0.0, 0.05, fund_income_with_roll_fees(rolls_yr, reading)):.2f} yr")
+              f"-> 10.5% target in "
+              f"{years_to_fund_target(0.0, 0.105, fund_income_with_roll_fees(rolls_yr, reading)):.2f} yr")
     print("  The same fees that bleed the holder build the fund: under")
-    print("  'both' the fund reaches its 5% target in 0.86 years from")
-    print("  roll fees alone, against 8.33 years with fee-free rolls at")
+    print("  'both' the fund reaches its 10.5% target in 1.81 years from")
+    print("  roll fees alone, against 17.50 years with fee-free rolls at")
     print("  zero churn. The trade-off is one number, not two — Phase 2")
     print("  must pick a payer and a reading together.")
     print("  On-chain cost per roll (~370 vB: 1 CET + 1 funding tx):")

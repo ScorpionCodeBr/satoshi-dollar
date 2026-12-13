@@ -1,0 +1,148 @@
+# SATD Phase 1 CLI and local ledger (PHASE1_PLAN.md WP4 + WP6)
+
+Python, standard library only. `satd.py` drives one vault through the
+spec section 2 state machine; `ledger.py` is the local rollup stub of
+spec section 9. The ledger is accounting only: it never holds BTC,
+never broadcasts, and mints no token.
+
+Signet only. No mainnet, no token, no real funds.
+
+## Commands
+
+```
+python3 satd.py --ledger satd-ledger.json propose \
+    --user-pubkey <33-byte compressed hex> \
+    --hp-pubkey <33-byte compressed hex> \
+    --oracle-pubkey <32-byte x-only hex> \
+    [--mint-cents 1000000] [--p0-cents 9000000]
+python3 satd.py fund <vault_id> --user-txid <txid> --hp-txid <txid> \
+    [--mode signet|offline-fixture]
+python3 satd.py activate <vault_id>
+python3 satd.py settle <vault_id> --attestation att.json \
+    --oracle-pubkey <hex> [--cet-txid <txid>]
+python3 satd.py roll <vault_id> --attestation att.json \
+    --oracle-pubkey <hex> [--hp-available-topup-sats N] \
+    [--new-user-txid <txid> --new-hp-txid <txid> --mode ...]
+python3 satd.py redeem <vault_id> --attestation att.json \
+    --oracle-pubkey <hex>
+python3 satd.py seed-fund --sats N [--note "..."]
+python3 satd.py gap-default <vault_id> --attestation att.json \
+    --oracle-pubkey <hex>
+python3 satd.py status [vault_id]
+```
+
+States are exactly the spec section 2 machine
+(`PROPOSED -> FUNDED -> ACTIVE -> SETTLING -> SETTLED`, with
+`ROLLING -> SETTLED` plus a new vault on a roll, and `CANCELLED` /
+`DEFAULTED` as the other terminals). Any other transition is
+rejected and leaves the ledger unchanged. Every transition is logged
+in the ledger JSON with the vault id, the attestation that caused it
+(when one did), and the transaction ids known at that point.
+
+## What the numbers are
+
+- Collateral per side `floor(M_cents / P0_cents * 1e8)` satoshis
+  (spec section 3): 11,111,111 sats for the canonical $10,000 at
+  $90,000.
+- Settlement pays the nearest 0.5% CET step (spec section 4.3), with
+  the same integer math as `prototype/satd-vault/src/cet.rs`
+  (round-half-up user share, HP takes the remainder, so
+  user + HP == total always). The five section 8 rows reproduce
+  exactly in the tests.
+- `activate` mints M minus the 0.10% mint fee; `redeem` charges the
+  0.10% redeem fee; 50% of each goes to the insurance fund, as does
+  20% of the stability fee (300 bps annual, accrued via
+  `Ledger.accrue_stability_fee`). The fund balance is fee-income
+  accounting in USD cents; converting it to BTC through the redeem
+  path (spec section 7) is not modelled in Phase 1.
+- `roll` settles at the attested P1, opens the new vault at
+  `P0_new = P1`, and records the HP top-up or withdrawal in satoshis
+  (+30% example: HP withdraws 5,128,205 sats; -30%: HP tops up
+  9,523,809 sats). If the HP cannot top up, the roll fails closed:
+  the vault settles, no new vault opens, and the user's SATD is
+  marked redeemable immediately (spec section 6.2). No roll fee is
+  charged, and the zero is recorded explicitly: whether a roll
+  charges the mint and/or redeem fee is open question 11.7, priced in
+  whitepaper section 6.5 but not decided.
+- `gap-default` (WP6) is the failure path: a `default` attestation
+  below the DLC floor (its price domain is disjoint from settlement's,
+  spec section 5.3) moves the vault to `DEFAULTED`; the floor payout
+  gives the user the whole vault total and the HP 0, the shortfall
+  (owed minus total, in satoshis at the attested price) is paid from
+  the BTC insurance fund first, and any remainder is recorded as
+  `haircut_bps` (rounded up, exact satoshis alongside) in `status`.
+  `seed-fund` credits that fund balance explicitly, with a note, so a
+  demo seed can never pass as fee income. Per $10,000 vault at $90,000
+  with the fund at its 10.5% target (1,166,667 sats), gaps to $42,750 /
+  $40,000 / $30,000 leave haircuts of 2 / 645 / 2,984 bps — the
+  `simulate.py` $10,000,000-supply rows scaled by 1/1000.
+
+## Funding modes — read this before trusting a run
+
+- `--mode signet` (default): confirmations and the funding output
+  are read from the local Signet node with
+  `bitcoin-cli getrawtransaction` (the transaction must be in a
+  wallet or the node needs txindex). Both funding transactions need
+  at least 1 confirmation before `activate`, and each must contain
+  exactly one output paying the collateral to the vault's bound
+  funding address (below). A confirmed transaction paying anywhere
+  else — including a wallet one party controls alone — is refused.
+- `--mode offline-fixture`: no chain is involved at all. Transaction
+  ids must start with `fixture-`, and the ledger records the mode, so
+  a fixture run can never be mistaken for a Signet run. It exists so
+  the lifecycle can be exercised before faucet coins arrive; it
+  proves the state machine and the math, nothing on-chain. The
+  on-chain proof is WP5 and still needs faucet coins.
+
+## Funding binding and txid uniqueness (2026-12-12 premise check)
+
+`propose` validates both party keys as real curve points, rejects
+identical user/HP keys (a 2-of-2 with one key is a 1-of-1), and
+derives the vault's Signet P2TR funding address in pure Python
+(`vault_address.py`: BIP 327 MuSig2 KeyAgg with the second-key rule,
+BIP 341 TapTweak, BIP 350 bech32m — pinned byte-for-byte against the
+Rust `satd-vault` for the secret-1/2 test keys, aggregate
+`023b46d262...`, address `tb1p405nwnn...`). The address is recorded on
+the vault and re-derived at `fund` time, so a tampered record cannot
+redirect the lock. One txid backs exactly one role in exactly one
+vault: the same transaction cannot fund both sides, fund a second
+vault, or reappear as a CET txid, and a roll's successor funding is
+pre-validated before the old vault settles. `status` flags
+`duplicate_txids` and `unbound_vaults` in pre-guard or hand-edited
+state. Before these guards, one fixture txid booked for both sides
+of two vaults minted 999,000 cents of SATD twice against no lock.
+
+The funding-model divergence recorded here earlier is resolved
+(2026-12-12): the Rust builder spends both C outputs in one
+two-input CET (`cet_tx_two_inputs`), matching spec section 3.
+
+## CET-evidence binding (2026-12-12 premise check)
+
+Funding was bound, settlement was not: a Signet-funded vault
+settled against any well-formed `--cet-txid`, or none, so the
+ledger could charge the redeem fee, draw the insurance fund, or
+open a roll successor against a CET that does not exist or pays
+anyone any split. Now the recorded funding mode decides, never a
+caller flag. A Signet vault settles/redeems/rolls/gap-defaults
+only against CET evidence read back from the node (`--cet-txid`
+required): >= 1 confirmation, inputs exactly the two funding
+outpoints, user paid exactly the CET payout at the user payout
+address (derived from the recorded user key, printed by
+`propose`, cross-pinned against `tx.rs`), HP paid at most its
+share at the HP payout address with the difference recorded as
+`fee_sats` (a missing HP output is accepted only at the floor,
+where the HP share is 0). A fixture vault accepts only
+`fixture-` CET ids, so a fixture run can never record a
+Signet-looking settlement. `status` flags
+`settled_without_cet_evidence_vaults` in pre-guard or hand-edited
+state.
+
+## Tests
+
+```
+cd prototype/cli
+python3 -m unittest discover -s tests -v   # 35 tests, no network
+```
+
+Test keys in the tests are the integers 1, 2, 3 as secrets — public,
+worthless, and never to be used anywhere else.

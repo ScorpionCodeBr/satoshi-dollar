@@ -359,13 +359,13 @@ The §7.4 table is only true under reading (a). Under (c) the 30-day cost is 2.9
 
 Who pays is equally undecided, and the two natural payers bound the damage. If the **user** pays, the fee compounds off the user's balance (`M * (1 - f)^N`). If the **HP** pays, it comes straight off the HP's expected return in §7.5 and moves the walk-away threshold up: at 80% volatility the drift below which a rational HP walks away moves from **−33.5%/yr** (free rolls) to **−30.9%** under (b) and **−28.3%** under (c). Either way the cost is real — the only question is whose balance sheet it lands on.
 
-The same fees that bleed the holder build the insurance fund, because the fund takes 50% of mint/redeem fees. At zero churn the fund grows 0.60% of supply a year under (a) — 8.33 years to the 5% target — but 3.21%/yr under (b) (1.56 years) and 5.81%/yr under (c) (0.86 years). The trade-off is one number, not two: charging roll fees buys a funded insurance fund in under a year and charges the holder up to 13.43% a year for it; free rolls keep holding cheap and leave the fund dependent on the seed (§8.1).
+The same fees that bleed the holder build the insurance fund, because the fund takes 50% of mint/redeem fees. At zero churn the fund grows 0.60% of supply a year under (a) — 17.50 years to the 10.5% target — but 3.21%/yr under (b) (3.27 years) and 5.81%/yr under (c) (1.81 years). The trade-off is one number, not two: charging roll fees buys a funded insurance fund in under a year and charges the holder up to 13.43% a year for it; free rolls keep holding cheap and leave the fund dependent on the seed (§8.1).
 
 On top of the protocol fees, every roll touches L1 twice — one CET broadcast settles the old vault, one funding transaction opens the new one — about 370 vB per roll at the WP2 budgeting estimates (a 2-input P2TR funding tx ~170 vB, a 1-input 2-output CET ~200 vB; real sizes come from WP2/WP5). At 20 sats/vB that is US$ 6.66 per roll, US$ 347.27 a year on a US$ 10,000 vault — 3.47% of notional a year, more than the 3% stability fee. At 5 sats/vB it is 0.87%/yr; at 100 sats/vB it is 17.36%/yr. The roll cadence, not the fee schedule, is the binding cost driver — and the §9 parameter table's rationale for the 7-day cycle ("long enough to limit fees") holds only under reading (a).
 
 Phase 2 must pick a reading and a payer together, and state both in the token terms: a holder cannot price SATD until the roll fee is priced, and an HP cannot price the hedge until it knows whether it pays it. This section does not pick either — it prices all three, so the decision is made from numbers.
 
-Run `python3 simulate.py` to reproduce this section, or `python3 -m unittest discover -s tests -v` for the full test suite (`tests/test_simulate.py`, 112 tests).
+Run `python3 simulate.py` to reproduce this section, or `python3 -m unittest discover -s tests -v` for the full test suite (119 tests).
 
 ## 7. Mint, redeem, peg, and fees
 
@@ -421,46 +421,48 @@ Monte Carlo means agree with the closed forms within 0.4 points (HP mean ex-fee 
 
 **Finding 4 — path risk: the HP needs deep pockets.** The mean is flattering; the path is brutal. Even in a flat year, **34.9%** of HPs at some point lose more than their entire initial US$ 10,000 (cumulative P&L below −US$ 10,000), the 10th percentile year is **−136.4%**, and gross top-ups average **430% of initial capital** (US$ 43,000 on a US$ 10,000 vault) over 52 rolls. The typical HP must have about **US$ 6,600 of spare capital** (median peak extra capital) beyond its initial lock ready to inject at the worst point of the year — US$ 8,600 on average. A small HP with exactly US$ 10,000 and no reserve gets stopped out by the path, not by the expectation. HP recruitment is therefore a *capital* problem, not a fee problem: the design needs HPs with reserves, or a BULL2 market that spreads the position across many holders (an open decision, §13).
 
-Run `python3 simulate.py` to reproduce this table, or `python3 -m unittest discover -s tests -v` for the full test suite (`tests/test_simulate.py`, 112 tests).
+Run `python3 simulate.py` to reproduce this table, or `python3 -m unittest discover -s tests -v` for the full test suite (119 tests).
 
 ## 8. Insurance fund
 
-- **Target:** 5% of SATD supply, held in BTC in a separate DLC vault with the same oracle set.
-- **Funded by:** 50% of mint/redeem fees + 20% of the stability fee, until the target is reached.
+- **Target:** 10.5% of SATD supply, held in BTC in a separate reserve vault. The fund is **not** a DLC vault: a DLC needs a counterparty, and the fund has none — it is a reserve of plain BTC, spent only on an oracle-attested default (spec §7).
+- **Funded by:** 50% of mint/redeem fees + 20% of the stability fee, until the target is reached. Fee income accrues in SATD on the rollup and is converted to BTC by redeeming that SATD for BTC through the normal redeem path (§7.2); the BTC is swept into the fund vault.
 - **Used only when:** a gap move exceeds the roll trigger before a roll can execute — for example a flash crash of more than 50% inside one hour, with the oracle TWAP still settling — and the vault's total BTC is worth less than the SATD minted against it.
 - **If the fund is exhausted:** remaining shortfall is shared pro-rata by SATD holders at redemption (a transparent haircut). There is no bailout promise. This is stated in the token terms, not hidden.
 
-Example: supply US$ 10,000,000, fund US$ 500,000. A gap crash leaves a US$ 200,000 shortfall. The fund pays it. SATD stays at US$ 1.00. If the shortfall were US$ 700,000, the fund pays US$ 500,000 and the remaining US$ 200,000 is a 2% haircut on redemption until new fees rebuild the fund.
+**Correction (adversarial review, 2026-12-09, finding C2).** v0.1 stated the 5% fund "exactly covers a gap crash down to US$ 42,750" — that treated the fund as a constant US$ 500,000. But the fund is held in BTC, so in the crash it insures against, its own value falls in proportion to the price: a fund of BTC worth 5% of supply at entry is worth only 2.375% of supply at US$ 42,750, and pays US$ 237,500 against a US$ 500,000 shortfall. The fund's coverage is `fund_frac * (P1 / P0)` against a shortfall of `1 - 2 * (P1 / P0)`, so a 5% BTC fund breaks even only at US$ 43,902, and fully covering a gap to US$ 42,750 needs 10.53% of supply in BTC at entry prices. The target is therefore **10.5% of supply**, not 5% — and every fund number in this section, §8.1, §9, §10, §12, and the spec is restated on that basis. The old numbers are kept below as the corrected comparison, so the error stays visible.
+
+Example: supply US$ 10,000,000, fund 10.5% in BTC at entry (11.67 BTC, US$ 1,050,000 at US$ 90,000). A gap crash to US$ 42,750 leaves a US$ 500,000 shortfall; the fund pays US$ 498,750 (its BTC marked at US$ 42,750) and the remaining US$ 1,250 is a 0.01% haircut. A gap to US$ 40,000 leaves a US$ 1,111,111 shortfall; the fund pays US$ 466,667 and the remaining US$ 644,444 is a 6.44% haircut until new fees rebuild the fund.
 
 ### Gap-crash table — verified by simulation
 
-A gap crash jumps below the DLC floor before a roll can execute, so the shortfall is real: the vault's total BTC is worth less than the SATD minted against it. Per US$ 10,000 vault minted at US$ 90,000:
+A gap crash jumps below the DLC floor before a roll can execute, so the shortfall is real: the vault's total BTC is worth less than the SATD minted against it. Per US$ 10,000 vault minted at US$ 90,000, with a fund of 10.5% of supply in BTC at entry:
 
-| BTC price P1 | Move | Vault total | Shortfall | Shortfall, % of supply |
-|---|---|---|---|---|
-| US$ 45,000 | -50.0% | US$ 10,000 | US$ 0 | 0.00% |
-| US$ 42,750 | -52.5% | US$ 9,500 | US$ 500 | 5.00% |
-| US$ 40,000 | -55.6% | US$ 8,889 | US$ 1,111 | 11.11% |
-| US$ 30,000 | -66.7% | US$ 6,667 | US$ 3,333 | 33.33% |
+| BTC price P1 | Move | Vault total | Shortfall | Fund pays (BTC marked at P1) | Haircut |
+|---|---|---|---|---|---|
+| US$ 45,000 | -50.0% | US$ 10,000 | US$ 0 | US$ 0 | 0.00% |
+| US$ 42,750 | -52.5% | US$ 9,500 | US$ 500 | US$ 499 | 0.01% |
+| US$ 40,000 | -55.6% | US$ 8,889 | US$ 1,111 | US$ 467 | 6.44% |
+| US$ 30,000 | -66.7% | US$ 6,667 | US$ 3,333 | US$ 350 | 29.83% |
 
-The 5% fund exactly covers a gap crash down to **US$ 42,750 (-52.5%)** from a US$ 90,000 entry. Deeper gaps haircut holders: on a US$ 10,000,000 supply, a gap to US$ 40,000 leaves a 6.11% haircut after the fund pays, and a gap to US$ 30,000 leaves a 28.33% haircut. The shortfall fraction is `1 - 2 * (P1 / P0)`, so it grows twice as fast as the price falls below the floor — the fund is a buffer for moderate gaps, not a guarantee against an extreme one. This is why the ±30% early roll and the 1-hour TWAP matter: the vault should never sit at the floor waiting for a gap.
+For comparison, the v0.1 5% fund, correctly modelled in BTC (5.56 BTC per US$ 10,000,000 supply): at US$ 42,750 it pays US$ 237,500 and leaves a 2.63% haircut (the paper claimed 0%); at US$ 40,000 it pays US$ 222,222 and leaves 8.89% (claimed 6.11%); at US$ 30,000 it pays US$ 166,667 and leaves 31.67% (claimed 28.33%). Its break-even price is US$ 43,902, not US$ 42,750. The shortfall fraction is `1 - 2 * (P1 / P0)`, so it grows twice as fast as the price falls below the floor — and the fund's own value shrinks at the same rate, which is why the target had to roughly double. The fund is a buffer for moderate gaps, not a guarantee against an extreme one: fully covering a gap to US$ 30,000 would need a fund of 100% of supply in BTC. This is why the ±30% early roll and the 1-hour TWAP matter: the vault should never sit at the floor waiting for a gap.
 
 ### 8.1 Fund build-up and refill speed — verified by simulation
 
 The fund starts at zero. Its income is 20% of the stability fee (3% APY default) plus 50% of the mint and redeem fees (0.10% each) on turnover. That is slow money: on a US$ 10,000,000 supply, the fund grows **0.60% of supply per year with no turnover, 0.70% with the whole supply turning over once a year, 1.10% at 5x annual churn, and 1.80% at monthly full turnover (12x churn)**.
 
-| Annual churn (supply minted AND redeemed) | Fund income | Years to reach the 5% target from zero |
+| Annual churn (supply minted AND redeemed) | Fund income | Years to reach the 10.5% target from zero |
 |---|---|---|
-| 0x (no turnover) | 0.60% of supply / yr (US$ 60,000) | 8.33 |
-| 1x | 0.70% / yr (US$ 70,000) | 7.14 |
-| 5x | 1.10% / yr (US$ 110,000) | 4.55 |
-| 12x (monthly full turnover) | 1.80% / yr (US$ 180,000) | 2.78 |
+| 0x (no turnover) | 0.60% of supply / yr (US$ 60,000) | 17.50 |
+| 1x | 0.70% / yr (US$ 70,000) | 15.00 |
+| 5x | 1.10% / yr (US$ 110,000) | 9.55 |
+| 12x (monthly full turnover) | 1.80% / yr (US$ 180,000) | 5.83 |
 
-A draw is equally slow to refill. After a US$ 200,000 draw (fund US$ 500,000 → US$ 300,000 on a US$ 10,000,000 supply), refilling the US$ 200,000 takes **3.33 years at zero churn, 2.86 at 1x, 1.82 at 5x, and 1.11 at 12x**.
+A draw is equally slow to refill. After a US$ 200,000 draw (fund US$ 1,050,000 → US$ 850,000 on a US$ 10,000,000 supply), refilling the US$ 200,000 takes **3.33 years at zero churn, 2.86 at 1x, 1.82 at 5x, and 1.11 at 12x**.
 
-Design consequence: **the fund must be seeded to its 5% target before the supply cap rises above US$ 100,000** (see §12, Phase 3). Launching at the US$ 100,000 cap with an empty fund would leave the first holders with no gap-crash buffer for years. Seeding can come from the launch allocation (e.g. the founding hedge providers post the first 5% as part of their collateral) or from holding the cap at US$ 100,000 until fee income builds the fund — the mechanism is a Phase 3 decision, but the requirement is in the design now: no cap raise without a full fund.
+Design consequence: **the fund must be seeded to its 10.5% target before the supply cap rises above US$ 100,000** (see §12, Phase 3). Launching at the US$ 100,000 cap with an empty fund would leave the first holders with no gap-crash buffer for years. Seeding can come from the launch allocation (e.g. the founding hedge providers post the first 10.5% as part of their collateral) or from holding the cap at US$ 100,000 until fee income builds the fund — the mechanism is a Phase 3 decision, but the requirement is in the design now: no cap raise without a full fund.
 
-Run `python3 simulate.py` to reproduce this table, or `python3 -m unittest discover -s tests -v` for the full test suite (`tests/test_simulate.py`, 112 tests).
+Run `python3 simulate.py` to reproduce this table, or `python3 -m unittest discover -s tests -v` for the full test suite (119 tests).
 
 ## 9. Parameters (v0.1)
 
@@ -478,8 +480,8 @@ Run `python3 simulate.py` to reproduce this table, or `python3 -m unittest disco
 | Mint / redeem fee | 0.10% each | Pays insurance fund + HP |
 | Stability fee | 1–8% APY, default 3% | Algorithmic by HP liquidity — but §7.5 shows the band barely moves HP participation: it is unneeded in flat-to-up years and insufficient in a deep bear |
 | HP walk-away threshold | ≈ −34% BTC log drift/yr at 3% fee (−36% at 8%) | Below it a rational HP keeps the US$ 4,000 payout at a −30% roll instead of injecting US$ 6,000 (§7.5) |
-| Insurance target | 5% of supply | Covers a gap crash up to ~5% of supply |
-| Insurance fund seeding | 5% of supply before cap rises above US$ 100k | Fee income alone takes 2.8–8.3 years to build the fund (see §8.1) |
+| Insurance target | 10.5% of supply (BTC at entry price) | Covers a gap crash to US$ 42,755 (-52.5%) from entry; a 5% BTC fund would break even only at US$ 43,902 and leave a 2.63% haircut at US$ 42,750 |
+| Insurance fund seeding | 10.5% of supply before cap rises above US$ 100k | Fee income alone takes 5.8–17.5 years to build the fund (see §8.1) |
 | Forced-exit window | 7 days | L2 censorship escape to L1 |
 | Supply caps (phased) | US$ 100k → US$ 1M → US$ 10M | See roadmap; caps are in immutable code per phase |
 
@@ -490,10 +492,10 @@ Run `python3 simulate.py` to reproduce this table, or `python3 -m unittest disco
 | 5-of-7 oracle collusion | Low, but the core residual risk | Independent oracles, public keys/feeds, 6-of-7 in stress, dispute pause |
 | Oracle attestation stale / TWAP lag in a fast move | Medium | Quantified in §5.3–§5.4: -30% in 1h costs the user 17.65% even with instant settlement; a 72h fallback delay with a further -30% costs 42.35%. The insurance fund does not cover staleness. Mitigation candidates quantified in §5.4 — (a) 15-min TWAP cuts the loss to 5.08%, (b) window-end spot to 0.00% if the spot is honest, (c) re-attestation only helps if the move reverts — open for Phase 2 (spec §11.6). Roll-trigger lag (§6.2): in a sustained fast crash the TWAP roll fires only after spot passes the 0.50× floor (spot 0.40× at the trigger, any rate); slow crashes roll in time. Candidate (b) would fire first (0.61 h into a -30%/h crash vs the floor at 1.67 h) — evidence for Phase 2, not decided. Circuit-breaker reading (§5.6): under the within-window reading a -30%/h crash never fires the breaker, so minting does not pause and settlement stays 5-of-7. |
 | Oracle source split (2-2) / median discard empties | Low | Median + 1% discard empties the set when the sample splits 2-2 more than 2% apart; the fallback attests the unfiltered median (+21.43% in the two-frozen-sources crash case, §5.7). The Phase 1 oracle service must define and log the fallback (spec §5.2). |
-| Flash crash >50% in <1h, before roll | Low | ±30% early roll, 1h TWAP, 5% insurance fund, pro-rata haircut as last resort |
+| Flash crash >50% in <1h, before roll | Low | ±30% early roll, 1h TWAP, 10.5% insurance fund, pro-rata haircut as last resort |
 | HP liquidity dries up (no one wants 2x long in a bear market) | Medium | Quantified in §7.5: the 1–8% fee band is nearly irrelevant — the break-even fee is negative in flat-to-up years (HP beats holding at zero fee) but +18.9% APY in a −50% drift year, above the 8% cap. HPs walk away below about −34% log drift/yr (−36% at the 8% cap). The real fallback is the design's: vault settles, user made whole, mint pauses, redeem stays open |
 | HP cannot top up at a roll in a sustained downtrend | Medium | Roll fails closed: vault settles, user redeemable immediately; mint pauses until a funded HP posts collateral (§6.4). Each -30% leg costs the HP US$ 6,000 per US$ 10,000 vault, uncapped |
-| Insurance fund starts empty at launch | Medium | Fund seeded to its 5% target before the cap rises above US$ 100,000 (§8.1); fee income alone needs 2.8–8.3 years |
+| Insurance fund starts empty at launch | Medium | Fund seeded to its 10.5% target before the cap rises above US$ 100,000 (§8.1); fee income alone needs 5.8–17.5 years |
 | DLC / Taproot implementation bug | Medium | Rust DLC library, 2 independent audits, formal verification of payout math, bug bounty, phased caps |
 | ZK rollup / BitVM2 bug or sequencer censorship | Medium | Forced exit to L1 in 7 days; rollup holds no BTC; DLC still needs oracle signature |
 | SATD depegs on secondary markets if redeem is slow | Low | Redeem is on-chain and permissionless; arbitrage in §7.3; redeem fee is only 0.10% |
@@ -515,12 +517,12 @@ Run `python3 simulate.py` to reproduce this table, or `python3 -m unittest disco
 
 - **Phase 0 — Spec + simulation (now):** this whitepaper + `simulate.py`. No funds, no testnet.
 - **Phase 1 — DLC prototype on Signet:** single-oracle DLC, manual roll, 1 vault, no real value. Prove the payout math on Bitcoin testnet. Interfaces are pinned in [DLC_ORACLE_SPEC.md](DLC_ORACLE_SPEC.md) (vault terms, CETs, oracle attestation format, rollup engine, Phase 1 subset in §10); the build sequence is in [PHASE1_PLAN.md](PHASE1_PLAN.md) (work packages WP1–WP7, acceptance tests, exit criteria).
-- **Phase 2 — Threshold oracle + rollup testnet:** 5-of-7 FROST oracle, auto-roll, mint/redeem on a ZK rollup testnet. Oracle staleness rule decided from the §5.4 quantified options. HP fee calibration decided from §7.5: the 1–8% band does not hold HPs in a deep bear, so Phase 2 decides whether to widen the band, recruit reserve-backed HPs, or accept mint pauses in bear years (BULL2 tradability stays the project lead's decision, §13). Public testnet, bug bounty.
-- **Phase 3 — Audit + guarded mainnet:** 2 independent audits + formal verification of the payout formula. Supply cap US$ 100,000 in immutable code. Real BTC, real users, limited. The insurance fund is seeded to its 5% target before the cap rises above US$ 100,000 (§8.1).
+- **Phase 2 — Threshold oracle + rollup testnet:** 5-of-7 FROST oracle, auto-roll, mint/redeem on a ZK rollup testnet. Oracle staleness rule decided from the §5.4 quantified options. HP fee calibration decided from §7.5: the 1–8% band does not hold HPs in a deep bear, so Phase 2 decides whether to widen the band, recruit reserve-backed HPs, or accept mint pauses in bear years (BULL2 tradability stays the project owner's decision, §13). Public testnet, bug bounty.
+- **Phase 3 — Audit + guarded mainnet:** 2 independent audits + formal verification of the payout formula. Supply cap US$ 100,000 in immutable code. Real BTC, real users, limited. The insurance fund is seeded to its 10.5% target before the cap rises above US$ 100,000 (§8.1).
 - **Phase 4 — Scale only on evidence:** 6 months with no insurance-fund draw and no depeg >1% for >1 hour → cap US$ 1,000,000. Another 6 months clean → cap US$ 10,000,000. Any insurance draw pauses scaling until a public post-mortem.
 - **Phase 5 — No further scaling without a second audit** after any material change to oracle set, rollup, or DLC library.
 
-## 13. Open decisions (for the project lead)
+## 13. Open decisions (for the project owner)
 
 1. **Name / ticker:** SATD is the working name. Alternatives: DLUSD, Satoshi Dollar.
 2. **Rollup choice:** Alpen Strata vs Citrea vs a custom BitVM2 rollup. Alpen is closest to the BTD design; Citrea is live on testnet longer. This choice decides the bridge proof, not the DLC math.

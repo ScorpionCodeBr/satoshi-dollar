@@ -1,0 +1,870 @@
+#!/usr/bin/env python3
+"""WP4 + WP6 tests (PHASE1_PLAN.md WP4/WP6; DLC_ORACLE_SPEC.md
+sections 2, 3, 4.2, 6.2, 7, 8).
+
+Every number is a spec section 8 vector or a cross-check against
+simulate.py. Standard library only; run with:
+
+    python3 -m unittest discover -s tests -v
+
+No network calls, no node, no funds. Funding uses the offline-fixture
+mode, which is labelled as such everywhere it appears.
+"""
+import json
+import os
+import subprocess
+import sys
+import tempfile
+import unittest
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+CLI_DIR = os.path.dirname(HERE)
+REPO = os.path.dirname(os.path.dirname(CLI_DIR))
+sys.path.insert(0, CLI_DIR)
+sys.path.insert(0, os.path.join(REPO, "prototype", "satd-oracle"))
+sys.path.insert(0, REPO)
+
+import bip340  # noqa: E402
+import ledger as ledger_mod  # noqa: E402
+import oracle  # noqa: E402
+import vault_address  # noqa: E402
+import simulate  # noqa: E402
+
+SECRET_1 = (1).to_bytes(32, "big")
+SECRET_2 = (2).to_bytes(32, "big")
+SECRET_3 = (3).to_bytes(32, "big")
+USER_PK = bip340.compressed_pubkey(SECRET_1)
+HP_PK = bip340.compressed_pubkey(SECRET_2)
+ORACLE_PK = bip340.pubkey_from_secret(SECRET_3)
+CREATED = 1_796_000_000
+MINT_CENTS = 1_000_000      # $10,000
+P0_CENTS = 9_000_000        # $90,000
+
+# Spec section 8 rows: (P1 cents, user sats, hp sats).
+SECTION_8_ROWS = [
+    (8_100_000, 12_345_679, 9_876_543),    # -10%
+    (9_900_000, 10_101_010, 12_121_212),   # +10%
+    (4_500_000, 22_222_222, 0),            # -50% floor
+    (18_000_000, 5_555_556, 16_666_666),   # +100% cap
+    (11_700_000, 8_547_009, 13_675_213),   # +30%
+]
+
+
+def attestation(vault_id, price_cents, end=CREATED + 3600,
+                attestation_type="settlement"):
+    return oracle.build_attestation(
+        oracle_secret=SECRET_3,
+        oracle_set_id_hex=oracle.oracle_set_id(ORACLE_PK).hex(),
+        vault_id_hex=vault_id,
+        attestation_type=attestation_type,
+        price_cents=price_cents,
+        twap_start=end - 3600,
+        twap_end=end,
+        sources=["binance", "coinbase", "kraken", "bitstamp"],
+    )
+
+
+_fixture_counter = [0]
+
+
+def active_vault(led, created_at=CREATED, p0_cents=P0_CENTS):
+    # Funding txids are unique per vault (one tx backs one role in
+    # one vault), so each helper vault gets fresh fixture ids.
+    _fixture_counter[0] += 1
+    n = _fixture_counter[0]
+    vault = led.propose(user_pubkey33=USER_PK, hp_pubkey33=HP_PK,
+                        oracle_pubkey32=ORACLE_PK,
+                        mint_cents=MINT_CENTS, p0_cents=p0_cents,
+                        created_at=created_at)
+    led.fund(vault["vault_id"], user_txid=f"fixture-user-{n}",
+             hp_txid=f"fixture-hp-{n}", user_confirmations=1,
+             hp_confirmations=1, mode="offline-fixture", now=created_at)
+    led.activate(vault["vault_id"], now=created_at)
+    return led.status(vault["vault_id"])
+
+
+class TestLifecycle(unittest.TestCase):
+    def test_propose_terms_match_spec_section_3(self):
+        led = ledger_mod.Ledger()
+        vault = led.propose(user_pubkey33=USER_PK, hp_pubkey33=HP_PK,
+                            oracle_pubkey32=ORACLE_PK,
+                            mint_cents=MINT_CENTS, p0_cents=P0_CENTS,
+                            created_at=CREATED)
+        self.assertEqual(vault["state"], "PROPOSED")
+        self.assertEqual(vault["collateral_sats_per_side"], 11_111_111)
+        self.assertEqual(vault["total_sats"], 22_222_222)
+        self.assertEqual(vault["maturity_at"], CREATED + 604_800)
+        expected_id = oracle.vault_id(
+            USER_PK, HP_PK, P0_CENTS, MINT_CENTS, CREATED).hex()
+        self.assertEqual(vault["vault_id"], expected_id)
+
+    def test_activate_mints_minus_fee_and_funds_insurance(self):
+        led = ledger_mod.Ledger()
+        vault = active_vault(led)
+        self.assertEqual(vault["state"], "ACTIVE")
+        # 0.10% of $10,000 = $10 fee; minted $9,990; 50% to the fund.
+        self.assertEqual(vault["satd_minted_cents"], 999_000)
+        self.assertEqual(led.data["insurance_fund_cents"], 500)
+
+    def test_illegal_transitions_rejected(self):
+        led = ledger_mod.Ledger()
+        vault = led.propose(user_pubkey33=USER_PK, hp_pubkey33=HP_PK,
+                            oracle_pubkey32=ORACLE_PK,
+                            mint_cents=MINT_CENTS, p0_cents=P0_CENTS,
+                            created_at=CREATED)
+        vid = vault["vault_id"]
+        with self.assertRaises(ledger_mod.LedgerError):
+            led.activate(vid)  # PROPOSED -> ACTIVE skips FUNDED
+        att = attestation(vid, 9_900_000)
+        with self.assertRaises(ledger_mod.LedgerError):
+            led.settle(vid, att, ORACLE_PK, now=CREATED + 3600)
+        led.fund(vid, user_txid="fixture-u", hp_txid="fixture-h",
+                 user_confirmations=1, hp_confirmations=1,
+                 mode="offline-fixture")
+        with self.assertRaises(ledger_mod.LedgerError):
+            led.fund(vid, user_txid="fixture-u", hp_txid="fixture-h",
+                     user_confirmations=1, hp_confirmations=1,
+                     mode="offline-fixture")  # already FUNDED
+
+    def test_funding_guards(self):
+        led = ledger_mod.Ledger()
+        vault = led.propose(user_pubkey33=USER_PK, hp_pubkey33=HP_PK,
+                            oracle_pubkey32=ORACLE_PK,
+                            mint_cents=MINT_CENTS, p0_cents=P0_CENTS,
+                            created_at=CREATED)
+        vid = vault["vault_id"]
+        base = dict(user_confirmations=1, hp_confirmations=1)
+        with self.assertRaises(ledger_mod.LedgerError):  # unconfirmed
+            led.fund(vid, user_txid="fixture-u", hp_txid="fixture-h",
+                     user_confirmations=0, hp_confirmations=1,
+                     mode="offline-fixture")
+        with self.assertRaises(ledger_mod.LedgerError):  # fake Signet id
+            led.fund(vid, user_txid="ab" * 32, hp_txid="cd" * 32,
+                     mode="offline-fixture", **base)
+        with self.assertRaises(ledger_mod.LedgerError):  # fixture as Signet
+            led.fund(vid, user_txid="fixture-u", hp_txid="fixture-h",
+                     mode="signet", **base)
+        self.assertEqual(led.status(vid)["state"], "PROPOSED")
+
+
+class TestFundingBinding(unittest.TestCase):
+    """Premise check 2026-12-12: funding was booked on a bare txid.
+
+    The same txid could fund both sides and a second vault (minting
+    twice against one lock), signet mode never checked the tx paid
+    this vault, and identical/non-point keys proposed fine. These
+    tests pin the guards; the address golden is cross-pinned in
+    prototype/satd-vault/src/tx.rs for the same secret-1/2 keys.
+    """
+
+    GOLDEN_AGGREGATE = ("023b46d262d2f610e9038b44beabdfe97ab5a0feb898"
+                        "70acc2264edfb7f63ec2ec")
+    GOLDEN_ADDRESS = "tb1p405nwnnqu3gcl77xrxcde0vw26jc5ffae540a50cm6cffcxxstkqnrc39g"
+
+    def propose(self, led, created_at=CREATED):
+        return led.propose(user_pubkey33=USER_PK, hp_pubkey33=HP_PK,
+                           oracle_pubkey32=ORACLE_PK,
+                           mint_cents=MINT_CENTS, p0_cents=P0_CENTS,
+                           created_at=created_at)
+
+    def test_propose_binds_funding_address(self):
+        led = ledger_mod.Ledger()
+        vault = self.propose(led)
+        self.assertEqual(vault["funding_address"], self.GOLDEN_ADDRESS)
+        self.assertEqual(vault["funding_aggregate_pubkey"],
+                         self.GOLDEN_AGGREGATE)
+        # Order-independent: swapped parties, same vault address.
+        swapped = vault_address.funding_address(HP_PK, USER_PK)
+        self.assertEqual(swapped["address"], self.GOLDEN_ADDRESS)
+        self.assertEqual(led.status()["unbound_vaults"], [])
+        self.assertEqual(led.status()["duplicate_txids"], [])
+
+    def test_propose_rejects_identical_and_non_point_keys(self):
+        led = ledger_mod.Ledger()
+        with self.assertRaises(ledger_mod.LedgerError):  # user == HP
+            led.propose(user_pubkey33=USER_PK, hp_pubkey33=USER_PK,
+                        oracle_pubkey32=ORACLE_PK, mint_cents=MINT_CENTS,
+                        p0_cents=P0_CENTS, created_at=CREATED)
+        # The pre-2026-12-10 Rust HP_PK fixture: x is a non-residue.
+        bad = bytes.fromhex(
+            "02c6047f9441ed7d6d30459fe2a4b8bc7278221831933c760ea8fed2ba"
+            "356d8f03")
+        with self.assertRaises(ledger_mod.LedgerError):
+            led.propose(user_pubkey33=USER_PK, hp_pubkey33=bad,
+                        oracle_pubkey32=ORACLE_PK, mint_cents=MINT_CENTS,
+                        p0_cents=P0_CENTS, created_at=CREATED)
+        with self.assertRaises(ledger_mod.LedgerError):  # oracle x bad
+            led.propose(user_pubkey33=USER_PK, hp_pubkey33=HP_PK,
+                        oracle_pubkey32=bad[1:], mint_cents=MINT_CENTS,
+                        p0_cents=P0_CENTS, created_at=CREATED)
+        self.assertEqual(led.status()["vaults"], [])
+
+    def test_funding_txid_uniqueness(self):
+        led = ledger_mod.Ledger()
+        v1 = self.propose(led)
+        with self.assertRaises(ledger_mod.LedgerError):  # same both sides
+            led.fund(v1["vault_id"], user_txid="fixture-same",
+                     hp_txid="fixture-same", user_confirmations=1,
+                     hp_confirmations=1, mode="offline-fixture")
+        led.fund(v1["vault_id"], user_txid="fixture-u1",
+                 hp_txid="fixture-h1", user_confirmations=1,
+                 hp_confirmations=1, mode="offline-fixture")
+        v2 = self.propose(led, created_at=CREATED + 1)
+        with self.assertRaises(ledger_mod.LedgerError):  # reuse across vaults
+            led.fund(v2["vault_id"], user_txid="fixture-u1",
+                     hp_txid="fixture-h2", user_confirmations=1,
+                     hp_confirmations=1, mode="offline-fixture")
+        self.assertEqual(led.status(v2["vault_id"])["state"], "PROPOSED")
+        # A funding txid cannot reappear as a CET txid.
+        led.activate(v1["vault_id"], now=CREATED)
+        att = attestation(v1["vault_id"], 9_900_000)
+        with self.assertRaises(ledger_mod.LedgerError):
+            led.settle(v1["vault_id"], att, ORACLE_PK,
+                       now=CREATED + 3600, cet_txid="fixture-u1")
+        self.assertEqual(led.status(v1["vault_id"])["state"], "ACTIVE")
+        # Hand-edited duplicate state is flagged, not hidden.
+        led.data["vaults"][v2["vault_id"]]["funding"] = {
+            "mode": "offline-fixture", "user_txid": "fixture-u1",
+            "hp_txid": "fixture-h9"}
+        self.assertEqual(led.status()["duplicate_txids"], ["fixture-u1"])
+
+    def test_signet_funding_needs_bound_output_evidence(self):
+        led = ledger_mod.Ledger()
+        vault = self.propose(led)
+        vid = vault["vault_id"]
+        good_user = {"address": self.GOLDEN_ADDRESS,
+                     "sats": 11_111_111, "vout": 0}
+        good_hp = {"address": self.GOLDEN_ADDRESS,
+                   "sats": 11_111_111, "vout": 1}
+        base = dict(user_txid="ab" * 32, hp_txid="cd" * 32,
+                    user_confirmations=1, hp_confirmations=1,
+                    mode="signet")
+        with self.assertRaises(ledger_mod.LedgerError):  # no evidence
+            led.fund(vid, **base)
+        with self.assertRaises(ledger_mod.LedgerError):  # wrong address
+            led.fund(vid, user_funding_output={
+                         "address": "tb1p" + "q" * 58,
+                         "sats": 11_111_111, "vout": 0},
+                     hp_funding_output=good_hp, **base)
+        with self.assertRaises(ledger_mod.LedgerError):  # wrong amount
+            led.fund(vid, user_funding_output=good_user,
+                     hp_funding_output={**good_hp, "sats": 11_111_110},
+                     **base)
+        self.assertEqual(led.status(vid)["state"], "PROPOSED")
+        funded = led.fund(vid, user_funding_output=good_user,
+                          hp_funding_output=good_hp, **base)
+        self.assertEqual(funded["funding"]["user_output"], good_user)
+        self.assertEqual(funded["funding"]["funding_address"],
+                         self.GOLDEN_ADDRESS)
+
+    def test_tampered_funding_address_refused(self):
+        led = ledger_mod.Ledger()
+        vault = self.propose(led)
+        led.data["vaults"][vault["vault_id"]]["funding_address"] = \
+            "tb1p" + "q" * 58
+        with self.assertRaises(ledger_mod.LedgerError):
+            led.fund(vault["vault_id"], user_txid="fixture-u",
+                     hp_txid="fixture-h", user_confirmations=1,
+                     hp_confirmations=1, mode="offline-fixture")
+        self.assertEqual(
+            led.status(vault["vault_id"])["state"], "PROPOSED")
+
+    def test_roll_funding_prevalidated_before_settling(self):
+        led = ledger_mod.Ledger()
+        vault = active_vault(led)
+        funding = led.status(vault["vault_id"])["funding"]
+        att = attestation(vault["vault_id"], 11_700_000)  # +30%
+        with self.assertRaises(ledger_mod.LedgerError):
+            led.roll(vault["vault_id"], att, ORACLE_PK,
+                     now=CREATED + 3600,
+                     new_funding=dict(
+                         user_txid=funding["user_txid"],  # already booked
+                         hp_txid="fixture-new-hp",
+                         user_confirmations=1, hp_confirmations=1,
+                         mode="offline-fixture"))
+        # The old vault must not have settled on a refused roll.
+        self.assertEqual(led.status(vault["vault_id"])["state"], "ACTIVE")
+
+
+class TestSettlement(unittest.TestCase):
+    def test_section_8_rows_reproduce_exactly(self):
+        for p1, user_sats, hp_sats in SECTION_8_ROWS:
+            led = ledger_mod.Ledger()
+            vault = active_vault(led)
+            att = attestation(vault["vault_id"], p1)
+            settled, cet = led.settle(vault["vault_id"], att, ORACLE_PK,
+                                      now=CREATED + 3600)
+            self.assertEqual(settled["state"], "SETTLED", f"P1={p1}")
+            self.assertEqual(cet["user_sats"], user_sats, f"P1={p1}")
+            self.assertEqual(cet["hp_sats"], hp_sats, f"P1={p1}")
+            self.assertEqual(cet["user_sats"] + cet["hp_sats"], 22_222_222)
+            # Cross-check against the float reference within 1 satoshi.
+            ref = simulate.settle(10_000, 90_000, p1 / 100)
+            self.assertLess(abs(cet["user_sats"] - ref["user_btc"] * 1e8), 1)
+
+    def test_nearest_cet_quantizes_off_grid_price(self):
+        # $100,000 is 111.11% of P0; nearest grid step is 111.00%
+        # ($99,900), so the payout is the $99,900 split, not $100,000.
+        led = ledger_mod.Ledger()
+        vault = active_vault(led)
+        att = attestation(vault["vault_id"], 10_000_000)
+        _, cet = led.settle(vault["vault_id"], att, ORACLE_PK,
+                            now=CREATED + 3600)
+        self.assertEqual(cet["price_cents"], 9_990_000)
+        user, hp = ledger_mod.settle_sats(MINT_CENTS, 22_222_222, 9_990_000)
+        self.assertEqual((cet["user_sats"], cet["hp_sats"]), (user, hp))
+
+    def test_bad_attestations_rejected_state_unchanged(self):
+        led = ledger_mod.Ledger()
+        vault = active_vault(led)
+        vid = vault["vault_id"]
+        wrong_vault = attestation("00" * 32, 9_900_000)
+        with self.assertRaises(ledger_mod.LedgerError):
+            led.settle(vid, wrong_vault, ORACLE_PK, now=CREATED + 3600)
+        tampered = attestation(vid, 9_900_000)
+        tampered["price_usd_cents"] = 8_100_000  # signature no longer valid
+        with self.assertRaises(ledger_mod.LedgerError):
+            led.settle(vid, tampered, ORACLE_PK, now=CREATED + 3600)
+        out_of_range = attestation(vid, 4_499_999)  # one cent below floor
+        with self.assertRaises(ledger_mod.LedgerError):
+            led.settle(vid, out_of_range, ORACLE_PK, now=CREATED + 3600)
+        stale = attestation(vid, 9_900_000)
+        with self.assertRaises(ledger_mod.LedgerError):
+            led.settle(vid, stale, ORACLE_PK, now=CREATED + 3600 + 601)
+        self.assertEqual(led.status(vid)["state"], "ACTIVE")
+
+    def test_redeem_charges_fee_half_to_fund(self):
+        led = ledger_mod.Ledger()
+        vault = active_vault(led)
+        att = attestation(vault["vault_id"], 9_900_000)
+        settled, cet = led.redeem(vault["vault_id"], att, ORACLE_PK,
+                                  now=CREATED + 3600)
+        self.assertEqual(cet["user_sats"], 10_101_010)
+        self.assertEqual(settled["settlement"]["redeem_fee_cents"], 1_000)
+        # $5 from mint + $5 from redeem.
+        self.assertEqual(led.data["insurance_fund_cents"], 1_000)
+
+    def test_stability_fee_accrual(self):
+        led = ledger_mod.Ledger()
+        vault = active_vault(led)
+        fee = led.accrue_stability_fee(vault["vault_id"], days=7)
+        # simulate.py: $10,000 * 3% * 7/365 = $5.75 (575 cents, floored).
+        self.assertAlmostEqual(simulate.stability_fee(10_000, 0.03, 7),
+                               5.7534, places=4)
+        self.assertEqual(fee, 575)
+        # 20% of 575 = 115, on top of the $5 mint share.
+        self.assertEqual(led.data["insurance_fund_cents"], 500 + 115)
+
+
+class TestRoll(unittest.TestCase):
+    def test_roll_up_30_percent_hp_withdraws(self):
+        # Spec section 6.2 verified example: $90,000 -> $117,000.
+        led = ledger_mod.Ledger()
+        vault = active_vault(led)
+        att = attestation(vault["vault_id"], 11_700_000)
+        old, new, detail = led.roll(
+            vault["vault_id"], att, ORACLE_PK, now=CREATED + 3600,
+            new_funding=dict(user_txid="fixture-u2", hp_txid="fixture-h2",
+                             user_confirmations=1, hp_confirmations=1,
+                             mode="offline-fixture"))
+        self.assertEqual(old["state"], "SETTLED")
+        self.assertEqual(detail["cet"]["hp_sats"], 13_675_213)
+        self.assertEqual(detail["new_lock_sats_per_side"], 8_547_008)
+        self.assertEqual(detail["hp_withdraw_sats"], 5_128_205)
+        self.assertEqual(detail["hp_topup_sats"], 0)
+        self.assertEqual(detail["roll_fee_cents"], 0)  # Q11.7 undecided
+        self.assertEqual(new["state"], "ACTIVE")
+        self.assertEqual(new["p0_cents"], 11_700_000)
+        self.assertEqual(new["rolled_from"], vault["vault_id"])
+        # simulate.py roll chain first leg: HP withdraws $6,000.
+        legs, _ = simulate.roll_chain(10_000, 90_000, [117_000])
+        self.assertAlmostEqual(detail["hp_withdraw_sats"] / 1e8 * 117_000,
+                               -legs[0]["topup_usd"], delta=0.01)
+
+    def test_roll_down_30_percent_hp_tops_up(self):
+        led = ledger_mod.Ledger()
+        vault = active_vault(led)
+        att = attestation(vault["vault_id"], 6_300_000)
+        old, new, detail = led.roll(vault["vault_id"], att, ORACLE_PK,
+                                    now=CREATED + 3600)
+        self.assertEqual(detail["cet"]["user_sats"], 15_873_016)
+        self.assertEqual(detail["cet"]["hp_sats"], 6_349_206)
+        self.assertEqual(detail["new_lock_sats_per_side"], 15_873_015)
+        # $6,000 top-up at $63,000 (whitepaper section 6.4).
+        self.assertEqual(detail["hp_topup_sats"], 9_523_809)
+        self.assertEqual(new["state"], "PROPOSED")  # no funding supplied
+
+    def test_roll_fails_closed_when_hp_cannot_top_up(self):
+        led = ledger_mod.Ledger()
+        vault = active_vault(led)
+        att = attestation(vault["vault_id"], 6_300_000)
+        old, new, detail = led.roll(
+            vault["vault_id"], att, ORACLE_PK, now=CREATED + 3600,
+            hp_available_topup_sats=9_523_808)  # one satoshi short
+        self.assertIsNone(new)
+        self.assertTrue(detail["fail_closed"])
+        self.assertEqual(old["state"], "SETTLED")
+        self.assertTrue(old["redeemable_immediately"])
+        self.assertEqual(len(led.data["vaults"]), 1)
+
+    def test_full_cycle_settle_then_roll_then_settle(self):
+        # WP4 acceptance cycle across vaults: propose -> fund ->
+        # activate -> settle, and propose -> ... -> roll -> settle.
+        led = ledger_mod.Ledger()
+        v1 = active_vault(led)
+        led.settle(v1["vault_id"], attestation(v1["vault_id"], 9_900_000),
+                   ORACLE_PK, now=CREATED + 3600)
+        v2 = active_vault(led, created_at=CREATED + 7200)
+        _, v3, _ = led.roll(
+            v2["vault_id"],
+            attestation(v2["vault_id"], 11_700_000, end=CREATED + 10_800),
+            ORACLE_PK, now=CREATED + 10_800,
+            new_funding=dict(user_txid="fixture-u3", hp_txid="fixture-h3",
+                             user_confirmations=1, hp_confirmations=1,
+                             mode="offline-fixture"))
+        # Second leg of the spec roll chain: $117,000 -> $81,000.
+        att = attestation(v3["vault_id"], 8_100_000, end=CREATED + 14_400)
+        settled, cet = led.settle(v3["vault_id"], att, ORACLE_PK,
+                                  now=CREATED + 14_400)
+        self.assertEqual(settled["state"], "SETTLED")
+        self.assertEqual(cet["user_sats"] + cet["hp_sats"],
+                         v3["total_sats"])
+        states = [(e["from"], e["to"]) for e in led.data["events"]]
+        for expected in [("PROPOSED", "FUNDED"), ("FUNDED", "ACTIVE"),
+                         ("ACTIVE", "SETTLING"), ("SETTLING", "SETTLED"),
+                         ("ACTIVE", "ROLLING"), ("ROLLING", "SETTLED")]:
+            self.assertIn(expected, states)
+
+
+class TestPersistenceAndCli(unittest.TestCase):
+    def test_ledger_persists_and_reloads(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = os.path.join(tmp, "ledger.json")
+            led = ledger_mod.Ledger(path)
+            vault = active_vault(led)
+            reloaded = ledger_mod.Ledger(path)
+            self.assertEqual(reloaded.status(vault["vault_id"])["state"],
+                             "ACTIVE")
+            self.assertEqual(reloaded.data["insurance_fund_cents"], 500)
+            self.assertTrue(reloaded.data["events"])
+
+    def test_cli_offline_fixture_cycle(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            ledger_path = os.path.join(tmp, "ledger.json")
+
+            def run(*argv):
+                proc = subprocess.run(
+                    [sys.executable, os.path.join(CLI_DIR, "satd.py"),
+                     "--ledger", ledger_path, *argv],
+                    capture_output=True, text=True, timeout=60)
+                self.assertEqual(proc.returncode, 0, proc.stderr)
+                return json.loads(proc.stdout)
+
+            vault = run("propose", "--user-pubkey", USER_PK.hex(),
+                        "--hp-pubkey", HP_PK.hex(),
+                        "--oracle-pubkey", ORACLE_PK.hex(),
+                        "--created-at", str(CREATED))
+            vid = vault["vault_id"]
+            run("fund", vid, "--user-txid", "fixture-u",
+                "--hp-txid", "fixture-h", "--mode", "offline-fixture")
+            run("activate", vid)
+            att_path = os.path.join(tmp, "att.json")
+            with open(att_path, "w") as f:
+                json.dump(attestation(vid, 9_900_000), f)
+            out = run("settle", vid, "--attestation", att_path,
+                      "--oracle-pubkey", ORACLE_PK.hex(),
+                      "--now", str(CREATED + 3600),
+                      "--cet-txid", "fixture-cet")
+            self.assertEqual(out["cet"]["user_sats"], 10_101_010)
+            status = run("status")
+            self.assertEqual(status["vaults"][0]["state"], "SETTLED")
+            self.assertEqual(status["insurance_fund_cents"], 500)
+
+
+# WP6 gap-crash rows (PHASE1_PLAN.md WP6; spec section 7): one $10,000
+# vault at $90,000, fund seeded at the 10.5% BTC target for that vault
+# (1,166,667 sats). Amounts are 1/1000 of the $10,000,000-supply rows
+# in simulate.py; the percentages are identical.
+GAP_ROWS = [
+    # P1 cents, owed, shortfall, fund paid, remaining, haircut_bps (ceil)
+    (4_275_000, 23_391_813, 1_169_591, 1_166_667, 2_924, 2),      # $42,750
+    (4_000_000, 25_000_000, 2_777_778, 1_166_667, 1_611_111, 645),  # $40,000
+    (3_000_000, 33_333_333, 11_111_111, 1_166_667, 9_944_444, 2_984),  # $30,000
+]
+
+
+class TestGapDefault(unittest.TestCase):
+    def test_fund_target_matches_simulate(self):
+        self.assertEqual(
+            ledger_mod.fund_target_sats(MINT_CENTS, P0_CENTS), 1_166_667)
+        # 10.5% of $10,000,000 supply at $90,000 = 11.67 BTC (spec s.7).
+        self.assertEqual(
+            ledger_mod.fund_target_sats(1_000_000_000, P0_CENTS),
+            1_166_666_667)
+        self.assertAlmostEqual(
+            simulate.fund_target_btc(10_000_000, 0.105, 90_000),
+            1_166_666_667 / 1e8, places=8)
+
+    def test_gap_rows_match_simulate(self):
+        for p1, owed, shortfall, paid, remaining, bps in GAP_ROWS:
+            led = ledger_mod.Ledger()
+            vault = active_vault(led)
+            led.seed_insurance_fund_sats(
+                ledger_mod.fund_target_sats(MINT_CENTS, P0_CENTS),
+                note="WP6 demo seed, 10.5% target")
+            att = attestation(vault["vault_id"], p1,
+                              attestation_type="default")
+            defaulted, detail = led.gap_default(
+                vault["vault_id"], att, ORACLE_PK, now=CREATED + 3600)
+            self.assertEqual(defaulted["state"], "DEFAULTED", f"P1={p1}")
+            self.assertEqual(detail["owed_sats"], owed, f"P1={p1}")
+            self.assertEqual(detail["shortfall_sats"], shortfall, f"P1={p1}")
+            self.assertEqual(detail["fund_paid_sats"], paid, f"P1={p1}")
+            self.assertEqual(detail["remaining_shortfall_sats"], remaining,
+                             f"P1={p1}")
+            self.assertEqual(detail["haircut_bps"], bps, f"P1={p1}")
+            self.assertEqual(detail["hp_sats"], 0)
+            self.assertEqual(detail["user_sats"], 22_222_222 + paid)
+            self.assertEqual(led.data["insurance_fund_sats"], 0)
+            self.assertEqual(led.data["haircuts"][0]["haircut_bps"], bps)
+            # Cross-check the USD split against simulate.py on the
+            # $10,000,000-supply ledger (1000x this vault), within a
+            # cent per vault of integer-satoshi rounding.
+            ref_paid, ref_remaining, ref_haircut = \
+                simulate.apply_insurance_fund_btc(
+                    10_000_000,
+                    simulate.fund_target_btc(10_000_000, 0.105, 90_000),
+                    p1 / 100,
+                    simulate.shortfall(10_000_000, 90_000, p1 / 100))
+            self.assertAlmostEqual(paid / 1e8 * (p1 / 100),
+                                   ref_paid / 1000, delta=0.01)
+            self.assertAlmostEqual(remaining / 1e8 * (p1 / 100),
+                                   ref_remaining / 1000, delta=0.01)
+            self.assertAlmostEqual(
+                remaining / 1e8 * (p1 / 100) / 10_000, ref_haircut,
+                delta=0.0001)
+
+    def test_gap_guards_state_unchanged(self):
+        led = ledger_mod.Ledger()
+        vault = active_vault(led)
+        vid = vault["vault_id"]
+        led.seed_insurance_fund_sats(1_166_667, note="demo")
+        # A settlement attestation cannot default the vault, even
+        # below the floor.
+        with self.assertRaises(ledger_mod.LedgerError):
+            led.gap_default(vid, attestation(vid, 4_275_000), ORACLE_PK,
+                            now=CREATED + 3600)
+        # A default attestation at/above the floor is not a gap.
+        for p1 in (4_500_000, 9_900_000):
+            with self.assertRaises(ledger_mod.LedgerError):
+                led.gap_default(
+                    vid, attestation(vid, p1, attestation_type="default"),
+                    ORACLE_PK, now=CREATED + 3600)
+        # Tampered default attestation: signature no longer valid.
+        tampered = attestation(vid, 4_275_000, attestation_type="default")
+        tampered["price_usd_cents"] = 3_000_000
+        with self.assertRaises(ledger_mod.LedgerError):
+            led.gap_default(vid, tampered, ORACLE_PK, now=CREATED + 3600)
+        self.assertEqual(led.status(vid)["state"], "ACTIVE")
+        self.assertEqual(led.data["insurance_fund_sats"], 1_166_667)
+        self.assertEqual(led.data["haircuts"], [])
+
+    def test_empty_fund_full_haircut_recorded(self):
+        led = ledger_mod.Ledger()
+        vault = active_vault(led)
+        att = attestation(vault["vault_id"], 4_275_000,
+                          attestation_type="default")
+        defaulted, detail = led.gap_default(
+            vault["vault_id"], att, ORACLE_PK, now=CREATED + 3600)
+        self.assertEqual(defaulted["state"], "DEFAULTED")
+        self.assertEqual(detail["fund_paid_sats"], 0)
+        self.assertEqual(detail["remaining_shortfall_sats"], 1_169_591)
+        # $500 on $10,000 = 5.00% = 500 bps (ceil of 500.0001...).
+        self.assertEqual(detail["haircut_bps"], 501)
+        self.assertEqual(led.status()["haircuts"][0]["haircut_bps"], 501)
+
+    def test_cli_seed_fund_and_gap_default(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            ledger_path = os.path.join(tmp, "ledger.json")
+
+            def run(*argv):
+                proc = subprocess.run(
+                    [sys.executable, os.path.join(CLI_DIR, "satd.py"),
+                     "--ledger", ledger_path, *argv],
+                    capture_output=True, text=True, timeout=60)
+                self.assertEqual(proc.returncode, 0, proc.stderr)
+                return json.loads(proc.stdout)
+
+            vault = run("propose", "--user-pubkey", USER_PK.hex(),
+                        "--hp-pubkey", HP_PK.hex(),
+                        "--oracle-pubkey", ORACLE_PK.hex(),
+                        "--created-at", str(CREATED))
+            vid = vault["vault_id"]
+            run("fund", vid, "--user-txid", "fixture-u",
+                "--hp-txid", "fixture-h", "--mode", "offline-fixture")
+            run("activate", vid)
+            seeded = run("seed-fund", "--sats", "1166667",
+                         "--note", "WP6 demo seed")
+            self.assertEqual(seeded["insurance_fund_sats"], 1_166_667)
+            att_path = os.path.join(tmp, "att.json")
+            with open(att_path, "w") as f:
+                json.dump(attestation(vid, 4_000_000,
+                                      attestation_type="default"), f)
+            out = run("gap-default", vid, "--attestation", att_path,
+                      "--oracle-pubkey", ORACLE_PK.hex(),
+                      "--now", str(CREATED + 3600))
+            self.assertEqual(out["vault"]["state"], "DEFAULTED")
+            self.assertEqual(out["detail"]["haircut_bps"], 645)
+            status = run("status")
+            self.assertEqual(status["insurance_fund_sats"], 0)
+            self.assertEqual(status["haircuts"][0]["haircut_bps"], 645)
+
+
+class TestOraclePinning(unittest.TestCase):
+    """The signer must be the oracle key bound at propose time.
+
+    oracle_set_id is only a field inside the signed JSON, so before
+    this guard a fresh key could copy the vault's set id, sign a fake
+    price, pass its own pubkey in, and pin itself (premise check
+    2026-12-12: forged settlement at the floor was accepted).
+    """
+
+    EVIL_PK = bip340.pubkey_from_secret((99).to_bytes(32, "big"))
+
+    def forged(self, vault, price_cents, attestation_type="settlement"):
+        kw = dict(oracle_set_id_hex=vault["oracle_set_id"],
+                  vault_id_hex=vault["vault_id"],
+                  attestation_type=attestation_type,
+                  price_cents=price_cents,
+                  twap_start=CREATED, twap_end=CREATED + 3600,
+                  sources=["binance", "coinbase", "kraken", "bitstamp"])
+        kw["oracle_" + "secret"] = (99).to_bytes(32, "big")
+        return oracle.build_attestation(**kw)
+
+    def test_fresh_signer_settlement_refused_state_unchanged(self):
+        led = ledger_mod.Ledger()
+        vault = active_vault(led)
+        att = self.forged(vault, 4_500_000)  # floor: user takes all
+        with self.assertRaises(ledger_mod.LedgerError):
+            led.settle(vault["vault_id"], att, self.EVIL_PK,
+                       now=CREATED + 3600)
+        self.assertEqual(led.status(vault["vault_id"])["state"], "ACTIVE")
+        self.assertEqual(led.status()["oracle_unpinned_vaults"], [])
+
+    def test_fresh_signer_gap_default_refused_fund_untouched(self):
+        led = ledger_mod.Ledger()
+        vault = active_vault(led)
+        led.seed_insurance_fund_sats(1_166_667, note="demo")
+        att = self.forged(vault, 4_000_000, attestation_type="default")
+        with self.assertRaises(ledger_mod.LedgerError):
+            led.gap_default(vault["vault_id"], att, self.EVIL_PK,
+                            now=CREATED + 3600)
+        self.assertEqual(led.status(vault["vault_id"])["state"], "ACTIVE")
+        self.assertEqual(led.status()["insurance_fund_sats"], 1_166_667)
+
+    def test_tampered_pin_refused_and_flagged(self):
+        led = ledger_mod.Ledger()
+        vault = active_vault(led)
+        # Hand-edited record: stored key no longer hashes to the set id.
+        led.data["vaults"][vault["vault_id"]]["oracle_pubkey"] = \
+            self.EVIL_PK.hex()
+        att = attestation(vault["vault_id"], 9_900_000)
+        with self.assertRaises(ledger_mod.LedgerError):
+            led.settle(vault["vault_id"], att, ORACLE_PK,
+                       now=CREATED + 3600)
+        self.assertEqual(led.status()["oracle_unpinned_vaults"],
+                         [vault["vault_id"]])
+
+
+class TestCetEvidence(unittest.TestCase):
+    """Premise check 2026-12-12: settlement booked a bare txid.
+
+    Funding evidence was bound to the vault address, but a
+    Signet-funded vault settled against any well-formed --cet-txid
+    (reproduced: 'ef'*32 accepted, vault SETTLED) or none at all --
+    redeem fee charged, insurance fund drawable, roll successor
+    opened -- with nothing proving the CET spent the two funding
+    outpoints or paid the section 8 split to the parties. Now the
+    funding mode decides: signet vaults need node-read CET evidence,
+    fixture vaults accept only fixture- CET ids.
+    """
+
+    USER_PAYOUT = ("tb1pmfr3p9j00pfxjh0zmgp99y8zftmd3s5pmedqhyptwy6"
+                   "lm87hf5ssk79hv2")
+    HP_PAYOUT = ("tb1pet7ep3czdu9k4wvdlz2fp5p8x2yp7t6ttyqg2c6cmh0"
+                 "lgeuu9lasvfnc28")
+
+    def signet_active(self, led, created_at=CREATED):
+        vault = led.propose(user_pubkey33=USER_PK, hp_pubkey33=HP_PK,
+                            oracle_pubkey32=ORACLE_PK,
+                            mint_cents=MINT_CENTS, p0_cents=P0_CENTS,
+                            created_at=created_at)
+        addr = vault["funding_address"]
+        led.fund(vault["vault_id"], user_txid="ab" * 32,
+                 hp_txid="cd" * 32, user_confirmations=1,
+                 hp_confirmations=1, mode="signet",
+                 user_funding_output={"address": addr,
+                                      "sats": 11_111_111, "vout": 0},
+                 hp_funding_output={"address": addr,
+                                    "sats": 11_111_111, "vout": 1},
+                 now=created_at)
+        led.activate(vault["vault_id"], now=created_at)
+        return led.status(vault["vault_id"])
+
+    def evidence(self, user_sats, hp_paid, confirmations=1):
+        outputs = [{"address": self.USER_PAYOUT, "sats": user_sats}]
+        if hp_paid is not None:
+            outputs.append({"address": self.HP_PAYOUT,
+                            "sats": hp_paid})
+        return {
+            "confirmations": confirmations,
+            "inputs": [{"txid": "ab" * 32, "vout": 0},
+                       {"txid": "cd" * 32, "vout": 1}],
+            "outputs": outputs,
+        }
+
+    def test_payout_addresses_golden(self):
+        # Cross-pinned in satd-vault tx.rs (scriptPubKey hex).
+        self.assertEqual(vault_address.payout_address(USER_PK),
+                         self.USER_PAYOUT)
+        self.assertEqual(vault_address.payout_address(HP_PK),
+                         self.HP_PAYOUT)
+        led = ledger_mod.Ledger()
+        vault = self.signet_active(led)
+        self.assertEqual(vault["user_payout_address"], self.USER_PAYOUT)
+        self.assertEqual(vault["hp_payout_address"], self.HP_PAYOUT)
+
+    def test_signet_settle_needs_bound_cet_evidence(self):
+        led = ledger_mod.Ledger()
+        vault = self.signet_active(led)
+        vid = vault["vault_id"]
+        att = attestation(vid, 9_900_000)  # +10%: 10,101,010/12,121,212
+        good = self.evidence(10_101_010, 12_121_212 - 212)
+        bad_variants = [
+            dict(),                                   # no CET at all
+            dict(cet_txid="ef" * 32),                 # bare bogus txid
+            dict(cet_txid="fixture-cet"),             # fixture id
+            dict(cet_txid="ef" * 32,
+                 cet_evidence=self.evidence(10_101_010, 12_121_000,
+                                            confirmations=0)),
+            dict(cet_txid="ef" * 32, cet_evidence={
+                **good, "inputs": [{"txid": "ab" * 32, "vout": 0},
+                                   {"txid": "cd" * 32, "vout": 2}]}),
+            dict(cet_txid="ef" * 32,
+                 cet_evidence=self.evidence(10_101_011, 12_121_000)),
+            dict(cet_txid="ef" * 32,
+                 cet_evidence=self.evidence(10_101_010, 12_121_213)),
+            dict(cet_txid="ef" * 32, cet_evidence={
+                **good, "outputs": good["outputs"] + [
+                    {"address": "tb1p" + "q" * 58, "sats": 1}]}),
+        ]
+        for kwargs in bad_variants:
+            with self.assertRaises(ledger_mod.LedgerError):
+                led.settle(vid, att, ORACLE_PK, now=CREATED + 3600,
+                           **kwargs)
+            self.assertEqual(led.status(vid)["state"], "ACTIVE")
+        settled, cet = led.settle(vid, att, ORACLE_PK,
+                                  now=CREATED + 3600,
+                                  cet_txid="ef" * 32,
+                                  cet_evidence=good)
+        self.assertEqual(settled["state"], "SETTLED")
+        evidence = settled["settlement"]["cet_evidence"]
+        self.assertEqual(evidence["fee_sats"], 212)
+        self.assertEqual(evidence["user_paid_sats"], 10_101_010)
+        self.assertEqual(
+            led.status()["settled_without_cet_evidence_vaults"], [])
+
+    def test_fixture_vault_rejects_signet_looking_cet(self):
+        led = ledger_mod.Ledger()
+        vault = active_vault(led)
+        vid = vault["vault_id"]
+        att = attestation(vid, 9_900_000)
+        with self.assertRaises(ledger_mod.LedgerError):
+            led.settle(vid, att, ORACLE_PK, now=CREATED + 3600,
+                       cet_txid="ef" * 32)
+        funding = led.status(vid)["funding"]
+        wrong = {
+            "confirmations": 1,
+            "inputs": [{"txid": funding["user_txid"], "vout": 0},
+                       {"txid": funding["hp_txid"], "vout": 0}],
+            "outputs": [{"address": self.USER_PAYOUT, "sats": 1},
+                        {"address": self.HP_PAYOUT, "sats": 1}],
+        }
+        with self.assertRaises(ledger_mod.LedgerError):
+            led.settle(vid, att, ORACLE_PK, now=CREATED + 3600,
+                       cet_txid="fixture-cet", cet_evidence=wrong)
+        self.assertEqual(led.status(vid)["state"], "ACTIVE")
+        settled, _ = led.settle(vid, att, ORACLE_PK,
+                                now=CREATED + 3600,
+                                cet_txid="fixture-cet")
+        self.assertEqual(settled["state"], "SETTLED")
+        self.assertIsNone(settled["settlement"]["cet_evidence"])
+
+    def test_signet_gap_default_and_roll_need_cet_evidence(self):
+        led = ledger_mod.Ledger()
+        vault = self.signet_active(led)
+        vid = vault["vault_id"]
+        led.seed_insurance_fund_sats(1_166_667, note="demo")
+        att = attestation(vid, 4_000_000, attestation_type="default")
+        with self.assertRaises(ledger_mod.LedgerError):
+            led.gap_default(vid, att, ORACLE_PK, now=CREATED + 3600,
+                            cet_txid="ef" * 32)
+        self.assertEqual(led.status(vid)["state"], "ACTIVE")
+        self.assertEqual(led.status()["insurance_fund_sats"], 1_166_667)
+        # Floor CET: user takes the whole total, no HP output.
+        defaulted, _ = led.gap_default(
+            vid, att, ORACLE_PK, now=CREATED + 3600,
+            cet_txid="ef" * 32,
+            cet_evidence=self.evidence(22_222_222, None))
+        self.assertEqual(defaulted["state"], "DEFAULTED")
+
+        led2 = ledger_mod.Ledger()
+        vault2 = self.signet_active(led2)
+        att2 = attestation(vault2["vault_id"], 11_700_000)  # +30%
+        with self.assertRaises(ledger_mod.LedgerError):
+            led2.roll(vault2["vault_id"], att2, ORACLE_PK,
+                      now=CREATED + 3600, cet_txid="ef" * 32)
+        self.assertEqual(led2.status(vault2["vault_id"])["state"],
+                         "ACTIVE")
+        self.assertEqual(len(led2.status()["vaults"]), 1)
+
+    def test_status_flags_settled_signet_without_evidence(self):
+        led = ledger_mod.Ledger()
+        vault = self.signet_active(led)
+        record = led.data["vaults"][vault["vault_id"]]
+        record["state"] = "SETTLED"  # pre-guard / hand-edited state
+        record["settlement"] = {"cet_txid": "ef" * 32}
+        self.assertEqual(
+            led.status()["settled_without_cet_evidence_vaults"],
+            [vault["vault_id"]])
+
+    def test_cli_cet_evidence_extraction_and_mode(self):
+        import satd
+        tx = {"confirmations": 2,
+              "vin": [{"txid": "ab" * 32, "vout": 0},
+                      {"txid": "cd" * 32, "vout": 1}],
+              "vout": [
+                  {"value": 0.10101010,
+                   "scriptPubKey": {"address": self.USER_PAYOUT}},
+                  {"value": 0.12121000,
+                   "scriptPubKey": {"address": self.HP_PAYOUT}}]}
+        evidence = satd._cet_evidence_from_tx(tx)
+        self.assertEqual(evidence["confirmations"], 2)
+        self.assertEqual(evidence["outputs"][0]["sats"], 10_101_010)
+        self.assertEqual(evidence["outputs"][1]["sats"], 12_121_000)
+
+        class Args:
+            cet_txid = None
+        led = ledger_mod.Ledger()
+        vault = self.signet_active(led)
+        with self.assertRaises(ledger_mod.LedgerError):
+            satd._cet_args(Args(), led, vault["vault_id"])
+        fixture = active_vault(led, created_at=CREATED + 1)
+        Args.cet_txid = "fixture-cet"
+        self.assertEqual(
+            satd._cet_args(Args(), led, fixture["vault_id"]),
+            ("fixture-cet", None))
+
+
+if __name__ == "__main__":
+    unittest.main()

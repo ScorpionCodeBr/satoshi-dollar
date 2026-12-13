@@ -1,0 +1,45 @@
+# SATD Phase 1 single-oracle attestation service (WP3)
+
+Implements DLC_ORACLE_SPEC.md sections 5.2 (price computation), 5.3
+(attestation message format) and 5.4 (circuit breaker) with one signer.
+Python, standard library only. Signet only — no mainnet, no token, no
+real funds.
+
+## Quick start
+
+```sh
+python3 -m unittest discover -s tests   # 25 tests
+python3 attest.py keygen                 # test key, stored outside the repo
+python3 attest.py bootstrap --minutes 60 # rebuild the last hour from candles
+python3 attest.py attest --vault-id <hex> --p0-cents <cents>
+python3 attest.py verify --file runs/<attestation>.json \
+  --oracle-pubkey <hex> --p0-cents <cents>
+```
+
+## What it does
+
+- Fetches spot BTC/USD from Binance, Coinbase, Kraken, Bitstamp; median
+  of available sources; discards any source more than 1% from the
+  median; if the discard empties the set it falls back to the unfiltered
+  median and flags the round (spec §5.2).
+- Computes the 1-hour TWAP from per-minute medians (trapezoid rule) and
+  logs the 15-minute TWAP alongside for the Phase 2 staleness decision
+  (spec §11.6 candidate (a)).
+- Signs the canonical §5.3 attestation JSON with a plain BIP340 Schnorr
+  signature (`bip340.py`, pure Python, cross-checked against the Rust
+  `secp256k1` crate). Refuses to sign a price outside the vault range.
+- Verifies independently: signature, price in range, TWAP window fresh
+  (ends within 10 minutes), at least 3 of 4 sources present.
+- Circuit breaker, reading (b) hour-over-hour (see RUNBOOK.md §3).
+
+## Live status (2026-12-11)
+
+Binance is region-blocked from this environment, so live attestations
+stand on Coinbase + Kraken + Bitstamp. First live attestation:
+1-hour TWAP $46,620.23, 15-minute TWAP $46,543.61, all four §5.3 checks
+pass (`runs/attestation-2026-12-11T061400Z.json`). Section 8 staleness
+vectors reproduce exactly: crash-hour TWAP $76,500, implied payout
+$8,235.29 at a true $63,000.
+
+See `RUNBOOK.md` for the full record, including keys, the breaker
+reading, and how to repeat the acceptance run.

@@ -1,0 +1,954 @@
+# SATD Phase 1 local ledger (PHASE1_PLAN.md WP4 + WP6).
+#
+# Implements the Phase 1 subset of DLC_ORACLE_SPEC.md sections 2 (state
+# machine), 3 (vault terms), 4.2/4.3 (CET grid settlement), 6.2 (roll),
+# 7 (insurance-fund draw on a gap crash, WP6) and 9 (rollup interface,
+# stubbed by this ledger). The ledger is
+# accounting only: it never holds BTC, never broadcasts, and mints no
+# token. On-chain facts (funding confirmations, CET txids) enter only
+# as records supplied by the caller; see satd.py for how the CLI
+# verifies funding against a Signet node, and for the clearly labelled
+# offline-fixture mode used until faucet coins exist.
+#
+# Payout math mirrors prototype/satd-vault/src/cet.rs exactly (integer
+# satoshis, round-half-up user share, nearest 0.5% CET step) and is
+# cross-checked against simulate.py in the tests. Every dollar figure
+# in the tests is a spec section 8 vector.
+#
+# Signet only. No mainnet, no token, no real funds.
+
+import json
+import os
+import sys
+import time
+
+sys.path.insert(
+    0,
+    os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))),
+                 "satd-oracle"),
+)
+import oracle  # noqa: E402
+
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+import vault_address  # noqa: E402
+
+SATS_PER_BTC = 100_000_000
+MATURITY_SECONDS = 604_800  # 7 days, spec section 3
+ROLL_TRIGGER_BPS = 3_000
+RANGE_MIN_BPS = 5_000
+RANGE_MAX_BPS = 20_000
+CET_STEP_BPS = 50
+CET_COUNT = 301
+MINT_FEE_BPS = 10
+REDEEM_FEE_BPS = 10
+STABILITY_FEE_BPS_ANNUAL = 300
+FUND_SHARE_MINT_REDEEM_BPS = 5_000   # 50% of mint/redeem fees, spec section 7
+FUND_SHARE_STABILITY_BPS = 2_000     # 20% of the stability fee
+FUND_TARGET_BPS = 1_050              # 10.5% of supply, held in BTC (spec s.7)
+
+# Spec section 2: exactly these transitions, no other path.
+TRANSITIONS = {
+    "PROPOSED": {"FUNDED", "CANCELLED"},
+    "FUNDED": {"ACTIVE", "CANCELLED"},
+    "ACTIVE": {"SETTLING", "ROLLING"},
+    "SETTLING": {"SETTLED", "DEFAULTED"},
+    "ROLLING": {"SETTLED"},
+    "SETTLED": set(),
+    "CANCELLED": set(),
+    "DEFAULTED": set(),
+}
+
+
+class LedgerError(Exception):
+    """A rejected operation. The ledger state is left unchanged."""
+
+
+def collateral_sats(mint_cents, p0_cents):
+    """C_sats per side: floor(M_cents / P0_cents * 1e8), spec section 3."""
+    return mint_cents * SATS_PER_BTC // p0_cents
+
+
+def owed_sats(mint_cents, p1_cents):
+    """Satoshis the user is owed at a price: round_half_up(M / P1),
+    unclamped. Below the DLC floor this exceeds the vault total —
+    the excess is the gap-crash shortfall (spec section 7)."""
+    num = mint_cents * SATS_PER_BTC
+    return (2 * num + p1_cents) // (2 * p1_cents)
+
+
+def settle_sats(mint_cents, total_sats, p1_cents):
+    """Exact split at a price, mirroring satd-vault cet.rs::settle_sats.
+
+    user = round_half_up(M_cents * 1e8 / p1_cents), clamped to
+    [0, total]; hp = total - user, so user + hp == total always.
+    """
+    user = min(owed_sats(mint_cents, p1_cents), total_sats)
+    return user, total_sats - user
+
+
+def fund_target_sats(supply_cents, p0_cents, fund_bps=FUND_TARGET_BPS):
+    """Insurance-fund target in satoshis: fund_bps of supply, valued
+    at the entry price, round-half-up. Mirrors
+    simulate.py::fund_target_btc (10.5% of a $10,000 vault at $90,000
+    is 1,166,667 sats; of $10,000,000 supply, 11.67 BTC). The fund is
+    held in BTC, so at a crash price P1 it pays fund_sats marked at
+    P1, not its entry-price value (adversarial review C2)."""
+    num = supply_cents * fund_bps * SATS_PER_BTC
+    den = 10_000 * p0_cents
+    return (2 * num + den) // (2 * den)
+
+
+def cet_for_price(mint_cents, p0_cents, total_sats, p1_cents):
+    """The CET that settles a price: nearest 0.5% grid step, or None
+    outside [0.5x, 2.0x] of P0 (spec section 4.2). Mirrors
+    satd-vault cet.rs::cet_for_price, including the boundary rule: a
+    price one cent outside the floor/cap grid price has no CET."""
+    def grid_price(step):
+        bps = RANGE_MIN_BPS + step * CET_STEP_BPS
+        return (p0_cents * bps + 5_000) // 10_000, bps
+
+    floor_price, _ = grid_price(0)
+    cap_price, _ = grid_price(CET_COUNT - 1)
+    if p1_cents < floor_price or p1_cents > cap_price:
+        return None
+    bps = (p1_cents * 10_000 + p0_cents // 2) // p0_cents
+    step = ((bps - RANGE_MIN_BPS) + CET_STEP_BPS // 2) // CET_STEP_BPS
+    price_cents, price_bps = grid_price(step)
+    user, hp = settle_sats(mint_cents, total_sats, price_cents)
+    return {
+        "step": step,
+        "price_bps": price_bps,
+        "price_cents": price_cents,
+        "user_sats": user,
+        "hp_sats": hp,
+    }
+
+
+class Ledger:
+    """JSON-file ledger: vaults, fee/fund accounting, transition log.
+
+    Every state transition appends an event with the vault id, the
+    attestation (when one caused it), and the Signet transaction ids
+    known at that point (PHASE1_PLAN.md WP4 acceptance). Offline
+    fixture ids are stored with their mode so they can never be
+    mistaken for Signet transactions.
+    """
+
+    def __init__(self, path=None):
+        self.path = path
+        if path and os.path.exists(path):
+            with open(path) as f:
+                self.data = json.load(f)
+            # WP6 fields, absent in pre-WP6 ledger files.
+            self.data.setdefault("insurance_fund_sats", 0)
+            self.data.setdefault("insurance_fund_seeds", [])
+            self.data.setdefault("haircuts", [])
+        else:
+            self.data = {
+                "version": 1,
+                "vaults": {},
+                "events": [],
+                # Accounting only, in USD cents of fee income earmarked
+                # for the fund (spec section 7: fee income accrues in
+                # SATD and is converted to BTC via the redeem path;
+                # that conversion is not modelled in Phase 1).
+                "insurance_fund_cents": 0,
+                # The fund itself, in satoshis (spec section 7: held
+                # in BTC). Seeded explicitly for the WP6 demo; fee
+                # conversion into it is not modelled in Phase 1.
+                "insurance_fund_sats": 0,
+                "insurance_fund_seeds": [],
+                "haircuts": [],
+            }
+
+    def save(self):
+        if not self.path:
+            return
+        tmp = self.path + ".tmp"
+        with open(tmp, "w") as f:
+            json.dump(self.data, f, indent=2, sort_keys=True)
+            f.write("\n")
+        os.replace(tmp, self.path)
+
+    # -- internals -----------------------------------------------------
+
+    def _vault(self, vault_id_hex):
+        try:
+            return self.data["vaults"][vault_id_hex]
+        except KeyError:
+            raise LedgerError(f"unknown vault: {vault_id_hex}") from None
+
+    def _transition(self, vault, new_state, *, attestation=None,
+                    txids=None, detail=None, now=None):
+        old = vault["state"]
+        if new_state not in TRANSITIONS[old]:
+            raise LedgerError(
+                f"illegal transition {old} -> {new_state} "
+                f"for vault {vault['vault_id']}"
+            )
+        vault["state"] = new_state
+        self.data["events"].append({
+            "ts": int(time.time()) if now is None else int(now),
+            "vault_id": vault["vault_id"],
+            "from": old,
+            "to": new_state,
+            "attestation": attestation,
+            "txids": txids or {},
+            "detail": detail or {},
+        })
+
+    def _charge_fee(self, vault, kind, fee_cents, fund_share_bps):
+        fund_cents = fee_cents * fund_share_bps // 10_000
+        self.data["insurance_fund_cents"] += fund_cents
+        vault["fees"].append({
+            "kind": kind,
+            "fee_cents": fee_cents,
+            "to_insurance_fund_cents": fund_cents,
+        })
+        return fund_cents
+
+    def _pinned_oracle_pubkey(self, vault):
+        """The oracle key bound at propose time, or None if the record
+        is missing it or its set id does not hash from it (pre-guard or
+        hand-edited state)."""
+        try:
+            pinned = bytes.fromhex(vault.get("oracle_pubkey") or "")
+            vault_address.validate_xonly_pubkey(pinned)
+        except (ValueError, vault_address.VaultAddressError):
+            return None
+        if oracle.oracle_set_id(pinned).hex() != vault.get("oracle_set_id"):
+            return None
+        return pinned
+
+    def _verify_attestation(self, vault, attestation, oracle_pubkey32, now):
+        if attestation.get("vault_id") != vault["vault_id"]:
+            raise LedgerError("attestation vault_id does not match the vault")
+        if attestation.get("oracle_set_id") != vault["oracle_set_id"]:
+            raise LedgerError("attestation oracle_set_id does not match the vault")
+        # The signer must be the oracle key bound at propose time, not
+        # whichever key the caller hands in: oracle_set_id is only a
+        # field inside the signed JSON, so a fresh key could copy the
+        # vault's set id, sign a fake price, and pin itself (premise
+        # check 2026-12-12: forged settlement at the floor accepted).
+        pinned = self._pinned_oracle_pubkey(vault)
+        if pinned is None:
+            raise LedgerError(
+                "vault has no pinned oracle key; attestation refused")
+        if bytes(oracle_pubkey32) != pinned:
+            raise LedgerError(
+                "oracle pubkey does not match the key pinned at propose")
+        failures = oracle.verify_attestation(
+            attestation, pinned, vault["p0_cents"], now=now)
+        if failures:
+            raise LedgerError(
+                "attestation rejected: " + "; ".join(failures))
+
+    def _verify_cet_evidence(self, vault, cet_txid, cet_evidence,
+                             user_sats, hp_sats):
+        """Bind a settlement to the CET that actually spent the lock.
+
+        Premise check 2026-12-12: funding evidence was bound to the
+        vault address, but settlement booked any well-formed
+        `--cet-txid` -- or none -- so a Signet-funded vault settled
+        in the ledger (redeem fee charged, fund drawable on a gap
+        default, roll successor opened) against a CET that may not
+        exist, may spend other UTXOs, or may pay anyone any split,
+        while the real lock sat untouched. The mode comes from the
+        vault's recorded funding, never from the caller, so a
+        Signet vault cannot be settled down the fixture path:
+
+        - signet funding: `cet_txid` is required and `cet_evidence`
+          {confirmations, inputs, outputs} read from the node must
+          show >= 1 confirmation, exactly the two funding outpoints
+          as inputs, and exactly the CET outputs -- user paid
+          exactly `user_sats` at the user payout address derived
+          from the recorded key, HP paid at most `hp_sats` at the
+          HP payout address (the difference is the miner fee, which
+          the fee rule takes from the HP share; a missing HP output
+          is accepted only when `hp_sats` is 0, the floor CET).
+        - offline-fixture funding: a recorded CET id must carry the
+          fixture- prefix (a Signet-looking id would let a fixture
+          run pass as on-chain); evidence is optional, but when
+          supplied it is checked the same way.
+
+        Returns the evidence record to store, or None. Every refusal
+        leaves the ledger unchanged: callers verify before any
+        transition."""
+        funding = vault.get("funding") or {}
+        mode = funding.get("mode")
+        if mode == "signet":
+            if not cet_txid:
+                raise LedgerError(
+                    "signet-funded vault settles only against a "
+                    "broadcast CET: --cet-txid is required")
+            self._check_signet_txid(cet_txid, "cet")
+            if cet_evidence is None:
+                raise LedgerError(
+                    "signet settlement needs CET evidence "
+                    "(confirmations, inputs, outputs read from the "
+                    "node); a txid alone does not prove the lock "
+                    "was spent on this split")
+        elif mode == "offline-fixture":
+            if cet_txid and not cet_txid.startswith("fixture-"):
+                raise LedgerError(
+                    "offline-fixture vault: cet txid must start "
+                    "with 'fixture-'; a Signet-looking id would let "
+                    "a fixture run pass as on-chain")
+            if cet_evidence is None:
+                self._check_cet_txid(cet_txid)
+                return None
+        else:
+            raise LedgerError(
+                f"vault funding mode {mode!r} cannot settle")
+        self._check_cet_txid(cet_txid)
+        confirmations = cet_evidence.get("confirmations")
+        if not isinstance(confirmations, int) or confirmations < 1:
+            raise LedgerError(
+                "CET needs at least 1 confirmation "
+                f"(got {confirmations!r})")
+        expected_inputs = []
+        for role in ("user", "hp"):
+            output = funding.get(f"{role}_output") or {}
+            expected_inputs.append(
+                (funding.get(f"{role}_txid"), output.get("vout")))
+        actual_inputs = [
+            (i.get("txid"), i.get("vout"))
+            for i in cet_evidence.get("inputs") or []]
+        # Fixture funding may record no vout; then only the txids
+        # can be bound. Signet funding always records both.
+        if any(vout is None for _, vout in expected_inputs):
+            matches = sorted(t for t, _ in actual_inputs) == sorted(
+                t for t, _ in expected_inputs)
+        else:
+            matches = sorted(actual_inputs) == sorted(expected_inputs)
+        if not matches:
+            raise LedgerError(
+                f"CET inputs {actual_inputs} are not this vault's "
+                f"funding outpoints {expected_inputs}")
+        try:
+            user_address = vault_address.payout_address(
+                bytes.fromhex(vault["user_pubkey"]))
+            hp_address = vault_address.payout_address(
+                bytes.fromhex(vault["hp_pubkey"]))
+        except (vault_address.VaultAddressError, ValueError) as exc:
+            raise LedgerError(
+                f"vault keys do not derive payout addresses: {exc}"
+            ) from None
+        for role, stored, derived in (
+                ("user", vault.get("user_payout_address"), user_address),
+                ("hp", vault.get("hp_payout_address"), hp_address)):
+            if stored is not None and stored != derived:
+                raise LedgerError(
+                    f"stored {role}_payout_address does not match "
+                    "the address derived from the vault keys; "
+                    "refusing to settle")
+        outputs = cet_evidence.get("outputs") or []
+        by_address = {}
+        for output in outputs:
+            address = output.get("address")
+            if address in by_address:
+                raise LedgerError(
+                    f"CET pays {address} twice; exactly the user "
+                    "and HP payout outputs are expected")
+            by_address[address] = output.get("sats")
+        if set(by_address) - {user_address, hp_address}:
+            raise LedgerError(
+                "CET pays an address that is neither party's "
+                f"payout address: {sorted(by_address)}")
+        if by_address.get(user_address) != user_sats:
+            raise LedgerError(
+                f"CET pays the user {by_address.get(user_address)} "
+                f"sats, not the CET payout {user_sats} sats")
+        hp_paid = by_address.get(hp_address)
+        if hp_paid is None:
+            if hp_sats != 0:
+                raise LedgerError(
+                    "CET has no HP payout output but the HP share "
+                    f"is {hp_sats} sats")
+            hp_paid = 0
+        if not isinstance(hp_paid, int) or not 0 <= hp_paid <= hp_sats:
+            raise LedgerError(
+                f"CET pays the HP {hp_paid!r} sats, outside "
+                f"[0, {hp_sats}] (fee comes from the HP share)")
+        return {
+            "mode": mode,
+            "confirmations": confirmations,
+            "inputs": [{"txid": t, "vout": v}
+                       for t, v in actual_inputs],
+            "user_payout_address": user_address,
+            "user_paid_sats": user_sats,
+            "hp_payout_address": hp_address,
+            "hp_paid_sats": hp_paid,
+            "fee_sats": hp_sats - hp_paid,
+        }
+
+    def _settle_at(self, vault, attestation, oracle_pubkey32, now,
+                   cet_txid=None, cet_evidence=None):
+        """ACTIVE -> SETTLING -> SETTLED at the attested price's CET."""
+        self._verify_attestation(vault, attestation, oracle_pubkey32, now)
+        p1_cents = attestation["price_usd_cents"]
+        cet = cet_for_price(vault["mint_cents"], vault["p0_cents"],
+                            vault["total_sats"], p1_cents)
+        if cet is None:  # verify_attestation already bounds the price
+            raise LedgerError(f"no CET exists for price {p1_cents} cents")
+        evidence = self._verify_cet_evidence(
+            vault, cet_txid, cet_evidence,
+            cet["user_sats"], cet["hp_sats"])
+        txids = {"cet": cet_txid} if cet_txid else {}
+        self._transition(vault, "SETTLING", attestation=attestation,
+                         txids=txids, now=now)
+        vault["settlement"] = {
+            "attested_price_cents": p1_cents,
+            "cet": cet,
+            "cet_txid": cet_txid,
+            "cet_evidence": evidence,
+        }
+        self._transition(vault, "SETTLED", attestation=attestation,
+                         txids=txids,
+                         detail={"user_sats": cet["user_sats"],
+                                 "hp_sats": cet["hp_sats"]},
+                         now=now)
+        return cet
+
+    # -- lifecycle -----------------------------------------------------
+
+    def propose(self, *, user_pubkey33, hp_pubkey33, oracle_pubkey32,
+                mint_cents, p0_cents, created_at=None, rolled_from=None):
+        if mint_cents <= 0 or p0_cents <= 0:
+            raise LedgerError("mint and entry price must be positive")
+        # Keys must be real curve points, and the two vault keys must
+        # differ: a 2-of-2 whose keys are one key is a 1-of-1, and a
+        # non-point key can never sign its half of a CET. Length
+        # checks alone accepted both (premise check 2026-12-12).
+        try:
+            vault_address.parse_compressed_pubkey(user_pubkey33)
+            vault_address.parse_compressed_pubkey(hp_pubkey33)
+            vault_address.validate_xonly_pubkey(oracle_pubkey32)
+            funding = vault_address.funding_address(
+                user_pubkey33, hp_pubkey33)
+        except vault_address.VaultAddressError as exc:
+            raise LedgerError(str(exc)) from None
+        created_at = int(time.time()) if created_at is None else int(created_at)
+        vid = oracle.vault_id(user_pubkey33, hp_pubkey33,
+                              p0_cents, mint_cents, created_at).hex()
+        if vid in self.data["vaults"]:
+            raise LedgerError(f"vault already exists: {vid}")
+        c_sats = collateral_sats(mint_cents, p0_cents)
+        vault = {
+            "vault_id": vid,
+            "state": "PROPOSED",
+            "user_pubkey": user_pubkey33.hex(),
+            "hp_pubkey": hp_pubkey33.hex(),
+            "oracle_pubkey": oracle_pubkey32.hex(),
+            "oracle_set_id": oracle.oracle_set_id(oracle_pubkey32).hex(),
+            "mint_cents": int(mint_cents),
+            "p0_cents": int(p0_cents),
+            "collateral_sats_per_side": c_sats,
+            "total_sats": 2 * c_sats,
+            "created_at": created_at,
+            "maturity_at": created_at + MATURITY_SECONDS,
+            "roll_trigger_bps": ROLL_TRIGGER_BPS,
+            "range_min_bps": RANGE_MIN_BPS,
+            "range_max_bps": RANGE_MAX_BPS,
+            "mint_fee_bps": MINT_FEE_BPS,
+            "redeem_fee_bps": REDEEM_FEE_BPS,
+            "stability_fee_bps_annual": STABILITY_FEE_BPS_ANNUAL,
+            "rolled_from": rolled_from,
+            # The one address funding may pay (spec section 4.1):
+            # MuSig2 aggregate -> Taproot output key -> Signet P2TR,
+            # derived at propose time and re-derived at fund time so
+            # a tampered record cannot redirect the lock.
+            "funding_address": funding["address"],
+            "funding_aggregate_pubkey": funding["aggregate_pubkey"],
+            "funding_output_key": funding["output_key"],
+            # CET payout destinations, derived from each party key
+            # (tx.rs::payout_script_pubkey) and re-derived when CET
+            # evidence is verified, so a tampered record cannot
+            # redirect the settlement split.
+            "user_payout_address": vault_address.payout_address(
+                user_pubkey33),
+            "hp_payout_address": vault_address.payout_address(
+                hp_pubkey33),
+            "funding": None,
+            "satd_minted_cents": 0,
+            "fees": [],
+            "settlement": None,
+            "redeemable_immediately": False,
+        }
+        self.data["vaults"][vid] = vault
+        self.data["events"].append({
+            "ts": created_at, "vault_id": vid, "from": None,
+            "to": "PROPOSED", "attestation": None, "txids": {},
+            "detail": {"rolled_from": rolled_from},
+        })
+        self.save()
+        return vault
+
+    # -- txid uniqueness / binding guards (premise check 2026-12-12) --
+    #
+    # Before these guards the same funding txid could be booked for
+    # both sides of one vault and again for a second vault, minting
+    # SATD twice against one lock (or none: signet mode checked only
+    # that some tx with that id had a confirmation, never that it
+    # paid this vault's address the collateral amount). One txid now
+    # backs exactly one role in exactly one vault, and signet funding
+    # must carry the output evidence (address + sats + vout) the CLI
+    # read from the node.
+
+    def _booked_txids(self):
+        """txid -> (vault_id, role) for every funding/CET txid booked."""
+        booked = {}
+        for v in self.data["vaults"].values():
+            funding = v.get("funding") or {}
+            for role in ("user_txid", "hp_txid"):
+                if funding.get(role):
+                    booked.setdefault(funding[role], []).append(
+                        (v["vault_id"], role))
+            settlement = v.get("settlement") or {}
+            if settlement.get("cet_txid"):
+                booked.setdefault(settlement["cet_txid"], []).append(
+                    (v["vault_id"], "cet_txid"))
+        return booked
+
+    def _check_txid_free(self, txid, role):
+        holders = self._booked_txids().get(txid)
+        if holders:
+            raise LedgerError(
+                f"{role} txid {txid} is already booked for "
+                + ", ".join(f"vault {vid} ({r})" for vid, r in holders)
+                + "; one transaction backs one role in one vault")
+
+    @staticmethod
+    def _check_signet_txid(txid, role):
+        if not (len(txid) == 64
+                and all(c in "0123456789abcdef" for c in txid.lower())
+                and txid == txid.lower()):
+            raise LedgerError(
+                f"{role} txid must be 64 lowercase hex in signet mode")
+
+    def _check_cet_txid(self, cet_txid):
+        """A recorded CET txid must be well-formed and unbooked.
+        Fixture CET ids stay legal in fixture runs (labelled, never
+        Signet); anything else must be 64 lowercase hex."""
+        if cet_txid is None:
+            return
+        if not cet_txid.startswith("fixture-"):
+            self._check_signet_txid(cet_txid, "cet")
+        self._check_txid_free(cet_txid, "cet")
+
+    def _bound_funding_address(self, vault):
+        """Re-derive the funding address from the recorded keys and
+        refuse if the stored record disagrees (tampered state) or the
+        keys no longer derive (legacy/hand-edited record)."""
+        try:
+            derived = vault_address.funding_address(
+                bytes.fromhex(vault["user_pubkey"]),
+                bytes.fromhex(vault["hp_pubkey"]))
+        except (vault_address.VaultAddressError, ValueError) as exc:
+            raise LedgerError(
+                f"vault keys do not derive a funding address: {exc}"
+            ) from None
+        stored = vault.get("funding_address")
+        if stored is not None and stored != derived["address"]:
+            raise LedgerError(
+                "stored funding_address does not match the address "
+                "derived from the vault keys; refusing to fund")
+        return derived["address"]
+
+    def fund(self, vault_id_hex, *, user_txid, hp_txid,
+             user_confirmations, hp_confirmations, mode, now=None,
+             user_funding_output=None, hp_funding_output=None):
+        """PROPOSED -> FUNDED. Both funding transactions must show at
+        least 1 confirmation (Phase 1, spec section 3 step 4). `mode`
+        is "signet" (confirmations and output evidence read from a
+        node by the caller) or "offline-fixture" (no chain involved;
+        txids must carry the fixture- prefix so the record can never
+        pass as Signet).
+
+        Guards, all state-unchanged on refusal: the two sides are two
+        different transactions; neither txid is already booked as
+        funding or CET for any vault; in signet mode both txids are
+        64-hex and each side carries output evidence
+        {address, sats, vout} paying exactly the collateral to this
+        vault's bound funding address (re-derived from the keys).
+        Fixture mode may pass evidence too; if it does, it is checked
+        the same way."""
+        vault = self._vault(vault_id_hex)
+        if vault["state"] != "PROPOSED":
+            raise LedgerError(
+                f"fund needs a PROPOSED vault, not {vault['state']}")
+        if mode not in ("signet", "offline-fixture"):
+            raise LedgerError(f"unknown funding mode: {mode}")
+        if mode == "offline-fixture" and not (
+                user_txid.startswith("fixture-")
+                and hp_txid.startswith("fixture-")):
+            raise LedgerError(
+                "offline-fixture txids must start with 'fixture-'")
+        if mode == "signet":
+            self._check_signet_txid(user_txid, "user funding")
+            self._check_signet_txid(hp_txid, "hp funding")
+            if user_funding_output is None or hp_funding_output is None:
+                raise LedgerError(
+                    "signet funding needs output evidence for both "
+                    "sides (address, sats, vout read from the node); "
+                    "a confirmation count alone does not prove the "
+                    "vault was paid")
+        if user_txid == hp_txid:
+            raise LedgerError(
+                "user and HP funding are the same transaction; each "
+                "side locks its own collateral (spec section 3)")
+        self._check_txid_free(user_txid, "user funding")
+        self._check_txid_free(hp_txid, "hp funding")
+        if user_confirmations < 1 or hp_confirmations < 1:
+            raise LedgerError(
+                "both funding transactions need at least 1 confirmation "
+                f"(user {user_confirmations}, hp {hp_confirmations})")
+        bound_address = self._bound_funding_address(vault)
+        outputs = {}
+        for role, evidence in (("user", user_funding_output),
+                               ("hp", hp_funding_output)):
+            if evidence is None:
+                continue
+            if evidence.get("address") != bound_address:
+                raise LedgerError(
+                    f"{role} funding pays {evidence.get('address')}, "
+                    f"not this vault's funding address {bound_address}")
+            if evidence.get("sats") != vault["collateral_sats_per_side"]:
+                raise LedgerError(
+                    f"{role} funding pays {evidence.get('sats')} sats, "
+                    f"not the collateral "
+                    f"{vault['collateral_sats_per_side']} sats")
+            vout = evidence.get("vout")
+            if not isinstance(vout, int) or vout < 0:
+                raise LedgerError(f"{role} funding vout is invalid")
+            outputs[role] = {"address": bound_address,
+                             "sats": vault["collateral_sats_per_side"],
+                             "vout": vout}
+        vault["funding"] = {
+            "mode": mode,
+            "user_txid": user_txid,
+            "hp_txid": hp_txid,
+            "user_confirmations": int(user_confirmations),
+            "hp_confirmations": int(hp_confirmations),
+            "funding_address": bound_address,
+            "user_output": outputs.get("user"),
+            "hp_output": outputs.get("hp"),
+        }
+        self._transition(
+            vault, "FUNDED",
+            txids={"user_funding": user_txid, "hp_funding": hp_txid},
+            detail={"mode": mode, "funding_address": bound_address},
+            now=now)
+        self.save()
+        return vault
+
+    def activate(self, vault_id_hex, now=None):
+        """FUNDED -> ACTIVE; mints M minus the 0.10% mint fee."""
+        vault = self._vault(vault_id_hex)
+        fee_cents = vault["mint_cents"] * MINT_FEE_BPS // 10_000
+        self._transition(vault, "ACTIVE", now=now,
+                         detail={"mint_fee_cents": fee_cents})
+        vault["satd_minted_cents"] = vault["mint_cents"] - fee_cents
+        self._charge_fee(vault, "mint", fee_cents,
+                         FUND_SHARE_MINT_REDEEM_BPS)
+        self.save()
+        return vault
+
+    def accrue_stability_fee(self, vault_id_hex, days):
+        """Record the stability fee for `days` on an ACTIVE vault
+        (300 bps annual default; 20% to the insurance fund)."""
+        vault = self._vault(vault_id_hex)
+        if vault["state"] != "ACTIVE":
+            raise LedgerError("stability fee accrues only on an ACTIVE vault")
+        if days <= 0:
+            raise LedgerError("days must be positive")
+        fee_cents = (vault["mint_cents"] * STABILITY_FEE_BPS_ANNUAL
+                     * days // (10_000 * 365))
+        self._charge_fee(vault, "stability", fee_cents,
+                         FUND_SHARE_STABILITY_BPS)
+        self.save()
+        return fee_cents
+
+    def settle(self, vault_id_hex, attestation, oracle_pubkey32,
+               now=None, cet_txid=None, cet_evidence=None):
+        vault = self._vault(vault_id_hex)
+        if vault["state"] != "ACTIVE":
+            raise LedgerError(
+                f"settle needs an ACTIVE vault, not {vault['state']}")
+        cet = self._settle_at(vault, attestation, oracle_pubkey32,
+                              now, cet_txid, cet_evidence)
+        self.save()
+        return vault, cet
+
+    def redeem(self, vault_id_hex, attestation, oracle_pubkey32,
+               now=None, cet_txid=None, cet_evidence=None):
+        """Settle and charge the 0.10% redeem fee (50% to the fund).
+        The fee is SATD accounting; the CET payout sats are unchanged."""
+        vault, cet = self.settle(vault_id_hex, attestation,
+                                 oracle_pubkey32, now=now,
+                                 cet_txid=cet_txid,
+                                 cet_evidence=cet_evidence)
+        fee_cents = vault["mint_cents"] * REDEEM_FEE_BPS // 10_000
+        self._charge_fee(vault, "redeem", fee_cents,
+                         FUND_SHARE_MINT_REDEEM_BPS)
+        vault["settlement"]["redeem_fee_cents"] = fee_cents
+        self.save()
+        return vault, cet
+
+    def seed_insurance_fund_sats(self, sats, note="", now=None):
+        """Credit the BTC insurance fund (spec section 7 seeding).
+
+        Phase 1 accounting only: no BTC moves. The seed is recorded
+        with its note so a demo balance can never pass as fee income.
+        """
+        if sats <= 0:
+            raise LedgerError("fund seed must be positive")
+        self.data["insurance_fund_sats"] += int(sats)
+        self.data["insurance_fund_seeds"].append({
+            "ts": int(time.time()) if now is None else int(now),
+            "sats": int(sats), "note": note,
+            "balance_sats": self.data["insurance_fund_sats"],
+        })
+        self.save()
+        return self.data["insurance_fund_sats"]
+
+    def gap_default(self, vault_id_hex, attestation, oracle_pubkey32,
+                    now=None, cet_txid=None, cet_evidence=None):
+        """WP6: ACTIVE -> SETTLING -> DEFAULTED on a gap crash.
+
+        Requires a `default` attestation below the DLC floor (spec
+        sections 2 and 7); a settlement attestation, or a price at or
+        above the floor, is rejected with the state unchanged. The
+        floor CET pays the user the whole vault total (HP 0); the
+        shortfall — owed minus total, in satoshis at the attested
+        price — is paid from the BTC insurance fund first, and any
+        remainder is recorded as a pro-rata haircut (`haircut_bps`,
+        rounded up so the recorded figure never understates it; the
+        exact remainder in satoshis is recorded alongside).
+        Returns (vault, detail)."""
+        vault = self._vault(vault_id_hex)
+        if vault["state"] != "ACTIVE":
+            raise LedgerError(
+                f"gap_default needs an ACTIVE vault, not {vault['state']}")
+        if attestation.get("attestation_type") != "default":
+            raise LedgerError(
+                "gap_default needs a 'default' attestation, not "
+                f"{attestation.get('attestation_type')!r}")
+        self._verify_attestation(vault, attestation, oracle_pubkey32, now)
+        # The floor CET pays the user the whole vault total, HP 0;
+        # the fund draw below is accounting on top of it and must
+        # not happen against an unproven CET (see
+        # _verify_cet_evidence).
+        evidence = self._verify_cet_evidence(
+            vault, cet_txid, cet_evidence, vault["total_sats"], 0)
+        p1_cents = attestation["price_usd_cents"]
+        owed = owed_sats(vault["mint_cents"], p1_cents)
+        shortfall_sats = owed - vault["total_sats"]
+        if shortfall_sats <= 0:  # verify already bounds price < floor
+            raise LedgerError("no shortfall at the attested price")
+        fund_paid_sats = min(self.data["insurance_fund_sats"],
+                             shortfall_sats)
+        remaining_sats = shortfall_sats - fund_paid_sats
+        # Haircut as a fraction of the mint, in bps, rounded up:
+        # remaining_cents / mint_cents * 10_000, where
+        # remaining_cents = remaining_sats * p1_cents / 1e8.
+        num = remaining_sats * p1_cents * 10_000
+        den = SATS_PER_BTC * vault["mint_cents"]
+        haircut_bps = -(-num // den) if remaining_sats else 0
+        detail = {
+            "kind": "gap_default",
+            "attested_price_cents": p1_cents,
+            "owed_sats": owed,
+            "vault_total_sats": vault["total_sats"],
+            "shortfall_sats": shortfall_sats,
+            "fund_paid_sats": fund_paid_sats,
+            "remaining_shortfall_sats": remaining_sats,
+            "haircut_bps": haircut_bps,
+            "user_sats": vault["total_sats"] + fund_paid_sats,
+            "hp_sats": 0,
+            "insurance_fund_sats_after":
+                self.data["insurance_fund_sats"] - fund_paid_sats,
+        }
+        txids = {"cet": cet_txid} if cet_txid else {}
+        self._transition(vault, "SETTLING", attestation=attestation,
+                         txids=txids, detail=detail, now=now)
+        self.data["insurance_fund_sats"] -= fund_paid_sats
+        vault["settlement"] = {**detail, "cet_txid": cet_txid,
+                               "cet_evidence": evidence}
+        self.data["haircuts"].append({
+            "vault_id": vault["vault_id"],
+            "attested_price_cents": p1_cents,
+            "haircut_bps": haircut_bps,
+            "remaining_shortfall_sats": remaining_sats,
+            "fund_paid_sats": fund_paid_sats,
+        })
+        self._transition(vault, "DEFAULTED", attestation=attestation,
+                         txids=txids, detail=detail, now=now)
+        self.save()
+        return vault, detail
+
+    def roll(self, vault_id_hex, attestation, oracle_pubkey32, now=None,
+             cet_txid=None, hp_available_topup_sats=None,
+             new_funding=None, cet_evidence=None):
+        """Roll per spec section 6.2: settle the old vault at P1, open
+        the new vault at P0_new = P1 with each side locking M / P1.
+
+        The HP difference (new lock minus its CET payout) is a top-up
+        when positive, a withdrawal when negative. If the HP cannot
+        top up (`hp_available_topup_sats` below the need), the roll
+        fails closed: the old vault settles, no new vault opens, and
+        the user's SATD is redeemable immediately.
+
+        No roll fee is charged: whether a roll charges the mint and/or
+        redeem fee is open question 11.7, priced in whitepaper
+        section 6.5 but not decided. The zero is recorded explicitly.
+
+        `new_funding`, when given, is a dict with the fund() arguments
+        for the new vault; the new vault is then funded and activated
+        in the same flow. Without it the new vault stays PROPOSED.
+        Returns (old_vault, new_vault_or_None, detail)."""
+        vault = self._vault(vault_id_hex)
+        if vault["state"] != "ACTIVE":
+            raise LedgerError(
+                f"roll needs an ACTIVE vault, not {vault['state']}")
+        self._verify_attestation(vault, attestation, oracle_pubkey32, now)
+        p1_cents = attestation["price_usd_cents"]
+        cet = cet_for_price(vault["mint_cents"], vault["p0_cents"],
+                            vault["total_sats"], p1_cents)
+        if cet is None:
+            raise LedgerError(f"no CET exists for price {p1_cents} cents")
+        evidence = self._verify_cet_evidence(
+            vault, cet_txid, cet_evidence,
+            cet["user_sats"], cet["hp_sats"])
+        new_lock_sats = collateral_sats(vault["mint_cents"], p1_cents)
+        hp_diff_sats = new_lock_sats - cet["hp_sats"]  # >0 top-up, <0 withdraw
+        detail = {
+            "attested_price_cents": p1_cents,
+            "cet": cet,
+            "new_lock_sats_per_side": new_lock_sats,
+            "hp_topup_sats": max(0, hp_diff_sats),
+            "hp_withdraw_sats": max(0, -hp_diff_sats),
+            "roll_fee_cents": 0,
+            "roll_fee_note": "open question 11.7, not decided; none charged",
+        }
+        txids = {"cet": cet_txid} if cet_txid else {}
+        if new_funding is not None:
+            # Pre-validate the new vault's funding BEFORE settling
+            # the old vault: fund() refusing afterwards would leave
+            # the old vault settled with no successor and the SATD
+            # neither rolled nor marked redeemable.
+            nf = new_funding
+            if nf.get("user_txid") == nf.get("hp_txid"):
+                raise LedgerError(
+                    "roll funding: user and HP txids are identical")
+            for role in ("user_txid", "hp_txid"):
+                if nf.get(role) == cet_txid and cet_txid is not None:
+                    raise LedgerError(
+                        "roll funding txid reuses the settlement CET txid")
+                self._check_txid_free(nf.get(role), f"roll {role}")
+            if nf.get("mode") == "signet" and (
+                    nf.get("user_funding_output") is None
+                    or nf.get("hp_funding_output") is None):
+                raise LedgerError(
+                    "signet roll funding needs output evidence for "
+                    "both sides")
+            bound = self._bound_funding_address(vault)
+            for role in ("user_funding_output", "hp_funding_output"):
+                evidence = nf.get(role)
+                if evidence is None:
+                    continue
+                if evidence.get("address") != bound:
+                    raise LedgerError(
+                        "roll funding pays an address other than the "
+                        "vault funding address")
+                if evidence.get("sats") != new_lock_sats:
+                    raise LedgerError(
+                        "roll funding amount is not the new collateral "
+                        f"{new_lock_sats} sats")
+        self._transition(vault, "ROLLING", attestation=attestation,
+                         txids=txids, detail=detail, now=now)
+        vault["settlement"] = {
+            "attested_price_cents": p1_cents, "cet": cet,
+            "cet_txid": cet_txid, "cet_evidence": evidence,
+            "rolled": True,
+        }
+        self._transition(vault, "SETTLED", attestation=attestation,
+                         txids=txids, detail=detail, now=now)
+        if (hp_diff_sats > 0 and hp_available_topup_sats is not None
+                and hp_available_topup_sats < hp_diff_sats):
+            vault["redeemable_immediately"] = True
+            detail["fail_closed"] = True
+            self.data["events"].append({
+                "ts": int(time.time()) if now is None else int(now),
+                "vault_id": vault["vault_id"], "from": "SETTLED",
+                "to": "SETTLED", "attestation": attestation,
+                "txids": txids,
+                "detail": {"roll_fail_closed": True,
+                           "hp_topup_needed_sats": hp_diff_sats,
+                           "hp_available_topup_sats":
+                               hp_available_topup_sats},
+            })
+            self.save()
+            return vault, None, detail
+        created_at = int(time.time()) if now is None else int(now)
+        new_vault = self.propose(
+            user_pubkey33=bytes.fromhex(vault["user_pubkey"]),
+            hp_pubkey33=bytes.fromhex(vault["hp_pubkey"]),
+            oracle_pubkey32=oracle_pubkey32,
+            mint_cents=vault["mint_cents"],
+            p0_cents=p1_cents,
+            created_at=created_at,
+            rolled_from=vault["vault_id"],
+        )
+        detail["new_vault_id"] = new_vault["vault_id"]
+        if new_funding is not None:
+            self.fund(new_vault["vault_id"], now=now, **new_funding)
+            self.activate(new_vault["vault_id"], now=now)
+        self.save()
+        return vault, new_vault, detail
+
+    def cancel(self, vault_id_hex, now=None, reason="funding timeout"):
+        vault = self._vault(vault_id_hex)
+        self._transition(vault, "CANCELLED", now=now,
+                         detail={"reason": reason})
+        self.save()
+        return vault
+
+    def status(self, vault_id_hex=None):
+        if vault_id_hex:
+            return self._vault(vault_id_hex)
+        return {
+            "vaults": [
+                {"vault_id": v["vault_id"], "state": v["state"],
+                 "mint_cents": v["mint_cents"], "p0_cents": v["p0_cents"],
+                 "satd_minted_cents": v["satd_minted_cents"],
+                 "rolled_from": v["rolled_from"]}
+                for v in self.data["vaults"].values()
+            ],
+            # Pre-guard or hand-edited state can still hold a txid
+            # booked twice, or a vault with no bound funding address;
+            # surface both instead of letting status look clean.
+            "duplicate_txids": sorted(
+                txid for txid, holders in self._booked_txids().items()
+                if len(holders) > 1),
+            "unbound_vaults": sorted(
+                v["vault_id"] for v in self.data["vaults"].values()
+                if not v.get("funding_address")),
+            "oracle_unpinned_vaults": sorted(
+                v["vault_id"] for v in self.data["vaults"].values()
+                if self._pinned_oracle_pubkey(v) is None),
+            # Signet-funded vaults settled/defaulted before CET
+            # evidence was required (or hand-edited that way): the
+            # ledger says settled, nothing proves the lock was
+            # spent on the recorded split.
+            "settled_without_cet_evidence_vaults": sorted(
+                v["vault_id"] for v in self.data["vaults"].values()
+                if v["state"] in ("SETTLED", "DEFAULTED")
+                and (v.get("funding") or {}).get("mode") == "signet"
+                and not (v.get("settlement") or {}).get(
+                    "cet_evidence")),
+            "insurance_fund_cents": self.data["insurance_fund_cents"],
+            "insurance_fund_sats": self.data["insurance_fund_sats"],
+            "haircuts": self.data["haircuts"],
+            "events": len(self.data["events"]),
+        }

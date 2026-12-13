@@ -1,0 +1,16 @@
+[package]
+name = "satd-vault"
+version = "0.1.0"
+edition = "2021"
+description = "SATD Phase 1 vault terms and CET payout math (PHASE1_PLAN.md WP2)"
+license = "MIT"
+
+[dependencies]
+secp256k1 = { version = "0.31", features = ["rand"] }
+sha2 = "0.10"
+musig2 = "0.4"
+bitcoin = "0.32"
+
+[dev-dependencies]
+secp256k1 = { version = "0.31", features = ["rand"] }
+hex = "0.4"

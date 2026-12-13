@@ -147,7 +147,10 @@ goes to `CANCELLED`. No SATD is minted until both sides are confirmed.
 ### 4.2 Contract Execution Transactions (CETs)
 
 For each settlement price the oracle might attest, the parties pre-sign a
-CET **before funding**. A CET spends the vault output and pays:
+CET **before funding**. A CET spends **both** funding outputs — the
+user's `C_sats` UTXO and the HP's `C_sats` UTXO at the §4.1 address
+(§3: each side funds in its own transaction) — as its two inputs, in
+that order, and pays:
 
 - `user_payout_sats = floor(M / P1 * 1e8)` to the user's address.
 - `hp_payout_sats = T_sats - user_payout_sats` to the HP's address.
@@ -179,9 +182,15 @@ budget is measured at settlement. All bounds are verified by
 `simulate.py` (CET quantization section) and `tests/test_simulate.py`
 (`TestCETQuantization`).
 
-**Adaptor signatures:** each CET is signed with an adaptor signature keyed to
-the oracle's aggregate public key, so a CET becomes valid only when the
-oracle reveals its signature on the attested price. This is the standard DLC
+**Adaptor signatures:** each CET input is signed with an adaptor
+signature keyed to the oracle's aggregate public key — one per input,
+because the BIP-341 sighash commits to the input index, so the two
+inputs have different sighashes under the same aggregate key. Both
+are encrypted under the same oracle point, so a CET becomes valid
+only when the oracle reveals its signature on the attested price,
+and that one revelation adapts both inputs. Each input's MuSig2
+signing session needs its own fresh nonce per signer: reusing a
+secret nonce across the two input sighashes leaks the signer's key. This is the standard DLC
 construction (see `rust-dlc`): the oracle never holds funds and cannot move
 them; it only unlocks the one CET matching the price it signed.
 
@@ -262,7 +271,7 @@ SHA-256 of this exact byte string.
   "version": 1,
   "oracle_set_id": "<hex 32 bytes>",
   "vault_id": "<hex 32 bytes>",
-  "attestation_type": "settlement | roll_check | maturity",
+  "attestation_type": "settlement | roll_check | maturity | default",
   "price_usd_cents": 9000000,
   "twap_window_seconds": 3600,
   "twap_start": 1796000000,
@@ -277,8 +286,8 @@ SHA-256 of this exact byte string.
 | `version` | `1` for v0.1. Bump on any format change; old versions are rejected. |
 | `oracle_set_id` | Must match the vault's terms (§3). |
 | `vault_id` | Must match the vault being settled. |
-| `attestation_type` | `settlement` (redeem/roll), `roll_check` (hourly trigger check), `maturity` (7-day settlement). |
-| `price_usd_cents` | TWAP price, integer cents, inside `[0.5 * P0, 2.0 * P0]` or the attestation is invalid. |
+| `attestation_type` | `settlement` (redeem/roll), `roll_check` (hourly trigger check), `maturity` (7-day settlement), `default` (gap crash below the floor; authorizes the §7 fund draw, never a CET). |
+| `price_usd_cents` | TWAP price, integer cents, inside `[0.5 * P0, 2.0 * P0]` or the attestation is invalid — except `default`, which must attest a price strictly below `0.5 * P0`. The two price domains are disjoint, so neither type can be replayed as the other. |
 | `twap_window_seconds` | `3600` for v0.1. |
 | `twap_start` / `twap_end` | Must span exactly the window and end no more than 10 minutes before signing. |
 | `sources` | At least 3 of the 4 sources must be present; a missing source is logged, not fatal. |
@@ -473,26 +482,50 @@ fee schedule, or the oracle set.
 
 ## 7. Insurance fund interface
 
-- **Target:** 5% of SATD supply, held in BTC in a separate DLC vault with the
-  same oracle set and the same payout rules.
+- **Target:** 10.5% of SATD supply, held in BTC in a separate reserve
+  vault — not a DLC vault. A DLC needs a counterparty and the fund has
+  none; the fund is plain BTC, spent only on an oracle-attested default
+  (adversarial review C2). Its spend condition is the oracle attestation
+  of the gap price plus the rollup's proof of the shortfall (§2).
 - **Funding:** 50% of mint/redeem fees + 20% of the stability fee, until the
-  target is reached. Accounting only — the fund is a rollup ledger entry
-  backed by its own vault. Fee income alone is slow: 0.60–1.80% of supply
-  per year, so 2.8–8.3 years to build the 5% target from zero (whitepaper
-  §8.1, `fund_annual_income_frac` / `years_to_fund_target` in `simulate.py`).
+  target is reached. Fee income accrues in SATD on the rollup and is
+  converted to BTC by redeeming that SATD for BTC through the normal
+  redeem path (whitepaper §7.2); the BTC is swept into the fund vault.
+  Fee income alone is slow: 0.60–1.80% of supply per year, so 5.8–17.5
+  years to build the 10.5% target from zero (whitepaper §8.1,
+  `fund_annual_income_frac` / `years_to_fund_target` in `simulate.py`).
   The fund must therefore be seeded to its target before the supply cap
   rises above US$ 100,000.
 - **Draw:** only on `DEFAULTED` (gap crash, §2). The rollup computes the
-  shortfall as `max(0, M - 2 * M * (P1 / P0))` and pays from the fund first.
+  shortfall as `max(0, M - 2 * M * (P1 / P0))` and pays from the fund
+  first, in BTC marked at the settlement price P1 — the fund's USD value
+  at payout is its BTC times P1, not its entry-price value.
 - **Exhaustion:** any remaining shortfall is a pro-rata haircut on redemption,
   recorded as `haircut_bps` on the rollup and applied at redeem time until
-  new fees rebuild the fund.
+  new fees rebuild the fund. In the Phase 1 ledger `haircut_bps` is rounded
+  up (so the recorded figure never understates the haircut) and the exact
+  remainder in satoshis is recorded alongside it.
+
+**Phase 1 status (WP6, 2026-12-11):** the draw path is implemented on the
+local ledger (`prototype/cli/ledger.py::gap_default`, CLI `seed-fund` +
+`gap-default`): a `default` attestation below the floor moves the vault
+`ACTIVE -> SETTLING -> DEFAULTED`, the fund pays the shortfall in satoshis
+first, and the remainder is recorded as `haircut_bps`. On one $10,000 vault
+at $90,000 with the fund seeded at its 10.5% target (1,166,667 sats), gaps
+to $42,750 / $40,000 / $30,000 pay 1,166,667 sats from the fund and leave
+haircuts of 2 / 645 / 2,984 bps (ceil) — the $10,000,000-supply rows below
+scaled by 1/1000, cross-checked against `simulate.py` in the tests. This is
+ledger accounting only; no BTC moved.
 
 **Verified numbers** (from `simulate.py`, whitepaper §8): per $10,000 vault
-minted at $90,000, the 5% fund exactly covers a gap crash down to $42,750
-(-52.5%). On a $10,000,000 supply with a $500,000 fund, a gap to $40,000
-leaves a 6.11% haircut after the fund pays, and a gap to $30,000 leaves a
-28.33% haircut.
+minted at $90,000, the 10.5% BTC fund (11.67 BTC per $10,000,000 supply)
+covers a gap crash down to $42,755 (-52.5%); at $42,750 it pays $498,750
+against a $500,000 shortfall (0.01% haircut). On a $10,000,000 supply, a
+gap to $40,000 leaves a 6.44% haircut after the fund pays, and a gap to
+$30,000 leaves a 29.83% haircut. The v0.1 5% figure is corrected here:
+a 5% fund held in BTC breaks even only at $43,902 and leaves a 2.63%
+haircut at $42,750, 8.89% at $40,000, 31.67% at $30,000 — the old numbers
+(0% / 6.11% / 28.33%) treated the fund as constant dollars.
 
 ---
 
@@ -646,9 +679,9 @@ draw path is demonstrated on a simulated gap crash.
 ## 11. Open questions (not decided by this spec)
 
 1. **Rollup choice** (Alpen Strata vs Citrea vs custom BitVM2 rollup) — for
-   the project lead. Decides the bridge proof and the §9 implementation, not the DLC
+   The project owner. Decides the bridge proof and the §9 implementation, not the DLC
    or oracle math.
-2. **BULL2 tradable vs internal accounting** — for the project lead. Either way the
+2. **BULL2 tradable vs internal accounting** — for the project owner. Either way the
    HP's position is the §4.2 payout; a tradable token wraps it.
 3. **DLC library** (`rust-dlc` vs a new implementation) — implementation
    decision for Phase 1; pick the one with the best-maintained adaptor
@@ -714,8 +747,8 @@ draw path is demonstrated on a simulated gap crash.
    means ~52 rolls a year at any volatility up to 80% (Monte Carlo,
    2,000 paths; early rolls add <1/yr even at 120% vol), so under
    "mint+redeem" the holder pays 10.43%/yr in roll fees and loses
-   9.89% of the peg a year, and the fund reaches its 5% target in
-   0.86 years instead of 8.33 — the same fees that bleed the holder
+   9.89% of the peg a year, and the fund reaches its 10.5% target in
+   1.81 years instead of 17.50 — the same fees that bleed the holder
    build the fund. The L1 cost is separate and undecided too: ~370
    vB per roll (1 CET + 1 funding tx), $6.66 at 20 sats/vB, 3.47% of
    notional a year. Phase 2 must pick a reading and a payer together
@@ -728,7 +761,10 @@ draw path is demonstrated on a simulated gap crash.
 - One §5.3 attestation: ~500 bytes JSON, one FROST aggregate signature.
 - One vault setup: 301 CETs pre-signed off-chain; only the funding tx and
   the one executed CET touch the chain.
-- On-chain footprint per vault: 1 funding output + 1 CET spend. The roll
-  opens a new vault, so a vault that rolls weekly costs ~2 on-chain
-  transactions per week plus the new funding output.
+- On-chain footprint per vault: 2 funding outputs (one `C_sats` per
+  side, §3) + 1 CET spend with 2 inputs. Measured on the Phase 1
+  prototype (2026-12-12): the two-input CET is 178 vB unsigned /
+  212 vB signed. The roll opens a new vault, so a vault that rolls
+  weekly costs ~2 on-chain transactions per week plus the new
+  funding outputs.
 - These are design estimates for budgeting testnet work, not fee quotes.

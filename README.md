@@ -46,9 +46,9 @@ For $10,000 over 30 days:
 | Redeem | 0.10% | $10.00 |
 | **Total** | | **$44.66** |
 
-An insurance fund targets 5% of supply, funded from fees, to cover gap crashes. If it is ever exhausted, any remaining shortfall is shared pro-rata by holders at redemption — a transparent haircut, stated up front, not a hidden bailout.
+An insurance fund targets 10.5% of supply in BTC, funded from fees, to cover gap crashes. If it is ever exhausted, any remaining shortfall is shared pro-rata by holders at redemption — a transparent haircut, stated up front, not a hidden bailout.
 
-Two findings from the multi-roll simulation (§6.4, §8.1 of the whitepaper): in a sustained downtrend the hedge provider must top up US$ 6,000 per -30% leg on a US$ 10,000 vault — uncapped, US$ 28,000 injected after three legs for a net P&L of -US$ 18,000 — and the fund takes 2.8–8.3 years to build from fee income alone, so it must be seeded to its 5% target before the supply cap rises above US$ 100,000.
+Two findings from the multi-roll simulation (§6.4, §8.1 of the whitepaper): in a sustained downtrend the hedge provider must top up US$ 6,000 per -30% leg on a US$ 10,000 vault — uncapped, US$ 28,000 injected after three legs for a net P&L of -US$ 18,000 — and the fund takes 5.8–17.5 years to build from fee income alone, so it must be seeded to its 10.5% target before the supply cap rises above US$ 100,000.
 
 ## Honest limits
 
@@ -61,14 +61,14 @@ There is also no live deployment, no audit, and no guarantee the numbers hold in
 
 ## Run the simulation
 
-The payout math in the whitepaper (§4.3, §5.2, §5.3, §5.4, §5.5, §5.6, §5.7, §6.2, §6.3, §6.4, §6.5, §7.4, §7.5, §8, §8.1) is verified by `simulate.py` and covered by a test suite in `tests/test_simulate.py` (112 tests, standard library only). No network calls, no real funds.
+The payout math in the whitepaper (§4.3, §5.2, §5.3, §5.4, §5.5, §5.6, §5.7, §6.2, §6.3, §6.4, §6.5, §7.4, §7.5, §8, §8.1) is verified by `simulate.py` and covered by a test suite in `tests/test_simulate.py` (114 tests, standard library only). No network calls, no real funds. The same five §8 settlement rows are also reproduced in integer satoshis by the Rust prototype (`prototype/satd-vault`, 31 tests) — see [PHASE1_PLAN.md](PHASE1_PLAN.md) WP2.
 
 ```bash
 python3 simulate.py
 python3 -m unittest discover -s tests -v
 ```
 
-It prints the settlement table ($81k / $99k / $45k / $180k / $117k), the two-leg rollover ($90k → $117k → $81k), the sideways 30-day path, and the $44.66 fee total — all matching the whitepaper. It also prints the gap-crash table from §8: the 5% insurance fund exactly covers a gap crash down to $42,750 (-52.5%) from a $90,000 entry; a gap to $40,000 leaves a 6.11% haircut after the fund pays, and a gap to $30,000 leaves a 28.33% haircut. The multi-roll chain from §6.4 (three -30% legs: HP injects $28,000, net P&L -$18,000) and the fund build-up/refill table from §8.1 (5% target in 2.78–8.33 years, depending on churn) are printed too. The staleness-mitigation comparison from §5.4 is printed as well: on a -30% crash hour the 15-minute TWAP cuts the user's loss from 17.65% to 5.08%, the window-end spot to 0.00%, and re-attestation only helps if the price stops falling or recovers. Two more findings are printed: the circuit-breaker lag from §5.6 (the 20% breaker reads a TWAP, so the within-window reading needs a ±40% spot move in the hour and never fires in a -30%/h crash, while the hour-over-hour reading fires at the second hourly check) and the median robustness from §5.7 (one bad price source cannot move the attested median at all, two can drag it 1.00% without tripping the 1% discard, three own it outright, and a 2-2 frozen-source split empties the discard set and falls back to the unfiltered median, $76,500 in the crash case). A third finding is printed: the roll cost from §6.5 — the design never says whether a roll charges a fee, and the $44.66 §7.4 table holds only if rolls are free; under mint+redeem the 30-day cost is $130.37, the holder loses 9.89% of the peg a year to roll fees, the fund reaches its 5% target in 0.86 years instead of 8.33, and the L1 cost alone is $6.66 per roll at 20 sats/vB (3.47% of notional a year).
+It prints the settlement table ($81k / $99k / $45k / $180k / $117k), the two-leg rollover ($90k → $117k → $81k), the sideways 30-day path, and the $44.66 fee total — all matching the whitepaper. It also prints the gap-crash table from §8: the 10.5% insurance fund in BTC covers a gap crash down to $42,755 (-52.5%) from a $90,000 entry; a gap to $40,000 leaves a 6.44% haircut after the fund pays, and a gap to $30,000 leaves a 29.83% haircut. The multi-roll chain from §6.4 (three -30% legs: HP injects $28,000, net P&L -$18,000) and the fund build-up/refill table from §8.1 (10.5% target in 5.83–17.50 years, depending on churn) are printed too. The staleness-mitigation comparison from §5.4 is printed as well: on a -30% crash hour the 15-minute TWAP cuts the user's loss from 17.65% to 5.08%, the window-end spot to 0.00%, and re-attestation only helps if the price stops falling or recovers. Two more findings are printed: the circuit-breaker lag from §5.6 (the 20% breaker reads a TWAP, so the within-window reading needs a ±40% spot move in the hour and never fires in a -30%/h crash, while the hour-over-hour reading fires at the second hourly check) and the median robustness from §5.7 (one bad price source cannot move the attested median at all, two can drag it 1.00% without tripping the 1% discard, three own it outright, and a 2-2 frozen-source split empties the discard set and falls back to the unfiltered median, $76,500 in the crash case). A third finding is printed: the roll cost from §6.5 — the design never says whether a roll charges a fee, and the $44.66 §7.4 table holds only if rolls are free; under mint+redeem the 30-day cost is $130.37, the holder loses 9.89% of the peg a year to roll fees, the fund reaches its 10.5% target in 1.81 years instead of 17.50, and the L1 cost alone is $6.66 per roll at 20 sats/vB (3.47% of notional a year).
 
 ## Repository
 
@@ -81,8 +81,10 @@ It prints the settlement table ($81k / $99k / $45k / $180k / $117k), the two-leg
 | [DLC_ORACLE_SPEC.md](DLC_ORACLE_SPEC.md) | DLC / oracle interface spec: vault terms, CETs, attestation format, rollup engine, Phase 1 subset |
 | [PHASE1_PLAN.md](PHASE1_PLAN.md) | Phase 1 implementation plan: Signet DLC prototype, work packages WP1–WP7, acceptance tests, exit criteria |
 | [simulate.py](simulate.py) | DLC vault simulation (verified) |
-| [tests/test_simulate.py](tests/test_simulate.py) | Test suite for the payout, roll-chain, fee, insurance-fund, oracle-staleness, staleness-mitigation, roll-trigger-lag, CET-quantization, hedge-provider-economics, circuit-breaker-lag, median-robustness, and roll-cost math (112 tests) |
-| [tests/test_signet_env.py](tests/test_signet_env.py) | Test suite for the WP1 environment check (4 tests) |
+| [tests/test_simulate.py](tests/test_simulate.py) | Test suite for the payout, roll-chain, fee, insurance-fund, oracle-staleness, staleness-mitigation, roll-trigger-lag, CET-quantization, hedge-provider-economics, circuit-breaker-lag, median-robustness, and roll-cost math (114 tests) |
+| [tests/test_signet_env.py](tests/test_signet_env.py) | Test suite for the WP1 environment check (5 tests) |
+| [prototype/satd-vault](prototype/satd-vault) | Rust crate (WP2): `VaultTerms`, the 301-CET payout grid in integer satoshis, MuSig2 key aggregation, adaptor signatures, and the hand-rolled CET transaction builder with the real BIP-341 sighash (31 tests) |
+| [prototype/RUST_DLC_EVALUATION.md](prototype/RUST_DLC_EVALUATION.md) | rust-dlc 0.8 evaluation: builds as `dlc`, does not build as `dlc-manager` on current stable Rust, and its CET machinery is ECDSA-based, not the spec's Taproot/Schnorr design |
 | [scripts/check_signet_env.py](scripts/check_signet_env.py) | WP1 environment check: reports which Signet prerequisites are present on the machine |
 | [prototype/WP1_ENVIRONMENT.md](prototype/WP1_ENVIRONMENT.md) | WP1 preparation: environment-check result, install steps, faucet and key rules |
 | [LICENSE](LICENSE) | MIT |
