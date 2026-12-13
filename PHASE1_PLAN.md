@@ -566,6 +566,26 @@ does. 49 Rust tests (was 47), clippy + fmt clean, rehearsal still
 45/45. WP5 itself still needs faucet coins (wallets re-checked
 2026-12-13: 0 sats both sides, node at Signet block 0).
 
+**CET outpoint binding DONE 2026-12-13** (`satd-vault/src/tx.rs`
+`verify_presigned_cets` + `complete_presigned_cet`): the refund
+gate bound its agreed funding outpoints, the CET gate did not —
+both CET functions rebuilt the transaction from the received
+set's own inputs, so any internally consistent set verified,
+including one pre-signed over foreign outpoints that will never
+be this vault's funding UTXOs (reproduced: a grid over
+`cc…:7`/`dd…:9` verified and its +10% CET completed). The same
+vault address recurs whenever the party keys do, so another
+vault's funding outputs are plausible-looking inputs; funding
+broadcast against such a set could never settle by CET, leaving
+only the refund timelock. Both functions now take the two agreed
+funding outpoints (in order, mirroring `verify_signed_refund`)
+and rebuild from those: foreign, swapped, or one-side-foreign
+outpoints are refused at verification and at completion. 49 Rust
+tests, clippy + fmt clean, 119+35+32 Python tests, `simulate.py`
+exit 0, rehearsal still 45/45. WP5 itself still needs faucet
+coins (node restarted 2026-12-13, Signet block 0, wallets
+re-checked: 0 sats both sides).
+
 ### WP6 — Gap-crash and insurance-fund draw demonstration
 
 Demonstrate the failure path that the fund exists for, on the local ledger

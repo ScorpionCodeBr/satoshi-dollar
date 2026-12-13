@@ -1009,19 +1009,33 @@ pub fn presign_all_cets_two_inputs(
 /// before funding — the counterparty check. No secret keys: the
 /// set must contain exactly the 301 grid steps in order, each
 /// transaction must equal the CET rebuilt from the terms, the
-/// funding prevouts and the capped fee (same outpoints, outputs
-/// and amounts — a tampered payout or fee fails), each adaptor
-/// point must be the announcement's point for that step's outcome
-/// message, and both adaptor signatures must verify against the
-/// Taproot-tweaked aggregate key and their input sighashes.
-/// Anything else is refused, so funding is never broadcast
-/// against a set that cannot settle some outcome.
+/// two agreed funding outpoints (in order), the funding prevouts
+/// and the capped fee (a tampered payout or fee fails), each
+/// adaptor point must be the announcement's point for that step's
+/// outcome message, and both adaptor signatures must verify
+/// against the Taproot-tweaked aggregate key and their input
+/// sighashes. Anything else is refused, so funding is never
+/// broadcast against a set that cannot settle some outcome.
+///
+/// The agreed outpoints are an input, not read back from the
+/// received transactions: rebuilding from the set's own inputs
+/// would verify any internally consistent set, including one
+/// pre-signed over foreign outpoints that will never be this
+/// vault's funding UTXOs (the same vault address recurs whenever
+/// the party keys do, so another vault's funding outputs are
+/// plausible-looking inputs). Such a set would pass, funding
+/// would be broadcast, and no CET could spend the actual lock —
+/// the refund timelock would be the only exit. This mirrors
+/// `verify_signed_refund`, which binds its outpoints the same way.
+#[allow(clippy::too_many_arguments)]
 pub fn verify_presigned_cets(
     presigned: &[PresignedCet],
     announcement: &OracleAnnouncement,
     terms: &VaultTerms,
     user_pk: &PublicKey,
     hp_pk: &PublicKey,
+    user_funding_outpoint: OutPoint,
+    hp_funding_outpoint: OutPoint,
     funding_txouts: [&TxOut; 2],
     fee_sats: u64,
 ) -> Result<(), TxError> {
@@ -1061,8 +1075,8 @@ pub fn verify_presigned_cets(
             )));
         }
         let rebuilt = cet_tx_two_inputs(
-            cet.tx.input[0].previous_output,
-            cet.tx.input[1].previous_output,
+            user_funding_outpoint,
+            hp_funding_outpoint,
             funding_txouts,
             expected,
             &terms.user_pubkey,
@@ -1071,7 +1085,8 @@ pub fn verify_presigned_cets(
         )?;
         if cet.tx != rebuilt {
             return Err(TxError::InvalidTransaction(format!(
-                "step {} CET transaction does not match the rebuilt CET",
+                "step {} CET transaction does not match the rebuilt CET \
+                 (agreed funding outpoints, outputs or witnesses differ)",
                 expected.step
             )));
         }
@@ -1112,9 +1127,12 @@ pub fn verify_presigned_cets(
 ///   funding scripts match the terms (as in `verify_presigned_cets`);
 /// * the payout is exactly a grid step of these terms, the recorded
 ///   fee does not exceed the HP share, and the transaction equals
-///   the CET rebuilt from terms/prevouts/fee — so a tampered payout,
-///   fee, outpoint, or an already-witnessed transaction is refused
-///   rather than completed;
+///   the CET rebuilt from terms, the two agreed funding outpoints
+///   (in order), prevouts and fee — so a tampered payout, fee, a
+///   CET pre-signed over foreign outpoints (another vault's
+///   funding outputs at the same address), or an
+///   already-witnessed transaction is refused rather than
+///   completed into a spend of the wrong lock;
 /// * the adaptor point is the announcement's point for this step's
 ///   outcome message, and both adaptor signatures verify against it;
 /// * the CET is relayable as built: a nonzero fee and both outputs
@@ -1133,12 +1151,15 @@ pub fn verify_presigned_cets(
 /// Returns the completed transaction (212 vB for the canonical
 /// vault: two key-path inputs, two P2TR outputs). Broadcasting is
 /// the caller's step; nothing here touches the network.
+#[allow(clippy::too_many_arguments)]
 pub fn complete_presigned_cet(
     cet: &PresignedCet,
     announcement: &OracleAnnouncement,
     terms: &VaultTerms,
     user_pk: &PublicKey,
     hp_pk: &PublicKey,
+    user_funding_outpoint: OutPoint,
+    hp_funding_outpoint: OutPoint,
     funding_txouts: [&TxOut; 2],
     adaptation_secret: &[u8; 32],
 ) -> Result<Transaction, TxError> {
@@ -1172,8 +1193,8 @@ pub fn complete_presigned_cet(
         )));
     }
     let rebuilt = cet_tx_two_inputs(
-        cet.tx.input[0].previous_output,
-        cet.tx.input[1].previous_output,
+        user_funding_outpoint,
+        hp_funding_outpoint,
         funding_txouts,
         &expected,
         &terms.user_pubkey,
@@ -1182,7 +1203,8 @@ pub fn complete_presigned_cet(
     )?;
     if cet.tx != rebuilt {
         return Err(TxError::InvalidTransaction(format!(
-            "step {} CET transaction does not match the rebuilt CET",
+            "step {} CET transaction does not match the rebuilt CET \
+             (agreed funding outpoints, outputs or witnesses differ)",
             expected.step
         )));
     }
@@ -2468,6 +2490,8 @@ mod tests {
             &terms,
             &pubkey_of(&secret(1)),
             &pubkey_of(&secret(2)),
+            funding_outpoint(),
+            hp_funding_outpoint(),
             [&user_funding, &hp_funding],
             200,
         )
@@ -2515,6 +2539,8 @@ mod tests {
                 &terms,
                 &pubkey_of(&secret(1)),
                 &pubkey_of(&secret(2)),
+                funding_outpoint(),
+                hp_funding_outpoint(),
                 [&user_funding, &hp_funding],
                 200,
             )
@@ -2544,6 +2570,62 @@ mod tests {
             &terms,
             &pubkey_of(&secret(1)),
             &pubkey_of(&secret(2)),
+            funding_outpoint(),
+            hp_funding_outpoint(),
+            [&user_funding, &hp_funding],
+            200,
+        )
+        .is_err());
+        // A set pre-signed over foreign funding outpoints: the
+        // agreed outpoints are an input to the check, not read
+        // back from the received transactions, so verifying this
+        // (internally consistent) set against different agreed
+        // funding UTXOs fails — before this binding it passed,
+        // funding would be broadcast, and no CET could spend the
+        // actual lock.
+        let foreign_user = OutPoint::new(
+            Txid::from_raw_hash(sha256d::Hash::from_byte_array([0x11; 32])),
+            7,
+        );
+        let foreign_hp = OutPoint::new(
+            Txid::from_raw_hash(sha256d::Hash::from_byte_array([0x22; 32])),
+            9,
+        );
+        assert!(verify_presigned_cets(
+            &presigned,
+            &announcement,
+            &terms,
+            &pubkey_of(&secret(1)),
+            &pubkey_of(&secret(2)),
+            foreign_user,
+            foreign_hp,
+            [&user_funding, &hp_funding],
+            200,
+        )
+        .is_err());
+        // The agreed outpoints swapped: input order is part of
+        // the sighash, so [HP, user] is a different CET set.
+        assert!(verify_presigned_cets(
+            &presigned,
+            &announcement,
+            &terms,
+            &pubkey_of(&secret(1)),
+            &pubkey_of(&secret(2)),
+            hp_funding_outpoint(),
+            funding_outpoint(),
+            [&user_funding, &hp_funding],
+            200,
+        )
+        .is_err());
+        // One side foreign, the other agreed.
+        assert!(verify_presigned_cets(
+            &presigned,
+            &announcement,
+            &terms,
+            &pubkey_of(&secret(1)),
+            &pubkey_of(&secret(2)),
+            funding_outpoint(),
+            foreign_hp,
             [&user_funding, &hp_funding],
             200,
         )
@@ -2627,6 +2709,8 @@ mod tests {
             &terms,
             &pubkey_of(&secret(1)),
             &pubkey_of(&secret(2)),
+            funding_outpoint(),
+            hp_funding_outpoint(),
             [&user_funding, &hp_funding],
             &s,
         )
@@ -2668,6 +2752,8 @@ mod tests {
                 &terms,
                 &pubkey_of(&secret(1)),
                 &pubkey_of(&secret(2)),
+                funding_outpoint(),
+                hp_funding_outpoint(),
                 [&user_funding, &hp_funding],
                 s,
             )
@@ -2699,6 +2785,40 @@ mod tests {
             &terms,
             &pubkey_of(&secret(1)),
             &pubkey_of(&secret(2)),
+            funding_outpoint(),
+            hp_funding_outpoint(),
+            [&user_funding, &hp_funding],
+            &s,
+        )
+        .is_err());
+        // A CET spending foreign outpoints is not completed into
+        // a spend of the wrong lock, even with the right
+        // attestation: the agreed funding outpoints bind here
+        // too, in order.
+        let foreign = OutPoint::new(
+            Txid::from_raw_hash(sha256d::Hash::from_byte_array([0x11; 32])),
+            7,
+        );
+        assert!(complete_presigned_cet(
+            cet,
+            &announcement,
+            &terms,
+            &pubkey_of(&secret(1)),
+            &pubkey_of(&secret(2)),
+            foreign,
+            hp_funding_outpoint(),
+            [&user_funding, &hp_funding],
+            &s,
+        )
+        .is_err());
+        assert!(complete_presigned_cet(
+            cet,
+            &announcement,
+            &terms,
+            &pubkey_of(&secret(1)),
+            &pubkey_of(&secret(2)),
+            hp_funding_outpoint(),
+            funding_outpoint(),
             [&user_funding, &hp_funding],
             &s,
         )

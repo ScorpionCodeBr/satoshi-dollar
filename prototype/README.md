@@ -231,6 +231,17 @@ prototype/
   signatures — and completion attaches witnesses only after that
   check, refusing a zero-fee refund. WP5 itself still needs
   faucet coins.
+- **CET outpoint binding: done 2026-12-13** (`satd-vault/src/tx.rs`
+  `verify_presigned_cets` + `complete_presigned_cet`, 49 Rust
+  tests). The refund gate bound its agreed funding outpoints, the
+  CET gate did not: both CET functions rebuilt the transaction
+  from the received set's own inputs, so a grid pre-signed over
+  foreign outpoints (another vault's funding outputs at the same
+  recurring address) verified and completed — funding broadcast
+  against it could never settle by CET. Both now take the two
+  agreed funding outpoints in order and rebuild from those;
+  foreign, swapped, or one-side-foreign outpoints are refused.
+  WP5 itself still needs faucet coins.
 
 ## Build and test
 
