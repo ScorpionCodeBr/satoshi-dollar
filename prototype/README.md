@@ -26,7 +26,7 @@ prototype/
     satd.py                  # propose / fund / activate / settle / roll / redeem / status
     ledger.py                # spec section 2 state machine + fee/fund accounting
     vault_address.py         # MuSig2/Taproot funding + payout address derivation (WP4/WP5 binding)
-    tests/test_cli.py        # 36 tests
+    tests/test_cli.py        # 40 tests
   satd-oracle/               # WP3: single-oracle attestation service (Python)
     bip340.py                # pure-Python BIP340 Schnorr sign/verify
     oracle.py                # fetchers, median/discard, TWAP, price + outcome attestation, breaker
@@ -273,6 +273,19 @@ prototype/
   Regtest rehearsal covers the lone-lock leg: 52/52 checks. WP5
   itself still needs faucet coins.
 
+- **Terms re-derivation: done 2026-12-13**
+  (`satd-vault/src/terms.rs` `VaultTerms::validate` +
+  `cli/ledger.py` `_terms_mismatches`, 56 Rust / 40 CLI tests).
+  Every gate bound its inputs to the terms, but the terms were
+  trusted as recorded: editing the ledger's collateral/total down
+  10x funded and activated a full $10,000 mint against a tenth of
+  the lock, unflagged (reproduced), and the Rust struct's public
+  fields allowed the same. Derived fields now re-derive from the
+  primitives before funding, signing, verification, activation,
+  settlement, roll, or a fund draw in both implementations;
+  `status()` flags `terms_mismatch_vaults`; dust collateral
+  (≤330 sats/side) is refused at proposal. WP5 itself still needs
+  faucet coins.
 - **Refund locktime bound: done 2026-12-13**
   (`satd-vault/src/terms.rs` `refund_locktime_height` +
   `satd-vault/src/tx.rs` `validate_refund_locktime`, 54 Rust
@@ -288,7 +301,7 @@ prototype/
 
 ```bash
 cd prototype
-cargo test --offline   # 54 tests; dependencies are in the local cargo cache
+cargo test --offline   # 56 tests; dependencies are in the local cargo cache
 cargo clippy --offline --all-targets
 cargo fmt --check
 ```

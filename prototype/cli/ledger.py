@@ -60,6 +60,8 @@ TRANSITIONS = {
 
 
 P2TR_DUST_SATS = 330
+# The vault total 2*C cannot exceed the 21M BTC money supply.
+MAX_COLLATERAL_SATS = 21_000_000 * SATS_PER_BTC // 2
 
 
 def _cet_waterfall(user_sats, hp_sats, fee_sats):
@@ -76,6 +78,24 @@ def _cet_waterfall(user_sats, hp_sats, fee_sats):
     if hp_after <= P2TR_DUST_SATS:
         hp_after = 0
     return user_sats - from_user, hp_after
+
+
+# Point-validation cache: status() re-derives every vault's terms,
+# and pure-Python point parsing is the slow part. Keys are public;
+# caching the verdict by key bytes is safe.
+_point_cache = {}
+
+
+def _is_point(pubkey33):
+    verdict = _point_cache.get(pubkey33)
+    if verdict is None:
+        try:
+            vault_address.parse_compressed_pubkey(pubkey33)
+            verdict = True
+        except vault_address.VaultAddressError:
+            verdict = False
+        _point_cache[pubkey33] = verdict
+    return verdict
 
 
 class LedgerError(Exception):
@@ -238,6 +258,86 @@ class Ledger:
         if oracle.oracle_set_id(pinned).hex() != vault.get("oracle_set_id"):
             return None
         return pinned
+
+    def _terms_mismatches(self, vault):
+        """Every recorded term that does not re-derive from the
+        primitive fields (party/oracle keys, mint, entry price,
+        creation time), as a list of field names; [] when the
+        record is exactly what propose() would have written.
+
+        Premise check 2026-12-13: the derived fields were trusted
+        as recorded, so hand-editing collateral_sats_per_side and
+        total_sats down 10x funded (signet evidence matched the
+        edited amount) and activated a full $10,000 mint against a
+        tenth of the lock, with status() flagging nothing. The
+        Rust crate had the same hole in its public VaultTerms
+        fields; both sides now re-derive. Never raises: malformed
+        primitives are themselves the mismatch, so status() can
+        flag hand-edited state instead of crashing on it."""
+        def is_int(value):
+            return isinstance(value, int) and not isinstance(value, bool)
+
+        mismatches = []
+        mint = vault.get("mint_cents")
+        p0 = vault.get("p0_cents")
+        created = vault.get("created_at")
+        for field, value in (("mint_cents", mint), ("p0_cents", p0)):
+            if not is_int(value) or value <= 0:
+                mismatches.append(field)
+        if not is_int(created) or created < 0:
+            mismatches.append("created_at")
+        try:
+            user_pk = bytes.fromhex(vault.get("user_pubkey") or "")
+            hp_pk = bytes.fromhex(vault.get("hp_pubkey") or "")
+            if not (_is_point(user_pk) and _is_point(hp_pk)):
+                raise vault_address.VaultAddressError("not a point")
+            if user_pk == hp_pk:
+                raise vault_address.VaultAddressError("identical keys")
+        except (ValueError, vault_address.VaultAddressError):
+            mismatches.append("party_pubkeys")
+            user_pk = hp_pk = None
+        if self._pinned_oracle_pubkey(vault) is None:
+            mismatches.append("oracle_pubkey")
+        if mismatches:
+            return mismatches
+        c_sats = collateral_sats(mint, p0)
+        if c_sats <= P2TR_DUST_SATS or c_sats > MAX_COLLATERAL_SATS:
+            mismatches.append("collateral_sats_per_side")
+        expected = {
+            "vault_id": oracle.vault_id(
+                user_pk, hp_pk, p0, mint, created).hex(),
+            "collateral_sats_per_side": c_sats,
+            "total_sats": 2 * c_sats,
+            "maturity_at": created + MATURITY_SECONDS,
+            "roll_trigger_bps": ROLL_TRIGGER_BPS,
+            "range_min_bps": RANGE_MIN_BPS,
+            "range_max_bps": RANGE_MAX_BPS,
+            "mint_fee_bps": MINT_FEE_BPS,
+            "redeem_fee_bps": REDEEM_FEE_BPS,
+            "stability_fee_bps_annual": STABILITY_FEE_BPS_ANNUAL,
+            "user_payout_address": vault_address.payout_address(user_pk),
+            "hp_payout_address": vault_address.payout_address(hp_pk),
+        }
+        funding = vault_address.funding_address(user_pk, hp_pk)
+        expected["funding_address"] = funding["address"]
+        expected["funding_aggregate_pubkey"] = funding["aggregate_pubkey"]
+        expected["funding_output_key"] = funding["output_key"]
+        for field, value in expected.items():
+            if vault.get(field) != value and field not in mismatches:
+                mismatches.append(field)
+        return mismatches
+
+    def _require_terms(self, vault):
+        """Refuse to move a vault whose recorded terms do not
+        re-derive (see _terms_mismatches), state unchanged.
+        Cancel is exempt: it is the safe exit for a bad record."""
+        mismatches = self._terms_mismatches(vault)
+        if mismatches:
+            raise LedgerError(
+                "vault terms do not re-derive from the recorded "
+                f"keys/mint/price/creation time: {', '.join(mismatches)}; "
+                "refusing to fund, mint, settle, roll, or draw the "
+                "insurance fund against an edited record")
 
     def _verify_attestation(self, vault, attestation, oracle_pubkey32, now):
         if attestation.get("vault_id") != vault["vault_id"]:
@@ -420,6 +520,7 @@ class Ledger:
     def _settle_at(self, vault, attestation, oracle_pubkey32, now,
                    cet_txid=None, cet_evidence=None):
         """ACTIVE -> SETTLING -> SETTLED at the attested price's CET."""
+        self._require_terms(vault)
         self._verify_attestation(vault, attestation, oracle_pubkey32, now)
         p1_cents = attestation["price_usd_cents"]
         cet = cet_for_price(vault["mint_cents"], vault["p0_cents"],
@@ -469,6 +570,15 @@ class Ledger:
         if vid in self.data["vaults"]:
             raise LedgerError(f"vault already exists: {vid}")
         c_sats = collateral_sats(mint_cents, p0_cents)
+        if c_sats <= P2TR_DUST_SATS:
+            raise LedgerError(
+                f"collateral per side {c_sats} sats is at or below "
+                f"the P2TR dust limit {P2TR_DUST_SATS}; the funding "
+                "output could never relay")
+        if c_sats > MAX_COLLATERAL_SATS:
+            raise LedgerError(
+                "collateral per side exceeds half the 21M BTC "
+                "money supply")
         vault = {
             "vault_id": vid,
             "state": "PROPOSED",
@@ -612,6 +722,7 @@ class Ledger:
         if vault["state"] != "PROPOSED":
             raise LedgerError(
                 f"fund needs a PROPOSED vault, not {vault['state']}")
+        self._require_terms(vault)
         if mode not in ("signet", "offline-fixture"):
             raise LedgerError(f"unknown funding mode: {mode}")
         if mode == "offline-fixture" and not (
@@ -680,6 +791,7 @@ class Ledger:
     def activate(self, vault_id_hex, now=None):
         """FUNDED -> ACTIVE; mints M minus the 0.10% mint fee."""
         vault = self._vault(vault_id_hex)
+        self._require_terms(vault)
         fee_cents = vault["mint_cents"] * MINT_FEE_BPS // 10_000
         self._transition(vault, "ACTIVE", now=now,
                          detail={"mint_fee_cents": fee_cents})
@@ -693,6 +805,7 @@ class Ledger:
         """Record the stability fee for `days` on an ACTIVE vault
         (300 bps annual default; 20% to the insurance fund)."""
         vault = self._vault(vault_id_hex)
+        self._require_terms(vault)
         if vault["state"] != "ACTIVE":
             raise LedgerError("stability fee accrues only on an ACTIVE vault")
         if days <= 0:
@@ -765,6 +878,7 @@ class Ledger:
         if vault["state"] != "ACTIVE":
             raise LedgerError(
                 f"gap_default needs an ACTIVE vault, not {vault['state']}")
+        self._require_terms(vault)
         if attestation.get("attestation_type") != "default":
             raise LedgerError(
                 "gap_default needs a 'default' attestation, not "
@@ -846,6 +960,7 @@ class Ledger:
         if vault["state"] != "ACTIVE":
             raise LedgerError(
                 f"roll needs an ACTIVE vault, not {vault['state']}")
+        self._require_terms(vault)
         self._verify_attestation(vault, attestation, oracle_pubkey32, now)
         p1_cents = attestation["price_usd_cents"]
         cet = cet_for_price(vault["mint_cents"], vault["p0_cents"],
@@ -909,8 +1024,10 @@ class Ledger:
         }
         self._transition(vault, "SETTLED", attestation=attestation,
                          txids=txids, detail=detail, now=now)
-        if (hp_diff_sats > 0 and hp_available_topup_sats is not None
-                and hp_available_topup_sats < hp_diff_sats):
+        if (new_lock_sats <= P2TR_DUST_SATS
+                or (hp_diff_sats > 0
+                    and hp_available_topup_sats is not None
+                    and hp_available_topup_sats < hp_diff_sats)):
             vault["redeemable_immediately"] = True
             detail["fail_closed"] = True
             self.data["events"].append({
@@ -921,7 +1038,8 @@ class Ledger:
                 "detail": {"roll_fail_closed": True,
                            "hp_topup_needed_sats": hp_diff_sats,
                            "hp_available_topup_sats":
-                               hp_available_topup_sats},
+                               hp_available_topup_sats,
+                           "new_lock_sats_per_side": new_lock_sats},
             })
             self.save()
             return vault, None, detail
@@ -972,6 +1090,14 @@ class Ledger:
             "oracle_unpinned_vaults": sorted(
                 v["vault_id"] for v in self.data["vaults"].values()
                 if self._pinned_oracle_pubkey(v) is None),
+            # Recorded terms that do not re-derive from the
+            # primitive fields (hand-edited collateral/mint/price/
+            # maturity/addresses): fund/activate/settle/roll/
+            # gap-default refuse these vaults (premise check
+            # 2026-12-13).
+            "terms_mismatch_vaults": sorted(
+                v["vault_id"] for v in self.data["vaults"].values()
+                if self._terms_mismatches(v)),
             # Signet-funded vaults settled/defaulted before CET
             # evidence was required (or hand-edited that way): the
             # ledger says settled, nothing proves the lock was

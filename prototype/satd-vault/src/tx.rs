@@ -69,7 +69,9 @@ use crate::adaptor::{
 };
 use crate::cet::{all_cets, CetPayout, CET_COUNT};
 use crate::oracle::{outcome_message, OracleAnnouncement};
-use crate::terms::{VaultTerms, BLOCK_TARGET_SECONDS, REFUND_LOCKTIME_MAX_DELAY_SECONDS};
+use crate::terms::{
+    VaultTerms, BLOCK_TARGET_SECONDS, P2TR_DUST_SATS, REFUND_LOCKTIME_MAX_DELAY_SECONDS,
+};
 
 /// Error building a CET transaction or its sighash.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -209,6 +211,12 @@ pub fn p2tr_script_pubkey(internal: &XOnlyPublicKey) -> Result<ScriptBuf, TxErro
 /// that are not curve points; every derivation from terms goes
 /// through here and fails closed instead of hashing them onward.
 fn terms_party_keys(terms: &VaultTerms) -> Result<(PublicKey, PublicKey), TxError> {
+    // Terms are re-derived, never trusted: an edited collateral,
+    // maturity, or vault id in a received record must fail here,
+    // before any funding output or address is built from it.
+    terms
+        .validate()
+        .map_err(|e| TxError::InvalidTransaction(format!("vault terms do not re-derive: {e}")))?;
     let user_pk = PublicKey::from_slice(&terms.user_pubkey)
         .map_err(|e| TxError::InvalidKeys(format!("terms user key is not a point: {e}")))?;
     let hp_pk = PublicKey::from_slice(&terms.hp_pubkey)
@@ -637,11 +645,6 @@ pub fn sign_cet_tx_adaptor_two_inputs(
     Ok((tx, [sigs[0], sigs[1]]))
 }
 
-/// Dust limit for a P2TR output (330 sats): a refund output at or
-/// below it would be non-standard and unrelayable, so the refund
-/// builder refuses to create one.
-const P2TR_DUST_SATS: u64 = 330;
-
 /// Validate an agreed refund locktime height against the terms
 /// and the current chain clock, before any refund is co-signed or
 /// accepted. Until now the locktime was any nonzero caller-chosen
@@ -664,6 +667,9 @@ pub fn validate_refund_locktime(
     current_height: u32,
     now: u64,
 ) -> Result<(), TxError> {
+    terms
+        .validate()
+        .map_err(|e| TxError::InvalidTransaction(format!("vault terms do not re-derive: {e}")))?;
     if refund_locktime == 0 {
         return Err(TxError::InvalidTransaction(
             "refund locktime must be nonzero: an immediately-valid refund unwinds the vault before maturity"
@@ -1370,6 +1376,9 @@ fn check_party_keys(
     hp_pk: &PublicKey,
     funding_txouts: &[&TxOut],
 ) -> Result<(), TxError> {
+    terms
+        .validate()
+        .map_err(|e| TxError::InvalidTransaction(format!("vault terms do not re-derive: {e}")))?;
     if terms.user_pubkey != user_pk.serialize() || terms.hp_pubkey != hp_pk.serialize() {
         return Err(TxError::InvalidKeys(
             "signer keys do not match the vault terms' party keys".into(),
@@ -2553,6 +2562,36 @@ mod tests {
             0xba, 0x35, 0x6d, 0x8f, 0x03,
         ];
         assert!(side_funding_txout(&bad_key).is_err());
+
+        // Edited derived fields are refused everywhere, not
+        // trusted: collateral /10 (a 10x undercollateralized mint
+        // at the same notional), maturity moved, vault id flipped.
+        // Funding, signing, and the refund-locktime gate all
+        // re-derive the terms first (premise check 2026-12-13).
+        let mut edited = terms.clone();
+        edited.collateral_sats /= 10;
+        assert!(side_funding_txout(&edited).is_err());
+        assert!(funding_txout(&edited).is_err());
+        assert!(sign_cet_tx_adaptor_two_inputs(
+            &secret(1),
+            &secret(2),
+            &outcome_point(&terms, &payout),
+            &edited,
+            &payout,
+            funding_outpoint(),
+            hp_funding_outpoint(),
+            [&user_funding, &hp_funding],
+            0,
+            [[0x11; 32], [0x12; 32]],
+            [[0x22; 32], [0x23; 32]],
+        )
+        .is_err());
+        let mut edited = terms.clone();
+        edited.maturity += 604_800;
+        assert!(validate_refund_locktime(&edited, 400_000, 397_984, 1_700_000_000).is_err());
+        let mut edited = terms.clone();
+        edited.vault_id[0] ^= 1;
+        assert!(vault_funding_address(&edited, Network::Signet).is_err());
 
         // Two prevouts at one foreign script (secret 9 alone):
         // mutually consistent, not this vault — CET and refund

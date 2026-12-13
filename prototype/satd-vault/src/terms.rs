@@ -50,6 +50,15 @@ pub const STABILITY_FEE_BPS_ANNUAL: u32 = 300;
 /// Satoshis per BTC.
 pub const SATS_PER_BTC: u64 = 100_000_000;
 
+/// Dust limit for a P2TR output, satoshis. A funding output at or
+/// below it is non-standard and does not relay, so a vault whose
+/// per-side collateral is dust can never fund.
+pub const P2TR_DUST_SATS: u64 = 330;
+
+/// Largest per-side collateral: the vault total `2 * C` cannot
+/// exceed the 21M BTC money supply.
+pub const MAX_COLLATERAL_SATS: u64 = 21_000_000 * SATS_PER_BTC / 2;
+
 /// Vault terms: every field of the spec section 3 table.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct VaultTerms {
@@ -72,11 +81,34 @@ pub struct VaultTerms {
     pub maturity: u64,
 }
 
+/// `floor(M_cents / P0_cents * 1e8)`, in u128 so a huge notional
+/// at a tiny price cannot truncate into a plausible collateral.
+fn collateral_for(mint_cents: u64, p0_cents: u64) -> u128 {
+    mint_cents as u128 * SATS_PER_BTC as u128 / p0_cents as u128
+}
+
+fn derive_vault_id(
+    user_pubkey: &[u8; 33],
+    hp_pubkey: &[u8; 33],
+    p0_cents: u64,
+    mint_cents: u64,
+    created_at: u64,
+) -> [u8; 32] {
+    let mut hasher = Sha256::new();
+    hasher.update(user_pubkey);
+    hasher.update(hp_pubkey);
+    hasher.update(p0_cents.to_be_bytes());
+    hasher.update(mint_cents.to_be_bytes());
+    hasher.update(created_at.to_be_bytes());
+    hasher.finalize().into()
+}
+
 impl VaultTerms {
-    /// Build terms from the two parties' compressed pubkeys, entry price,
-    /// notional, and creation time. Returns an error on a zero price or
-    /// a zero notional; collateral of 0 sats is allowed (dust-sized mint)
-    /// but the caller should reject it before funding.
+    /// Build terms from the two parties' compressed pubkeys, entry
+    /// price, notional, and creation time. Returns an error on a
+    /// zero price or notional, identical party keys, collateral at
+    /// or below the P2TR dust limit (its funding output could never
+    /// relay), or collateral beyond the money supply.
     pub fn new(
         user_pubkey: [u8; 33],
         hp_pubkey: [u8; 33],
@@ -90,26 +122,80 @@ impl VaultTerms {
         if mint_cents == 0 {
             return Err("notional must be non-zero");
         }
-        let collateral_sats = (mint_cents as u128 * SATS_PER_BTC as u128 / p0_cents as u128) as u64;
-        let mut hasher = Sha256::new();
-        hasher.update(user_pubkey);
-        hasher.update(hp_pubkey);
-        hasher.update(p0_cents.to_be_bytes());
-        hasher.update(mint_cents.to_be_bytes());
-        hasher.update(created_at.to_be_bytes());
-        let vault_id: [u8; 32] = hasher.finalize().into();
+        if user_pubkey == hp_pubkey {
+            return Err("user and HP keys are the same key; the vault is a 2-of-2 of two parties");
+        }
+        let collateral = collateral_for(mint_cents, p0_cents);
+        if collateral <= P2TR_DUST_SATS as u128 {
+            return Err("collateral per side is at or below the P2TR dust limit; the funding output could never relay");
+        }
+        if collateral > MAX_COLLATERAL_SATS as u128 {
+            return Err("collateral per side exceeds half the 21M BTC money supply");
+        }
         Ok(Self {
-            vault_id,
+            vault_id: derive_vault_id(&user_pubkey, &hp_pubkey, p0_cents, mint_cents, created_at),
             user_pubkey,
             hp_pubkey,
             p0_cents,
             mint_cents,
-            collateral_sats,
+            collateral_sats: collateral as u64,
             created_at,
             maturity: created_at
                 .checked_add(MATURITY_SECONDS)
                 .ok_or("creation time overflows maturity")?,
         })
+    }
+
+    /// Re-derive every derived field from the primitive ones (party
+    /// keys, entry price, notional, creation time) and refuse any
+    /// disagreement. The fields are public, so terms received from a
+    /// counterparty — or read back from storage — can carry an
+    /// edited collateral, maturity, or vault id that every later
+    /// gate would otherwise trust: funding outputs, CET payouts,
+    /// refund amounts, and the outcome message all read these
+    /// fields (reproduced 2026-12-13: collateral divided by 10
+    /// still built funding outputs and verified a CET set, minting
+    /// the full notional against a tenth of the lock). Every
+    /// transaction builder and verification gate in `tx.rs` runs
+    /// this first; the pure payout math in `cet.rs` assumes it has.
+    pub fn validate(&self) -> Result<(), &'static str> {
+        if self.p0_cents == 0 {
+            return Err("entry price must be non-zero");
+        }
+        if self.mint_cents == 0 {
+            return Err("notional must be non-zero");
+        }
+        if self.user_pubkey == self.hp_pubkey {
+            return Err("user and HP keys are the same key; the vault is a 2-of-2 of two parties");
+        }
+        let collateral = collateral_for(self.mint_cents, self.p0_cents);
+        if collateral <= P2TR_DUST_SATS as u128 {
+            return Err("collateral per side is at or below the P2TR dust limit; the funding output could never relay");
+        }
+        if collateral > MAX_COLLATERAL_SATS as u128 {
+            return Err("collateral per side exceeds half the 21M BTC money supply");
+        }
+        if self.collateral_sats as u128 != collateral {
+            return Err("collateral_sats does not re-derive from mint and entry price");
+        }
+        match self.created_at.checked_add(MATURITY_SECONDS) {
+            Some(maturity) if maturity == self.maturity => {}
+            _ => return Err("maturity does not re-derive as created_at + 604800"),
+        }
+        if self.vault_id
+            != derive_vault_id(
+                &self.user_pubkey,
+                &self.hp_pubkey,
+                self.p0_cents,
+                self.mint_cents,
+                self.created_at,
+            )
+        {
+            return Err(
+                "vault_id does not re-derive from keys, price, notional, and creation time",
+            );
+        }
+        Ok(())
     }
 
     /// Total BTC locked in the vault, satoshis: `2 * C`.
@@ -263,5 +349,55 @@ pub(crate) mod tests {
     fn zero_price_or_notional_is_rejected() {
         assert!(VaultTerms::new(USER_PK, HP_PK, 0, 1_000_000, 1_700_000_000).is_err());
         assert!(VaultTerms::new(USER_PK, HP_PK, 9_000_000, 0, 1_700_000_000).is_err());
+    }
+
+    #[test]
+    fn edited_terms_do_not_validate() {
+        // Premise check 2026-12-13: the fields are public, so a
+        // received or stored record can carry edited derived
+        // values. Collateral divided by 10 built funding outputs
+        // at the edited amount while the notional stayed $10,000 —
+        // a 10x undercollateralized mint no gate flagged. Every
+        // derived field must re-derive from the primitives.
+        let t = canonical_terms();
+        assert!(t.validate().is_ok());
+        let mut edited = t.clone();
+        edited.collateral_sats /= 10;
+        assert!(edited.validate().is_err(), "collateral /10");
+        let mut edited = t.clone();
+        edited.mint_cents *= 10;
+        assert!(edited.validate().is_err(), "mint x10");
+        let mut edited = t.clone();
+        edited.p0_cents /= 10;
+        assert!(edited.validate().is_err(), "entry price /10");
+        let mut edited = t.clone();
+        edited.maturity += 604_800;
+        assert!(edited.validate().is_err(), "maturity +7d");
+        let mut edited = t.clone();
+        edited.created_at += 1;
+        assert!(edited.validate().is_err(), "created_at +1");
+        let mut edited = t.clone();
+        edited.vault_id[0] ^= 1;
+        assert!(edited.validate().is_err(), "vault_id flipped");
+        let mut edited = t.clone();
+        edited.hp_pubkey = edited.user_pubkey;
+        assert!(edited.validate().is_err(), "identical keys");
+    }
+
+    #[test]
+    fn dust_or_impossible_collateral_is_rejected() {
+        // $0.10 at $90,000 locks 111 sats a side: below the P2TR
+        // dust limit, so the funding output could never relay.
+        assert!(VaultTerms::new(USER_PK, HP_PK, 9_000_000, 10, 1_700_000_000).is_err());
+        // A notional whose collateral exceeds the money supply
+        // must not truncate through the u128 -> u64 cast into a
+        // plausible-looking lock.
+        assert!(VaultTerms::new(USER_PK, HP_PK, 1, u64::MAX, 1_700_000_000).is_err());
+        assert!(
+            VaultTerms::new(USER_PK, HP_PK, 9_000_000, 1_000_000, 1_700_000_000)
+                .expect("canonical")
+                .validate()
+                .is_ok()
+        );
     }
 }

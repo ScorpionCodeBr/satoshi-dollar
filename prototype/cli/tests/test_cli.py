@@ -901,5 +901,98 @@ class TestCetEvidence(unittest.TestCase):
             ("fixture-cet", None))
 
 
+class TestTermsRederivation(unittest.TestCase):
+    """Premise check 2026-12-13: derived terms were trusted as
+    recorded. Editing collateral/total down 10x funded against
+    signet evidence matching the edited amount and activated a
+    full $10,000 mint against a tenth of the lock, unflagged.
+    Every derived field now re-derives from the primitives before
+    fund/activate/settle/roll/gap-default, and status() flags
+    records that do not."""
+
+    def propose(self, led, created_at=CREATED):
+        return led.propose(user_pubkey33=USER_PK, hp_pubkey33=HP_PK,
+                           oracle_pubkey32=ORACLE_PK,
+                           mint_cents=MINT_CENTS, p0_cents=P0_CENTS,
+                           created_at=created_at)
+
+    def test_edited_collateral_refused_and_flagged(self):
+        led = ledger_mod.Ledger()
+        vault = self.propose(led)
+        vid = vault["vault_id"]
+        record = led.data["vaults"][vid]
+        record["collateral_sats_per_side"] //= 10
+        record["total_sats"] //= 10
+        with self.assertRaises(ledger_mod.LedgerError):
+            led.fund(vid, user_txid="aa" * 32, hp_txid="bb" * 32,
+                     user_confirmations=1, hp_confirmations=1,
+                     mode="signet",
+                     user_funding_output={
+                         "address": record["funding_address"],
+                         "sats": record["collateral_sats_per_side"],
+                         "vout": 0},
+                     hp_funding_output={
+                         "address": record["funding_address"],
+                         "sats": record["collateral_sats_per_side"],
+                         "vout": 0})
+        self.assertEqual(record["state"], "PROPOSED")
+        self.assertEqual(led.status()["terms_mismatch_vaults"], [vid])
+        # Cancel stays available: the safe exit for a bad record.
+        led.cancel(vid, now=CREATED)
+        self.assertEqual(record["state"], "CANCELLED")
+
+    def test_edited_mint_refused_at_settle_and_gap_default(self):
+        led = ledger_mod.Ledger()
+        vault = active_vault(led)
+        vid = vault["vault_id"]
+        led.data["vaults"][vid]["mint_cents"] *= 10
+        with self.assertRaises(ledger_mod.LedgerError):
+            led.settle(vid, attestation(vid, 9_900_000), ORACLE_PK,
+                       now=CREATED + 3600)
+        led.seed_insurance_fund_sats(1_166_667, now=CREATED)
+        with self.assertRaises(ledger_mod.LedgerError):
+            led.gap_default(
+                vid,
+                attestation(vid, 4_275_000,
+                            attestation_type="default"),
+                ORACLE_PK, now=CREATED + 3600)
+        self.assertEqual(led.status(vid)["state"], "ACTIVE")
+        self.assertEqual(led.data["insurance_fund_sats"], 1_166_667)
+        self.assertEqual(led.status()["terms_mismatch_vaults"], [vid])
+
+    def test_each_derived_field_is_checked(self):
+        edits = {
+            "total_sats": lambda r: r.update(
+                total_sats=r["total_sats"] + 1),
+            "maturity_at": lambda r: r.update(
+                maturity_at=r["maturity_at"] + 604_800),
+            "mint_fee_bps": lambda r: r.update(mint_fee_bps=0),
+            "range_min_bps": lambda r: r.update(range_min_bps=1),
+            "funding_address": lambda r: r.update(
+                funding_address="tb1p" + "q" * 58),
+            "user_payout_address": lambda r: r.update(
+                user_payout_address=r["hp_payout_address"]),
+            "created_at": lambda r: r.update(
+                created_at=r["created_at"] + 1),
+        }
+        for field, edit in edits.items():
+            led = ledger_mod.Ledger()
+            vault = self.propose(led)
+            edit(led.data["vaults"][vault["vault_id"]])
+            self.assertEqual(
+                led.status()["terms_mismatch_vaults"],
+                [vault["vault_id"]], field)
+
+    def test_dust_collateral_propose_refused(self):
+        led = ledger_mod.Ledger()
+        with self.assertRaises(ledger_mod.LedgerError):
+            # $0.10 at $90,000: 111 sats a side, below P2TR dust.
+            led.propose(user_pubkey33=USER_PK, hp_pubkey33=HP_PK,
+                        oracle_pubkey32=ORACLE_PK, mint_cents=10,
+                        p0_cents=P0_CENTS, created_at=CREATED)
+        self.assertEqual(led.status()["vaults"], [])
+        self.assertEqual(led.status()["terms_mismatch_vaults"], [])
+
+
 if __name__ == "__main__":
     unittest.main()

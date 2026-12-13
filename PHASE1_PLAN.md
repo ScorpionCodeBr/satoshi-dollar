@@ -668,6 +668,28 @@ clock explicitly (five blocks standing in for the 14 days).
 54 Rust tests, clippy + fmt clean. WP5 itself still needs faucet
 coins (wallets re-checked 2026-12-13: 0 sats both sides).
 
+**Terms re-derivation DONE 2026-12-13** (`satd-vault/src/terms.rs`
+`VaultTerms::validate`, enforced at the `tx.rs` choke points;
+`prototype/cli/ledger.py` `_terms_mismatches`/`_require_terms`):
+every gate bound its inputs to the terms, but the terms themselves
+were trusted as recorded — reproduced in the ledger, editing
+`collateral_sats_per_side` and `total_sats` down 10x funded against
+Signet evidence matching the edited amount and activated a full
+$10,000 mint against a tenth of the lock, with `status()` flagging
+nothing; the Rust struct's public fields allowed the same edit.
+Derived fields (vault id, collateral, total, maturity, fee/range
+constants, funding/payout addresses, oracle pin) now re-derive
+from the primitives before funding, signing, verification,
+activation, settlement, roll, or an insurance-fund draw, in both
+implementations; `status()` flags `terms_mismatch_vaults`, and
+cancelling a bad record stays allowed. Proposal also refuses
+dust collateral (≤330 sats a side — the funding output could
+never relay) and collateral beyond the money supply, and a roll
+whose successor lock would be dust fails closed like an HP that
+cannot top up. 56 Rust tests, 40 CLI tests. WP5 itself still needs
+faucet coins (node restarted 2026-12-13, Signet block 0, wallets
+re-checked: 0 sats both sides).
+
 ### WP6 — Gap-crash and insurance-fund draw demonstration
 
 Demonstrate the failure path that the fund exists for, on the local ledger

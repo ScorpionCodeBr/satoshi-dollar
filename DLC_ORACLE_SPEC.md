@@ -134,6 +134,25 @@ transaction. Both sides sign the terms before either locks funds.
    on Signet for Phase 1; 6 on mainnet later) and mints `M` SATD minus the
    mint fee. State: `ACTIVE`.
 
+**Terms are re-derived, never trusted.** `vault_id`, `C_sats`,
+`maturity_at`, the fee/range constants, and the funding and payout
+addresses are pure functions of the primitive fields (party and oracle
+keys, `M`, `P0`, `created_at`). A party receiving terms — or reading
+them back from storage — must recompute every derived field and
+refuse any disagreement before funding, co-signing, minting,
+settling, rolling, or drawing the insurance fund: an edited
+`C_sats` a tenth of the true value otherwise funds and mints the
+full `M` against a tenth of the lock, with every downstream check
+(funding amount, CET split, refund amount) comparing against the
+edited record and passing. Collateral at or below the P2TR dust
+limit (330 sats) is refused at proposal, since its funding output
+could never relay. (Prototype: `VaultTerms::validate` in
+`prototype/satd-vault/src/terms.rs`, enforced by every transaction
+builder and verification gate in `tx.rs`; `Ledger._terms_mismatches`
+in `prototype/cli/ledger.py`, enforced before
+fund/activate/settle/roll/gap-default and flagged in `status` as
+`terms_mismatch_vaults`; cancelling a bad record stays allowed.)
+
 **Failure modes at setup:** if only one side funds within 24 h, the funded
 side reclaims its lock after `refund_locktime` via its **partial-funding
 refund**: a single-input transaction, co-signed at setup (step 3), that
