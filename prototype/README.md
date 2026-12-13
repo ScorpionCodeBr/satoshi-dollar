@@ -403,6 +403,17 @@ prototype/
   propose/fund/activate on a clone before any transition, and
   the successor mode must match the old vault's. WP5 itself
   still needs faucet coins.
+- **Writer-boundary strictness: done 2026-12-13** (`cli/ledger.py`
+  CET evidence + fund seed, 84 CLI tests). Bool confirmations
+  settled a Signet vault into a record its own checker flagged,
+  a bool `vout` matched the vout-1 funding outpoint, extra
+  evidence keys were dropped silently, malformed evidence
+  crashed raw, and the fund seed truncated bool/float sats or
+  booked a self-flagging seed that froze the fund. Evidence is
+  now exact-shape with strict integer types and the seed takes
+  only a positive integer amount, string note, and
+  non-negative integer time; refusals leave the state
+  unchanged. WP5 itself still needs faucet coins.
 
 ## Build and test
 

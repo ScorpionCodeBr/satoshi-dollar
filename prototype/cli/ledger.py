@@ -766,8 +766,14 @@ class Ledger:
         actual_inputs = []
         if isinstance(inputs, list):
             for entry in inputs:
+                # Strict types: a bool vout equals 1 in Python, so
+                # (txid, True) would match the (txid, 1) funding
+                # outpoint and pass as the recorded evidence.
                 if isinstance(entry, dict) \
-                        and set(entry) == {"txid", "vout"}:
+                        and set(entry) == {"txid", "vout"} \
+                        and isinstance(entry.get("txid"), str) \
+                        and is_int(entry.get("vout")) \
+                        and entry["vout"] >= 0:
                     actual_inputs.append(
                         (entry.get("txid"), entry.get("vout")))
         if len(actual_inputs) != 2:
@@ -1497,7 +1503,22 @@ class Ledger:
 
         Returns the evidence record to store, or None. Every refusal
         leaves the ledger unchanged: callers verify before any
-        transition."""
+        transition.
+
+        The evidence shape is exact (premise check 2026-12-13):
+        bool confirmations (True == 1) settled a Signet vault and
+        stored a record its own re-derivation then flagged, a bool
+        vout matched the vout-1 funding outpoint, extra keys were
+        silently dropped, and a non-dict evidence / non-dict input
+        or output / non-string cet_txid crashed with a raw
+        AttributeError/TypeError instead of refusing. Malformed
+        evidence now refuses with LedgerError, state unchanged,
+        and nothing the writer stores fails its own checker."""
+        if cet_txid is not None and (
+                not isinstance(cet_txid, str) or not cet_txid):
+            raise LedgerError(
+                f"cet txid must be a non-empty string or None, "
+                f"not {cet_txid!r}")
         funding = vault.get("funding") or {}
         mode = funding.get("mode")
         if mode == "signet":
@@ -1525,11 +1546,39 @@ class Ledger:
             raise LedgerError(
                 f"vault funding mode {mode!r} cannot settle")
         self._check_cet_txid(cet_txid)
+        if not isinstance(cet_evidence, dict) or set(cet_evidence) != {
+                "confirmations", "inputs", "outputs"}:
+            raise LedgerError(
+                "CET evidence must be exactly {confirmations, "
+                "inputs, outputs}, not " + repr(cet_evidence))
         confirmations = cet_evidence.get("confirmations")
-        if not isinstance(confirmations, int) or confirmations < 1:
+        if not isinstance(confirmations, int) \
+                or isinstance(confirmations, bool) \
+                or confirmations < 1:
             raise LedgerError(
                 "CET needs at least 1 confirmation "
                 f"(got {confirmations!r})")
+        raw_inputs = cet_evidence.get("inputs")
+        if not isinstance(raw_inputs, list) or any(
+                not isinstance(i, dict)
+                or set(i) != {"txid", "vout"}
+                or not isinstance(i.get("txid"), str)
+                or not isinstance(i.get("vout"), int)
+                or isinstance(i.get("vout"), bool)
+                or i["vout"] < 0
+                for i in raw_inputs):
+            raise LedgerError(
+                "CET evidence inputs must be a list of exact "
+                f"{{txid, vout}} outpoints, not {raw_inputs!r}")
+        raw_outputs = cet_evidence.get("outputs")
+        if not isinstance(raw_outputs, list) or any(
+                not isinstance(o, dict)
+                or set(o) != {"address", "sats"}
+                or not isinstance(o.get("address"), str)
+                for o in raw_outputs):
+            raise LedgerError(
+                "CET evidence outputs must be a list of exact "
+                f"{{address, sats}} outputs, not {raw_outputs!r}")
         expected_inputs = []
         for role in ("user", "hp"):
             output = funding.get(f"{role}_output") or {}
@@ -1810,7 +1859,7 @@ class Ledger:
 
     @staticmethod
     def _check_signet_txid(txid, role):
-        if not (len(txid) == 64
+        if not (isinstance(txid, str) and len(txid) == 64
                 and all(c in "0123456789abcdef" for c in txid.lower())
                 and txid == txid.lower()):
             raise LedgerError(
@@ -1822,6 +1871,10 @@ class Ledger:
         Signet); anything else must be 64 lowercase hex."""
         if cet_txid is None:
             return
+        if not isinstance(cet_txid, str) or not cet_txid:
+            raise LedgerError(
+                f"cet txid must be a non-empty string, "
+                f"not {cet_txid!r}")
         if not cet_txid.startswith("fixture-"):
             self._check_signet_txid(cet_txid, "cet")
         self._check_txid_free(cet_txid, "cet")
@@ -2129,14 +2182,39 @@ class Ledger:
 
         Phase 1 accounting only: no BTC moves. The seed is recorded
         with its note so a demo balance can never pass as fee income.
+
+        Strict types (premise check 2026-12-13): bool/float sats
+        truncated on store (True and 1.9 both seeded 1 sat), a
+        non-string note or a negative/float `now` booked a seed
+        record its own re-derivation then flagged -- freezing the
+        fund against every later seed and draw -- and a string
+        sats crashed the comparison. The writer now books only
+        records the checker accepts.
         """
-        if sats <= 0:
-            raise LedgerError("fund seed must be positive")
+        if not isinstance(sats, int) or isinstance(sats, bool) \
+                or sats <= 0:
+            raise LedgerError(
+                f"fund seed must be a positive integer number of "
+                f"satoshis, not {sats!r}")
+        if sats > 21_000_000 * SATS_PER_BTC:
+            raise LedgerError(
+                "fund seed exceeds the 21M BTC money supply")
+        if not isinstance(note, str):
+            raise LedgerError(
+                f"fund seed note must be a string, not {note!r}")
+        ts = self._effective_now(now)
+        if ts < 0:
+            raise LedgerError("fund seed time must not be negative")
         self._require_insurance_fund_sats()
-        self.data["insurance_fund_sats"] += int(sats)
+        if self.data["insurance_fund_sats"] + sats \
+                > 21_000_000 * SATS_PER_BTC:
+            raise LedgerError(
+                "insurance fund would exceed the 21M BTC money "
+                "supply")
+        self.data["insurance_fund_sats"] += sats
         self.data["insurance_fund_seeds"].append({
-            "ts": int(time.time()) if now is None else int(now),
-            "sats": int(sats), "note": note,
+            "ts": ts,
+            "sats": sats, "note": note,
             "balance_sats": self.data["insurance_fund_sats"],
         })
         self.save()

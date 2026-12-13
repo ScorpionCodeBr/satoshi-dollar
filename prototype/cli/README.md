@@ -261,11 +261,33 @@ one. A refusal leaves the old vault ACTIVE. `fund` also refuses
 non-string txids and bool/float confirmations instead of
 truncating them on store or crashing the comparison.
 
+## Writer-boundary strictness (2026-12-13 premise check)
+
+The evidence and seed writers could book records their own
+re-derivation condemned, or crash raw. Reproduced: CET evidence
+with bool confirmations (`True == 1`) settled a Signet vault and
+stored a record `status()` then flagged as a settlement
+mismatch; a bool `vout` matched the vout-1 funding outpoint and
+passed even the checker; extra evidence/input/output keys were
+silently dropped; non-dict evidence, inputs, or outputs and a
+non-string CET txid raised `AttributeError`/`TypeError` instead
+of refusing. The insurance-fund seed truncated bool/float sats
+to 1, and a non-string note or negative/float `now` booked a
+seed its own checker flagged, freezing the fund against every
+later seed and draw. Evidence is now exact-shape
+(`{confirmations, inputs, outputs}`, exact `{txid, vout}` /
+`{address, sats}` entries, strict integer types — the stored
+record's checker applies the same strictness to hand-edited
+state), and the seed takes only a positive integer satoshi
+amount within the money supply, a string note, and a
+non-negative integer time. Every refusal is a `LedgerError`
+with the state unchanged.
+
 ## Tests
 
 ```
 cd prototype/cli
-python3 -m unittest discover -s tests -v   # 82 tests, no network
+python3 -m unittest discover -s tests -v   # 84 tests, no network
 ```
 
 Test keys in the tests are the integers 1, 2, 3 as secrets — public,

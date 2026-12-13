@@ -1993,5 +1993,97 @@ class TestProposalWindowGate(unittest.TestCase):
         self.assertEqual(led.status()["vaults"], [])
 
 
+class TestWriterBoundaryStrictness(unittest.TestCase):
+    """Premise check 2026-12-13: the evidence/seed writers booked
+    records their own re-derivation condemned, or crashed raw.
+
+    CET evidence with bool confirmations (True == 1) settled a
+    Signet vault and stored a record status() then flagged as a
+    settlement mismatch; a bool vout matched the vout-1 funding
+    outpoint (True == 1) and passed even the checker; extra keys
+    were silently dropped; non-dict evidence/inputs/outputs and a
+    non-string cet_txid raised AttributeError/TypeError instead
+    of refusing. The fund seed truncated bool/float sats to 1,
+    and a non-string note or negative `now` booked a seed its
+    own checker flagged, freezing the fund. All of it now
+    refuses with LedgerError, state unchanged."""
+
+    def test_malformed_cet_evidence_refused_state_unchanged(self):
+        helper = TestCetEvidence()
+        led = ledger_mod.Ledger()
+        vault = helper.signet_active(led)
+        vid = vault["vault_id"]
+        att = attestation(vid, 9_900_000, end=helper.wall)
+        good = helper.evidence(10_101_010, 12_121_000)
+        bad = [
+            dict(cet_txid="ef" * 32,
+                 cet_evidence=helper.evidence(
+                     10_101_010, 12_121_000, confirmations=True)),
+            dict(cet_txid="ef" * 32, cet_evidence={
+                **good, "inputs": [{"txid": "ab" * 32, "vout": 0},
+                                   {"txid": "cd" * 32,
+                                    "vout": True}]}),
+            dict(cet_txid="ef" * 32,
+                 cet_evidence={**good, "note": "extra"}),
+            dict(cet_txid="ef" * 32, cet_evidence={
+                **good, "inputs": [
+                    {"txid": "ab" * 32, "vout": 0, "x": 1},
+                    {"txid": "cd" * 32, "vout": 1}]}),
+            dict(cet_txid="ef" * 32, cet_evidence={
+                **good, "outputs": [
+                    {"address": helper.USER_PAYOUT,
+                     "sats": 10_101_010, "x": 1},
+                    {"address": helper.HP_PAYOUT,
+                     "sats": 12_121_000}]}),
+            dict(cet_txid="ef" * 32, cet_evidence="not-a-dict"),
+            dict(cet_txid="ef" * 32,
+                 cet_evidence={**good, "inputs": ["x", "y"]}),
+            dict(cet_txid="ef" * 32,
+                 cet_evidence={**good, "outputs": ["x"]}),
+            dict(cet_txid=123, cet_evidence=good),
+            dict(cet_txid="", cet_evidence=good),
+        ]
+        for kwargs in bad:
+            with self.assertRaises(ledger_mod.LedgerError):
+                led.settle(vid, att, ORACLE_PK, now=helper.wall,
+                           manual=True, **kwargs)
+            self.assertEqual(led.status(vid)["state"], "ACTIVE")
+        settled, _ = led.settle(vid, att, ORACLE_PK,
+                                now=helper.wall, manual=True,
+                                cet_txid="ef" * 32,
+                                cet_evidence=good)
+        self.assertEqual(settled["state"], "SETTLED")
+        self.assertEqual(
+            led.status()["settlement_mismatch_vaults"], [])
+        # A hand-edited bool vout in the stored evidence is now
+        # flagged too, not matched against the vout-1 outpoint.
+        record = led.data["vaults"][vid]
+        record["settlement"]["cet_evidence"]["inputs"][1]["vout"] \
+            = True
+        self.assertEqual(
+            led.status()["settlement_mismatch_vaults"], [vid])
+
+    def test_malformed_fund_seed_refused_state_unchanged(self):
+        led = ledger_mod.Ledger()
+        for args, kwargs in (
+                ((True,), {}), ((1.9,), {}), (("100",), {}),
+                ((0,), {}), ((-5,), {}),
+                ((21_000_000 * 100_000_000 + 1,), {}),
+                ((100,), {"note": 123}),
+                ((100,), {"now": -1}),
+                ((100,), {"now": 1.9}),
+                ((100,), {"now": True})):
+            with self.assertRaises(ledger_mod.LedgerError):
+                led.seed_insurance_fund_sats(*args, **kwargs)
+            self.assertEqual(led.status()["insurance_fund_sats"], 0)
+            self.assertFalse(
+                led.status()["insurance_fund_sats_mismatch"])
+        self.assertEqual(
+            led.seed_insurance_fund_sats(100, note="demo",
+                                         now=CREATED), 100)
+        self.assertFalse(
+            led.status()["insurance_fund_sats_mismatch"])
+
+
 if __name__ == "__main__":
     unittest.main()

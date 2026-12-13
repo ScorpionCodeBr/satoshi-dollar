@@ -795,6 +795,27 @@ crashing. 82 CLI tests (was 81). WP5 itself still needs faucet
 coins (wallets re-checked 2026-12-13: 0 sats both sides, node
 at Signet block 0, 0 peers).
 
+**Writer-boundary strictness DONE 2026-12-13**
+(`prototype/cli/ledger.py` `_verify_cet_evidence` /
+`seed_insurance_fund_sats`): the evidence and seed writers could
+book records their own re-derivation condemned, or crash raw —
+CET evidence with bool confirmations (`True == 1`) settled a
+Signet vault into a record `status()` flagged as a settlement
+mismatch, a bool `vout` matched the vout-1 funding outpoint
+through the checker itself, extra evidence/input/output keys
+were silently dropped, and non-dict evidence/inputs/outputs or
+a non-string CET txid raised `AttributeError`/`TypeError`
+instead of refusing; the fund seed truncated bool/float sats
+to 1 and a non-string note or negative/float `now` booked a
+seed its own checker flagged, freezing the fund (all
+reproduced). Evidence is now exact-shape with strict integer
+types (checker included, for hand-edited state), and the seed
+takes only a positive integer amount within the money supply,
+a string note, and a non-negative integer time; every refusal
+is a `LedgerError`, state unchanged. 84 CLI tests (was 82).
+WP5 itself still needs faucet coins (wallets re-checked
+2026-12-13: 0 sats both sides, node at Signet block 0).
+
 ### WP6 — Gap-crash and insurance-fund draw demonstration
 
 Demonstrate the failure path that the fund exists for, on the local ledger
