@@ -339,7 +339,20 @@ class Ledger:
                 "refusing to fund, mint, settle, roll, or draw the "
                 "insurance fund against an edited record")
 
-    def _verify_attestation(self, vault, attestation, oracle_pubkey32, now):
+    def _verify_attestation(self, vault, attestation, oracle_pubkey32, now,
+                            allowed_types):
+        # The attestation type is part of the authorization, not a
+        # label: a routine hourly `roll_check` must never settle a
+        # vault, and a `default` attestation authorizes only the
+        # fund draw (spec sections 5.3 and 6.1; premise check
+        # 2026-12-13: a roll_check settled a vault fee-free one hour
+        # after creation, and a +1% move rolled it on day zero).
+        if attestation.get("attestation_type") not in allowed_types:
+            raise LedgerError(
+                f"attestation_type "
+                f"{attestation.get('attestation_type')!r} cannot "
+                f"authorize this operation (needs "
+                f"{' or '.join(sorted(allowed_types))})")
         if attestation.get("vault_id") != vault["vault_id"]:
             raise LedgerError("attestation vault_id does not match the vault")
         if attestation.get("oracle_set_id") != vault["oracle_set_id"]:
@@ -361,6 +374,60 @@ class Ledger:
         if failures:
             raise LedgerError(
                 "attestation rejected: " + "; ".join(failures))
+
+    def _require_trigger(self, vault, attestation, now, *, action,
+                         manual=False):
+        """Spec section 6.1: a vault leaves ACTIVE only at maturity,
+        on the +/-30% roll trigger, or by user redemption. Returns
+        the trigger label recorded with the settlement.
+
+        `settle` is the maturity exit (no redeem fee): it needs a
+        `maturity` attestation at or after `maturity_at` — settling
+        early fee-free would let either side unwind the hedge at a
+        moment of its choosing and evade the redeem fee. `roll`
+        needs the trigger (a `roll_check` or `settlement`
+        attestation at |P1/P0 - 1| >= 30%) or maturity. `redeem`
+        is the user's anytime exit and needs no trigger.
+
+        Phase 1 exception, explicit and recorded: `manual=True`
+        labels a WP5 acceptance settle/roll at a smaller move
+        (PHASE1_PLAN.md WP5 step 3) instead of letting it pass
+        silently as a trigger exit. It still needs a `settlement`
+        attestation; the label lands in the settlement record and
+        the transition detail, so a manual exit can never be
+        mistaken for a trigger exit after the fact."""
+        now_ts = int(time.time()) if now is None else int(now)
+        atype = attestation.get("attestation_type")
+        matured = now_ts >= vault["maturity_at"]
+        p0, p1 = vault["p0_cents"], attestation["price_usd_cents"]
+        triggered = abs(p1 - p0) * 10_000 >= ROLL_TRIGGER_BPS * p0
+        if action == "redeem":
+            return "user_redeem"
+        if action == "settle":
+            if matured and atype == "maturity":
+                return "maturity"
+            if manual and atype == "settlement":
+                return "manual"
+            raise LedgerError(
+                "settle needs a 'maturity' attestation at or after "
+                f"maturity_at {vault['maturity_at']} (now {now_ts}, "
+                f"type {atype!r}); before maturity the exits are "
+                "redeem (user burns, redeem fee) or an explicitly "
+                "labelled manual settle (Phase 1 WP5 only)")
+        if action == "roll":
+            if triggered and atype in ("roll_check", "settlement"):
+                return "roll_trigger"
+            if matured and atype in ("maturity", "settlement"):
+                return "maturity"
+            if manual and atype == "settlement":
+                return "manual"
+            raise LedgerError(
+                "roll needs the +/-30% trigger or maturity "
+                f"(P0 {p0} cents, attested {p1} cents, now {now_ts}, "
+                f"maturity_at {vault['maturity_at']}, type "
+                f"{atype!r}); a smaller-move roll must be labelled "
+                "manual (Phase 1 WP5 only)")
+        raise LedgerError(f"unknown trigger action {action!r}")
 
     def _verify_cet_evidence(self, vault, cet_txid, cet_evidence,
                              user_sats, hp_sats):
@@ -518,10 +585,16 @@ class Ledger:
         }
 
     def _settle_at(self, vault, attestation, oracle_pubkey32, now,
-                   cet_txid=None, cet_evidence=None):
+                   cet_txid=None, cet_evidence=None, action="settle",
+                   manual=False):
         """ACTIVE -> SETTLING -> SETTLED at the attested price's CET."""
         self._require_terms(vault)
-        self._verify_attestation(vault, attestation, oracle_pubkey32, now)
+        allowed = ({"settlement"} if action == "redeem"
+                   else {"maturity", "settlement"})
+        self._verify_attestation(vault, attestation, oracle_pubkey32, now,
+                                 allowed)
+        trigger = self._require_trigger(vault, attestation, now,
+                                        action=action, manual=manual)
         p1_cents = attestation["price_usd_cents"]
         cet = cet_for_price(vault["mint_cents"], vault["p0_cents"],
                             vault["total_sats"], p1_cents)
@@ -535,6 +608,7 @@ class Ledger:
                          txids=txids, now=now)
         vault["settlement"] = {
             "attested_price_cents": p1_cents,
+            "trigger": trigger,
             "cet": cet,
             "cet_txid": cet_txid,
             "cet_evidence": evidence,
@@ -542,7 +616,8 @@ class Ledger:
         self._transition(vault, "SETTLED", attestation=attestation,
                          txids=txids,
                          detail={"user_sats": cet["user_sats"],
-                                 "hp_sats": cet["hp_sats"]},
+                                 "hp_sats": cet["hp_sats"],
+                                 "trigger": trigger},
                          now=now)
         return cet
 
@@ -818,24 +893,34 @@ class Ledger:
         return fee_cents
 
     def settle(self, vault_id_hex, attestation, oracle_pubkey32,
-               now=None, cet_txid=None, cet_evidence=None):
+               now=None, cet_txid=None, cet_evidence=None, manual=False):
+        """Maturity settlement (spec section 6.1), no redeem fee.
+        Before maturity only an explicitly labelled manual settle
+        (Phase 1 WP5) passes; the anytime user exit is redeem()."""
         vault = self._vault(vault_id_hex)
         if vault["state"] != "ACTIVE":
             raise LedgerError(
                 f"settle needs an ACTIVE vault, not {vault['state']}")
         cet = self._settle_at(vault, attestation, oracle_pubkey32,
-                              now, cet_txid, cet_evidence)
+                              now, cet_txid, cet_evidence,
+                              action="settle", manual=manual)
         self.save()
         return vault, cet
 
     def redeem(self, vault_id_hex, attestation, oracle_pubkey32,
                now=None, cet_txid=None, cet_evidence=None):
-        """Settle and charge the 0.10% redeem fee (50% to the fund).
-        The fee is SATD accounting; the CET payout sats are unchanged."""
-        vault, cet = self.settle(vault_id_hex, attestation,
-                                 oracle_pubkey32, now=now,
-                                 cet_txid=cet_txid,
-                                 cet_evidence=cet_evidence)
+        """User redemption, anytime (spec sections 2 and 6.1): settle
+        on a `settlement` attestation and charge the 0.10% redeem
+        fee (50% to the fund). The fee is SATD accounting; the CET
+        payout sats are unchanged."""
+        vault = self._vault(vault_id_hex)
+        if vault["state"] != "ACTIVE":
+            raise LedgerError(
+                f"redeem needs an ACTIVE vault, not {vault['state']}")
+        cet = self._settle_at(vault, attestation, oracle_pubkey32,
+                              now, cet_txid, cet_evidence,
+                              action="redeem")
+        self.save()
         fee_cents = vault["mint_cents"] * REDEEM_FEE_BPS // 10_000
         self._charge_fee(vault, "redeem", fee_cents,
                          FUND_SHARE_MINT_REDEEM_BPS)
@@ -883,7 +968,8 @@ class Ledger:
             raise LedgerError(
                 "gap_default needs a 'default' attestation, not "
                 f"{attestation.get('attestation_type')!r}")
-        self._verify_attestation(vault, attestation, oracle_pubkey32, now)
+        self._verify_attestation(vault, attestation, oracle_pubkey32, now,
+                                 {"default"})
         # The floor CET pays the user the whole vault total, HP 0;
         # the fund draw below is accounting on top of it and must
         # not happen against an unproven CET (see
@@ -938,7 +1024,7 @@ class Ledger:
 
     def roll(self, vault_id_hex, attestation, oracle_pubkey32, now=None,
              cet_txid=None, hp_available_topup_sats=None,
-             new_funding=None, cet_evidence=None):
+             new_funding=None, cet_evidence=None, manual=False):
         """Roll per spec section 6.2: settle the old vault at P1, open
         the new vault at P0_new = P1 with each side locking M / P1.
 
@@ -961,7 +1047,11 @@ class Ledger:
             raise LedgerError(
                 f"roll needs an ACTIVE vault, not {vault['state']}")
         self._require_terms(vault)
-        self._verify_attestation(vault, attestation, oracle_pubkey32, now)
+        self._verify_attestation(
+            vault, attestation, oracle_pubkey32, now,
+            {"roll_check", "settlement", "maturity"})
+        trigger = self._require_trigger(vault, attestation, now,
+                                        action="roll", manual=manual)
         p1_cents = attestation["price_usd_cents"]
         cet = cet_for_price(vault["mint_cents"], vault["p0_cents"],
                             vault["total_sats"], p1_cents)
@@ -974,6 +1064,7 @@ class Ledger:
         hp_diff_sats = new_lock_sats - cet["hp_sats"]  # >0 top-up, <0 withdraw
         detail = {
             "attested_price_cents": p1_cents,
+            "trigger": trigger,
             "cet": cet,
             "new_lock_sats_per_side": new_lock_sats,
             "hp_topup_sats": max(0, hp_diff_sats),
@@ -1019,6 +1110,7 @@ class Ledger:
                          txids=txids, detail=detail, now=now)
         vault["settlement"] = {
             "attested_price_cents": p1_cents, "cet": cet,
+            "trigger": trigger,
             "cet_txid": cet_txid, "cet_evidence": evidence,
             "rolled": True,
         }

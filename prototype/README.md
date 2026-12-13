@@ -26,7 +26,7 @@ prototype/
     satd.py                  # propose / fund / activate / settle / roll / redeem / status
     ledger.py                # spec section 2 state machine + fee/fund accounting
     vault_address.py         # MuSig2/Taproot funding + payout address derivation (WP4/WP5 binding)
-    tests/test_cli.py        # 40 tests
+    tests/test_cli.py        # 45 tests
   satd-oracle/               # WP3: single-oracle attestation service (Python)
     bip340.py                # pure-Python BIP340 Schnorr sign/verify
     oracle.py                # fetchers, median/discard, TWAP, price + outcome attestation, breaker
@@ -286,6 +286,16 @@ prototype/
   `status()` flags `terms_mismatch_vaults`; dust collateral
   (≤330 sats/side) is refused at proposal. WP5 itself still needs
   faucet coins.
+- **Trigger gate: done 2026-12-13** (`cli/ledger.py`
+  `_require_trigger`, 45 CLI tests). No gate checked why a vault
+  may leave ACTIVE: a routine hourly `roll_check` attestation
+  settled a vault fee-free one hour after creation and a +1% move
+  rolled it on day zero (both reproduced). `settle` now needs a
+  `maturity` attestation at or after `maturity_at`, `roll` needs
+  the ±30% trigger or maturity, `redeem` stays the anytime user
+  exit, and the WP5 manual settle/roll survives only as an
+  explicit recorded label (`--manual`, trigger `manual`). Spec
+  §6.1 records the rule. WP5 itself still needs faucet coins.
 - **Refund locktime bound: done 2026-12-13**
   (`satd-vault/src/terms.rs` `refund_locktime_height` +
   `satd-vault/src/tx.rs` `validate_refund_locktime`, 54 Rust

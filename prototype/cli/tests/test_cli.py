@@ -64,6 +64,11 @@ def attestation(vault_id, price_cents, end=CREATED + 3600,
     )
 
 
+def maturity_attestation(vault_id, price_cents):
+    return attestation(vault_id, price_cents, end=CREATED + 604_800,
+                       attestation_type="maturity")
+
+
 _fixture_counter = [0]
 
 
@@ -220,7 +225,8 @@ class TestFundingBinding(unittest.TestCase):
         att = attestation(v1["vault_id"], 9_900_000)
         with self.assertRaises(ledger_mod.LedgerError):
             led.settle(v1["vault_id"], att, ORACLE_PK,
-                       now=CREATED + 3600, cet_txid="fixture-u1")
+                       now=CREATED + 3600, manual=True,
+                       cet_txid="fixture-u1")
         self.assertEqual(led.status(v1["vault_id"])["state"], "ACTIVE")
         # Hand-edited duplicate state is flagged, not hidden.
         led.data["vaults"][v2["vault_id"]]["funding"] = {
@@ -291,9 +297,9 @@ class TestSettlement(unittest.TestCase):
         for p1, user_sats, hp_sats in SECTION_8_ROWS:
             led = ledger_mod.Ledger()
             vault = active_vault(led)
-            att = attestation(vault["vault_id"], p1)
+            att = maturity_attestation(vault["vault_id"], p1)
             settled, cet = led.settle(vault["vault_id"], att, ORACLE_PK,
-                                      now=CREATED + 3600)
+                                      now=CREATED + 604_800)
             self.assertEqual(settled["state"], "SETTLED", f"P1={p1}")
             self.assertEqual(cet["user_sats"], user_sats, f"P1={p1}")
             self.assertEqual(cet["hp_sats"], hp_sats, f"P1={p1}")
@@ -307,9 +313,9 @@ class TestSettlement(unittest.TestCase):
         # ($99,900), so the payout is the $99,900 split, not $100,000.
         led = ledger_mod.Ledger()
         vault = active_vault(led)
-        att = attestation(vault["vault_id"], 10_000_000)
+        att = maturity_attestation(vault["vault_id"], 10_000_000)
         _, cet = led.settle(vault["vault_id"], att, ORACLE_PK,
-                            now=CREATED + 3600)
+                            now=CREATED + 604_800)
         self.assertEqual(cet["price_cents"], 9_990_000)
         user, hp = ledger_mod.settle_sats(MINT_CENTS, 22_222_222, 9_990_000)
         self.assertEqual((cet["user_sats"], cet["hp_sats"]), (user, hp))
@@ -413,7 +419,7 @@ class TestRoll(unittest.TestCase):
         led = ledger_mod.Ledger()
         v1 = active_vault(led)
         led.settle(v1["vault_id"], attestation(v1["vault_id"], 9_900_000),
-                   ORACLE_PK, now=CREATED + 3600)
+                   ORACLE_PK, now=CREATED + 3600, manual=True)
         v2 = active_vault(led, created_at=CREATED + 7200)
         _, v3, _ = led.roll(
             v2["vault_id"],
@@ -425,7 +431,7 @@ class TestRoll(unittest.TestCase):
         # Second leg of the spec roll chain: $117,000 -> $81,000.
         att = attestation(v3["vault_id"], 8_100_000, end=CREATED + 14_400)
         settled, cet = led.settle(v3["vault_id"], att, ORACLE_PK,
-                                  now=CREATED + 14_400)
+                                  now=CREATED + 14_400, manual=True)
         self.assertEqual(settled["state"], "SETTLED")
         self.assertEqual(cet["user_sats"] + cet["hp_sats"],
                          v3["total_sats"])
@@ -435,6 +441,101 @@ class TestRoll(unittest.TestCase):
                          ("ACTIVE", "ROLLING"), ("ROLLING", "SETTLED")]:
             self.assertIn(expected, states)
 
+
+
+class TestTriggerGate(unittest.TestCase):
+    """Spec section 6.1: ACTIVE exits only at maturity, on the
+    +/-30% roll trigger, or by user redemption. Premise check
+    2026-12-13: none of it was enforced -- a routine hourly
+    roll_check attestation settled a vault fee-free one hour after
+    creation, and a +1% move rolled it on day zero."""
+
+    def test_roll_check_cannot_settle_or_redeem(self):
+        led = ledger_mod.Ledger()
+        vault = active_vault(led)
+        vid = vault["vault_id"]
+        att = attestation(vid, 9_900_000, attestation_type="roll_check")
+        for fn in (led.settle, led.redeem):
+            with self.assertRaises(ledger_mod.LedgerError):
+                fn(vid, att, ORACLE_PK, now=CREATED + 3600)
+        with self.assertRaises(ledger_mod.LedgerError):  # +10%: no trigger
+            led.roll(vid, att, ORACLE_PK, now=CREATED + 3600)
+        self.assertEqual(led.status(vid)["state"], "ACTIVE")
+
+    def test_early_settle_refused_manual_labelled(self):
+        led = ledger_mod.Ledger()
+        vault = active_vault(led)
+        vid = vault["vault_id"]
+        att = attestation(vid, 9_900_000)
+        with self.assertRaises(ledger_mod.LedgerError):
+            led.settle(vid, att, ORACLE_PK, now=CREATED + 3600)
+        self.assertEqual(led.status(vid)["state"], "ACTIVE")
+        settled, _ = led.settle(vid, att, ORACLE_PK,
+                                now=CREATED + 3600, manual=True)
+        self.assertEqual(settled["settlement"]["trigger"], "manual")
+        # Manual settle is still fee-free; only redeem charges.
+        self.assertEqual([f["kind"] for f in settled["fees"]], ["mint"])
+
+    def test_maturity_settle_needs_maturity_type_and_time(self):
+        led = ledger_mod.Ledger()
+        vault = active_vault(led)
+        vid = vault["vault_id"]
+        early = attestation(vid, 9_900_000, attestation_type="maturity")
+        with self.assertRaises(ledger_mod.LedgerError):  # type, no time
+            led.settle(vid, early, ORACLE_PK, now=CREATED + 3600)
+        at = CREATED + 604_800
+        wrong_type = attestation(vid, 9_900_000, end=at)
+        with self.assertRaises(ledger_mod.LedgerError):  # time, no type
+            led.settle(vid, wrong_type, ORACLE_PK, now=at)
+        settled, _ = led.settle(vid, maturity_attestation(vid, 9_900_000),
+                                ORACLE_PK, now=at)
+        self.assertEqual(settled["settlement"]["trigger"], "maturity")
+
+    def test_redeem_anytime_settlement_type_only(self):
+        led = ledger_mod.Ledger()
+        vault = active_vault(led)
+        vid = vault["vault_id"]
+        mat = attestation(vid, 9_900_000, attestation_type="maturity")
+        with self.assertRaises(ledger_mod.LedgerError):
+            led.redeem(vid, mat, ORACLE_PK, now=CREATED + 3600)
+        settled, _ = led.redeem(vid, attestation(vid, 9_900_000),
+                                ORACLE_PK, now=CREATED + 3600)
+        self.assertEqual(settled["settlement"]["trigger"], "user_redeem")
+
+    def test_roll_needs_trigger_maturity_or_manual_label(self):
+        led = ledger_mod.Ledger()
+        vault = active_vault(led)
+        vid = vault["vault_id"]
+        small = attestation(vid, 9_090_000)  # +1% on day zero
+        with self.assertRaises(ledger_mod.LedgerError):
+            led.roll(vid, small, ORACLE_PK, now=CREATED + 3600)
+        self.assertEqual(led.status(vid)["state"], "ACTIVE")
+        old, new, detail = led.roll(vid, small, ORACLE_PK,
+                                    now=CREATED + 3600, manual=True)
+        self.assertEqual(detail["trigger"], "manual")
+        self.assertIsNotNone(new)
+
+        led2 = ledger_mod.Ledger()
+        vault2 = active_vault(led2)
+        vid2 = vault2["vault_id"]
+        check = attestation(vid2, 11_700_000,
+                            attestation_type="roll_check")  # +30%
+        _, _, detail2 = led2.roll(vid2, check, ORACLE_PK,
+                                  now=CREATED + 3600)
+        self.assertEqual(detail2["trigger"], "roll_trigger")
+
+        led3 = ledger_mod.Ledger()
+        vault3 = active_vault(led3)
+        vid3 = vault3["vault_id"]
+        at = CREATED + 604_800
+        stale_check = attestation(vid3, 9_900_000, end=at,
+                                  attestation_type="roll_check")
+        with self.assertRaises(ledger_mod.LedgerError):
+            led3.roll(vid3, stale_check, ORACLE_PK, now=at)
+        _, _, detail3 = led3.roll(
+            vid3, maturity_attestation(vid3, 9_900_000),
+            ORACLE_PK, now=at)
+        self.assertEqual(detail3["trigger"], "maturity")
 
 class TestPersistenceAndCli(unittest.TestCase):
     def test_ledger_persists_and_reloads(self):
@@ -473,8 +574,10 @@ class TestPersistenceAndCli(unittest.TestCase):
                 json.dump(attestation(vid, 9_900_000), f)
             out = run("settle", vid, "--attestation", att_path,
                       "--oracle-pubkey", ORACLE_PK.hex(),
-                      "--now", str(CREATED + 3600),
+                      "--now", str(CREATED + 3600), "--manual",
                       "--cet-txid", "fixture-cet")
+            self.assertEqual(out["vault"]["settlement"]["trigger"],
+                             "manual")
             self.assertEqual(out["cet"]["user_sats"], 10_101_010)
             status = run("status")
             self.assertEqual(status["vaults"][0]["state"], "SETTLED")
@@ -761,10 +864,10 @@ class TestCetEvidence(unittest.TestCase):
         for kwargs in bad_variants:
             with self.assertRaises(ledger_mod.LedgerError):
                 led.settle(vid, att, ORACLE_PK, now=CREATED + 3600,
-                           **kwargs)
+                           manual=True, **kwargs)
             self.assertEqual(led.status(vid)["state"], "ACTIVE")
         settled, cet = led.settle(vid, att, ORACLE_PK,
-                                  now=CREATED + 3600,
+                                  now=CREATED + 3600, manual=True,
                                   cet_txid="ef" * 32,
                                   cet_evidence=good)
         self.assertEqual(settled["state"], "SETTLED")
@@ -788,7 +891,7 @@ class TestCetEvidence(unittest.TestCase):
         vid = vault["vault_id"]
         att = attestation(vid, 4_500_000)
         settled, _ = led.settle(
-            vid, att, ORACLE_PK, now=CREATED + 3600,
+            vid, att, ORACLE_PK, now=CREATED + 3600, manual=True,
             cet_txid="ef" * 32,
             cet_evidence=self.evidence(22_222_222 - 212, None))
         self.assertEqual(settled["state"], "SETTLED")
@@ -803,7 +906,8 @@ class TestCetEvidence(unittest.TestCase):
         with self.assertRaises(ledger_mod.LedgerError):
             # Fee taken from the user while the HP share is ample.
             led2.settle(vault2["vault_id"], att2, ORACLE_PK,
-                        now=CREATED + 3600, cet_txid="ef" * 32,
+                        now=CREATED + 3600, manual=True,
+                        cet_txid="ef" * 32,
                         cet_evidence=self.evidence(10_101_010 - 212,
                                                    12_121_212))
         self.assertEqual(led2.status(vault2["vault_id"])["state"],
@@ -816,7 +920,7 @@ class TestCetEvidence(unittest.TestCase):
         att = attestation(vid, 9_900_000)
         with self.assertRaises(ledger_mod.LedgerError):
             led.settle(vid, att, ORACLE_PK, now=CREATED + 3600,
-                       cet_txid="ef" * 32)
+                       manual=True, cet_txid="ef" * 32)
         funding = led.status(vid)["funding"]
         wrong = {
             "confirmations": 1,
@@ -827,10 +931,11 @@ class TestCetEvidence(unittest.TestCase):
         }
         with self.assertRaises(ledger_mod.LedgerError):
             led.settle(vid, att, ORACLE_PK, now=CREATED + 3600,
-                       cet_txid="fixture-cet", cet_evidence=wrong)
+                       manual=True, cet_txid="fixture-cet",
+                       cet_evidence=wrong)
         self.assertEqual(led.status(vid)["state"], "ACTIVE")
         settled, _ = led.settle(vid, att, ORACLE_PK,
-                                now=CREATED + 3600,
+                                now=CREATED + 3600, manual=True,
                                 cet_txid="fixture-cet")
         self.assertEqual(settled["state"], "SETTLED")
         self.assertIsNone(settled["settlement"]["cet_evidence"])

@@ -183,7 +183,10 @@ PY
 cd prototype/cli
 python3 satd.py --ledger /tmp/satd-ledger.json settle $V \
     --attestation /tmp/settle-99000.json --oracle-pubkey $O \
-    --now 1796003600
+    --now 1796003600 --manual
+# --manual labels this pre-maturity fixture settle (spec section
+# 6.1 trigger gate); a maturity settle needs a maturity
+# attestation at/after maturity_at and no flag
 # expect: "state": "SETTLED" and cet user_sats 10101010, hp_sats 12121212
 #         (the +10% §8 row exactly)
 ```
@@ -299,7 +302,8 @@ Once coins exist, in order:
    Verify the on-chain split against
    `simulate.py` within 1 satoshi.
 5. Execute a roll (manual roll at a smaller move for the first run,
-   labelled manual, not trigger): new vault at P0_new = P1, each side
+   labelled manual with `--manual`, not trigger; the ledger refuses
+   an unlabelled below-trigger roll): new vault at P0_new = P1, each side
    locks M / P1 BTC, HP withdrawal/top-up matches the simulation.
    Reference: +30% from $90,000 → new vault at $117,000, each side
    0.085470 BTC, HP withdraws 0.051282 BTC. Two-leg chain

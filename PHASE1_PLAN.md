@@ -690,6 +690,25 @@ cannot top up. 56 Rust tests, 40 CLI tests. WP5 itself still needs
 faucet coins (node restarted 2026-12-13, Signet block 0, wallets
 re-checked: 0 sats both sides).
 
+**Trigger gate DONE 2026-12-13** (`prototype/cli/ledger.py`
+`_require_trigger` + attestation-type binding in
+`_verify_attestation`; spec section 6.1): every gate bound its
+inputs to the terms, but no gate checked *why* a vault may leave
+ACTIVE — reproduced, a routine hourly `roll_check` attestation
+settled a vault fee-free one hour after creation (evading the
+redeem fee and unwinding the hedge at the caller's chosen moment),
+and a +1% move rolled it on day zero, re-centring the range. Now
+`settle` needs a `maturity` attestation at or after `maturity_at`,
+`roll` needs the +/-30% trigger (`roll_check`/`settlement`) or
+maturity, `redeem` stays the user's anytime exit on a `settlement`
+attestation, and `default` authorizes only the fund draw; every
+settlement records its trigger. The WP5 manual settle/roll at a
+smaller move survives only as an explicit, recorded label (CLI
+`--manual`, trigger `manual` in the settlement record), never as a
+silent default. 45 CLI tests (was 40). WP5 itself still needs
+faucet coins (node at Signet block 0, wallets re-checked
+2026-12-13: 0 sats both sides).
+
 ### WP6 — Gap-crash and insurance-fund draw demonstration
 
 Demonstrate the failure path that the fund exists for, on the local ledger

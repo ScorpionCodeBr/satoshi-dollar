@@ -209,6 +209,11 @@ def main(argv=None):
         p.add_argument("--cet-txid")
         p.add_argument("--now", type=int,
                        help="verification time (default: wall clock)")
+        if name == "settle":
+            p.add_argument(
+                "--manual", action="store_true",
+                help="label a pre-maturity settle as manual "
+                     "(Phase 1 WP5 acceptance only; recorded)")
 
     p = sub.add_parser("roll")
     p.add_argument("vault_id")
@@ -216,6 +221,9 @@ def main(argv=None):
     p.add_argument("--oracle-pubkey", required=True)
     p.add_argument("--cet-txid")
     p.add_argument("--now", type=int)
+    p.add_argument("--manual", action="store_true",
+                   help="label a below-trigger roll as manual "
+                        "(Phase 1 WP5 acceptance only; recorded)")
     p.add_argument("--hp-available-topup-sats", type=int,
                    help="fail closed if the top-up exceeds this")
     p.add_argument("--new-user-txid")
@@ -258,10 +266,12 @@ def main(argv=None):
             fn = ledger.settle if args.cmd == "settle" else ledger.redeem
             cet_txid, cet_evidence = _cet_args(
                 args, ledger, args.vault_id)
+            kwargs = {"manual": True} if getattr(args, "manual", False) \
+                else {}
             vault, cet = fn(
                 args.vault_id, _load_attestation(args.attestation),
                 bytes.fromhex(args.oracle_pubkey), now=args.now,
-                cet_txid=cet_txid, cet_evidence=cet_evidence)
+                cet_txid=cet_txid, cet_evidence=cet_evidence, **kwargs)
             _print({"vault": vault, "cet": cet})
         elif args.cmd == "roll":
             attestation = _load_attestation(args.attestation)
@@ -281,7 +291,7 @@ def main(argv=None):
                 bytes.fromhex(args.oracle_pubkey), now=args.now,
                 cet_txid=cet_txid, cet_evidence=cet_evidence,
                 hp_available_topup_sats=args.hp_available_topup_sats,
-                new_funding=new_funding)
+                new_funding=new_funding, manual=args.manual)
             _print({"old_vault": old, "new_vault": new, "detail": detail})
         elif args.cmd == "seed-fund":
             _print({"insurance_fund_sats": ledger.seed_insurance_fund_sats(

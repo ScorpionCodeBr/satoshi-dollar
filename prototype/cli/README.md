@@ -55,6 +55,14 @@ in the ledger JSON with the vault id, the attestation that caused it
   `Ledger.accrue_stability_fee`). The fund balance is fee-income
   accounting in USD cents; converting it to BTC through the redeem
   path (spec section 7) is not modelled in Phase 1.
+- Exits are trigger-gated (spec section 6.1): `settle` needs a
+  `maturity` attestation at or after `maturity_at`, `roll` needs
+  the ±30% trigger or maturity, `redeem` is the user's anytime
+  exit on a `settlement` attestation, and a `roll_check` or
+  `default` attestation settles nothing. A WP5 manual settle/roll
+  at a smaller move must be labelled `--manual`; the trigger
+  (`maturity` / `roll_trigger` / `user_redeem` / `manual`) is
+  recorded with every settlement.
 - `roll` settles at the attested P1, opens the new vault at
   `P0_new = P1`, and records the HP top-up or withdrawal in satoshis
   (+30% example: HP withdraws 5,128,205 sats; -30%: HP tops up

@@ -536,6 +536,24 @@ covered by 11 tests in `tests/test_simulate.py`.
 | Early roll | Hourly `roll_check` attestation with `|P / P0 - 1| >= 0.30` | Same as maturity, immediately — but see §5.7: in a sustained fast crash the spot price reaches the DLC floor before the TWAP trigger can fire, so the roll settles at the TWAP with the spot already below the floor |
 | User redeem | User burns SATD | Settle at `P1` = TWAP; no new vault |
 
+The trigger is part of the authorization, enforced by the ledger
+(premise check 2026-12-13: it was not — a routine hourly `roll_check`
+attestation settled a vault fee-free one hour after creation, and a
++1% move rolled it on day zero). The attestation type must match the
+exit: `settle` is the maturity exit and needs a `maturity`
+attestation at or after `maturity_at` (settling early fee-free would
+let either side unwind the hedge at a moment of its choosing and
+evade the redeem fee); `roll` needs the ±30% trigger (a `roll_check`
+or `settlement` attestation at `|P1/P0 − 1| ≥ 0.30`) or maturity;
+`redeem` is the user's anytime exit on a `settlement` attestation;
+`default` authorizes only the §7 fund draw. Every settlement records
+its trigger (`maturity`, `roll_trigger`, `user_redeem`, or `manual`).
+Phase 1 exception, explicit and recorded: a WP5 acceptance settle or
+roll at a smaller move must be labelled `manual` (CLI `--manual`) —
+it still needs a `settlement` attestation, and the label lands in the
+settlement record so a manual exit can never pass as a trigger exit
+after the fact.
+
 ### 6.2 Roll execution (atomic where the rollup allows it)
 
 1. Settle the old vault at `P1` (§4.3). User keeps `M / P1` BTC; HP keeps
