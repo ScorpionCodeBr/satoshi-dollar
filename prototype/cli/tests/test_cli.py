@@ -2172,5 +2172,95 @@ class TestWriterBoundaryStrictness(unittest.TestCase):
             led.status()["insurance_fund_sats_mismatch"])
 
 
+class TestExactShapeRecordGate(unittest.TestCase):
+    """Premise check 2026-12-13: every re-derivation audit checks
+    the fields it knows, so a field no writer writes passed all
+    of them. A hand-added "beneficiary"/"private_key" on a vault
+    record and an "operator_note" on an event left status()
+    clean and the vault still accrued its stability fee; an
+    orphan event for a nonexistent vault and a vault record
+    filed under a different dict key than its vault_id did the
+    same, and a non-object/empty vault record crashed status()
+    instead of being flagged. Records now count only in writer
+    shape (a vault may lack pre-guard fields, never carry extra
+    ones; an event is exact and names a held vault), operations
+    refuse while unaudited content stands, and cancel stays the
+    flagged safe exit."""
+
+    def test_unaudited_content_flagged_and_operations_refuse(self):
+        tampers = [
+            lambda led, vid: led.data["vaults"][vid].update(
+                beneficiary="attacker", private_key="deadbeef"),
+            lambda led, vid: led.data["events"][-1].update(
+                operator_note="y"),
+            lambda led, vid: led.data["events"].append({
+                "ts": 1, "vault_id": "ff" * 32, "from": None,
+                "to": "PROPOSED", "attestation": None, "txids": {},
+                "detail": {"private_key": "x"}}),
+            lambda led, vid: led.data["events"].append([]),
+        ]
+        for tamper in tampers:
+            led = ledger_mod.Ledger()
+            vid = active_vault(led)["vault_id"]
+            tamper(led, vid)
+            status = led.status()
+            self.assertTrue(status["unaudited_field_vaults"]
+                            or status["unaudited_events"])
+            with self.assertRaises(ledger_mod.LedgerError):
+                led.accrue_stability_fee(
+                    vid, 7, now=CREATED + 7 * 86_400)
+            with self.assertRaises(ledger_mod.LedgerError):
+                led.settle(vid, attestation(vid, 9_900_000),
+                           ORACLE_PK, now=CREATED + 3600,
+                           manual=True)
+            self.assertEqual(led.status(vid)["state"], "ACTIVE")
+            self.assertEqual(
+                len(led.status(vid)["fees"]), 1)  # mint fee only
+        # The clean record still operates.
+        led = ledger_mod.Ledger()
+        vid = active_vault(led)["vault_id"]
+        self.assertEqual(led.status()["unaudited_field_vaults"], [])
+        self.assertEqual(led.status()["unaudited_events"], 0)
+        self.assertEqual(
+            led.accrue_stability_fee(vid, 7,
+                                     now=CREATED + 7 * 86_400), 575)
+
+    def test_renamed_and_malformed_records_flagged_not_crash(self):
+        led = ledger_mod.Ledger()
+        vid = active_vault(led)["vault_id"]
+        led.data["vaults"]["aa" * 32] = led.data["vaults"].pop(vid)
+        status = led.status()
+        self.assertEqual(status["unaudited_field_vaults"],
+                         ["aa" * 32])
+        self.assertEqual(status["unaudited_events"], 3)
+        with self.assertRaises(ledger_mod.LedgerError):
+            led.accrue_stability_fee("aa" * 32, 7,
+                                     now=CREATED + 7 * 86_400)
+        for record in ([], {}):
+            led = ledger_mod.Ledger()
+            led.data["vaults"]["aa"] = record
+            status = led.status()
+            self.assertEqual(status["unaudited_field_vaults"],
+                             ["aa"])
+            self.assertEqual(status["terms_mismatch_vaults"],
+                             ["aa"])
+        # Cancel stays the safe exit for a bad record, flagged.
+        led = ledger_mod.Ledger()
+        vault = led.propose(user_pubkey33=USER_PK, hp_pubkey33=HP_PK,
+                            oracle_pubkey32=ORACLE_PK,
+                            mint_cents=MINT_CENTS, p0_cents=P0_CENTS,
+                            created_at=CREATED)
+        vid = vault["vault_id"]
+        led.data["vaults"][vid]["beneficiary"] = "attacker"
+        with self.assertRaises(ledger_mod.LedgerError):
+            led.fund(vid, user_txid="fixture-u", hp_txid="fixture-h",
+                     user_confirmations=1, hp_confirmations=1,
+                     mode="offline-fixture", now=CREATED)
+        led.cancel(vid, now=CREATED)
+        self.assertEqual(led.status(vid)["state"], "CANCELLED")
+        self.assertEqual(led.status()["unaudited_field_vaults"],
+                         [vid])
+
+
 if __name__ == "__main__":
     unittest.main()

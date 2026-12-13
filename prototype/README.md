@@ -450,6 +450,19 @@ prototype/
   (pre-WP6 files still load) and version exactly integer 1,
   reported as a clean CLI rejection. WP5 itself still needs
   faucet coins.
+- **Exact-shape record gate: done 2026-12-13** (`cli/ledger.py`
+  `_VAULT_FIELDS` / `_EVENT_FIELDS`, 89 CLI tests). Every
+  re-derivation audit checks the fields it knows, so a
+  hand-added `beneficiary`/`private_key` on a vault, an
+  `operator_note` on an event, an orphan event, or a record
+  filed under the wrong dict key passed all audits with
+  `status()` clean and fees still accruing; a non-object
+  record crashed `status()`. Records now count only in writer
+  shape (pre-guard fields may be absent, extra ones never),
+  `status()` flags `unaudited_field_vaults` /
+  `unaudited_events`, operations refuse while unaudited
+  content stands, and cancel stays the flagged safe exit.
+  WP5 itself still needs faucet coins.
 
 ## Build and test
 

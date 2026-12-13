@@ -166,6 +166,35 @@ _LEDGER_REQUIRED_KEYS = {"version", "vaults", "events",
 _LEDGER_WP6_KEYS = {"insurance_fund_sats", "insurance_fund_seeds",
                     "haircuts"}
 
+# The exact record shapes the writers emit: propose() for a vault
+# record, _transition()/propose() for an event. Premise check
+# 2026-12-13: every re-derivation audit checks the fields it
+# knows, so a field no writer writes -- a hand-added
+# "beneficiary"/"private_key" on a vault, an "operator_note" on
+# an event, an orphan event for a vault that does not exist, a
+# vault record filed under a different dict key than its own
+# vault_id -- passed every audit and status() with no flag, and
+# the vault still accrued fees: unaudited content, secrets
+# included, could ride inside the state file that serves as WP5
+# evidence. A vault record may lack fields a pre-guard writer
+# had not added yet (the other audits flag those); it may never
+# carry extra ones. An event counts only in exact writer shape
+# and only for a vault the ledger holds.
+_VAULT_FIELDS = {
+    "vault_id", "state", "user_pubkey", "hp_pubkey",
+    "oracle_pubkey", "oracle_set_id", "mint_cents", "p0_cents",
+    "collateral_sats_per_side", "total_sats", "created_at",
+    "maturity_at", "roll_trigger_bps", "range_min_bps",
+    "range_max_bps", "mint_fee_bps", "redeem_fee_bps",
+    "stability_fee_bps_annual", "rolled_from", "funding_address",
+    "funding_aggregate_pubkey", "funding_output_key",
+    "user_payout_address", "hp_payout_address", "funding",
+    "satd_minted_cents", "fees", "settlement", "refund",
+    "redeemable_immediately",
+}
+_EVENT_FIELDS = {"ts", "vault_id", "from", "to", "attestation",
+                 "txids", "detail"}
+
 
 def _load_ledger_file(path):
     """Read a ledger file strictly, or refuse it as LedgerError.
@@ -323,9 +352,13 @@ class Ledger:
 
     def _vault(self, vault_id_hex):
         try:
-            return self.data["vaults"][vault_id_hex]
+            vault = self.data["vaults"][vault_id_hex]
         except KeyError:
             raise LedgerError(f"unknown vault: {vault_id_hex}") from None
+        if not isinstance(vault, dict):
+            raise LedgerError(
+                f"vault record is not an object: {vault_id_hex}")
+        return vault
 
     def _transition(self, vault, new_state, *, attestation=None,
                     txids=None, detail=None, now=None):
@@ -372,6 +405,61 @@ class Ledger:
         if oracle.oracle_set_id(pinned).hex() != vault.get("oracle_set_id"):
             return None
         return pinned
+
+    def _unaudited_vaults(self):
+        """Dict keys whose vault record is not in writer shape:
+        not an object, carrying a field propose() never writes,
+        or filed under a key that is not its own vault_id (the
+        audits read the record, operations address it by key --
+        a renamed record operated under one id and audited under
+        another). Never raises."""
+        bad = []
+        for key, record in self.data.get("vaults", {}).items():
+            if not isinstance(record, dict) \
+                    or set(record) - _VAULT_FIELDS \
+                    or record.get("vault_id") != key:
+                bad.append(key)
+        return sorted(bad, key=str)
+
+    def _unaudited_event_count(self):
+        """Events not in exact writer shape, or naming a vault
+        the ledger does not hold: the transition log is the
+        evidence every re-derivation reads, so an entry no writer
+        could have appended is unaudited content in it. Never
+        raises."""
+        vaults = self.data.get("vaults", {})
+        count = 0
+        for event in self.data.get("events", []):
+            if not isinstance(event, dict) \
+                    or set(event) != _EVENT_FIELDS \
+                    or event.get("vault_id") not in vaults:
+                count += 1
+        return count
+
+    def _shape_mismatches(self, vault):
+        mismatches = []
+        if not isinstance(vault, dict) \
+                or set(vault) - _VAULT_FIELDS:
+            mismatches.append("vault_fields")
+        elif self.data.get("vaults", {}).get(
+                vault.get("vault_id")) is not vault:
+            mismatches.append("vault_key")
+        if self._unaudited_event_count():
+            mismatches.append("events")
+        return mismatches
+
+    def _require_exact_shape(self, vault):
+        """Refuse to move a vault whose record, or the event log
+        it is audited against, carries unaudited content (see
+        _VAULT_FIELDS), state unchanged. Cancel is exempt: it is
+        the safe exit for a bad record, and stays flagged."""
+        mismatches = self._shape_mismatches(vault)
+        if mismatches:
+            raise LedgerError(
+                "vault record or event log carries fields no "
+                f"writer emits: {', '.join(mismatches)}; refusing "
+                "to fund, mint, settle, roll, or draw the "
+                "insurance fund against unaudited content")
 
     def _terms_mismatches(self, vault):
         """Every recorded term that does not re-derive from the
@@ -1770,6 +1858,7 @@ class Ledger:
                    cet_txid=None, cet_evidence=None, action="settle",
                    manual=False):
         """ACTIVE -> SETTLING -> SETTLED at the attested price's CET."""
+        self._require_exact_shape(vault)
         self._require_terms(vault)
         self._require_funding(vault)
         self._require_activation(vault)
@@ -1920,12 +2009,18 @@ class Ledger:
         """txid -> (vault_id, role) for every funding/CET txid booked."""
         booked = {}
         for v in self.data["vaults"].values():
-            funding = v.get("funding") or {}
+            if not isinstance(v, dict):
+                continue
+            funding = v.get("funding")
+            if not isinstance(funding, dict):
+                funding = {}
             for role in ("user_txid", "hp_txid"):
                 if funding.get(role):
                     booked.setdefault(funding[role], []).append(
                         (v.get("vault_id"), role))
-            settlement = v.get("settlement") or {}
+            settlement = v.get("settlement")
+            if not isinstance(settlement, dict):
+                settlement = {}
             if settlement.get("cet_txid"):
                 booked.setdefault(settlement["cet_txid"], []).append(
                     (v.get("vault_id"), "cet_txid"))
@@ -2017,6 +2112,7 @@ class Ledger:
         if vault["state"] != "PROPOSED":
             raise LedgerError(
                 f"fund needs a PROPOSED vault, not {vault['state']}")
+        self._require_exact_shape(vault)
         self._require_terms(vault)
         self._require_funding(vault)
         self._require_activation(vault)
@@ -2130,6 +2226,7 @@ class Ledger:
         if vault["state"] != "FUNDED":
             raise LedgerError(
                 f"activate needs a FUNDED vault, not {vault['state']}")
+        self._require_exact_shape(vault)
         self._require_terms(vault)
         self._require_funding(vault)
         self._require_activation(vault)
@@ -2180,6 +2277,7 @@ class Ledger:
         Signet-funded vault, rehearsal clock only for an
         offline-fixture one)."""
         vault = self._vault(vault_id_hex)
+        self._require_exact_shape(vault)
         self._require_terms(vault)
         self._require_funding(vault)
         self._require_activation(vault)
@@ -2324,6 +2422,7 @@ class Ledger:
         if vault["state"] != "ACTIVE":
             raise LedgerError(
                 f"gap_default needs an ACTIVE vault, not {vault['state']}")
+        self._require_exact_shape(vault)
         self._require_terms(vault)
         self._require_funding(vault)
         self._require_activation(vault)
@@ -2413,6 +2512,7 @@ class Ledger:
         if vault["state"] != "ACTIVE":
             raise LedgerError(
                 f"roll needs an ACTIVE vault, not {vault['state']}")
+        self._require_exact_shape(vault)
         self._require_terms(vault)
         self._require_funding(vault)
         self._require_activation(vault)
@@ -2597,7 +2697,8 @@ class Ledger:
             raise LedgerError(
                 f"cancel needs a PROPOSED or FUNDED vault, not "
                 f"{vault['state']}")
-        if (self._terms_mismatches(vault)
+        if (self._shape_mismatches(vault)
+                or self._terms_mismatches(vault)
                 or self._funding_mismatches(vault)
                 or self._activation_mismatches(vault)
                 or self._settlement_mismatches(vault)
@@ -2651,14 +2752,28 @@ class Ledger:
     def status(self, vault_id_hex=None):
         if vault_id_hex:
             return self._vault(vault_id_hex)
+        # A non-object or field-missing record is flagged below,
+        # never a crash: read it as {} under its dict key.
+        records = [(key, v if isinstance(v, dict) else {})
+                   for key, v in self.data["vaults"].items()]
         return {
             "vaults": [
-                {"vault_id": v["vault_id"], "state": v["state"],
-                 "mint_cents": v["mint_cents"], "p0_cents": v["p0_cents"],
-                 "satd_minted_cents": v["satd_minted_cents"],
-                 "rolled_from": v["rolled_from"]}
-                for v in self.data["vaults"].values()
+                {"vault_id": v.get("vault_id", key),
+                 "state": v.get("state"),
+                 "mint_cents": v.get("mint_cents"),
+                 "p0_cents": v.get("p0_cents"),
+                 "satd_minted_cents": v.get("satd_minted_cents"),
+                 "rolled_from": v.get("rolled_from")}
+                for key, v in records
             ],
+            # Records carrying fields no writer emits, filed under
+            # a key that is not their vault_id, or events no
+            # writer could have appended (extra fields, orphan
+            # vault): operations refuse, cancel stays the safe
+            # exit, and the flag never clears on its own
+            # (premise check 2026-12-13).
+            "unaudited_field_vaults": self._unaudited_vaults(),
+            "unaudited_events": self._unaudited_event_count(),
             # Pre-guard or hand-edited state can still hold a txid
             # booked twice, or a vault with no bound funding address;
             # surface both instead of letting status look clean.
@@ -2666,10 +2781,10 @@ class Ledger:
                 txid for txid, holders in self._booked_txids().items()
                 if len(holders) > 1),
             "unbound_vaults": sorted(
-                v["vault_id"] for v in self.data["vaults"].values()
+                key for key, v in records
                 if not v.get("funding_address")),
             "oracle_unpinned_vaults": sorted(
-                v["vault_id"] for v in self.data["vaults"].values()
+                key for key, v in records
                 if self._pinned_oracle_pubkey(v) is None),
             # Recorded terms that do not re-derive from the
             # primitive fields (hand-edited collateral/mint/price/
@@ -2677,18 +2792,19 @@ class Ledger:
             # gap-default refuse these vaults (premise check
             # 2026-12-13).
             "terms_mismatch_vaults": sorted(
-                v["vault_id"] for v in self.data["vaults"].values()
+                key for key, v in records
                 if self._terms_mismatches(v)),
             # Signet-funded vaults settled/defaulted before CET
             # evidence was required (or hand-edited that way): the
             # ledger says settled, nothing proves the lock was
             # spent on the recorded split.
             "settled_without_cet_evidence_vaults": sorted(
-                v["vault_id"] for v in self.data["vaults"].values()
-                if v["state"] in ("SETTLED", "DEFAULTED")
-                and (v.get("funding") or {}).get("mode") == "signet"
-                and not (v.get("settlement") or {}).get(
-                    "cet_evidence")),
+                key for key, v in records
+                if v.get("state") in ("SETTLED", "DEFAULTED")
+                and isinstance(v.get("funding"), dict)
+                and v["funding"].get("mode") == "signet"
+                and not (isinstance(v.get("settlement"), dict)
+                         and v["settlement"].get("cet_evidence"))),
             # Funding records that do not re-derive from the state,
             # terms, and transition log (state edited to FUNDED with
             # no lock, signet mode downgraded to offline-fixture,
@@ -2696,7 +2812,7 @@ class Ledger:
             # gap-default refuse these vaults (premise check
             # 2026-12-13).
             "funding_mismatch_vaults": sorted(
-                v["vault_id"] for v in self.data["vaults"].values()
+                key for key, v in records
                 if self._funding_mismatches(v)),
             # Mint/fee accounting that does not re-derive from the
             # state, mint, and transition log (state edited to
@@ -2705,7 +2821,7 @@ class Ledger:
             # gap-default refuse these vaults (premise check
             # 2026-12-13).
             "activation_mismatch_vaults": sorted(
-                v["vault_id"] for v in self.data["vaults"].values()
+                key for key, v in records
                 if self._activation_mismatches(v)),
             # Fee-income fund balance that is not the sum of the
             # booked fee shares: fee-charging operations refuse
@@ -2718,7 +2834,7 @@ class Ledger:
             # gap-default refuse these vaults (premise check
             # 2026-12-13).
             "settlement_mismatch_vaults": sorted(
-                v["vault_id"] for v in self.data["vaults"].values()
+                key for key, v in records
                 if self._settlement_mismatches(v)),
             # Cancellation/refund records that do not re-derive
             # (FUNDED cancelled with no refund evidence or before
@@ -2726,7 +2842,7 @@ class Ledger:
             # operations refuse these vaults (premise check
             # 2026-12-13).
             "refund_mismatch_vaults": sorted(
-                v["vault_id"] for v in self.data["vaults"].values()
+                key for key, v in records
                 if self._refund_mismatches(v)),
             "insurance_fund_cents_mismatch":
                 self._insurance_fund_cents_mismatch(),

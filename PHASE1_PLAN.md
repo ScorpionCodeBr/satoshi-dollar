@@ -980,6 +980,29 @@ the shared-UTXO PSBT and final transaction each verify alone,
 both pair gates refuse. 68 Rust tests (was 66). WP5 itself
 still needs faucet coins.
 
+**Exact-shape record gate DONE 2026-12-13**
+(`prototype/cli/ledger.py` `_VAULT_FIELDS` / `_EVENT_FIELDS` /
+`_require_exact_shape`): premise finding — every re-derivation
+audit checks the fields it knows, so a field no writer writes
+passed all of them: a hand-added `beneficiary`/`private_key`
+on a vault record and an `operator_note` on an event left
+`status()` clean and the vault still accrued its stability
+fee, an orphan event for a nonexistent vault and a vault
+record filed under a different dict key than its `vault_id`
+did the same, and a non-object or empty vault record crashed
+`status()` instead of being flagged (all reproduced). Records
+now count only in writer shape — a vault may lack pre-guard
+fields (the other audits flag those), never carry extra ones,
+and must sit under its own `vault_id` key; an event is exact
+writer shape naming a held vault. `status()` flags
+`unaudited_field_vaults` / `unaudited_events` without
+crashing; fund/activate/accrue/settle/redeem/roll/gap-default
+refuse while unaudited content stands, and cancel stays the
+flagged safe exit (a FUNDED record with unaudited content
+cannot claim a refund). 89 CLI tests (was 87). WP5 itself
+still needs faucet coins (node Signet block 0, `satd-user` /
+`satd-hp` re-checked 2026-12-13: 0 sats both sides).
+
 ### WP6 — Gap-crash and insurance-fund draw demonstration
 
 Demonstrate the failure path that the fund exists for, on the local ledger
