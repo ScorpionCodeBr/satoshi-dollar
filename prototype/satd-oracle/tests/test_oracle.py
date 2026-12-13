@@ -280,6 +280,58 @@ class TestAttestation(unittest.TestCase):
         failures = oracle.verify_attestation(att, pub, p0, now=now)
         self.assertTrue(any("sources" in f for f in failures))
 
+    def _resign(self, att):
+        msg = hashlib.sha256(oracle.canonical_message(att)).digest()
+        att["signature"] = bip340.schnorr_sign(SECRET_3, msg, ZERO32).hex()
+        return att
+
+    def test_rejects_non_spec_twap_window(self):
+        # Premise check 2026-12-13: the verifier required only that
+        # the span match the declared window, so a signed 60-second
+        # window (near-spot, no 1-hour TWAP protection) and a signed
+        # 24-hour window (day-stale) both passed all four checks.
+        # Spec section 5.3 fixes twap_window_seconds at 3600.
+        for window in (60, 900, 86400):
+            att, pub, p0, now = _demo_attestation()
+            att["twap_window_seconds"] = window
+            att["twap_start"] = att["twap_end"] - window
+            self._resign(att)
+            failures = oracle.verify_attestation(att, pub, p0, now=now)
+            self.assertTrue(
+                any("not the spec window" in f for f in failures),
+                (window, failures))
+
+    def test_rejects_duplicate_sources(self):
+        # Same premise check: one source listed three times passed
+        # as "3 of 4". The rule is 3 distinct sources.
+        att, pub, p0, now = _demo_attestation()
+        att["sources"] = ["coinbase", "coinbase", "coinbase"]
+        self._resign(att)
+        failures = oracle.verify_attestation(att, pub, p0, now=now)
+        self.assertTrue(any("duplicate sources" in f for f in failures))
+        self.assertTrue(any("distinct sources" in f for f in failures))
+
+    def test_build_refuses_non_spec_window_and_sources(self):
+        vid, p0 = _demo_vault()
+        pub = bip340.pubkey_from_secret(SECRET_3)
+        base = dict(
+            oracle_secret=SECRET_3,
+            oracle_set_id_hex=oracle.oracle_set_id(pub).hex(),
+            vault_id_hex=vid, attestation_type="settlement",
+            price_cents=7_650_000,
+            twap_start=1796000000, twap_end=1796003600,
+            sources=["coinbase", "kraken", "bitstamp"])
+        with self.assertRaises(ValueError):
+            oracle.build_attestation(
+                **{**base, "twap_start": 1796003540,
+                   "twap_window_seconds": 60})
+        with self.assertRaises(ValueError):
+            oracle.build_attestation(
+                **{**base, "sources": ["coinbase"] * 3})
+        with self.assertRaises(ValueError):
+            oracle.build_attestation(
+                **{**base, "sources": ["coinbase", "kraken"]})
+
     def test_rejects_wrong_oracle_key(self):
         att, _, p0, now = _demo_attestation()
         other_pub = bip340.pubkey_from_secret(bytes.fromhex("22" * 32))

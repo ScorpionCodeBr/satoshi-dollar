@@ -709,6 +709,24 @@ silent default. 45 CLI tests (was 40). WP5 itself still needs
 faucet coins (node at Signet block 0, wallets re-checked
 2026-12-13: 0 sats both sides).
 
+**Attestation window/source gate DONE 2026-12-13**
+(`prototype/satd-oracle/oracle.py` `verify_attestation` +
+`build_attestation`; spec section 5.3): the four checks bound the
+price, signature, freshness and source count, but trusted two
+declared fields — reproduced, a signed 60-second TWAP window (a
+near-spot price with none of the 1-hour window's manipulation
+resistance), a signed 24-hour window (a day-stale average), and
+one source listed three times as "3 of 4" all passed every check,
+because the verifier only required the span to match whatever
+`twap_window_seconds` the attestation declared and counted list
+entries, not distinct sources. The verifier now requires the
+spec window exactly (3600s for v0.1) and at least 3 distinct
+sources with no duplicates; the builder refuses to sign a
+non-spec window, a span mismatch, or a duplicated/short/unknown
+source list, so the service cannot issue what the verifier must
+refuse. 35 oracle tests (was 32), 119 Python + 45 CLI + 56 Rust
+tests, `simulate.py` exit 0. WP5 itself still needs faucet coins.
+
 ### WP6 — Gap-crash and insurance-fund draw demonstration
 
 Demonstrate the failure path that the fund exists for, on the local ledger

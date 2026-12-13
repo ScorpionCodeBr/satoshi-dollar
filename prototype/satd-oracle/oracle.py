@@ -255,6 +255,25 @@ def build_attestation(*, oracle_secret, oracle_set_id_hex, vault_id_hex,
     """
     if attestation_type not in ATTESTATION_TYPES:
         raise ValueError(f"unknown attestation_type: {attestation_type}")
+    # Never sign what the verifier must refuse (premise check
+    # 2026-12-13): the spec window is fixed at 3600s for v0.1 and
+    # the source rule is 3 distinct of the 4, so a non-spec window
+    # or a duplicated/short source list is a caller bug, not an
+    # attestation.
+    if int(twap_window_seconds) != TWAP_WINDOW_SECONDS:
+        raise ValueError(
+            f"twap_window_seconds must be {TWAP_WINDOW_SECONDS}, "
+            f"not {twap_window_seconds}")
+    if int(twap_end) - int(twap_start) != TWAP_WINDOW_SECONDS:
+        raise ValueError("twap window must span exactly "
+                         f"{TWAP_WINDOW_SECONDS}s")
+    if len(set(sources)) != len(sources) or len(set(sources)) < MIN_SOURCES:
+        raise ValueError(
+            f"sources must be at least {MIN_SOURCES} distinct, "
+            f"not {sorted(sources)}")
+    unknown = [s for s in sources if s not in SOURCES]
+    if unknown:
+        raise ValueError(f"unknown sources: {unknown}")
     attestation = {
         "version": ATTESTATION_VERSION,
         "oracle_set_id": oracle_set_id_hex,
@@ -285,10 +304,20 @@ def verify_attestation(attestation, oracle_pubkey32, p0_cents, now=None):
        a CET, it only authorizes the insurance-fund draw. The two
        price domains are disjoint, so neither type can be replayed as
        the other.
-    3. TWAP window fresh: ends within 10 minutes of verification and
-       spans exactly `twap_window_seconds`.
-    4. At least 3 of the 4 sources present, version 1, known type,
-       and the ids are well-formed.
+    3. TWAP window is the spec window: exactly
+       `TWAP_WINDOW_SECONDS` (3600 for v0.1, spec section 5.3),
+       spanning exactly that many seconds and ending within
+       10 minutes of verification. The declared window length is
+       not trusted: premise check 2026-12-13, a signed 60-second
+       window (a near-spot price, none of the 1-hour TWAP's
+       manipulation resistance) and a signed 24-hour window (a
+       day-stale average) both passed all four checks, because the
+       verifier only required the span to match whatever length
+       the attestation declared.
+    4. At least 3 of the 4 sources present — distinct sources: the
+       same premise check found one source listed three times
+       passing as "3 of 4". Version 1, known type, and the ids
+       are well-formed.
     """
     failures = []
     now = int(time.time()) if now is None else int(now)
@@ -328,6 +357,10 @@ def verify_attestation(attestation, oracle_pubkey32, p0_cents, now=None):
     if not all(isinstance(v, int) and not isinstance(v, bool) for v in (start, end, window)):
         failures.append("twap window fields are not integers")
     else:
+        if window != TWAP_WINDOW_SECONDS:
+            failures.append(
+                f"twap_window_seconds is {window}, not the spec "
+                f"window {TWAP_WINDOW_SECONDS}s")
         if end - start != window:
             failures.append(f"twap window spans {end - start}s, not {window}s")
         if end > now:
@@ -335,9 +368,17 @@ def verify_attestation(attestation, oracle_pubkey32, p0_cents, now=None):
         if now - end > FRESHNESS_SECONDS:
             failures.append(f"twap_end is {now - end}s old, over the 10-minute freshness bound")
     sources = attestation.get("sources", [])
-    if not isinstance(sources, list) or len(sources) < MIN_SOURCES:
-        failures.append(f"only {len(sources) if isinstance(sources, list) else 0} sources present, need at least 3")
-    unknown = [s for s in sources if s not in SOURCES] if isinstance(sources, list) else []
+    if not isinstance(sources, list):
+        failures.append("sources is not a list")
+        sources = []
+    distinct = set(sources)
+    if len(distinct) != len(sources):
+        failures.append(f"duplicate sources: {sorted(sources)}")
+    if len(distinct) < MIN_SOURCES:
+        failures.append(
+            f"only {len(distinct)} distinct sources present, "
+            f"need at least {MIN_SOURCES} of {len(SOURCES)}")
+    unknown = [s for s in sources if s not in SOURCES]
     if unknown:
         failures.append(f"unknown sources: {unknown}")
     return failures

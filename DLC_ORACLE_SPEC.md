@@ -371,7 +371,7 @@ SHA-256 of this exact byte string.
 | `price_usd_cents` | TWAP price, integer cents, inside `[0.5 * P0, 2.0 * P0]` or the attestation is invalid — except `default`, which must attest a price strictly below `0.5 * P0`. The two price domains are disjoint, so neither type can be replayed as the other. |
 | `twap_window_seconds` | `3600` for v0.1. |
 | `twap_start` / `twap_end` | Must span exactly the window and end no more than 10 minutes before signing. |
-| `sources` | At least 3 of the 4 sources must be present; a missing source is logged, not fatal. |
+| `sources` | At least 3 distinct of the 4 sources must be present, no duplicates; a missing source is logged, not fatal. (Premise check 2026-12-13: one source listed three times passed as "3 of 4", and a declared 60-second or 24-hour `twap_window_seconds` passed because the verifier only matched the span to the declared length — the verifier now requires the 3600-second spec window and distinct sources, and the builder refuses to sign anything else.) |
 | `signature` | FROST aggregate signature over the SHA-256 of the message with the `signature` field removed. |
 
 **Verification (rollup + any observer):** recompute the message hash, verify
