@@ -20,6 +20,26 @@ Usage (run from prototype/satd-oracle/):
       independent verifier, and write attestation + evidence to runs/.
   python3 attest.py verify --file attestation.json --oracle-pubkey HEX --p0-cents N
       Run the four section 5.3 verification checks on an attestation.
+  python3 attest.py announce --vault-id HEX
+      Announce the DLC event nonce point R for one vault (spec
+      section 4.2), BEFORE funding: the parties adaptor-sign every
+      CET under T(m) = R + e(m)*P derived from this announcement.
+      The nonce secret stays outside the repo
+      (~/.config/satd-oracle/events/, mode 0600), one event per
+      vault; announcing twice for the same vault is refused.
+  python3 attest.py attest-outcome --vault-id HEX --p0-cents N [--price-cents N]
+      Attest the outcome for the 1-hour TWAP price (or, with
+      --price-cents, a crafted rehearsal price, labelled as such):
+      sign the nearest CET step's outcome message with the
+      announced nonce. The signature scalar adapts exactly that
+      step's CET. The event is burned before the signature is
+      released — a second outcome under one nonce would leak the
+      oracle secret, so it is refused, always.
+  python3 attest.py verify-outcome --file outcome.json \
+      --announcement announcement.json --p0-cents N
+      Check an outcome attestation against its announcement:
+      matching vault/key/nonce, nearest step, valid BIP340
+      signature, and s*G == T(m).
 
 Signet only. No mainnet, no token, no real funds.
 """
@@ -36,8 +56,9 @@ from bip340 import pubkey_from_secret  # noqa: E402
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 SAMPLES_FILE = os.path.join(HERE, "samples.jsonl")
-RUNS_DIR = os.path.join(HERE, "runs")
+RUNS_DIR = os.environ.get("SATD_ORACLE_RUNS_DIR", os.path.join(HERE, "runs"))
 KEY_FILE = os.path.expanduser("~/.config/satd-oracle/oracle_key.json")
+EVENTS_DIR = os.path.expanduser("~/.config/satd-oracle/events")
 
 
 def _load_key():
@@ -201,6 +222,170 @@ def cmd_verify(args):
     print("VALID: all four section 5.3 checks pass")
 
 
+def _event_path(vault_id_hex):
+    if len(vault_id_hex) != 64:
+        sys.exit("vault-id must be 32-byte hex")
+    try:
+        bytes.fromhex(vault_id_hex)
+    except ValueError:
+        sys.exit("vault-id must be 32-byte hex")
+    return os.path.join(EVENTS_DIR, f"{vault_id_hex.lower()}.json")
+
+
+def _write_event(path, state):
+    os.makedirs(EVENTS_DIR, exist_ok=True)
+    os.chmod(EVENTS_DIR, 0o700)
+    tmp = path + ".tmp"
+    with open(tmp, "w") as f:
+        json.dump(state, f, indent=2, sort_keys=True)
+    os.chmod(tmp, 0o600)
+    os.replace(tmp, path)
+
+
+def cmd_announce(args):
+    secret = _load_key()
+    vault_id = bytes.fromhex(args.vault_id)
+    path = _event_path(args.vault_id)
+    if os.path.exists(path):
+        sys.exit(
+            "REFUSE TO ANNOUNCE: an event already exists for this vault. "
+            "CETs may already be adaptor-signed under its nonce point; "
+            "a second announcement would orphan them."
+        )
+    while True:
+        nonce_secret = os.urandom(32)
+        try:
+            announcement = oracle.announce_event(secret, vault_id, nonce_secret)
+            break
+        except ValueError:
+            continue  # out-of-range nonce secret; draw again
+    # State first, announcement second: never publish an R whose
+    # nonce secret was not durably stored.
+    _write_event(path, {
+        "announcement": announcement,
+        "nonce_secret_hex": nonce_secret.hex(),
+        "status": "announced",
+    })
+    os.makedirs(RUNS_DIR, exist_ok=True)
+    out = os.path.join(RUNS_DIR, f"announcement-{args.vault_id.lower()}.json")
+    with open(out, "w") as f:
+        json.dump(announcement, f, indent=2, sort_keys=True)
+    print(json.dumps(announcement, indent=2, sort_keys=True))
+    print(f"nonce secret stored at {path} (mode 0600, outside the repo)")
+    print(f"announcement written to {out}")
+    print("announce BEFORE funding; attest at most one outcome with it")
+
+
+def cmd_attest_outcome(args):
+    secret = _load_key()
+    vault_id = bytes.fromhex(args.vault_id)
+    path = _event_path(args.vault_id)
+    if not os.path.exists(path):
+        sys.exit("no announced event for this vault: run `announce` first")
+    with open(path) as f:
+        state = json.load(f)
+    if state.get("status") != "announced":
+        sys.exit(
+            "REFUSE TO ATTEST: this event was already attested. A second "
+            "outcome under one nonce leaks the oracle secret."
+        )
+    announcement = state["announcement"]
+    if announcement["oracle_pubkey"] != pubkey_from_secret(secret).hex():
+        sys.exit("announced oracle key does not match the loaded oracle key")
+    price_attestation = None
+    if args.price_cents is not None:
+        price_cents = args.price_cents
+        price_source = "crafted-rehearsal (no TWAP evidence; WP5/WP6 drills only)"
+    else:
+        samples = _load_samples()
+        if not samples:
+            sys.exit("no samples: run `sample` or `bootstrap` first")
+        end = samples[-1][0]
+        start = end - oracle.TWAP_WINDOW_SECONDS
+        if samples[0][0] > start:
+            sys.exit(f"samples start at {samples[0][0]}, window needs {start}")
+        twap_1h = oracle.twap(samples, start, end)
+        price_cents = oracle.round_to_cents(twap_1h)
+        price_source = "1-hour TWAP from samples.jsonl"
+        price_attestation = oracle.build_attestation(
+            oracle_secret=secret,
+            oracle_set_id_hex=oracle.oracle_set_id(
+                pubkey_from_secret(secret)).hex(),
+            vault_id_hex=args.vault_id.lower(),
+            attestation_type="settlement",
+            price_cents=price_cents,
+            twap_start=start,
+            twap_end=end,
+            sources=["coinbase", "kraken", "bitstamp"],
+        )
+        failures = oracle.verify_attestation(
+            price_attestation, pubkey_from_secret(secret), args.p0_cents)
+        if failures:
+            sys.exit(f"price attestation self-verification FAILED: {failures}")
+    try:
+        outcome = oracle.attest_outcome(
+            oracle_secret=secret,
+            nonce_secret=bytes.fromhex(state["nonce_secret_hex"]),
+            vault_id_bytes=vault_id,
+            price_cents=price_cents,
+            p0_cents=args.p0_cents,
+        )
+    except ValueError as exc:
+        sys.exit(f"REFUSE TO ATTEST: {exc}")
+    failures = oracle.verify_outcome_attestation(
+        outcome, announcement, args.p0_cents)
+    if failures:
+        sys.exit(f"outcome self-verification FAILED: {failures}")
+    # Burn the event BEFORE releasing the signature. If the process
+    # dies after this point the vault cannot settle under this
+    # announcement — fail closed. The alternative (release first,
+    # record later) risks a second outcome under one nonce, which
+    # leaks the oracle secret; that failure is unrecoverable.
+    state["status"] = "attested"
+    state["attested_cet_step"] = outcome["cet_step"]
+    state["attested_price_usd_cents"] = price_cents
+    _write_event(path, state)
+    evidence = {
+        "announcement": announcement,
+        "outcome_attestation": outcome,
+        "price_attestation": price_attestation,
+        "price_source": price_source,
+        "note": "The outcome signature scalar adapts exactly the "
+                "cet_step CET; the oracle secret is not revealed. "
+                "This event nonce is burned and must never attest again.",
+    }
+    os.makedirs(RUNS_DIR, exist_ok=True)
+    stamp = time.strftime("%Y-%m-%dT%H%M%SZ", time.gmtime())
+    out = os.path.join(
+        RUNS_DIR, f"outcome-{args.vault_id.lower()[:16]}-{stamp}.json")
+    with open(out, "w") as f:
+        json.dump(evidence, f, indent=2, sort_keys=True)
+    print(f"attested price: ${price_cents / 100:,.2f} ({price_source})")
+    print(f"CET step {outcome['cet_step']} "
+          f"({outcome['price_bps']} bps, grid "
+          f"${outcome['grid_price_usd_cents'] / 100:,.2f})")
+    print(f"signature: {outcome['signature']}")
+    print("self-verification: outcome adapts exactly this step (s*G == T(m))")
+    print(f"event burned; evidence written to {out}")
+
+
+def cmd_verify_outcome(args):
+    with open(args.file) as f:
+        data = json.load(f)
+    outcome = data.get("outcome_attestation", data)
+    with open(args.announcement) as f:
+        announcement = json.load(f)
+    announcement = announcement.get("announcement", announcement)
+    failures = oracle.verify_outcome_attestation(
+        outcome, announcement, args.p0_cents)
+    if failures:
+        print("INVALID:")
+        for failure in failures:
+            print(f"  - {failure}")
+        sys.exit(1)
+    print("VALID: outcome attestation adapts exactly its CET step")
+
+
 def main():
     parser = argparse.ArgumentParser(description="SATD Phase 1 oracle service")
     sub = parser.add_subparsers(dest="cmd", required=True)
@@ -217,9 +402,22 @@ def main():
     ver.add_argument("--file", required=True)
     ver.add_argument("--oracle-pubkey", required=True)
     ver.add_argument("--p0-cents", type=int, required=True)
+    ann = sub.add_parser("announce")
+    ann.add_argument("--vault-id", required=True)
+    out = sub.add_parser("attest-outcome")
+    out.add_argument("--vault-id", required=True)
+    out.add_argument("--p0-cents", type=int, required=True)
+    out.add_argument("--price-cents", type=int, default=None,
+                     help="crafted rehearsal price (labelled as such)")
+    vout = sub.add_parser("verify-outcome")
+    vout.add_argument("--file", required=True)
+    vout.add_argument("--announcement", required=True)
+    vout.add_argument("--p0-cents", type=int, required=True)
     args = parser.parse_args()
     {"keygen": cmd_keygen, "sample": cmd_sample, "bootstrap": cmd_bootstrap,
-     "attest": cmd_attest, "verify": cmd_verify}[args.cmd](args)
+     "attest": cmd_attest, "verify": cmd_verify, "announce": cmd_announce,
+     "attest-outcome": cmd_attest_outcome,
+     "verify-outcome": cmd_verify_outcome}[args.cmd](args)
 
 
 if __name__ == "__main__":

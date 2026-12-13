@@ -8,12 +8,16 @@ real funds.
 ## Quick start
 
 ```sh
-python3 -m unittest discover -s tests   # 25 tests
+python3 -m unittest discover -s tests   # 32 tests
 python3 attest.py keygen                 # test key, stored outside the repo
 python3 attest.py bootstrap --minutes 60 # rebuild the last hour from candles
 python3 attest.py attest --vault-id <hex> --p0-cents <cents>
 python3 attest.py verify --file runs/<attestation>.json \
   --oracle-pubkey <hex> --p0-cents <cents>
+python3 attest.py announce --vault-id <hex>          # before funding
+python3 attest.py attest-outcome --vault-id <hex> --p0-cents <cents>
+python3 attest.py verify-outcome --file runs/<outcome>.json \
+  --announcement runs/announcement-<vault>.json --p0-cents <cents>
 ```
 
 ## What it does
@@ -31,6 +35,14 @@ python3 attest.py verify --file runs/<attestation>.json \
 - Verifies independently: signature, price in range, TWAP window fresh
   (ends within 10 minutes), at least 3 of 4 sources present.
 - Circuit breaker, reading (b) hour-over-hour (see RUNBOOK.md §3).
+- DLC outcome attestation (spec §4.2): announces a fresh event
+  nonce point `R` per vault before funding, then signs the nearest
+  CET step's outcome message with that nonce — the signature scalar
+  adapts exactly that step's CET, and the oracle secret is never
+  revealed. One event per vault; the event is burned before the
+  signature is released, so a second outcome under one nonce (which
+  would leak the oracle secret) is refused always. Cross-checked
+  byte for byte against the Rust `satd-vault` oracle module.
 
 ## Live status (2026-12-11)
 

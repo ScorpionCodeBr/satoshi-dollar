@@ -167,3 +167,92 @@ def compressed_pubkey(secret: bytes) -> bytes:
     point = _point_mul(d)
     prefix = b"\x02" if point[1] % 2 == 0 else b"\x03"
     return prefix + _bytes_from_int(point[0])
+
+
+def _effective_secret(secret: bytes) -> int:
+    """BIP340 effective secret: negated when the public key has odd y,
+    so it matches the even-y lift of the x-only key. Same adjustment
+    as `satd-vault::oracle::effective_secret`."""
+    if len(secret) != 32:
+        raise ValueError("secret key must be 32 bytes")
+    d = _int_from_bytes(secret)
+    if not 1 <= d <= _N - 1:
+        raise ValueError("secret key out of range")
+    if not _has_even_y(_point_mul(d)):
+        d = _N - d
+    return d
+
+
+def schnorr_sign_with_nonce(secret: bytes, nonce_secret: bytes,
+                            msg: bytes) -> bytes:
+    """BIP340 signing with a pre-announced nonce (DLC attestation).
+
+    The DLC construction (spec section 4.2) announces the nonce point
+    R = k*G before the vault is funded, so the attestation signature
+    must use exactly that k — a fresh random nonce, as in
+    `schnorr_sign`, would adapt no CET. Returns R_x || s with
+    s = k' + e*d' (parity-adjusted), so s*G = R + e*P = T(m), the
+    outcome adaptor point. Mirrors `satd-vault::oracle::attest`.
+
+    WARNING: signing two different messages with the same nonce
+    secret leaks `secret` (two equations, two unknowns). The caller
+    must announce a fresh nonce per vault event and attest at most
+    one outcome with it; `attest.py` enforces that with its event
+    state file.
+    """
+    if len(msg) != 32:
+        raise ValueError("message must be 32 bytes")
+    d = _effective_secret(secret)
+    k = _effective_secret(nonce_secret)
+    pub = pubkey_from_secret(secret)
+    r = pubkey_from_secret(nonce_secret)
+    e = _int_from_bytes(_tagged_hash("BIP0340/challenge", r + pub + msg)) % _N
+    s = (k + e * d) % _N
+    if s == 0:
+        raise RuntimeError("attestation scalar is zero (degenerate nonce)")
+    return r + _bytes_from_int(s)
+
+
+def adaptor_point(oracle_pubkey: bytes, nonce_xonly: bytes,
+                  msg: bytes) -> bytes:
+    """Outcome adaptor point T(m) = R + e(m)*P, compressed (33 bytes).
+
+    R and P are the even-y lifts of the announced x-only nonce and
+    the oracle x-only key; e(m) is the BIP340 challenge over
+    R_x || P_x || m. Mirrors
+    `satd-vault::oracle::OracleAnnouncement::adaptor_point`. CETs for
+    this outcome are adaptor-signed under this point; only the
+    attestation scalar s (with s*G = T(m)) adapts them.
+    """
+    if len(oracle_pubkey) != 32 or len(nonce_xonly) != 32 or len(msg) != 32:
+        raise ValueError("pubkey, nonce and message must be 32 bytes each")
+    r_point = _lift_x(_int_from_bytes(nonce_xonly))
+    p_point = _lift_x(_int_from_bytes(oracle_pubkey))
+    if r_point is None:
+        raise ValueError("announced nonce is not a curve point")
+    if p_point is None:
+        raise ValueError("oracle pubkey is not a curve point")
+    e = _int_from_bytes(
+        _tagged_hash("BIP0340/challenge", nonce_xonly + oracle_pubkey + msg)
+    ) % _N
+    t_point = _point_add(r_point, _point_mul(e, p_point))
+    if t_point is None:
+        raise ValueError("adaptor point is the point at infinity")
+    prefix = b"\x02" if t_point[1] % 2 == 0 else b"\x03"
+    return prefix + _bytes_from_int(t_point[0])
+
+
+def scalar_point_compressed(scalar: bytes) -> bytes:
+    """Compressed point scalar*G for a 32-byte scalar.
+
+    Used to check that an attestation scalar s really is the
+    discrete log of the outcome adaptor point: s*G == T(m).
+    """
+    if len(scalar) != 32:
+        raise ValueError("scalar must be 32 bytes")
+    value = _int_from_bytes(scalar)
+    if not 1 <= value <= _N - 1:
+        raise ValueError("scalar out of range")
+    point = _point_mul(value)
+    prefix = b"\x02" if point[1] % 2 == 0 else b"\x03"
+    return prefix + _bytes_from_int(point[0])

@@ -245,6 +245,22 @@ the WP3 attestation service still signs its section 5.3 JSON
 message with a fresh nonce per attestation; wiring it to announce
 `R` per vault and attest the outcome message is the next WP3/WP5
 join, still behind faucet coins for the Signet run itself.
+**WP3/WP5 join done 2026-12-13:** the Python oracle service now
+announces `R` per vault (`attest.py announce`, one event per vault,
+nonce secret outside the repo at mode 0600), attests the nearest
+CET step's outcome message with that nonce (`attest-outcome`,
+publishing the §5.3 price attestation alongside; a crafted
+rehearsal price is labelled as such and carries no TWAP evidence),
+and verifies outcome attestations against the announcement
+(`verify-outcome`: vault/key/nonce match, nearest step, BIP-340
+valid, `s*G == T(m)`). The event is burned before the signature is
+released — a second outcome under one nonce would leak the oracle
+secret, so it is refused always (spec §5.3 now states this and its
+consequence for the §5.4 conflict row). Cross-checked byte for
+byte against the Rust crate (canonical terms, oracle secret 3,
+nonce secret 4, step 120: same vault id, outcome message, adaptor
+point and signature); 32 oracle tests. WP5 itself still needs
+faucet coins.
 
 ### WP3 — Single-oracle attestation service
 

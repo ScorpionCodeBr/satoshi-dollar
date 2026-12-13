@@ -29,9 +29,9 @@ prototype/
     tests/test_cli.py        # 35 tests
   satd-oracle/               # WP3: single-oracle attestation service (Python)
     bip340.py                # pure-Python BIP340 Schnorr sign/verify
-    oracle.py                # fetchers, median/discard, TWAP, attestation, breaker
-    attest.py                # CLI: keygen, sample, bootstrap, attest, verify
-    tests/test_oracle.py     # 26 tests
+    oracle.py                # fetchers, median/discard, TWAP, price + outcome attestation, breaker
+    attest.py                # CLI: keygen, sample, bootstrap, attest, verify, announce, attest-outcome, verify-outcome
+    tests/test_oracle.py     # 32 tests
     RUNBOOK.md               # WP3 runbook (breaker reading, keys, live run)
   RUNBOOK.md                 # WP7 operator runbook (repeat WP5/WP6; WP5 txid table pending faucet coins)
   RUST_DLC_EVALUATION.md     # rust-dlc 0.8 evaluation (WP2, plan section 7 risk 1)
@@ -161,6 +161,17 @@ prototype/
   and the regtest rehearsal's negative control re-ran under the new
   scheme, 39/39). Earlier dated entries below that say "adapting
   with the oracle secret" describe the superseded scheme.
+- **WP3/WP5 oracle join: done 2026-12-13.** The Python oracle
+  service announces the event nonce `R` per vault before funding
+  (`attest.py announce`; one event per vault, nonce secret outside
+  the repo), attests the nearest CET step's outcome message with
+  that nonce (`attest-outcome`, §5.3 price attestation published
+  alongside), and verifies outcomes against the announcement
+  (`verify-outcome`). The event is burned before the signature is
+  released: a second outcome under one nonce leaks the oracle
+  secret, so it is refused always. Byte-for-byte cross-check
+  against `satd-vault/src/oracle.rs` (canonical vector, step 120);
+  32 oracle tests. WP5 still needs faucet coins.
 - **WP5 regtest rehearsal: done 2026-12-12, full roll chain
   2026-12-13** (`regtest/rehearse_wp5.py` +
   `satd-vault/examples/regtest_cet.rs`). The full WP5 on-chain leg

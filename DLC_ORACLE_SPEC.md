@@ -313,6 +313,34 @@ the aggregate signature against the set's aggregate public key, check the
 price is inside the vault range, check the TWAP window is fresh. All four
 checks must pass before a CET is broadcast.
 
+**Price attestation vs outcome attestation.** The §5.3 message above is
+price *evidence*; by itself it unlocks no CET. What unlocks a CET is the
+§4.2 outcome attestation, a second signed object: before funding, the
+oracle set announces a fresh event nonce point `R` for the vault
+(`{version, vault_id, oracle_pubkey, nonce_point}` in the Phase 1
+single-oracle form), the parties adaptor-sign every CET under
+`T(m) = R + e(m)*P`, and at settlement the set publishes its BIP-340
+signature over the outcome message of the nearest CET step to the §5.3
+price. That signature's scalar adapts exactly that step's CET. The two
+objects are published together (price evidence + outcome signature) and
+both are verified before broadcast: the four §5.3 checks, plus the
+outcome checks — vault/key/nonce match the pre-funding announcement, the
+step is the nearest grid step of the attested price, the outcome message
+recomputes, and `s*G == T(m)`. Implemented in
+`prototype/satd-oracle/` (`announce` / `attest-outcome` /
+`verify-outcome`, cross-checked byte for byte against
+`satd-vault/src/oracle.rs`); the threshold FROST form is the Phase 2+
+generalization of the same equations. One hard consequence: an outcome
+nonce attests **at most once, ever** — a second outcome under one `R`
+leaks the oracle secret. So the §5.4 "conflicting attestations" row can
+re-issue §5.3 price evidence, but it can never re-attest an outcome for
+CETs already pre-signed under the burned `R`; a conflicting outcome
+signature is proof of oracle compromise and routes the vault to the
+§5.5 fallback / refund path, not to a fresh attestation. The Phase 1
+service enforces this by burning the event state before releasing the
+signature (fail closed: a crash after the burn leaves the vault to the
+fallback, which is recoverable; a leaked oracle secret is not).
+
 ### 5.4 Circuit breaker (automatic, no human in the loop)
 
 | Condition | Action |
