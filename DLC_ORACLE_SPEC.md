@@ -626,7 +626,11 @@ fee schedule, or the oracle set.
   (adversarial review C2). Its spend condition is the oracle attestation
   of the gap price plus the rollup's proof of the shortfall (§2).
 - **Funding:** 50% of mint/redeem fees + 20% of the stability fee, until the
-  target is reached. Fee income accrues in SATD on the rollup and is
+  target is reached. The stability fee charges only for time already
+  elapsed: accrual periods run contiguously in whole days from vault
+  activation, each period is recorded, and no period may end in the
+  future — a declared day count with no elapsed time behind it books
+  no fee and no fund income. Fee income accrues in SATD on the rollup and is
   converted to BTC by redeeming that SATD for BTC through the normal
   redeem path (whitepaper §7.2); the BTC is swept into the fund vault.
   Fee income alone is slow: 0.60–1.80% of supply per year, so 5.8–17.5

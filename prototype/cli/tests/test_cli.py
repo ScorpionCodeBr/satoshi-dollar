@@ -354,7 +354,8 @@ class TestSettlement(unittest.TestCase):
     def test_stability_fee_accrual(self):
         led = ledger_mod.Ledger()
         vault = active_vault(led)
-        fee = led.accrue_stability_fee(vault["vault_id"], days=7)
+        fee = led.accrue_stability_fee(vault["vault_id"], days=7,
+                                 now=CREATED + 7 * 86_400)
         # simulate.py: $10,000 * 3% * 7/365 = $5.75 (575 cents, floored).
         self.assertAlmostEqual(simulate.stability_fee(10_000, 0.03, 7),
                                5.7534, places=4)
@@ -1263,7 +1264,7 @@ class TestFundingRecordRederivation(unittest.TestCase):
             self.assertEqual(
                 led.status()["funding_mismatch_vaults"], [vid], field)
             with self.assertRaises(ledger_mod.LedgerError, msg=field):
-                led.accrue_stability_fee(vid, 7)
+                led.accrue_stability_fee(vid, 7, now=CREATED + 7 * 86_400)
 
     def test_hand_written_funding_cannot_be_overwritten_by_fund(self):
         led = ledger_mod.Ledger()
@@ -1351,7 +1352,7 @@ class TestActivationRecordRederivation(unittest.TestCase):
                 led.status()["activation_mismatch_vaults"], [vid],
                 field)
             with self.assertRaises(ledger_mod.LedgerError, msg=field):
-                led.accrue_stability_fee(vid, 7)
+                led.accrue_stability_fee(vid, 7, now=CREATED + 7 * 86_400)
 
     def test_pre_activation_record_must_be_empty(self):
         led = ledger_mod.Ledger()
@@ -1374,7 +1375,7 @@ class TestActivationRecordRederivation(unittest.TestCase):
         led.data["insurance_fund_cents"] += 1_000_000  # no fee booked
         self.assertTrue(led.status()["insurance_fund_cents_mismatch"])
         with self.assertRaises(ledger_mod.LedgerError):
-            led.accrue_stability_fee(vid, 7)
+            led.accrue_stability_fee(vid, 7, now=CREATED + 7 * 86_400)
         with self.assertRaises(ledger_mod.LedgerError):
             led.redeem(vid, attestation(vid, 9_900_000), ORACLE_PK,
                        now=CREATED + 3600)
@@ -1386,28 +1387,98 @@ class TestActivationRecordRederivation(unittest.TestCase):
         led = ledger_mod.Ledger()
         vault = active_vault(led)
         vid = vault["vault_id"]
-        led.accrue_stability_fee(vid, 7)
-        # The stability amount itself is pinned by no other record;
-        # deleting the entry is caught by the fund balance alone.
+        led.accrue_stability_fee(vid, 7, now=CREATED + 7 * 86_400)
+        # Deleting the whole entry leaves a record the writer
+        # could have written (no accrual yet); the fund balance
+        # is what catches it.
         del led.data["vaults"][vid]["fees"][1]
         self.assertEqual(led.status()["activation_mismatch_vaults"],
                          [])
         self.assertTrue(led.status()["insurance_fund_cents_mismatch"])
         with self.assertRaises(ledger_mod.LedgerError):
-            led.accrue_stability_fee(vid, 7)
+            led.accrue_stability_fee(vid, 7, now=CREATED + 7 * 86_400)
 
     def test_clean_lifecycle_has_no_activation_mismatch(self):
         led = ledger_mod.Ledger()
         vault = active_vault(led)
         vid = vault["vault_id"]
-        led.accrue_stability_fee(vid, 7)
-        led.redeem(vid, attestation(vid, 9_900_000), ORACLE_PK,
-                   now=CREATED + 3600)
+        led.accrue_stability_fee(vid, 7, now=CREATED + 7 * 86_400)
+        led.redeem(vid, attestation(vid, 9_900_000,
+                                    end=CREATED + 7 * 86_400),
+                   ORACLE_PK, now=CREATED + 7 * 86_400)
         status = led.status()
         self.assertEqual(status["activation_mismatch_vaults"], [])
         self.assertFalse(status["insurance_fund_cents_mismatch"])
         # 500 mint share + 115 stability share + 500 redeem share.
         self.assertEqual(status["insurance_fund_cents"], 1_115)
+
+
+class TestStabilityFeePeriodGate(unittest.TestCase):
+    """Premise check 2026-12-13: `days` was a bare declaration --
+    a just-activated vault accrued 7 days twice and then 36,500
+    days (a $30,000 fee on a $10,000 mint, $6,007.30 of it to
+    the insurance fund) with status() clean."""
+
+    def test_unelapsed_days_refused_state_unchanged(self):
+        led = ledger_mod.Ledger()
+        vault = active_vault(led)
+        vid = vault["vault_id"]
+        for days, now in ((7, CREATED), (1, CREATED + 86_399),
+                          (36_500, CREATED + 7 * 86_400)):
+            with self.assertRaises(ledger_mod.LedgerError):
+                led.accrue_stability_fee(vid, days, now=now)
+        self.assertEqual(len(led.status(vid)["fees"]), 1)  # mint only
+        self.assertEqual(led.data["insurance_fund_cents"], 500)
+
+    def test_periods_are_contiguous_and_cannot_repeat(self):
+        led = ledger_mod.Ledger()
+        vault = active_vault(led)
+        vid = vault["vault_id"]
+        fee = led.accrue_stability_fee(vid, 7, now=CREATED + 7 * 86_400)
+        self.assertEqual(fee, 575)
+        entry = led.status(vid)["fees"][1]
+        self.assertEqual(entry["days"], 7)
+        self.assertEqual(entry["accrued_from"], CREATED)
+        self.assertEqual(entry["accrued_through"], CREATED + 7 * 86_400)
+        # The same week again: the next period has not elapsed.
+        with self.assertRaises(ledger_mod.LedgerError):
+            led.accrue_stability_fee(vid, 7, now=CREATED + 7 * 86_400)
+        self.assertEqual(led.status()["activation_mismatch_vaults"], [])
+
+    def test_split_accrual_equals_one_shot(self):
+        led = ledger_mod.Ledger()
+        vault = active_vault(led)
+        vid = vault["vault_id"]
+        first = led.accrue_stability_fee(vid, 3, now=CREATED + 3 * 86_400)
+        second = led.accrue_stability_fee(vid, 4, now=CREATED + 7 * 86_400)
+        # Cumulative formula: 3 + 4 days charges the 7-day 575
+        # cents exactly, no per-entry flooring loss.
+        self.assertEqual(first + second, 575)
+        self.assertEqual(led.status()["activation_mismatch_vaults"], [])
+
+    def test_edited_or_legacy_stability_entry_is_flagged(self):
+        edits = {
+            "days": lambda e: e.update(days=36_500),
+            "period": lambda e: e.update(
+                accrued_through=e["accrued_through"] + 86_400),
+            "fee": lambda e: e.update(fee_cents=3_000_000,
+                                      to_insurance_fund_cents=600_000),
+            "legacy": lambda e: [e.pop(k) for k in
+                                 ("days", "accrued_from",
+                                  "accrued_through")],
+        }
+        for field, edit in edits.items():
+            led = ledger_mod.Ledger()
+            vault = active_vault(led)
+            vid = vault["vault_id"]
+            led.accrue_stability_fee(vid, 7, now=CREATED + 7 * 86_400)
+            edit(led.data["vaults"][vid]["fees"][1])
+            self.assertEqual(
+                led.status()["activation_mismatch_vaults"], [vid],
+                field)
+            with self.assertRaises(ledger_mod.LedgerError, msg=field):
+                led.accrue_stability_fee(
+                    vid, 1, now=CREATED + 8 * 86_400)
 
 
 class TestSettlementRecordRederivation(unittest.TestCase):

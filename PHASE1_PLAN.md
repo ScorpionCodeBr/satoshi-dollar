@@ -741,6 +741,22 @@ than 60 distinct samples in the window or any gap over 120 seconds
 cannot inflate the count. 39 oracle tests (was 35). WP5 itself
 still needs faucet coins.
 
+**Stability-fee period gate DONE 2026-12-13**
+(`prototype/cli/ledger.py` `accrue_stability_fee` +
+`_activation_mismatches`; spec section 7): the accrual day count
+was a bare caller declaration with no clock and no record —
+reproduced, a just-activated $10,000 vault accrued 7 days twice
+and then 36,500 days, booking a $30,000 fee with $6,007.30 to
+the insurance fund, `status()` clean. Accrual now charges only
+whole days already elapsed since activation, periods run
+contiguously from the activation event and are recorded on the
+fee entry, each amount re-derives from the cumulative 300 bps
+formula (splitting an accrual cannot change the total), `now`
+follows the verification-clock rule, and a period-less pre-guard
+entry flags `activation_mismatch_vaults`. 76 CLI tests (was 72).
+WP5 itself still needs faucet coins (wallets re-checked
+2026-12-13: 0 sats both sides, node at Signet block 0).
+
 ### WP6 — Gap-crash and insurance-fund draw demonstration
 
 Demonstrate the failure path that the fund exists for, on the local ledger

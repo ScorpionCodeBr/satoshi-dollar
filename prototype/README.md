@@ -369,6 +369,18 @@ prototype/
   a CET. The recorded refund re-derives; a pre-guard FUNDED
   cancellation without evidence is flagged
   `refund_mismatch_vaults`. WP5 itself still needs faucet coins.
+- **Stability-fee period gate: done 2026-12-13**
+  (`cli/ledger.py` `accrue_stability_fee`, 76 CLI tests). The
+  day count was a bare caller declaration with no clock and no
+  record: a just-activated $10,000 vault accrued 7 days twice
+  and then 36,500 days -- a $30,000 fee, $6,007.30 of it to
+  the insurance fund -- with `status()` clean. Accrual now
+  charges only whole days already elapsed, periods run
+  contiguously from activation and are recorded on the entry,
+  amounts re-derive from the cumulative formula, and a
+  period-less pre-guard entry flags
+  `activation_mismatch_vaults`. WP5 itself still needs faucet
+  coins.
 
 ## Build and test
 

@@ -33,6 +33,7 @@ sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import vault_address  # noqa: E402
 
 SATS_PER_BTC = 100_000_000
+DAY_SECONDS = 86_400
 MATURITY_SECONDS = 604_800  # 7 days, spec section 3
 # Joint/partial refund unlock: maturity + 7 days (spec 4.3/3).
 REFUND_TIMEOUT_SECONDS = 604_800
@@ -260,14 +261,18 @@ class Ledger:
             "detail": detail or {},
         })
 
-    def _charge_fee(self, vault, kind, fee_cents, fund_share_bps):
+    def _charge_fee(self, vault, kind, fee_cents, fund_share_bps,
+                    extra=None):
         fund_cents = fee_cents * fund_share_bps // 10_000
         self.data["insurance_fund_cents"] += fund_cents
-        vault["fees"].append({
+        entry = {
             "kind": kind,
             "fee_cents": fee_cents,
             "to_insurance_fund_cents": fund_cents,
-        })
+        }
+        if extra:
+            entry.update(extra)
+        vault["fees"].append(entry)
         return fund_cents
 
     def _pinned_oracle_pubkey(self, vault):
@@ -504,9 +509,14 @@ class Ledger:
         now needs exactly the activation its single FUNDED ->
         ACTIVE event booked (minted = mint minus the 0.10% fee,
         that fee first in the fee list at its 50% fund share);
-        later entries must be stability fees (20% share) and at
-        most one redeem fee, exact and last, only on a vault
-        settled by user redeem. Before activation the minted
+        later entries must be stability fees (20% share) whose
+        recorded periods run contiguously from the activation
+        event, each amount exactly the cumulative 300 bps annual
+        formula for its period, and at most one redeem fee,
+        exact and last, only on a vault settled by user redeem.
+        A stability entry with no recorded period (the pre-guard
+        shape, whose amount nothing pinned) is a mismatch.
+        Before activation the minted
         amount and fee list must still be empty. Honest limit:
         rewriting the record and the event together still passes.
         Never raises, so status() can flag hand-edited state."""
@@ -536,11 +546,14 @@ class Ledger:
                 mismatches.append("fees")
             return mismatches
         mismatches = []
+        activation_ts = events[0].get("ts") if len(events) == 1 else None
         if len(events) != 1 or events[0].get("attestation") is not None \
                 or events[0].get("txids") != {} \
                 or events[0].get("detail") != {
-                    "mint_fee_cents": mint_fee}:
+                    "mint_fee_cents": mint_fee} \
+                or not is_int(activation_ts) or activation_ts < 0:
             mismatches.append("activation_event")
+            activation_ts = None
         if vault.get("satd_minted_cents") != mint - mint_fee:
             mismatches.append("satd_minted_cents")
         if not isinstance(fees, list) or not fees:
@@ -549,19 +562,51 @@ class Ledger:
                   "redeem": FUND_SHARE_MINT_REDEEM_BPS,
                   "stability": FUND_SHARE_STABILITY_BPS}
         kinds = []
+        accrued_days = 0
+        accrued_fee_cents = 0
         for entry in fees:
+            kind = entry.get("kind") if isinstance(entry, dict) else None
+            expected_keys = {"kind", "fee_cents",
+                             "to_insurance_fund_cents"}
+            if kind == "stability":
+                expected_keys |= {"days", "accrued_from",
+                                  "accrued_through"}
             if not isinstance(entry, dict) \
-                    or set(entry) != {"kind", "fee_cents",
-                                      "to_insurance_fund_cents"} \
-                    or entry.get("kind") not in shares \
+                    or set(entry) != expected_keys \
+                    or kind not in shares \
                     or not is_int(entry.get("fee_cents")) \
                     or entry["fee_cents"] < 0 \
                     or entry.get("to_insurance_fund_cents") != (
-                        entry["fee_cents"] * shares[entry["kind"]]
+                        entry["fee_cents"] * shares[kind]
                         // 10_000):
                 mismatches.append("fees")
                 break
-            kinds.append(entry["kind"])
+            if kind == "stability":
+                # The period is the pin: contiguous whole days
+                # from activation, amount = cumulative formula
+                # minus what earlier periods already charged, so
+                # splitting an accrual cannot change the total
+                # and no entry can charge for unrecorded time.
+                days = entry.get("days")
+                if activation_ts is None or not is_int(days) \
+                        or days <= 0 \
+                        or entry.get("accrued_from") != (
+                            activation_ts
+                            + accrued_days * DAY_SECONDS) \
+                        or entry.get("accrued_through") != (
+                            activation_ts
+                            + (accrued_days + days) * DAY_SECONDS):
+                    mismatches.append("fees")
+                    break
+                cumulative = (mint * STABILITY_FEE_BPS_ANNUAL
+                              * (accrued_days + days)
+                              // (10_000 * 365))
+                if entry["fee_cents"] != cumulative - accrued_fee_cents:
+                    mismatches.append("fees")
+                    break
+                accrued_days += days
+                accrued_fee_cents = cumulative
+            kinds.append(kind)
         else:
             # Mint first, stability accruals while ACTIVE, the
             # redeem fee last: the only order the writers produce.
@@ -1857,9 +1902,24 @@ class Ledger:
         self.save()
         return vault
 
-    def accrue_stability_fee(self, vault_id_hex, days):
-        """Record the stability fee for `days` on an ACTIVE vault
-        (300 bps annual default; 20% to the insurance fund)."""
+    def accrue_stability_fee(self, vault_id_hex, days, now=None):
+        """Record the stability fee for the next `days` on an
+        ACTIVE vault (300 bps annual default; 20% to the
+        insurance fund).
+
+        The days must already have elapsed. Premise check
+        2026-12-13: `days` was a bare caller declaration with no
+        clock and no record, so a just-activated $10,000 vault
+        accrued 7 days twice and then 36,500 days -- a $30,000
+        fee, $6,007.30 of it booked to the insurance fund --
+        with status() flagging nothing. Accrual periods now run
+        contiguously from the activation event, the period is
+        recorded on the fee entry, and a period ending after
+        `now` is refused: the fee charges for time the hedge
+        actually ran, never for declared time. `now` follows
+        the verification-clock rule (wall time for a
+        Signet-funded vault, rehearsal clock only for an
+        offline-fixture one)."""
         vault = self._vault(vault_id_hex)
         self._require_terms(vault)
         self._require_funding(vault)
@@ -1868,13 +1928,39 @@ class Ledger:
         self._require_refund(vault)
         if vault["state"] != "ACTIVE":
             raise LedgerError("stability fee accrues only on an ACTIVE vault")
-        if days <= 0:
-            raise LedgerError("days must be positive")
+        if not isinstance(days, int) or isinstance(days, bool) \
+                or days <= 0:
+            raise LedgerError("days must be a positive integer")
         self._require_insurance_fund_cents()
-        fee_cents = (vault["mint_cents"] * STABILITY_FEE_BPS_ANNUAL
-                     * days // (10_000 * 365))
-        self._charge_fee(vault, "stability", fee_cents,
-                         FUND_SHARE_STABILITY_BPS)
+        self._require_clock(vault, now)
+        effective_now = int(time.time()) if now is None else int(now)
+        activation_ts = next(
+            e["ts"] for e in self.data["events"]
+            if e.get("vault_id") == vault["vault_id"]
+            and e.get("from") == "FUNDED" and e.get("to") == "ACTIVE")
+        accrued_days = sum(
+            entry["days"] for entry in vault["fees"]
+            if entry["kind"] == "stability")
+        accrued_fee_cents = sum(
+            entry["fee_cents"] for entry in vault["fees"]
+            if entry["kind"] == "stability")
+        accrued_from = activation_ts + accrued_days * DAY_SECONDS
+        accrued_through = accrued_from + days * DAY_SECONDS
+        if accrued_through > effective_now:
+            raise LedgerError(
+                f"stability fee for {days} day(s) would accrue "
+                f"through {accrued_through}, after now "
+                f"{effective_now}; the fee charges only for time "
+                "already elapsed since activation "
+                f"({activation_ts}, {accrued_days} day(s) already "
+                "accrued)")
+        cumulative = (vault["mint_cents"] * STABILITY_FEE_BPS_ANNUAL
+                      * (accrued_days + days) // (10_000 * 365))
+        fee_cents = cumulative - accrued_fee_cents
+        self._charge_fee(
+            vault, "stability", fee_cents, FUND_SHARE_STABILITY_BPS,
+            extra={"days": days, "accrued_from": accrued_from,
+                   "accrued_through": accrued_through})
         self.save()
         return fee_cents
 

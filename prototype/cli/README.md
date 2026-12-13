@@ -52,7 +52,8 @@ in the ledger JSON with the vault id, the attestation that caused it
 - `activate` mints M minus the 0.10% mint fee; `redeem` charges the
   0.10% redeem fee; 50% of each goes to the insurance fund, as does
   20% of the stability fee (300 bps annual, accrued via
-  `Ledger.accrue_stability_fee`). The fund balance is fee-income
+  `Ledger.accrue_stability_fee` for whole days already elapsed
+  since activation, period recorded on the entry). The fund balance is fee-income
   accounting in USD cents; converting it to BTC through the redeem
   path (spec section 7) is not modelled in Phase 1.
 - Exits are trigger-gated (spec section 6.1): `settle` needs a
@@ -170,7 +171,9 @@ the fee-income fund balance was whatever the record said. A vault
 past FUNDED now needs exactly the activation its single FUNDED ->
 ACTIVE event booked (minted = mint minus the 0.10% fee, that fee
 first in the fee list at its 50% fund share; later entries only
-stability fees at their 20% share and at most one exact redeem
+stability fees at their 20% share — periods contiguous in whole
+days from activation, each amount exactly the cumulative formula
+for its period — and at most one exact redeem
 fee, last, on a user-redeem settlement) before fee accrual,
 settlement, roll, or a fund draw, and the minted amount and fee
 list must still be empty before activation. The fund balance in
@@ -179,6 +182,22 @@ operation charges another fee into it. `status` flags
 `activation_mismatch_vaults` and `insurance_fund_cents_mismatch`.
 Honest limit: rewriting the record and the event together still
 passes.
+
+## Stability-fee period gate (2026-12-13 premise check)
+
+`accrue_stability_fee` took a bare declared day count with no
+clock and no record: a just-activated $10,000 vault accrued
+7 days twice and then 36,500 days — a $30,000 fee, $6,007.30
+of it booked to the insurance fund — with `status()` clean.
+Accrual now charges only whole days already elapsed, periods
+run contiguously from the activation event and are recorded
+on the fee entry (`days`, `accrued_from`, `accrued_through`),
+the amount is the cumulative formula minus what earlier
+periods charged (splitting an accrual cannot change the
+total), and `now` follows the verification-clock rule (wall
+time for Signet, rehearsal only for offline-fixture). A
+stability entry with no recorded period — the pre-guard
+shape — flags `activation_mismatch_vaults`.
 
 ## Settlement-record re-derivation (2026-12-13 premise check)
 
@@ -209,7 +228,7 @@ is what the node evidence at settlement time is for.
 
 ```
 cd prototype/cli
-python3 -m unittest discover -s tests -v   # 72 tests, no network
+python3 -m unittest discover -s tests -v   # 76 tests, no network
 ```
 
 Test keys in the tests are the integers 1, 2, 3 as secrets — public,
