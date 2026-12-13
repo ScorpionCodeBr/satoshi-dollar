@@ -4,7 +4,8 @@
 at block 0, all six wallets loaded; faucet coins still the blocker), WP2
 steps 1–4 done (vault terms, CET grid, MuSig2 aggregation, adaptor-signature
 prototype, and the hand-rolled CET builder with the real BIP-341 sighash —
-31 Rust tests, clippy clean), WP3 done 2026-12-11 (single-oracle attestation
+31 Rust tests, clippy clean; outcome-bound adaptor points corrected
+2026-12-13, 39 Rust tests — see WP2), WP3 done 2026-12-11 (single-oracle attestation
 service, Python stdlib only, 25 tests: live 1-hour TWAP $46,620.23 attested
 and verified, §8 staleness vectors reproduce exactly — crash-hour TWAP
 $76,500, implied payout $8,235.29; Binance region-blocked, attestation
@@ -222,6 +223,29 @@ reproduce exactly — −10% → user 0.123457 BTC / HP 0.098765 BTC; +10% →
 0.055556 / 0.166667; +30% → 0.085470 / 0.136752. CETs for prices outside
 the range do not exist.
 
+**Outcome-bound adaptor correction, 2026-12-13 (premise check).**
+The prototype encrypted every CET under the oracle's long-term
+public key, so settling meant revealing the oracle secret itself —
+unlocking all 301 CETs of every vault on that key. That is not a
+DLC. `satd-vault/src/oracle.rs` now implements the standard
+construction: the oracle announces an event nonce point `R` before
+funding, each CET is encrypted under the outcome point
+`T(m) = R + e(m)*P` for its price step `m`, and the oracle's
+BIP-340 attestation signature scalar `s` (with `s*G = T(m)`) adapts
+exactly that step's CET. Signers never receive any oracle secret;
+the signing APIs take the adaptor point, adaptation takes the
+attestation scalar. Tests (39 Rust, clippy clean) prove the
+attestation is a valid BIP-340 signature under libsecp256k1
+verification, a neighbouring step's attestation adapts nothing, and
+the raw oracle secret adapts nothing. The regtest roll-chain
+rehearsal re-ran 39/39 under the new scheme, its negative control
+now a neighbouring-step attestation rejected by consensus. Spec
+section 4.2 corrected to match. Remaining oracle-integration gap:
+the WP3 attestation service still signs its section 5.3 JSON
+message with a fresh nonce per attestation; wiring it to announce
+`R` per vault and attest the outcome message is the next WP3/WP5
+join, still behind faucet coins for the Signet run itself.
+
 ### WP3 — Single-oracle attestation service
 
 Implement spec §5.2 and §5.3 with one signer.
@@ -405,10 +429,11 @@ expected vs actual split.
 the exact WP5 on-chain leg on a throwaway local regtest node — vault 1
 at $90,000 (each side locks C = 11,111,111 sats in its own confirmed
 transaction), the two-input CET for the +30% roll trigger
-adaptor-signed, adapted with the oracle secret, broadcast, mined, and
+adaptor-signed under the outcome point, adapted with the attestation
+scalar, broadcast, mined, and
 checked output by output (user 8,547,009; HP 13,675,213 minus the
 212-sat fee; 212 vB); negative control: the same CET adapted with a
-wrong oracle secret is rejected by `testmempoolaccept` (Invalid
+neighbouring-step attestation is rejected by `testmempoolaccept` (Invalid
 Schnorr signature). Both sides then re-lock from their CET payout
 outputs into vault 2 at $117,000 (C2 = 8,547,008 sats; HP withdraws
 5,127,793 sats as change), vault 2 settles at an attested $81,000 on

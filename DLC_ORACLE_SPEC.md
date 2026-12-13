@@ -183,16 +183,31 @@ budget is measured at settlement. All bounds are verified by
 (`TestCETQuantization`).
 
 **Adaptor signatures:** each CET input is signed with an adaptor
-signature keyed to the oracle's aggregate public key — one per input,
-because the BIP-341 sighash commits to the input index, so the two
-inputs have different sighashes under the same aggregate key. Both
-are encrypted under the same oracle point, so a CET becomes valid
-only when the oracle reveals its signature on the attested price,
-and that one revelation adapts both inputs. Each input's MuSig2
-signing session needs its own fresh nonce per signer: reusing a
-secret nonce across the two input sighashes leaks the signer's key. This is the standard DLC
-construction (see `rust-dlc`): the oracle never holds funds and cannot move
-them; it only unlocks the one CET matching the price it signed.
+signature — one per input, because the BIP-341 sighash commits to
+the input index, so the two inputs have different sighashes under
+the same aggregate key. Both are encrypted under the same
+*outcome adaptor point* for that CET's price step `m`:
+`T(m) = R + e(m)*P`, where `P` is the oracle set's aggregate public
+key, `R` is the oracle's pre-announced event nonce point for this
+vault, and `e(m)` is the BIP-340 challenge
+`H("BIP0340/challenge", R_x || P_x || m)` over the outcome message
+`m = SHA-256("SATD-DLC-OUTCOME-v1" || vault_id || step || price_bps)`.
+The oracle attests by publishing its BIP-340 signature `(R_x, s)`
+over `m`; since `s*G = T(m)`, that one scalar adapts both inputs —
+and no other step's CET. Encrypting under `P` itself (the first
+prototype's scheme, corrected 2026-12-13) would have required
+revealing the oracle's long-term secret to settle, unlocking every
+CET of every vault on that key; that is not a DLC and must not be
+used. The oracle must announce a fresh nonce per vault event and
+attest at most one outcome with it: two attestations under one
+nonce leak the oracle secret. Each input's MuSig2 signing session
+needs its own fresh nonce per signer: reusing a secret nonce
+across the two input sighashes leaks the signer's key. This is the
+standard DLC construction: the oracle never holds funds and cannot
+move them; it only unlocks the one CET matching the price it
+signed. Implemented in `prototype/satd-vault/src/oracle.rs`
+(single-oracle Phase 1 form; threshold FROST attestation is the
+Phase 2+ generalization of the same equations).
 
 ### 4.3 Settlement flow
 

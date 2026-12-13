@@ -16,6 +16,7 @@ prototype/
   satd-vault/                # WP2: vault terms, CET payouts, MuSig2 keys
     src/
       lib.rs
+      oracle.rs              # outcome-bound adaptor points T(m)=R+e(m)*P, attestation
       terms.rs               # VaultTerms (spec section 3)
       cet.rs                 # 301-CET payout grid (spec section 4.2)
       keys.rs                # MuSig2 aggregation (spec section 4.1)
@@ -148,6 +149,18 @@ prototype/
   handover naming the files Phase 2 replaces (`cli/satd.py`,
   `cli/ledger.py`). The WP5 expected-vs-actual txid table is empty
   until faucet coins arrive — WP5 is the only Phase 1 package left.
+- **Outcome-bound adaptor points: corrected 2026-12-13**
+  (`satd-vault/src/oracle.rs`, 39 Rust tests). The prototype had
+  encrypted every CET under the oracle's long-term public key, so
+  settling would have meant revealing the oracle secret — unlocking
+  all 301 CETs of every vault on that key. Now the oracle announces
+  an event nonce point `R`, each CET is encrypted under
+  `T(m) = R + e(m)*P` for its price step, and only the BIP-340
+  attestation scalar for that step adapts it; a neighbouring step's
+  attestation and the raw oracle secret both adapt nothing (tested,
+  and the regtest rehearsal's negative control re-ran under the new
+  scheme, 39/39). Earlier dated entries below that say "adapting
+  with the oracle secret" describe the superseded scheme.
 - **WP5 regtest rehearsal: done 2026-12-12, full roll chain
   2026-12-13** (`regtest/rehearse_wp5.py` +
   `satd-vault/examples/regtest_cet.rs`). The full WP5 on-chain leg

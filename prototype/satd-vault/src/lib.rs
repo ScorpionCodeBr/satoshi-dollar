@@ -11,15 +11,19 @@
 pub mod adaptor;
 pub mod cet;
 pub mod keys;
+pub mod oracle;
 pub mod terms;
 pub mod tx;
 
 pub use adaptor::{
-    adapt_cet_signature, cet_message, oracle_adaptor_point, reveal_oracle_secret, sign_cet_adaptor,
+    adapt_cet_signature, cet_message, reveal_adaptation_secret, sign_cet_adaptor,
     verify_cet_adaptor, verify_cet_signature, AdaptorError,
 };
 pub use cet::{cet_payout, CetPayout, CET_COUNT, CET_STEP_BPS};
 pub use keys::{aggregate_keys, KeyAggError};
+pub use oracle::{
+    adaptation_secret, announce, attest, outcome_message, OracleAnnouncement, OracleError,
+};
 pub use terms::{VaultTerms, RANGE_MAX_BPS, RANGE_MIN_BPS};
 pub use tx::{
     aggregate_internal_key, cet_sighash, cet_sighash_input, cet_tx, cet_tx_two_inputs,

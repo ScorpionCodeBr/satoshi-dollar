@@ -6,9 +6,12 @@
 //! coins exist.
 //!
 //! TEST KEYS ONLY: user secret 1, HP secret 2, oracle secret 3 —
-//! the same public, worthless keys as the unit tests. Never use
-//! this binary with real keys, on mainnet, or with real funds.
-//! It refuses to emit a mainnet address; regtest and Signet only.
+//! the same public, worthless keys as the unit tests. The oracle
+//! event nonce secret is derived deterministically from the vault
+//! id (test only; a real oracle uses fresh secret randomness per
+//! event and never reuses a nonce). Never use this binary with real
+//! keys, on mainnet, or with real funds. It refuses to emit a
+//! mainnet address; regtest and Signet only.
 //!
 //! Usage:
 //!   regtest_cet address <regtest|signet> <p0_cents> <p1_cents>
@@ -16,12 +19,14 @@
 //!       nearest CET grid step to p1 and its payout split, and the
 //!       two payout addresses, as key=value lines.
 //!   regtest_cet cet <p0_cents> <p1_cents> <user_txid> <user_vout>
-//!                   <hp_txid> <hp_vout> <fee_sats> [--wrong-oracle]
+//!                   <hp_txid> <hp_vout> <fee_sats> [--wrong-outcome]
 //!       Adaptor-sign the two-input CET spending those funding
-//!       outpoints, adapt both signatures with the oracle secret
-//!       (or a wrong secret, for the negative control), attach the
-//!       key-path witnesses, and print the raw transaction hex.
-//!       Nonce seeds are fresh OS randomness per run.
+//!       outpoints under the outcome adaptor point for the attested
+//!       price step, adapt both signatures with the oracle's
+//!       attestation scalar (or a neighbouring step's attestation,
+//!       for the negative control), attach the key-path witnesses,
+//!       and print the raw transaction hex. MuSig2 nonce seeds are
+//!       fresh OS randomness per run.
 
 use std::io::Read;
 use std::process::ExitCode;
@@ -29,13 +34,18 @@ use std::str::FromStr;
 
 use bitcoin::consensus::encode::serialize_hex;
 use bitcoin::{Address, Network, OutPoint, Txid, Witness};
-use satd_vault::cet::cet_for_price;
+use satd_vault::cet::{cet_for_price, cet_payout};
+use satd_vault::oracle::{adaptation_secret, announce, attest, outcome_message};
 use satd_vault::tx::{
     aggregate_internal_key, funding_address, payout_script_pubkey, side_funding_txout,
     sign_cet_tx_adaptor_two_inputs,
 };
 use satd_vault::{adapt_cet_signature, VaultTerms};
 use secp256k1::{PublicKey, Secp256k1, SecretKey};
+
+fn hex(bytes: &[u8]) -> String {
+    bytes.iter().map(|b| format!("{b:02x}")).collect()
+}
 
 fn secret(byte: u8) -> SecretKey {
     let mut b = [0u8; 32];
@@ -62,6 +72,18 @@ fn terms_at(p0_cents: u64) -> Result<VaultTerms, String> {
 fn parse_cents(s: &str, what: &str) -> Result<u64, String> {
     s.parse::<u64>()
         .map_err(|e| format!("bad {what} {s:?}: {e}"))
+}
+
+/// Test-only oracle event nonce secret, derived from the vault id
+/// so each rehearsal leg announces a distinct nonce. A real oracle
+/// generates this with secret randomness and attests one outcome.
+fn oracle_nonce_secret(terms: &VaultTerms) -> SecretKey {
+    use sha2::{Digest, Sha256};
+    let mut hasher = Sha256::new();
+    hasher.update(b"SATD-TEST-ORACLE-NONCE-v1");
+    hasher.update(terms.vault_id);
+    let bytes: [u8; 32] = hasher.finalize().into();
+    SecretKey::from_byte_array(bytes).expect("derived nonce is a valid secret")
 }
 
 fn fresh_seed() -> [u8; 32] {
@@ -121,10 +143,10 @@ fn cmd_address(args: &[String]) -> Result<(), String> {
 fn cmd_cet(args: &[String]) -> Result<(), String> {
     if args.len() < 7 {
         return Err("usage: cet <p0_cents> <p1_cents> <user_txid> <user_vout> \
-             <hp_txid> <hp_vout> <fee_sats> [--wrong-oracle]"
+             <hp_txid> <hp_vout> <fee_sats>  [--wrong-outcome]"
             .into());
     }
-    let wrong_oracle = args.iter().any(|a| a == "--wrong-oracle");
+    let wrong_outcome = args.iter().any(|a| a == "--wrong-outcome");
     let p0_cents = parse_cents(&args[0], "p0_cents")?;
     let p1_cents = parse_cents(&args[1], "p1_cents")?;
     let parse_outpoint = |txid: &str, vout: &str| -> Result<OutPoint, String> {
@@ -147,10 +169,17 @@ fn cmd_cet(args: &[String]) -> Result<(), String> {
     let payout = cet_for_price(&terms, p1_cents)
         .ok_or_else(|| format!("no CET exists for price {p1_cents} cents"))?;
 
+    let nonce_sk = oracle_nonce_secret(&terms);
+    let announcement = announce(&secret(3), &nonce_sk);
+    let outcome = outcome_message(&terms, &payout);
+    let point = announcement
+        .adaptor_point(&outcome)
+        .map_err(|e| e.to_string())?;
+
     let (mut tx, sigs) = sign_cet_tx_adaptor_two_inputs(
         &secret(1),
         &secret(2),
-        &secret(3),
+        &point,
         &terms,
         &payout,
         user_outpoint,
@@ -162,10 +191,27 @@ fn cmd_cet(args: &[String]) -> Result<(), String> {
     )
     .map_err(|e| e.to_string())?;
 
-    // The oracle attestation reveals secret 3; the negative control
-    // adapts with secret 4, which must produce witnesses the node
-    // rejects.
-    let adapting_secret = if wrong_oracle { secret(4) } else { secret(3) };
+    // The oracle attests this price step; its attestation scalar
+    // adapts both inputs. The negative control attests the
+    // neighbouring step instead, which must produce witnesses the
+    // node rejects. The oracle long-term secret is never revealed.
+    let attested_payout = if wrong_outcome {
+        let step = if payout.step < 300 {
+            payout.step + 1
+        } else {
+            payout.step - 1
+        };
+        cet_payout(&terms, step).ok_or("neighbouring CET exists")?
+    } else {
+        payout
+    };
+    let attestation = attest(
+        &secret(3),
+        &nonce_sk,
+        &outcome_message(&terms, &attested_payout),
+    )
+    .map_err(|e| e.to_string())?;
+    let adapting_secret = adaptation_secret(&attestation);
     for (input, sig) in tx.input.iter_mut().zip(sigs.iter()) {
         let adapted =
             adapt_cet_signature(sig, &adapting_secret).ok_or("adaptor signature did not adapt")?;
@@ -173,6 +219,9 @@ fn cmd_cet(args: &[String]) -> Result<(), String> {
         input.witness = Witness::from_slice(&[sig_bytes]);
     }
 
+    println!("oracle_xonly={}", hex(&announcement.oracle_xonly));
+    println!("oracle_nonce_xonly={}", hex(&announcement.nonce_xonly));
+    println!("attestation={}", hex(&attestation));
     println!("cet_txid={}", tx.compute_txid());
     println!("cet_vsize={}", tx.vsize());
     println!("cet_step={}", payout.step);

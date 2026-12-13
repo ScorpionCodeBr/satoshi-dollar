@@ -23,10 +23,14 @@ public and worthless):
    each side lock exactly C = 11,111,111 sats to the vault P2TR
    address in its own transaction (spec section 3), confirmed.
 3. Negative control: the two-input CET for the +30% roll trigger
-   (user 8,547,009 / HP 13,675,213 sats), adapted with a wrong
-   oracle secret, must be rejected by `testmempoolaccept`
-   (`Invalid Schnorr signature`).
-4. The same CET adapted with the oracle secret is accepted,
+   (user 8,547,009 / HP 13,675,213 sats), adapted with an
+   attestation for the neighbouring price step, must be rejected
+   by `testmempoolaccept` (`Invalid Schnorr signature`). CETs are
+   encrypted under the outcome adaptor point `T(m) = R + e(m)*P`
+   (standard DLC construction, `satd-vault/src/oracle.rs`); only
+   the attestation scalar for that step adapts them, and the
+   oracle long-term secret is never revealed.
+4. The same CET adapted with the attested step's scalar is accepted,
    broadcast, mined, and checked output by output (HP share minus
    the 212-sat fee, 212 vB at 1 sat/vB, fee from the HP share).
 5. Roll 1: both sides re-lock C2 = 8,547,008 sats into vault 2

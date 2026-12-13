@@ -2,14 +2,16 @@
 //! (PHASE1_PLAN.md WP2 step 3, second half).
 //!
 //! Each CET is pre-signed by the user and the hedge provider (HP) under
-//! their MuSig2 aggregate key, encrypted under the oracle adaptor point
-//! `T = t*G`, where `t` is the oracle's secret for that settlement
-//! price. The adaptor signature verifies against `T` but is NOT a valid
-//! Schnorr signature: it only becomes spendable when the oracle attests
-//! by revealing `t`, at which point anyone holding the adaptor
-//! signature can adapt it into a valid signature over the CET. That is
-//! the DLC binding: the CET can only be spent after the oracle speaks,
-//! and only for the price the oracle attested.
+//! their MuSig2 aggregate key, encrypted under the outcome adaptor
+//! point `T(m) = R + e(m)*P` for that CET's price step `m` (see
+//! `crate::oracle`). The adaptor signature verifies against `T(m)` but
+//! is NOT a valid Schnorr signature: it only becomes spendable when
+//! the oracle attests outcome `m`, publishing a BIP-340 signature
+//! whose scalar `s` satisfies `s*G = T(m)`. Anyone holding the adaptor
+//! signature can then adapt it into a valid signature over the CET.
+//! That is the DLC binding: the CET can only be spent after the
+//! oracle speaks, only for the price step it attested, and the
+//! oracle's long-term secret is never revealed.
 //!
 //! This module proves the crypto flow with the `musig2` 0.4 crate the
 //! vault already depends on (see `prototype/RUST_DLC_EVALUATION.md`:
@@ -85,25 +87,15 @@ pub fn cet_message(terms: &VaultTerms, payout: &CetPayout) -> [u8; 32] {
     hasher.finalize().into()
 }
 
-/// The oracle adaptor point `T = t*G`, compressed (33 bytes).
-///
-/// The signers only ever need this point, never the oracle secret `t`:
-/// it is the oracle's public key for the settlement price. The oracle
-/// attests by revealing `t`.
-pub fn oracle_adaptor_point(oracle_sk: &SecretKey) -> [u8; 33] {
-    let t: Scalar = (*oracle_sk).into();
-    t.base_point_mul().serialize()
-}
-
 /// Adaptor-sign one CET with both vault parties.
 ///
 /// Both parties sign the CET message under the MuSig2 aggregate key,
-/// encrypted under the oracle adaptor point. Returns the aggregate
-/// adaptor signature. Each partial signature is verified before
-/// aggregation, so a bad partial fails here instead of producing a bad
-/// aggregate. The oracle secret is needed only to derive the adaptor
-/// point; pass the oracle's secret here for the prototype — in
-/// production the signers receive the point, not the secret.
+/// encrypted under `adaptor_point` — the outcome point
+/// `T(m) = R + e(m)*P` for this CET's price step, derived from the
+/// oracle's announcement (see `crate::oracle`). The signers never
+/// see any oracle secret. Returns the aggregate adaptor signature.
+/// Each partial signature is verified before aggregation, so a bad
+/// partial fails here instead of producing a bad aggregate.
 ///
 /// The aggregate key here is the *untweaked* MuSig2 key: this signs
 /// the prototype CET message (SHA-256 of the canonical CET encoding),
@@ -113,7 +105,7 @@ pub fn oracle_adaptor_point(oracle_sk: &SecretKey) -> [u8; 33] {
 pub fn sign_cet_adaptor(
     user_sk: &SecretKey,
     hp_sk: &SecretKey,
-    oracle_sk: &SecretKey,
+    adaptor_point: &[u8; 33],
     terms: &VaultTerms,
     payout: &CetPayout,
     user_nonce_seed: [u8; 32],
@@ -123,10 +115,8 @@ pub fn sign_cet_adaptor(
     let user_pk = PublicKey::from_secret_key(&secp, user_sk);
     let hp_pk = PublicKey::from_secret_key(&secp, hp_sk);
     let message = cet_message(terms, payout);
-    let adaptor_point: Point = {
-        let t: Scalar = (*oracle_sk).into();
-        t.base_point_mul()
-    };
+    let adaptor_point = Point::from_slice(adaptor_point)
+        .map_err(|e| AdaptorError::InvalidKeys(format!("adaptor point: {e:?}")))?;
 
     // Sort the parties by compressed pubkey, as `aggregate_keys` does,
     // and keep each secret and nonce seed with its own pubkey.
@@ -198,34 +188,36 @@ pub(crate) fn sign_adaptor_with_context(
 /// Verify an aggregate adaptor signature for a CET.
 ///
 /// Checks the signature against the MuSig2 aggregate key, the CET
-/// message, and the oracle adaptor point. A signature that already
-/// had the oracle secret adapted into it fails here by design — it is
-/// no longer an adaptor signature (see `verify_cet_signature`).
+/// message, and the outcome adaptor point. A signature that already
+/// had the attestation scalar adapted into it fails here by design —
+/// it is no longer an adaptor signature (see `verify_cet_signature`).
 pub fn verify_cet_adaptor(
     agg_pubkey: &PublicKey,
     sig: &AdaptorSignature,
     message: &[u8; 32],
-    oracle_pk: &PublicKey,
+    adaptor_point: &[u8; 33],
 ) -> Result<(), AdaptorError> {
     let agg_point: Point = (*agg_pubkey).into();
-    let adaptor_point: Point = (*oracle_pk).into();
+    let adaptor_point = Point::from_slice(adaptor_point)
+        .map_err(|e| AdaptorError::VerificationFailed(format!("adaptor point: {e:?}")))?;
     verify_adaptor(agg_point, sig, message, adaptor_point)
         .map_err(|e| AdaptorError::VerificationFailed(format!("{e:?}")))
 }
 
-/// Adapt an adaptor signature with the oracle secret `t`.
+/// Adapt an adaptor signature with an attestation scalar `s` (the
+/// `s` half of the oracle's BIP-340 attestation signature for this
+/// CET's outcome; see `crate::oracle::adaptation_secret`).
 ///
 /// Returns the valid Schnorr signature over the CET message under the
-/// aggregate key, or `None` if the secret does not match the adaptor
-/// point the signature was encrypted under (including the zero secret).
-/// This is what the oracle's attestation enables: publishing `t` turns
-/// every pre-signed CET for that price into a spendable signature.
+/// aggregate key. Adapting with any other scalar — an attestation for
+/// a different price step, or the oracle's long-term secret — yields
+/// a signature that does not verify.
 pub fn adapt_cet_signature(
     sig: &AdaptorSignature,
-    oracle_sk: &SecretKey,
+    adaptation_secret: &[u8; 32],
 ) -> Option<LiftedSignature> {
-    let t: Scalar = (*oracle_sk).into();
-    sig.adapt::<LiftedSignature>(t)
+    let s = Scalar::from_slice(adaptation_secret).ok()?;
+    sig.adapt::<LiftedSignature>(s)
 }
 
 /// Verify a fully adapted CET signature: a plain BIP-340 Schnorr
@@ -240,11 +232,12 @@ pub fn verify_cet_signature(
         .map_err(|e| AdaptorError::VerificationFailed(format!("{e:?}")))
 }
 
-/// Recover the oracle secret from an adaptor signature and its adapted
-/// form. Anyone who sees both on-chain (or in the clear) learns `t` —
-/// which is exactly the point: the attestation is public once used.
+/// Recover the adaptation scalar from an adaptor signature and its
+/// adapted form. Anyone who sees both learns `s` — which is exactly
+/// the point: the attestation is public once used, and `s` unlocks
+/// only this outcome's CETs, never the oracle's long-term secret.
 /// Returns `None` when the two signatures are unrelated.
-pub fn reveal_oracle_secret(
+pub fn reveal_adaptation_secret(
     adaptor_sig: &AdaptorSignature,
     adapted_sig: &LiftedSignature,
 ) -> Option<[u8; 32]> {
@@ -273,9 +266,27 @@ mod tests {
         PublicKey::from_secret_key(&Secp256k1::new(), sk)
     }
 
+    /// Test oracle: long-term secret 3, event nonce secret 5. The
+    /// signers only ever receive the outcome adaptor point.
+    fn outcome_point(terms: &VaultTerms, payout: &CetPayout) -> [u8; 33] {
+        crate::oracle::announce(&secret(3), &secret(5))
+            .adaptor_point(&crate::oracle::outcome_message(terms, payout))
+            .expect("outcome point")
+    }
+
+    fn attestation_secret(terms: &VaultTerms, payout: &CetPayout) -> [u8; 32] {
+        let sig = crate::oracle::attest(
+            &secret(3),
+            &secret(5),
+            &crate::oracle::outcome_message(terms, payout),
+        )
+        .expect("oracle attests");
+        crate::oracle::adaptation_secret(&sig)
+    }
+
     /// The +10% section 8 CET: step 120 (11,000 bps), user 10,101,010 /
     /// HP 12,121,212 sats. Signs it, verifies the adaptor signature,
-    /// adapts it with the oracle secret, and verifies the resulting
+    /// adapts it with the oracle attestation, and verifies the resulting
     /// Schnorr signature — the full WP2 step 3 flow for one CET.
     #[test]
     fn plus_ten_percent_cet_adaptor_round_trip() {
@@ -291,32 +302,37 @@ mod tests {
         let message = cet_message(&terms, &payout);
 
         let sig = sign_cet_adaptor(
-            &user_sk, &hp_sk, &oracle_sk, &terms, &payout, [0x11; 32], [0x22; 32],
+            &user_sk,
+            &hp_sk,
+            &outcome_point(&terms, &payout),
+            &terms,
+            &payout,
+            [0x11; 32],
+            [0x22; 32],
         )
         .expect("adaptor signing works");
 
         let agg_bytes =
             aggregate_keys(&[pubkey_of(&user_sk), pubkey_of(&hp_sk)]).expect("keys aggregate");
         let agg_pk = PublicKey::from_slice(&agg_bytes).expect("valid aggregate key");
-        let oracle_pk = pubkey_of(&oracle_sk);
+        let point = outcome_point(&terms, &payout);
 
         // The adaptor signature verifies against the aggregate key, the
-        // CET message, and the oracle adaptor point — and the adaptor
-        // point is exactly the oracle's public key.
-        assert_eq!(oracle_adaptor_point(&oracle_sk), oracle_pk.serialize());
-        verify_cet_adaptor(&agg_pk, &sig, &message, &oracle_pk).expect("adaptor verifies");
+        // CET message, and the outcome adaptor point — which is NOT
+        // the oracle's long-term public key.
+        assert_ne!(point, pubkey_of(&oracle_sk).serialize());
+        verify_cet_adaptor(&agg_pk, &sig, &message, &point).expect("adaptor verifies");
 
-        // Adapting with the oracle secret yields a valid Schnorr
+        // Adapting with the attestation scalar yields a valid Schnorr
         // signature over the same message under the same key.
-        let adapted = adapt_cet_signature(&sig, &oracle_sk).expect("adapts with the secret");
+        let s = attestation_secret(&terms, &payout);
+        let adapted = adapt_cet_signature(&sig, &s).expect("adapts with the attestation");
         verify_cet_signature(&agg_pk, &adapted, &message).expect("adapted signature verifies");
 
-        // The pair (adaptor, adapted) reveals the oracle secret — the
-        // attestation is public once the CET is spent.
-        assert_eq!(
-            reveal_oracle_secret(&sig, &adapted),
-            Some(oracle_sk.secret_bytes())
-        );
+        // The pair (adaptor, adapted) reveals the attestation scalar —
+        // public once the CET is spent — but never the oracle secret.
+        assert_eq!(reveal_adaptation_secret(&sig, &adapted), Some(s));
+        assert_ne!(s, oracle_sk.secret_bytes());
     }
 
     #[test]
@@ -326,7 +342,7 @@ mod tests {
         let sig = sign_cet_adaptor(
             &secret(1),
             &secret(2),
-            &secret(3),
+            &outcome_point(&terms, &payout),
             &terms,
             &payout,
             [0x11; 32],
@@ -337,8 +353,8 @@ mod tests {
             aggregate_keys(&[pubkey_of(&secret(1)), pubkey_of(&secret(2))]).expect("aggregates");
         let agg_pk = PublicKey::from_slice(&agg_bytes).expect("valid aggregate key");
         let message = cet_message(&terms, &payout);
-        // Encrypted under the oracle point: BIP-340 verification must fail
-        // until the oracle secret is adapted in.
+        // Encrypted under the outcome point: BIP-340 verification must
+        // fail until the attestation scalar is adapted in.
         assert!(verify_cet_signature(&agg_pk, &sig_to_lifted(&sig), &message).is_err());
     }
 
@@ -353,13 +369,13 @@ mod tests {
     }
 
     #[test]
-    fn wrong_oracle_secret_does_not_adapt() {
+    fn wrong_outcome_attestation_does_not_adapt() {
         let terms = canonical_terms();
         let payout = cet_payout(&terms, 120).expect("step 120 exists");
         let sig = sign_cet_adaptor(
             &secret(1),
             &secret(2),
-            &secret(3),
+            &outcome_point(&terms, &payout),
             &terms,
             &payout,
             [0x11; 32],
@@ -370,21 +386,23 @@ mod tests {
             aggregate_keys(&[pubkey_of(&secret(1)), pubkey_of(&secret(2))]).expect("aggregates");
         let agg_pk = PublicKey::from_slice(&agg_bytes).expect("valid aggregate key");
         let message = cet_message(&terms, &payout);
-        // Adapting with a different secret produces a signature that
-        // does not verify.
-        let wrong = adapt_cet_signature(&sig, &secret(4)).expect("adapt returns a signature");
+        // An attestation for the neighbouring price step adapts
+        // nothing here: the resulting signature does not verify.
+        let neighbour = cet_payout(&terms, 121).expect("step 121 exists");
+        let wrong_s = attestation_secret(&terms, &neighbour);
+        let wrong = adapt_cet_signature(&sig, &wrong_s).expect("adapt returns a signature");
         assert!(verify_cet_signature(&agg_pk, &wrong, &message).is_err());
+        // Neither does the oracle's long-term secret itself — the old
+        // scheme's adaptation secret is useless now.
+        let raw = adapt_cet_signature(&sig, &secret(3).secret_bytes())
+            .expect("adapt returns a signature");
+        assert!(verify_cet_signature(&agg_pk, &raw, &message).is_err());
         // `reveal_secret` recovers whatever scalar relates the pair —
-        // here the wrong secret that was actually used, not the oracle
-        // secret. The pair is internally consistent but not the
-        // attestation.
-        assert_eq!(
-            reveal_oracle_secret(&sig, &wrong),
-            Some(secret(4).secret_bytes())
-        );
+        // here the wrong attestation scalar that was actually used.
+        assert_eq!(reveal_adaptation_secret(&sig, &wrong), Some(wrong_s));
         assert_ne!(
-            reveal_oracle_secret(&sig, &wrong),
-            Some(secret(3).secret_bytes())
+            reveal_adaptation_secret(&sig, &wrong),
+            Some(attestation_secret(&terms, &payout))
         );
     }
 
@@ -400,7 +418,7 @@ mod tests {
         let sig = sign_cet_adaptor(
             &secret(1),
             &secret(2),
-            &secret(3),
+            &outcome_point(&terms, &payout_10),
             &terms,
             &payout_10,
             [0x11; 32],
@@ -410,23 +428,25 @@ mod tests {
         let agg_bytes =
             aggregate_keys(&[pubkey_of(&secret(1)), pubkey_of(&secret(2))]).expect("aggregates");
         let agg_pk = PublicKey::from_slice(&agg_bytes).expect("valid aggregate key");
-        let oracle_pk = pubkey_of(&secret(3));
+        let point = outcome_point(&terms, &payout_10);
         // The +10% signature does not verify against the -10% message,
         // nor against a message whose payout moved by a single satoshi.
         let other_message = cet_message(&terms, &payout_minus_10);
-        assert!(verify_cet_adaptor(&agg_pk, &sig, &other_message, &oracle_pk).is_err());
+        assert!(verify_cet_adaptor(&agg_pk, &sig, &other_message, &point).is_err());
         let mut moved = payout_10;
         moved.user_sats += 1;
         moved.hp_sats -= 1;
         let moved_message = cet_message(&terms, &moved);
         assert_ne!(moved_message, cet_message(&terms, &payout_10));
-        assert!(verify_cet_adaptor(&agg_pk, &sig, &moved_message, &oracle_pk).is_err());
-        // And the wrong oracle key does not verify either.
+        assert!(verify_cet_adaptor(&agg_pk, &sig, &moved_message, &point).is_err());
+        // And the neighbouring step's outcome point does not verify
+        // either.
+        let neighbour = cet_payout(&terms, 121).expect("step 121 exists");
         assert!(verify_cet_adaptor(
             &agg_pk,
             &sig,
             &cet_message(&terms, &payout_10),
-            &pubkey_of(&secret(4))
+            &outcome_point(&terms, &neighbour)
         )
         .is_err());
     }
@@ -468,12 +488,12 @@ mod tests {
         let agg_bytes =
             aggregate_keys(&[pubkey_of(&secret(1)), pubkey_of(&secret(2))]).expect("aggregates");
         let agg_pk = PublicKey::from_slice(&agg_bytes).expect("valid aggregate key");
-        let oracle_pk = pubkey_of(&secret(3));
+        let point = outcome_point(&terms, &payout);
         let message = cet_message(&terms, &payout);
         let a = sign_cet_adaptor(
             &secret(1),
             &secret(2),
-            &secret(3),
+            &outcome_point(&terms, &payout),
             &terms,
             &payout,
             [0x11; 32],
@@ -483,7 +503,7 @@ mod tests {
         let b = sign_cet_adaptor(
             &secret(1),
             &secret(2),
-            &secret(3),
+            &outcome_point(&terms, &payout),
             &terms,
             &payout,
             [0x33; 32],
@@ -492,7 +512,7 @@ mod tests {
         .expect("signs with seed set B");
         // Different nonces, different adaptor signatures, both valid.
         assert_ne!(a, b);
-        verify_cet_adaptor(&agg_pk, &a, &message, &oracle_pk).expect("A verifies");
-        verify_cet_adaptor(&agg_pk, &b, &message, &oracle_pk).expect("B verifies");
+        verify_cet_adaptor(&agg_pk, &a, &message, &point).expect("A verifies");
+        verify_cet_adaptor(&agg_pk, &b, &message, &point).expect("B verifies");
     }
 }

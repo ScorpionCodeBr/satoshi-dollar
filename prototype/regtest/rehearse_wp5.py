@@ -11,7 +11,7 @@ $90,000 -> $117,000 -> $81,000 (WP5 steps 1-4):
    3), then the two-input CET for the +30% roll trigger settles it
    (user 8,547,009 / HP 13,675,213 sats, fee from the HP share).
    A negative control runs first: the same CET adapted with a
-   wrong oracle secret must be rejected by testmempoolaccept.
+   neighbouring-step attestation must be rejected by testmempoolaccept.
 2. Roll 1: each side re-locks C2 = 8,547,008 sats into vault 2
    (P0 $117,000) spending its CET payout output (spec section 4.3
    step 4); the HP withdraws the excess as change.
@@ -345,10 +345,10 @@ def main():
                         funding["hp"][0], funding["hp"][1], CET_FEE_SATS]
             if leg == 0:
                 bad = cargo_example("cet", *[str(a) for a in cet_args],
-                                    "--wrong-oracle")
+                                    "--wrong-outcome")
                 verdict = node.rpc("testmempoolaccept",
                                    json.dumps([bad["cet_hex"]]))[0]
-                check("wrong-oracle CET rejected by consensus validation",
+                check("wrong-outcome CET rejected by consensus validation",
                       verdict["allowed"] is False,
                       verdict.get("reject-reason", ""))
             good = cargo_example("cet", *[str(a) for a in cet_args])

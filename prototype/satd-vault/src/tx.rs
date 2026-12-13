@@ -51,7 +51,7 @@ use bitcoin::sighash::{Prevouts, SighashCache, TapSighashType};
 use bitcoin::taproot::TaprootSpendInfo;
 use bitcoin::{absolute::LockTime, transaction::Version};
 use bitcoin::{Address, Amount, Network, OutPoint, ScriptBuf, Sequence, Transaction, TxIn, TxOut};
-use musig2::secp::{Point, Scalar};
+use musig2::secp::Point;
 use musig2::{AdaptorSignature, KeyAggContext};
 use secp256k1::{PublicKey, Secp256k1, SecretKey, XOnlyPublicKey};
 use sha2::{Digest, Sha256};
@@ -420,19 +420,18 @@ fn tweaked_key_agg_context(
 ///
 /// Builds the CET (see `cet_tx`), computes its real BIP-341 sighash,
 /// and adaptor-signs that sighash under the Taproot-tweaked aggregate
-/// key, encrypted under the oracle adaptor point. Returns the
-/// unsigned CET and the aggregate adaptor signature: adapting the
-/// signature with the oracle secret yields a valid Schnorr signature
-/// over the sighash under the tweaked aggregate key — a valid
-/// key-path witness for the CET. The oracle secret is needed only to
-/// derive the adaptor point; pass the oracle's secret here for the
-/// prototype — in production the signers receive the point, not the
-/// secret.
+/// key, encrypted under `adaptor_point` — the outcome point
+/// `T(m) = R + e(m)*P` for this CET's price step (see
+/// `crate::oracle`). Returns the unsigned CET and the aggregate
+/// adaptor signature: adapting it with the oracle's attestation
+/// scalar for that outcome yields a valid Schnorr signature over the
+/// sighash under the tweaked aggregate key — a valid key-path witness
+/// for the CET. No oracle secret reaches the signers.
 #[allow(clippy::too_many_arguments)]
 pub fn sign_cet_tx_adaptor(
     user_sk: &SecretKey,
     hp_sk: &SecretKey,
-    oracle_sk: &SecretKey,
+    adaptor_point: &[u8; 33],
     terms: &VaultTerms,
     payout: &CetPayout,
     funding_outpoint: OutPoint,
@@ -453,7 +452,7 @@ pub fn sign_cet_tx_adaptor(
     let sig = sign_sighash_adaptor(
         user_sk,
         hp_sk,
-        oracle_sk,
+        adaptor_point,
         sighash,
         user_nonce_seed,
         hp_nonce_seed,
@@ -463,8 +462,8 @@ pub fn sign_cet_tx_adaptor(
 
 /// Adaptor-sign the two-input CET (spec sections 3 and 4.2) with
 /// both vault parties: one adaptor signature per input, both
-/// encrypted under the same oracle point, so the single attestation
-/// adapts both into the two key-path witnesses.
+/// encrypted under the same outcome adaptor point, so the single
+/// attestation scalar adapts both into the two key-path witnesses.
 ///
 /// Nonce seeds: FOUR distinct seeds, one per signer per input.
 /// Reusing a MuSig2 secret nonce across two different messages
@@ -476,7 +475,7 @@ pub fn sign_cet_tx_adaptor(
 pub fn sign_cet_tx_adaptor_two_inputs(
     user_sk: &SecretKey,
     hp_sk: &SecretKey,
-    oracle_sk: &SecretKey,
+    adaptor_point: &[u8; 33],
     terms: &VaultTerms,
     payout: &CetPayout,
     user_funding_outpoint: OutPoint,
@@ -517,7 +516,7 @@ pub fn sign_cet_tx_adaptor_two_inputs(
         sigs.push(sign_sighash_adaptor(
             user_sk,
             hp_sk,
-            oracle_sk,
+            adaptor_point,
             sighash,
             user_nonce_seeds[input_index],
             hp_nonce_seeds[input_index],
@@ -530,7 +529,7 @@ pub fn sign_cet_tx_adaptor_two_inputs(
 fn sign_sighash_adaptor(
     user_sk: &SecretKey,
     hp_sk: &SecretKey,
-    oracle_sk: &SecretKey,
+    adaptor_point: &[u8; 33],
     sighash: [u8; 32],
     user_nonce_seed: [u8; 32],
     hp_nonce_seed: [u8; 32],
@@ -538,10 +537,8 @@ fn sign_sighash_adaptor(
     let secp = Secp256k1::new();
     let user_pk = PublicKey::from_secret_key(&secp, user_sk);
     let hp_pk = PublicKey::from_secret_key(&secp, hp_sk);
-    let adaptor_point: Point = {
-        let t: Scalar = (*oracle_sk).into();
-        t.base_point_mul()
-    };
+    let adaptor_point = Point::from_slice(adaptor_point)
+        .map_err(|e| TxError::SigningFailed(format!("adaptor point: {e:?}")))?;
 
     // Sort the parties by compressed pubkey, as `aggregate_keys` does,
     // and keep each secret and nonce seed with its own pubkey.
@@ -575,6 +572,23 @@ mod tests {
         let mut b = [0u8; 32];
         b[31] = byte;
         SecretKey::from_byte_array(b).expect("valid test secret")
+    }
+
+    /// Test oracle outcome point (long-term secret 3, nonce secret 5).
+    fn outcome_point(terms: &VaultTerms, payout: &CetPayout) -> [u8; 33] {
+        crate::oracle::announce(&secret(3), &secret(5))
+            .adaptor_point(&crate::oracle::outcome_message(terms, payout))
+            .expect("outcome point")
+    }
+
+    fn attestation_secret(terms: &VaultTerms, payout: &CetPayout) -> [u8; 32] {
+        let sig = crate::oracle::attest(
+            &secret(3),
+            &secret(5),
+            &crate::oracle::outcome_message(terms, payout),
+        )
+        .expect("oracle attests");
+        crate::oracle::adaptation_secret(&sig)
     }
 
     fn pubkey_of(sk: &SecretKey) -> PublicKey {
@@ -1004,7 +1018,7 @@ mod tests {
         let (tx, sig) = sign_cet_tx_adaptor(
             &secret(1),
             &secret(2),
-            &secret(3),
+            &outcome_point(&terms, &payout),
             &terms,
             &payout,
             funding_outpoint(),
@@ -1022,31 +1036,34 @@ mod tests {
             tweaked_aggregate_pubkey(&pubkey_of(&secret(1)), &pubkey_of(&secret(2)))
                 .expect("tweaked key works");
         let tweaked_pk = PublicKey::from_slice(&tweaked_bytes).expect("valid tweaked key");
-        let oracle_pk = pubkey_of(&secret(3));
+        let point = outcome_point(&terms, &payout);
 
         // The adaptor signature verifies against the tweaked aggregate
         // key (the Taproot output key), the real sighash, and the
-        // oracle adaptor point.
-        crate::adaptor::verify_cet_adaptor(&tweaked_pk, &sig, &sighash, &oracle_pk)
+        // outcome adaptor point.
+        crate::adaptor::verify_cet_adaptor(&tweaked_pk, &sig, &sighash, &point)
             .expect("adaptor verifies over the sighash");
 
-        // Adapting with the oracle secret yields a valid Schnorr
+        // Adapting with the attestation scalar yields a valid Schnorr
         // signature over the sighash under the tweaked key — a valid
         // key-path witness for the CET.
+        let s = attestation_secret(&terms, &payout);
         let adapted =
-            crate::adaptor::adapt_cet_signature(&sig, &secret(3)).expect("adapts with the secret");
+            crate::adaptor::adapt_cet_signature(&sig, &s).expect("adapts with the attestation");
         crate::adaptor::verify_cet_signature(&tweaked_pk, &adapted, &sighash)
             .expect("adapted signature verifies over the sighash");
 
-        // The pair reveals the oracle secret, as in the prototype flow.
+        // The pair reveals the attestation scalar, never the oracle
+        // long-term secret.
         assert_eq!(
-            crate::adaptor::reveal_oracle_secret(&sig, &adapted),
-            Some(secret(3).secret_bytes())
+            crate::adaptor::reveal_adaptation_secret(&sig, &adapted),
+            Some(s)
         );
+        assert_ne!(s, secret(3).secret_bytes());
     }
 
     #[test]
-    fn wrong_oracle_secret_does_not_adapt_the_real_sighash() {
+    fn wrong_outcome_attestation_does_not_adapt_the_real_sighash() {
         let terms = canonical_terms();
         let internal = aggregate_internal_key(&pubkey_of(&secret(1)), &pubkey_of(&secret(2)))
             .expect("aggregate works");
@@ -1055,7 +1072,7 @@ mod tests {
         let (tx, sig) = sign_cet_tx_adaptor(
             &secret(1),
             &secret(2),
-            &secret(3),
+            &outcome_point(&terms, &payout),
             &terms,
             &payout,
             funding_outpoint(),
@@ -1070,10 +1087,13 @@ mod tests {
             tweaked_aggregate_pubkey(&pubkey_of(&secret(1)), &pubkey_of(&secret(2)))
                 .expect("tweaked key works");
         let tweaked_pk = PublicKey::from_slice(&tweaked_bytes).expect("valid tweaked key");
-        // Adapting with a different secret produces a signature that
-        // does not verify over the sighash under the tweaked key.
-        let wrong = crate::adaptor::adapt_cet_signature(&sig, &secret(4))
-            .expect("adapt returns a signature");
+        // Adapting with a neighbouring step's attestation scalar
+        // produces a signature that does not verify over the sighash
+        // under the tweaked key.
+        let neighbour = cet_payout(&terms, 121).expect("step 121 exists");
+        let wrong =
+            crate::adaptor::adapt_cet_signature(&sig, &attestation_secret(&terms, &neighbour))
+                .expect("adapt returns a signature");
         assert!(crate::adaptor::verify_cet_signature(&tweaked_pk, &wrong, &sighash).is_err());
     }
 
@@ -1082,7 +1102,7 @@ mod tests {
         // The plan's ~370 vB/roll on-chain estimate (§9) is a budget
         // figure; the CET leg is now measured, not estimated. This
         // test builds the +10% CET, adaptor-signs it, adapts the
-        // signature with the oracle secret, and attaches the resulting
+        // signature with the attestation scalar, and attaches the resulting
         // Schnorr signature as the key-path witness — so the signed
         // size is a real measurement of a spendable CET, not a
         // formula. The bands pin the shape: a future change to the
@@ -1095,7 +1115,7 @@ mod tests {
         let (mut tx, sig) = sign_cet_tx_adaptor(
             &secret(1),
             &secret(2),
-            &secret(3),
+            &outcome_point(&terms, &payout),
             &terms,
             &payout,
             funding_outpoint(),
@@ -1113,7 +1133,8 @@ mod tests {
         );
 
         let adapted =
-            crate::adaptor::adapt_cet_signature(&sig, &secret(3)).expect("adapts with the secret");
+            crate::adaptor::adapt_cet_signature(&sig, &attestation_secret(&terms, &payout))
+                .expect("adapts with the attestation");
         let sig_bytes: [u8; 64] =
             secp256k1::schnorr::Signature::from(adapted.compact()).to_byte_array();
         tx.input[0].witness = bitcoin::Witness::from_slice(&[sig_bytes]);
@@ -1277,7 +1298,7 @@ mod tests {
         let (mut tx, sigs) = sign_cet_tx_adaptor_two_inputs(
             &secret(1),
             &secret(2),
-            &secret(3),
+            &outcome_point(&terms, &payout),
             &terms,
             &payout,
             funding_outpoint(),
@@ -1293,23 +1314,23 @@ mod tests {
             tweaked_aggregate_pubkey(&pubkey_of(&secret(1)), &pubkey_of(&secret(2)))
                 .expect("tweaked key works");
         let tweaked_pk = PublicKey::from_slice(&tweaked_bytes).expect("valid tweaked key");
-        let oracle_pk = pubkey_of(&secret(3));
+        let point = outcome_point(&terms, &payout);
 
         let unsigned_vsize = tx.vsize();
         for i in 0..2 {
             let sighash = cet_sighash_input(&tx, &prevouts, i).expect("sighash works");
-            crate::adaptor::verify_cet_adaptor(&tweaked_pk, &sigs[i], &sighash, &oracle_pk)
+            crate::adaptor::verify_cet_adaptor(&tweaked_pk, &sigs[i], &sighash, &point)
                 .expect("adaptor verifies for its input");
             // The other input's signature does not verify here.
             let other = cet_sighash_input(&tx, &prevouts, 1 - i).expect("sighash works");
             assert!(
-                crate::adaptor::verify_cet_adaptor(&tweaked_pk, &sigs[i], &other, &oracle_pk)
-                    .is_err(),
+                crate::adaptor::verify_cet_adaptor(&tweaked_pk, &sigs[i], &other, &point).is_err(),
                 "input {i} signature must not verify for the other input"
             );
-            // One attestation (the oracle secret) adapts both.
-            let adapted = crate::adaptor::adapt_cet_signature(&sigs[i], &secret(3))
-                .expect("adapts with the secret");
+            // One attestation scalar adapts both inputs.
+            let adapted =
+                crate::adaptor::adapt_cet_signature(&sigs[i], &attestation_secret(&terms, &payout))
+                    .expect("adapts with the attestation");
             crate::adaptor::verify_cet_signature(&tweaked_pk, &adapted, &sighash)
                 .expect("adapted signature verifies for its input");
             let sig_bytes: [u8; 64] =
@@ -1333,7 +1354,7 @@ mod tests {
         assert!(sign_cet_tx_adaptor_two_inputs(
             &secret(1),
             &secret(2),
-            &secret(3),
+            &outcome_point(&terms, &payout),
             &terms,
             &payout,
             funding_outpoint(),
@@ -1348,7 +1369,7 @@ mod tests {
         assert!(sign_cet_tx_adaptor_two_inputs(
             &secret(1),
             &secret(2),
-            &secret(3),
+            &outcome_point(&terms, &payout),
             &terms,
             &payout,
             funding_outpoint(),
