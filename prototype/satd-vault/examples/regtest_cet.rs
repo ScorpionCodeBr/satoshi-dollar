@@ -1,7 +1,9 @@
-//! WP5 rehearsal helper: build the signed two-input CET for the
-//! canonical vault (whitepaper section 8, +10% row) so a local
-//! regtest node can validate and confirm it end to end before any
-//! Signet faucet coins exist.
+//! WP5 rehearsal helper: build the signed two-input CET for a
+//! canonical-mint vault ($10,000) at a chosen entry price, settling
+//! at the nearest CET grid step to a chosen attested price, so a
+//! local regtest node can validate and confirm the full WP5 roll
+//! chain ($90,000 -> $117,000 -> $81,000) before any Signet faucet
+//! coins exist.
 //!
 //! TEST KEYS ONLY: user secret 1, HP secret 2, oracle secret 3 —
 //! the same public, worthless keys as the unit tests. Never use
@@ -9,11 +11,12 @@
 //! It refuses to emit a mainnet address; regtest and Signet only.
 //!
 //! Usage:
-//!   regtest_cet address <regtest|signet>
-//!       Print the vault funding address, collateral per side, and
-//!       the +10% CET payout split as key=value lines.
-//!   regtest_cet cet <user_txid> <user_vout> <hp_txid> <hp_vout>
-//!                   <fee_sats> [--wrong-oracle]
+//!   regtest_cet address <regtest|signet> <p0_cents> <p1_cents>
+//!       Print the vault funding address, collateral per side, the
+//!       nearest CET grid step to p1 and its payout split, and the
+//!       two payout addresses, as key=value lines.
+//!   regtest_cet cet <p0_cents> <p1_cents> <user_txid> <user_vout>
+//!                   <hp_txid> <hp_vout> <fee_sats> [--wrong-oracle]
 //!       Adaptor-sign the two-input CET spending those funding
 //!       outpoints, adapt both signatures with the oracle secret
 //!       (or a wrong secret, for the negative control), attach the
@@ -25,10 +28,11 @@ use std::process::ExitCode;
 use std::str::FromStr;
 
 use bitcoin::consensus::encode::serialize_hex;
-use bitcoin::{Network, OutPoint, Txid, Witness};
-use satd_vault::cet::cet_payout;
+use bitcoin::{Address, Network, OutPoint, Txid, Witness};
+use satd_vault::cet::cet_for_price;
 use satd_vault::tx::{
-    aggregate_internal_key, funding_address, side_funding_txout, sign_cet_tx_adaptor_two_inputs,
+    aggregate_internal_key, funding_address, payout_script_pubkey, side_funding_txout,
+    sign_cet_tx_adaptor_two_inputs,
 };
 use satd_vault::{adapt_cet_signature, VaultTerms};
 use secp256k1::{PublicKey, Secp256k1, SecretKey};
@@ -43,16 +47,21 @@ fn pubkey_of(sk: &SecretKey) -> PublicKey {
     PublicKey::from_secret_key(&Secp256k1::new(), sk)
 }
 
-/// Canonical terms: $10,000 minted at $90,000 (whitepaper section 3).
-fn canonical_terms() -> VaultTerms {
+/// Canonical mint ($10,000) at the chosen entry price.
+fn terms_at(p0_cents: u64) -> Result<VaultTerms, String> {
     VaultTerms::new(
         pubkey_of(&secret(1)).serialize(),
         pubkey_of(&secret(2)).serialize(),
-        9_000_000,
+        p0_cents,
         1_000_000,
         1_700_000_000,
     )
-    .expect("canonical terms are valid")
+    .map_err(|e| e.to_string())
+}
+
+fn parse_cents(s: &str, what: &str) -> Result<u64, String> {
+    s.parse::<u64>()
+        .map_err(|e| format!("bad {what} {s:?}: {e}"))
 }
 
 fn fresh_seed() -> [u8; 32] {
@@ -64,35 +73,60 @@ fn fresh_seed() -> [u8; 32] {
     seed
 }
 
-fn cmd_address(network_name: &str) -> Result<(), String> {
-    let network = match network_name {
+fn cmd_address(args: &[String]) -> Result<(), String> {
+    if args.len() < 3 {
+        return Err("usage: address <regtest|signet> <p0_cents> <p1_cents>".into());
+    }
+    let network = match args[0].as_str() {
         "regtest" => Network::Regtest,
         "signet" => Network::Signet,
-        other => return Err(format!("refusing network {other:?}: regtest or signet only")),
+        other => {
+            return Err(format!(
+                "refusing network {other:?}: regtest or signet only"
+            ))
+        }
     };
-    let terms = canonical_terms();
+    let p0_cents = parse_cents(&args[1], "p0_cents")?;
+    let p1_cents = parse_cents(&args[2], "p1_cents")?;
+    let terms = terms_at(p0_cents)?;
     let internal = aggregate_internal_key(&pubkey_of(&secret(1)), &pubkey_of(&secret(2)))
         .map_err(|e| e.to_string())?;
     let address = funding_address(&internal, network).map_err(|e| e.to_string())?;
-    // Step 120 is the +10% section 8 row (11,000 bps of P0).
-    let payout = cet_payout(&terms, 120).expect("step 120 exists");
+    // The CET that settles the attested price is the nearest grid
+    // step, which is not always the attested price itself: at
+    // P0 $117,000 an attested $81,000 settles on the $80,730 step.
+    let payout = cet_for_price(&terms, p1_cents)
+        .ok_or_else(|| format!("no CET exists for price {p1_cents} cents"))?;
+    let user_payout = Address::from_script(
+        &payout_script_pubkey(&pubkey_of(&secret(1)).serialize()).map_err(|e| e.to_string())?,
+        network,
+    )
+    .map_err(|e| e.to_string())?;
+    let hp_payout = Address::from_script(
+        &payout_script_pubkey(&pubkey_of(&secret(2)).serialize()).map_err(|e| e.to_string())?,
+        network,
+    )
+    .map_err(|e| e.to_string())?;
     println!("vault_address={address}");
     println!("collateral_sats={}", terms.collateral_sats);
     println!("cet_step={}", payout.step);
     println!("cet_price_cents={}", payout.price_cents);
     println!("cet_user_sats={}", payout.user_sats);
     println!("cet_hp_sats={}", payout.hp_sats);
+    println!("user_payout_address={user_payout}");
+    println!("hp_payout_address={hp_payout}");
     Ok(())
 }
 
 fn cmd_cet(args: &[String]) -> Result<(), String> {
-    if args.len() < 5 {
-        return Err(
-            "usage: cet <user_txid> <user_vout> <hp_txid> <hp_vout> <fee_sats> [--wrong-oracle]"
-                .into(),
-        );
+    if args.len() < 7 {
+        return Err("usage: cet <p0_cents> <p1_cents> <user_txid> <user_vout> \
+             <hp_txid> <hp_vout> <fee_sats> [--wrong-oracle]"
+            .into());
     }
     let wrong_oracle = args.iter().any(|a| a == "--wrong-oracle");
+    let p0_cents = parse_cents(&args[0], "p0_cents")?;
+    let p1_cents = parse_cents(&args[1], "p1_cents")?;
     let parse_outpoint = |txid: &str, vout: &str| -> Result<OutPoint, String> {
         Ok(OutPoint::new(
             Txid::from_str(txid).map_err(|e| format!("bad txid {txid:?}: {e}"))?,
@@ -100,17 +134,18 @@ fn cmd_cet(args: &[String]) -> Result<(), String> {
                 .map_err(|e| format!("bad vout {vout:?}: {e}"))?,
         ))
     };
-    let user_outpoint = parse_outpoint(&args[0], &args[1])?;
-    let hp_outpoint = parse_outpoint(&args[2], &args[3])?;
-    let fee_sats: u64 = args[4]
+    let user_outpoint = parse_outpoint(&args[2], &args[3])?;
+    let hp_outpoint = parse_outpoint(&args[4], &args[5])?;
+    let fee_sats: u64 = args[6]
         .parse()
-        .map_err(|e| format!("bad fee_sats {:?}: {e}", args[4]))?;
+        .map_err(|e| format!("bad fee_sats {:?}: {e}", args[6]))?;
 
-    let terms = canonical_terms();
+    let terms = terms_at(p0_cents)?;
     let internal = aggregate_internal_key(&pubkey_of(&secret(1)), &pubkey_of(&secret(2)))
         .map_err(|e| e.to_string())?;
     let side = side_funding_txout(&terms, &internal).map_err(|e| e.to_string())?;
-    let payout = cet_payout(&terms, 120).expect("step 120 exists");
+    let payout = cet_for_price(&terms, p1_cents)
+        .ok_or_else(|| format!("no CET exists for price {p1_cents} cents"))?;
 
     let (mut tx, sigs) = sign_cet_tx_adaptor_two_inputs(
         &secret(1),
@@ -132,15 +167,16 @@ fn cmd_cet(args: &[String]) -> Result<(), String> {
     // rejects.
     let adapting_secret = if wrong_oracle { secret(4) } else { secret(3) };
     for (input, sig) in tx.input.iter_mut().zip(sigs.iter()) {
-        let adapted = adapt_cet_signature(sig, &adapting_secret)
-            .ok_or("adaptor signature did not adapt")?;
-        let sig_bytes =
-            secp256k1::schnorr::Signature::from(adapted.compact()).to_byte_array();
+        let adapted =
+            adapt_cet_signature(sig, &adapting_secret).ok_or("adaptor signature did not adapt")?;
+        let sig_bytes = secp256k1::schnorr::Signature::from(adapted.compact()).to_byte_array();
         input.witness = Witness::from_slice(&[sig_bytes]);
     }
 
     println!("cet_txid={}", tx.compute_txid());
     println!("cet_vsize={}", tx.vsize());
+    println!("cet_step={}", payout.step);
+    println!("cet_price_cents={}", payout.price_cents);
     println!("cet_user_sats={}", payout.user_sats);
     println!("cet_hp_sats={}", payout.hp_sats - fee_sats);
     println!("cet_fee_sats={fee_sats}");
@@ -151,9 +187,11 @@ fn cmd_cet(args: &[String]) -> Result<(), String> {
 fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
     let result = match args.first().map(String::as_str) {
-        Some("address") => cmd_address(args.get(1).map(String::as_str).unwrap_or("")),
+        Some("address") => cmd_address(&args[1..]),
         Some("cet") => cmd_cet(&args[1..]),
-        _ => Err("usage: regtest_cet address <regtest|signet> | cet ...".into()),
+        _ => Err(
+            "usage: regtest_cet address <regtest|signet> <p0_cents> <p1_cents> | cet ...".into(),
+        ),
     };
     match result {
         Ok(()) => ExitCode::SUCCESS,

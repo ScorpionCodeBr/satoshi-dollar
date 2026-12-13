@@ -148,14 +148,22 @@ prototype/
   handover naming the files Phase 2 replaces (`cli/satd.py`,
   `cli/ledger.py`). The WP5 expected-vs-actual txid table is empty
   until faucet coins arrive — WP5 is the only Phase 1 package left.
-- **WP5 regtest rehearsal: done 2026-12-12** (`regtest/rehearse_wp5.py`
-  + `satd-vault/examples/regtest_cet.rs`). The full WP5 on-chain leg
-  on a throwaway local regtest node: both sides lock C = 11,111,111
-  sats to the vault address in confirmed transactions, the two-input
-  +10% §8 CET is adaptor-signed, adapted, broadcast, mined, and
-  verified output by output (user 10,101,010; HP 12,121,212 − 212 fee);
-  a wrong-oracle adaptation is rejected by consensus validation.
-  12/12 checks. Regtest only — Signet WP5 still needs faucet coins.
+- **WP5 regtest rehearsal: done 2026-12-12, full roll chain
+  2026-12-13** (`regtest/rehearse_wp5.py` +
+  `satd-vault/examples/regtest_cet.rs`). The full WP5 on-chain leg
+  on a throwaway local regtest node: vault 1 at $90,000 (both sides
+  lock C = 11,111,111 sats in confirmed transactions), the two-input
+  +30% CET adaptor-signed, adapted, broadcast, mined, verified output
+  by output (user 8,547,009; HP 13,675,213 − 212 fee), a wrong-oracle
+  adaptation rejected by consensus validation; both sides re-lock
+  from their payout outputs into vault 2 at $117,000 (HP withdraws
+  5,127,793 sats), vault 2 settles at an attested $81,000 on the
+  $80,730 CET grid step (user 12,386,969 = $10,033.44 — the §4.2
+  quantization error measured on-chain), both sides re-lock into
+  vault 3 at $81,000 (HP tops up 7,639,144 sats). 39/39 checks; HP
+  net P&L −$188.19 = simulate.py exact-price −$153.85 − $33.44
+  quantization − $0.90 fees. Regtest only — Signet WP5 still needs
+  faucet coins.
 
 ## Build and test
 

@@ -3,17 +3,37 @@
 
 Signet acceptance is blocked on faucet coins, so this rehearses the
 exact WP5 on-chain leg where coins are free: a throwaway regtest
-bitcoind in a temp datadir, two funding transactions (user and HP
-each lock C = 11,111,111 sats to the vault P2TR address, spec
-section 3), then the two-input CET for the +10% section 8 row,
-adaptor-signed and adapted with the oracle test secret, broadcast,
-mined, and checked output by output.
+bitcoind in a temp datadir, and the full canonical roll chain
+$90,000 -> $117,000 -> $81,000 (WP5 steps 1-4):
 
-A negative control runs first: the same CET adapted with a wrong
-oracle secret must be rejected by testmempoolaccept.
+1. Vault 1 (P0 $90,000): user and HP each lock C = 11,111,111 sats
+   to the vault P2TR address in its own transaction (spec section
+   3), then the two-input CET for the +30% roll trigger settles it
+   (user 8,547,009 / HP 13,675,213 sats, fee from the HP share).
+   A negative control runs first: the same CET adapted with a
+   wrong oracle secret must be rejected by testmempoolaccept.
+2. Roll 1: each side re-locks C2 = 8,547,008 sats into vault 2
+   (P0 $117,000) spending its CET payout output (spec section 4.3
+   step 4); the HP withdraws the excess as change.
+3. Vault 2 settles at an attested $81,000. The nearest CET grid
+   step is $80,730, not $81,000, so the user is paid 12,386,969
+   sats ($10,033.44 at $81,000) — the section 4.2 quantization
+   error, measured on-chain. simulate.py's roll_chain figure
+   (-$153.85 HP net P&L) is exact-price accounting; the on-chain
+   chain cannot reproduce it to the cent, and this rehearsal
+   decomposes the difference (quantization + HP-borne fees).
+4. Roll 2: each side re-locks C3 = 12,345,679 sats into vault 3
+   (P0 $81,000); the HP tops up the shortfall from its wallet.
+
+Same test keys every leg, so every vault has the same funding
+address (the MuSig2 aggregate is a pure function of the two party
+keys). That is the Phase 1 shape — one user, one HP — and it links
+the legs on-chain; fresh keys per vault are a Phase 2 privacy
+question, recorded in PHASE1_PLAN.md WP5.
 
 This proves the transaction shapes and witnesses validate and
-confirm under real consensus rules. It does NOT prove anything
+confirm under real consensus rules, and that the roll chain's
+satoshi flows match the ledger math. It does NOT prove anything
 about Signet: different chain, test keys 1/2/3, no faucet, no
 public broadcast. WP5 itself still needs Signet coins.
 
@@ -21,6 +41,7 @@ Usage: python3 prototype/regtest/rehearse_wp5.py [--keep-datadir]
 Exit code 0 only if every check passes.
 """
 
+import hashlib
 import json
 import os
 import shutil
@@ -31,13 +52,23 @@ import time
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 PROTOTYPE = os.path.dirname(HERE)
+REPO = os.path.dirname(PROTOTYPE)
+sys.path.insert(0, REPO)
+from simulate import roll_chain  # noqa: E402  (exact-price reference)
 
-# Canonical section 8 +10% row (whitepaper section 8): $10,000 at
-# $90,000, settling at $99,000.
-EXPECTED_COLLATERAL_SATS = 11_111_111
-EXPECTED_USER_SATS = 10_101_010
-EXPECTED_HP_SATS = 12_121_212
-FEE_SATS = 212  # 212 vB signed CET at 1 sat/vB; comes out of HP share
+MINT_CENTS = 1_000_000  # $10,000
+# (P0 cents, attested P1 cents, collateral/side, CET grid price
+# cents, CET user sats, CET HP sats before fee) per leg. Leg 1 is
+# the +30% section 8 row; leg 2 attests $81,000 but settles on
+# the $80,730 grid step (step 38 of vault 2's grid).
+LEGS = [
+    (9_000_000, 11_700_000, 11_111_111, 11_700_000, 8_547_009, 13_675_213),
+    (11_700_000, 8_100_000, 8_547_008, 8_073_000, 12_386_969, 4_707_047),
+]
+C3_SATS = 12_345_679  # collateral per side at P0 $81,000
+CET_FEE_SATS = 212  # 212 vB signed CET at 1 sat/vB, from HP share
+RELOCK_FEE_SATS = 200  # one-input relock (payout output only)
+RELOCK_FEE_2IN_SATS = 300  # two-input relock (payout + wallet UTXO)
 
 
 def find_tool(name, extra_dirs):
@@ -68,10 +99,71 @@ def run(cmd, **kw):
 
 def cargo_example(*args):
     out = run(
-        [CARGO, "run", "--quiet", "--example", "regtest_cet", "--", *args],
+        [CARGO, "run", "--quiet", "--example", "regtest_cet", "--",
+         *[str(a) for a in args]],
         cwd=PROTOTYPE,
     )
     return dict(line.split("=", 1) for line in out.splitlines() if "=" in line)
+
+
+def wif(secret_byte):
+    """Regtest WIF for the public test secrets 1 and 2."""
+    payload = b"\xef" + secret_byte.to_bytes(32, "big") + b"\x01"
+    checksum = hashlib.sha256(hashlib.sha256(payload).digest()).digest()[:4]
+    raw = payload + checksum
+    alphabet = "123456789ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz"
+    n = int.from_bytes(raw, "big")
+    encoded = ""
+    while n:
+        n, r = divmod(n, 58)
+        encoded = alphabet[r] + encoded
+    return "1" * (len(raw) - len(raw.lstrip(b"\x00"))) + encoded
+
+
+def descriptor_checksum(desc):
+    """BIP 380 descriptor checksum. Needed because
+    getdescriptorinfo strips private keys from its output, so the
+    tr(WIF) descriptor must be checksummed locally."""
+    input_charset = (
+        "0123456789()[],'/*abcdefgh@:$%{}IJKLMNOPQRSTUVWXYZ&+-.;<=>?!"
+        "^_|~ijklmnopqrstuvwxyzABCDEFGH`#\"\\ "
+    )
+    checksum_charset = "qpzry9x8gf2tvdw0s3jn54khce6mua7l"
+
+    def polymod(c, val):
+        c0 = c >> 35
+        c = ((c & 0x7FFFFFFFF) << 5) ^ val
+        if c0 & 1:
+            c ^= 0xF5DEE51989
+        if c0 & 2:
+            c ^= 0xA9FDCA3312
+        if c0 & 4:
+            c ^= 0x1BAB10E32D
+        if c0 & 8:
+            c ^= 0x3706B1677A
+        if c0 & 16:
+            c ^= 0x644D626FFD
+        return c
+
+    c, cls, clscount = 1, 0, 0
+    for ch in desc:
+        pos = input_charset.find(ch)
+        if pos == -1:
+            raise SystemExit(f"descriptor character {ch!r} not in BIP 380 charset")
+        c = polymod(c, pos & 31)
+        cls = cls * 3 + (pos >> 5)
+        clscount += 1
+        if clscount == 3:
+            c = polymod(c, cls)
+            cls, clscount = 0, 0
+    if clscount:
+        c = polymod(c, cls)
+    for _ in range(8):
+        c = polymod(c, 0)
+    c ^= 1
+    return "".join(
+        checksum_charset[(c >> (5 * (7 - i))) & 31] for i in range(8)
+    )
 
 
 class Node:
@@ -103,16 +195,86 @@ def main():
         if not ok:
             raise SystemExit(f"rehearsal failed at: {name} {detail}")
 
-    try:
-        info = cargo_example("address", "regtest")
-        vault_address = info["vault_address"]
-        check(
-            "vault terms match section 8",
-            int(info["collateral_sats"]) == EXPECTED_COLLATERAL_SATS
-            and int(info["cet_user_sats"]) == EXPECTED_USER_SATS
-            and int(info["cet_hp_sats"]) == EXPECTED_HP_SATS,
-            f"address {vault_address}",
+    def mine():
+        node.cli("generatetoaddress", 1, miner_addr, wallet="miner")
+
+    def outputs_by_address(txid):
+        tx = node.rpc("getrawtransaction", txid, True)
+        return tx, {
+            o["scriptPubKey"].get("address"): (o["n"], round(o["value"] * 1e8))
+            for o in tx["vout"]
+        }
+
+    def wallet_utxo(wallet, min_sats):
+        utxos = node.rpc("listunspent", 1, 9999999, wallet=wallet)
+        candidates = [u for u in utxos if round(u["amount"] * 1e8) >= min_sats]
+        if not candidates:
+            raise SystemExit(f"no UTXO >= {min_sats} sats in wallet {wallet}")
+        u = max(candidates, key=lambda x: x["amount"])
+        return u["txid"], u["vout"], round(u["amount"] * 1e8)
+
+    def relock(party, key_wallet, payout_outpoint, payout_sats,
+               lock_sats, vault_address, fee_sats, extra_wallet=None):
+        """Spend the CET payout output into the next vault lock.
+
+        Returns (funding outpoint, change sats). Change goes to the
+        party's ordinary wallet: for the HP that change is the
+        withdrawal (roll 1) or nets against the top-up (roll 2,
+        where the extra wallet input is the top-up source)."""
+        inputs = [{"txid": payout_outpoint[0], "vout": payout_outpoint[1]}]
+        total_in = payout_sats
+        if extra_wallet:
+            txid, vout, sats = wallet_utxo(extra_wallet, fee_sats + 1)
+            inputs.append({"txid": txid, "vout": vout})
+            total_in += sats
+        change_sats = total_in - lock_sats - fee_sats
+        change_addr = node.cli("getnewaddress", wallet=party)
+        outputs = (
+            f'[{{"{vault_address}": {lock_sats / 1e8:.8f}}}, '
+            f'{{"{change_addr}": {change_sats / 1e8:.8f}}}]'
         )
+        raw = node.cli("createrawtransaction", json.dumps(inputs), outputs)
+        signed = node.rpc("signrawtransactionwithwallet", raw, wallet=key_wallet)
+        if extra_wallet:
+            signed = node.rpc(
+                "signrawtransactionwithwallet", signed["hex"], wallet=extra_wallet
+            )
+        check(f"{party} relock fully signed", signed["complete"] is True)
+        verdict = node.rpc("testmempoolaccept", json.dumps([signed["hex"]]))[0]
+        check(f"{party} relock accepted", verdict["allowed"] is True,
+              verdict.get("reject-reason", ""))
+        txid = node.cli("sendrawtransaction", signed["hex"])
+        mine()
+        tx, outs = outputs_by_address(txid)
+        check(f"{party} relock confirmed, locks exactly C",
+              tx["confirmations"] >= 1
+              and outs.get(vault_address) == (0, lock_sats),
+              f"{txid}:0 {lock_sats} sats, change {change_sats}")
+        spent = {(i["txid"], i["vout"]) for i in tx["vin"]}
+        check(f"{party} relock spends its CET payout output",
+              payout_outpoint in spent, str(sorted(spent)))
+        return (txid, 0), change_sats
+
+    try:
+        # Terms for both legs from the Rust builder, checked against
+        # the canonical numbers above before any coins move.
+        leg_info = []
+        for p0, p1, c_sats, grid_cents, user_sats, hp_sats in LEGS:
+            info = cargo_example("address", "regtest", p0, p1)
+            check(
+                f"vault terms P0 ${p0 // 100:,} -> attested ${p1 // 100:,}",
+                int(info["collateral_sats"]) == c_sats
+                and int(info["cet_price_cents"]) == grid_cents
+                and int(info["cet_user_sats"]) == user_sats
+                and int(info["cet_hp_sats"]) == hp_sats,
+                f"grid ${grid_cents / 100:,.2f}, user {user_sats}, hp {hp_sats}",
+            )
+            leg_info.append(info)
+        vault_address = leg_info[0]["vault_address"]
+        check("same keys -> same vault address every leg (Phase 1 shape)",
+              leg_info[1]["vault_address"] == vault_address, vault_address)
+        user_payout_addr = leg_info[0]["user_payout_address"]
+        hp_payout_addr = leg_info[0]["hp_payout_address"]
 
         run(
             [
@@ -135,85 +297,157 @@ def main():
 
         for wallet in ("miner", "user", "hp"):
             node.cli("createwallet", wallet)
+        # Key wallets holding only the payout keys (secrets 1/2 as
+        # tr() descriptors), so CET payout outputs can be re-locked.
+        for wallet, secret_byte in (("userkey", 1), ("hpkey", 2)):
+            node.cli("createwallet", wallet, False, True, "", False, True)
+            bare = f"tr({wif(secret_byte)})"
+            desc = f"{bare}#{descriptor_checksum(bare)}"
+            result = node.rpc(
+                "importdescriptors",
+                json.dumps([{"desc": desc, "timestamp": 0, "active": False}]),
+                wallet=wallet,
+            )
+            check(f"{wallet} payout descriptor imported",
+                  result[0]["success"] is True, str(result))
         miner_addr = node.cli("getnewaddress", wallet="miner")
         node.cli("generatetoaddress", 101, miner_addr, wallet="miner")
-
-        # Fund each party, then each locks exactly C to the vault in
-        # its own transaction (spec section 3 two-transaction shape).
-        funding = {}
         for party in ("user", "hp"):
             party_addr = node.cli("getnewaddress", wallet=party)
             node.cli("sendtoaddress", party_addr, "0.2", wallet="miner")
-        node.cli("generatetoaddress", 1, miner_addr, wallet="miner")
-        for party in ("user", "hp"):
-            txid = node.cli(
-                "sendtoaddress",
-                vault_address,
-                f"{EXPECTED_COLLATERAL_SATS / 1e8:.8f}",
-                wallet=party,
+        mine()
+
+        funding = {}
+        cet_payout_outpoints = {}
+        hp_withdraw_sats = hp_topup_sats = None
+        for leg, (p0, p1, c_sats, grid_cents, user_sats, hp_sats) in enumerate(LEGS):
+            if leg == 0:
+                # Each side locks exactly C in its own transaction
+                # (spec section 3 two-transaction shape).
+                for party in ("user", "hp"):
+                    txid = node.cli(
+                        "sendtoaddress", vault_address,
+                        f"{c_sats / 1e8:.8f}", wallet=party,
+                    )
+                    _tx, outs = outputs_by_address(txid)
+                    vout, sats = outs[vault_address]
+                    check(f"{party} funding locks exactly C",
+                          sats == c_sats, f"{txid}:{vout} {sats} sats")
+                    funding[party] = (txid, vout)
+                mine()
+                for party, (txid, _v) in funding.items():
+                    confs = node.rpc("getrawtransaction", txid, True)["confirmations"]
+                    check(f"{party} funding confirmed", confs >= 1, f"{confs} conf")
+            # Later legs arrive here with `funding` already set by
+            # the relock step at the end of the previous leg.
+
+            cet_args = [p0, p1, funding["user"][0], funding["user"][1],
+                        funding["hp"][0], funding["hp"][1], CET_FEE_SATS]
+            if leg == 0:
+                bad = cargo_example("cet", *[str(a) for a in cet_args],
+                                    "--wrong-oracle")
+                verdict = node.rpc("testmempoolaccept",
+                                   json.dumps([bad["cet_hex"]]))[0]
+                check("wrong-oracle CET rejected by consensus validation",
+                      verdict["allowed"] is False,
+                      verdict.get("reject-reason", ""))
+            good = cargo_example("cet", *[str(a) for a in cet_args])
+            check(f"leg {leg + 1} CET outputs match the grid split",
+                  int(good["cet_user_sats"]) == user_sats
+                  and int(good["cet_hp_sats"]) == hp_sats - CET_FEE_SATS
+                  and int(good["cet_price_cents"]) == grid_cents,
+                  f"user {good['cet_user_sats']} hp {good['cet_hp_sats']} "
+                  f"vsize {good['cet_vsize']}")
+            verdict = node.rpc("testmempoolaccept",
+                               json.dumps([good["cet_hex"]]))[0]
+            check(f"leg {leg + 1} adapted CET accepted",
+                  verdict["allowed"] is True)
+            cet_txid = node.cli("sendrawtransaction", good["cet_hex"])
+            check(f"leg {leg + 1} CET txid matches builder",
+                  cet_txid == good["cet_txid"], cet_txid)
+            mine()
+            cet, outs = outputs_by_address(cet_txid)
+            check(f"leg {leg + 1} CET confirmed, on-chain split exact",
+                  cet["confirmations"] >= 1
+                  and outs.get(user_payout_addr, (None, None))[1] == user_sats
+                  and outs.get(hp_payout_addr, (None, None))[1]
+                  == hp_sats - CET_FEE_SATS,
+                  f"outputs {sorted(outs.values())}")
+            spent = {(i["txid"], i["vout"]) for i in cet["vin"]}
+            check(f"leg {leg + 1} CET spends both funding UTXOs",
+                  spent == {funding["user"], funding["hp"]},
+                  str(sorted(spent)))
+            cet_payout_outpoints = {
+                "user": (cet_txid, outs[user_payout_addr][0]),
+                "hp": (cet_txid, outs[hp_payout_addr][0]),
+            }
+
+            # Roll into the next vault, funded from the settlement
+            # outputs. User payout ~= new lock, so the user adds a
+            # wallet UTXO for the fee on leg 1; the HP withdraws
+            # change on leg 1 and tops up from its wallet on leg 2.
+            next_c = LEGS[leg + 1][2] if leg + 1 < len(LEGS) else C3_SATS
+            user_extra = "user" if user_sats < next_c + RELOCK_FEE_SATS else None
+            funding_user, _user_change = relock(
+                "user", "userkey", cet_payout_outpoints["user"], user_sats,
+                next_c, vault_address,
+                RELOCK_FEE_2IN_SATS if user_extra else RELOCK_FEE_SATS,
+                extra_wallet=user_extra,
             )
-            tx = node.rpc("getrawtransaction", txid, True)
-            vout = next(
-                o["n"]
-                for o in tx["vout"]
-                if o["scriptPubKey"].get("address") == vault_address
+            hp_payout_net = hp_sats - CET_FEE_SATS
+            hp_extra = "hp" if hp_payout_net < next_c + RELOCK_FEE_SATS else None
+            funding_hp, hp_change = relock(
+                "hp", "hpkey", cet_payout_outpoints["hp"], hp_payout_net,
+                next_c, vault_address,
+                RELOCK_FEE_2IN_SATS if hp_extra else RELOCK_FEE_SATS,
+                extra_wallet=hp_extra,
             )
-            sats = round(tx["vout"][vout]["value"] * 1e8)
-            check(f"{party} funding locks exactly C", sats == EXPECTED_COLLATERAL_SATS,
-                  f"{txid}:{vout} {sats} sats")
-            funding[party] = (txid, vout)
-        node.cli("generatetoaddress", 1, miner_addr, wallet="miner")
-        for party, (txid, _vout) in funding.items():
-            confs = node.rpc("getrawtransaction", txid, True)["confirmations"]
-            check(f"{party} funding confirmed", confs >= 1, f"{confs} conf")
+            funding = {"user": funding_user, "hp": funding_hp}
+            if leg == 0:
+                hp_withdraw_sats = hp_change
+            else:
+                # Top-up = wallet sats consumed net of change.
+                hp_topup_sats = next_c + RELOCK_FEE_2IN_SATS - hp_payout_net
+                check("HP top-up covers the leg-2 shortfall plus fee",
+                      hp_change > 0 and hp_topup_sats > 0,
+                      f"top-up {hp_topup_sats} sats")
 
-        cet_args = [
-            funding["user"][0], funding["user"][1],
-            funding["hp"][0], funding["hp"][1],
-            FEE_SATS,
-        ]
-
-        # Negative control: wrong oracle secret -> invalid witnesses.
-        bad = cargo_example("cet", *[str(a) for a in cet_args], "--wrong-oracle")
-        verdict = node.rpc("testmempoolaccept", json.dumps([bad["cet_hex"]]))[0]
+        # Chain accounting: exact-price reference vs on-chain sats.
+        _legs, totals = roll_chain(10000, 90000, [117000, 81000])
+        exact_user_leg2 = (2 * MINT_CENTS * 10**8 + 8_100_000) // (2 * 8_100_000)
+        quantization_usd = (LEGS[1][4] - exact_user_leg2) * 81000 / 1e8
+        hp_fees_usd = (
+            (CET_FEE_SATS + RELOCK_FEE_SATS) * 117000
+            + (CET_FEE_SATS + RELOCK_FEE_2IN_SATS) * 81000
+        ) / 1e8
+        hp_net_usd = (
+            hp_withdraw_sats * 117000 / 1e8
+            + C3_SATS * 81000 / 1e8
+            - 10000
+            - hp_topup_sats * 81000 / 1e8
+        )
+        expected_usd = totals["hp_net_pnl_usd"] - quantization_usd - hp_fees_usd
         check(
-            "wrong-oracle CET rejected by consensus validation",
-            verdict["allowed"] is False,
-            verdict.get("reject-reason", ""),
+            "HP chain P&L decomposes: simulate exact-price figure "
+            "minus CET quantization minus HP-borne fees",
+            abs(hp_net_usd - expected_usd) < 0.05,
+            f"on-chain ${hp_net_usd:,.2f} = simulate "
+            f"${totals['hp_net_pnl_usd']:,.2f} - quantization "
+            f"${quantization_usd:,.2f} - fees ${hp_fees_usd:,.2f} "
+            f"(residual ${hp_net_usd - expected_usd:+.4f})",
+        )
+        check(
+            "user leg-2 payout is $10,000 plus the quantization excess",
+            abs(LEGS[1][4] * 81000 / 1e8 - 10000 - quantization_usd) < 0.01,
+            f"${LEGS[1][4] * 81000 / 1e8:,.2f} at $81,000",
         )
 
-        good = cargo_example("cet", *[str(a) for a in cet_args])
-        check(
-            "CET outputs match section 8 (+10%, fee from HP share)",
-            int(good["cet_user_sats"]) == EXPECTED_USER_SATS
-            and int(good["cet_hp_sats"]) == EXPECTED_HP_SATS - FEE_SATS,
-            f"user {good['cet_user_sats']} hp {good['cet_hp_sats']} "
-            f"vsize {good['cet_vsize']}",
-        )
-        verdict = node.rpc("testmempoolaccept", json.dumps([good["cet_hex"]]))[0]
-        check("adapted CET accepted by testmempoolaccept", verdict["allowed"] is True)
-
-        cet_txid = node.cli("sendrawtransaction", good["cet_hex"])
-        check("CET txid matches builder", cet_txid == good["cet_txid"], cet_txid)
-        node.cli("generatetoaddress", 1, miner_addr, wallet="miner")
-        cet = node.rpc("getrawtransaction", cet_txid, True)
-        check("CET confirmed", cet["confirmations"] >= 1,
-              f"{cet['confirmations']} conf, block {cet['blockhash'][:16]}...")
-        paid = sorted(round(o["value"] * 1e8) for o in cet["vout"])
-        check(
-            "on-chain split is exact",
-            paid == sorted([EXPECTED_USER_SATS, EXPECTED_HP_SATS - FEE_SATS]),
-            f"outputs {paid} sats",
-        )
-        spent = {(i["txid"], i["vout"]) for i in cet["vin"]}
-        check(
-            "CET spends both funding UTXOs",
-            spent == {funding["user"], funding["hp"]},
-            str(sorted(spent)),
-        )
         height = node.rpc("getblockchaininfo")["blocks"]
-        print(f"\nRegtest rehearsal complete at height {height}: "
+        print(f"\nRegtest roll-chain rehearsal complete at height {height}: "
               f"{sum(ok for _, ok in checks)}/{len(checks)} checks passed.")
+        print(f"HP withdrew {hp_withdraw_sats} sats at $117,000, topped up "
+              f"{hp_topup_sats} sats at $81,000, net P&L ${hp_net_usd:,.2f} "
+              f"(simulate.py exact-price: ${totals['hp_net_pnl_usd']:,.2f}).")
         print("This is a regtest rehearsal only — WP5 on Signet still "
               "needs faucet coins.")
     finally:

@@ -384,27 +384,47 @@ Execute the canonical scenario live and compare against the simulation.
    Reference numbers for a +30% roll from $90,000: new vault at $117,000,
    each side locks 0.085470 BTC, HP withdraws 0.051282 BTC ($6,000 profit).
 4. Run the two-leg roll chain ($90,000 → $117,000 → $81,000) and verify the
-   HP's net P&L of **−$153.85** on $10,000 notional (injected $16,153.85,
-   withdrew $6,000) — the chain P&L is the sum of per-leg 2x returns, not
-   2x the total move.
+   HP's net P&L against the **quantized** expectation, not the
+   exact-price figure: `simulate.py`'s `roll_chain` gives **−$153.85**
+   on $10,000 notional (injected $16,153.85, withdrew $6,000) at exact
+   prices, but on-chain the second leg attests $81,000 and settles on
+   the nearest CET grid step, $80,730, paying the user 12,386,969 sats
+   ($10,033.44 at $81,000) — a $33.44 quantization transfer from the HP
+   (spec §4.2) — and the HP also bears the CET and relock fees. At
+   1 sat/vB the rehearsed chain nets **−$188.19** = −$153.85 −
+   $33.44 quantization − $0.90 HP-borne fees (residual $0.0028). The
+   chain P&L is the sum of per-leg 2x returns, not 2x the total move.
 
 **Acceptance:** the §8 test-vector rows reproduce on Signet; the roll chain
 reproduces; every Signet transaction id is recorded in `RUNBOOK.md` with the
 expected vs actual split.
 
-**Regtest rehearsal DONE 2026-12-12** (`prototype/regtest/rehearse_wp5.py`
-+ `prototype/satd-vault/examples/regtest_cet.rs`, test keys 1/2/3 only):
-the exact WP5 on-chain leg on a throwaway local regtest node — each side
-locks C = 11,111,111 sats to the vault P2TR address in its own confirmed
-transaction, the two-input CET for the +10% §8 row is adaptor-signed,
-adapted with the oracle secret, broadcast, mined, and checked output by
-output (user exactly 10,101,010 sats; HP 12,121,212 minus the 212-sat
-fee; 212 vB). Negative control: the same CET adapted with a wrong oracle
-secret is rejected by `testmempoolaccept` (Invalid Schnorr signature).
-12/12 checks passed. This proves the transaction shapes and witnesses
-under real consensus rules; it proves nothing about Signet — WP5 itself
-still needs faucet coins, and the same builder produces the CET for the
-real Signet funding outpoints when they arrive.
+**Regtest rehearsal DONE 2026-12-12, extended to the full roll chain
+2026-12-13** (`prototype/regtest/rehearse_wp5.py` +
+`prototype/satd-vault/examples/regtest_cet.rs`, test keys 1/2/3 only):
+the exact WP5 on-chain leg on a throwaway local regtest node — vault 1
+at $90,000 (each side locks C = 11,111,111 sats in its own confirmed
+transaction), the two-input CET for the +30% roll trigger
+adaptor-signed, adapted with the oracle secret, broadcast, mined, and
+checked output by output (user 8,547,009; HP 13,675,213 minus the
+212-sat fee; 212 vB); negative control: the same CET adapted with a
+wrong oracle secret is rejected by `testmempoolaccept` (Invalid
+Schnorr signature). Both sides then re-lock from their CET payout
+outputs into vault 2 at $117,000 (C2 = 8,547,008 sats; HP withdraws
+5,127,793 sats as change), vault 2 settles at an attested $81,000 on
+the $80,730 grid step (user 12,386,969; HP 4,707,047 minus fee), and
+both sides re-lock into vault 3 at $81,000 (C3 = 12,345,679 sats; HP
+tops up 7,639,144 sats). 39/39 checks passed; HP net P&L −$188.19
+decomposes as in step 4 above. Same keys every leg means the same
+vault funding address every leg (the MuSig2 aggregate is a pure
+function of the party keys) — the legs are linked on-chain, and fresh
+keys per vault are a Phase 2 privacy question, not a Phase 1
+correctness issue (funding/CET evidence binds outpoints, not addresses
+alone). This proves the transaction shapes, witnesses, and roll
+satoshi flows under real consensus rules; it proves nothing about
+Signet — WP5 itself still needs faucet coins, and the same builder
+produces the CET for the real Signet funding outpoints when they
+arrive.
 
 ### WP6 — Gap-crash and insurance-fund draw demonstration
 

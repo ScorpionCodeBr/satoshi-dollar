@@ -9,29 +9,46 @@ Signet broadcast itself.
 python3 prototype/regtest/rehearse_wp5.py
 ```
 
-What it does, in a throwaway regtest datadir (deleted afterwards):
+What it does, in a throwaway regtest datadir (deleted afterwards),
+with test keys only (user secret 1, HP secret 2, oracle secret 3 —
+public and worthless):
 
-1. Derives the canonical vault address from the test keys
-   (user secret 1, HP secret 2, oracle secret 3 — public and
-   worthless) via `satd-vault/examples/regtest_cet.rs`.
-2. Mines regtest coins, funds a user and an HP wallet, and has each
-   lock exactly C = 11,111,111 sats to the vault P2TR address in
-   its own transaction (spec section 3), then confirms both.
-3. Negative control: the two-input CET for the +10% section 8 row
-   (user 10,101,010 / HP 12,121,212 sats), adapted with a wrong
+1. Derives the vault terms for both legs of the canonical roll
+   chain via `satd-vault/examples/regtest_cet.rs` and checks them
+   against the canonical satoshi numbers before any coins move.
+   Same keys every leg, so every vault has the same funding
+   address (Phase 1 shape; the legs are linked on-chain).
+2. Mines regtest coins, funds user/HP wallets, imports the payout
+   keys as `tr()` descriptors into separate key wallets, and has
+   each side lock exactly C = 11,111,111 sats to the vault P2TR
+   address in its own transaction (spec section 3), confirmed.
+3. Negative control: the two-input CET for the +30% roll trigger
+   (user 8,547,009 / HP 13,675,213 sats), adapted with a wrong
    oracle secret, must be rejected by `testmempoolaccept`
    (`Invalid Schnorr signature`).
 4. The same CET adapted with the oracle secret is accepted,
-   broadcast, mined, and checked output by output: user exactly
-   10,101,010 sats, HP 12,121,212 minus the 212-sat fee
-   (212 vB at 1 sat/vB, fee from the HP share), spending both
-   funding UTXOs.
+   broadcast, mined, and checked output by output (HP share minus
+   the 212-sat fee, 212 vB at 1 sat/vB, fee from the HP share).
+5. Roll 1: both sides re-lock C2 = 8,547,008 sats into vault 2
+   (P0 $117,000) spending their CET payout outputs; the HP
+   withdraws 5,127,793 sats as change.
+6. Vault 2 settles at an attested $81,000 — on the nearest CET
+   grid step, $80,730, not $81,000: user 12,386,969 sats
+   ($10,033.44 at $81,000), HP 4,707,047 minus fee. This is the
+   spec section 4.2 quantization error, measured on-chain.
+7. Roll 2: both sides re-lock C3 = 12,345,679 sats into vault 3
+   (P0 $81,000); the HP tops up 7,639,144 sats from its wallet.
+8. Chain accounting: HP net P&L on-chain is **-$188.19**, which
+   decomposes as simulate.py's exact-price `roll_chain` figure
+   (-$153.85) minus $33.44 CET quantization minus $0.90 HP-borne
+   fees, residual $0.0028. WP5 acceptance must therefore check
+   the quantized expectation, not -$153.85 to the cent.
 
-First run 2026-12-12: 12/12 checks passed, CET confirmed at
-regtest height 104.
+First run 2026-12-12 (single +10% settlement): 12/12 checks.
+Full roll chain 2026-12-13: 39/39 checks, height 109.
 
 What this does not prove: anything about Signet. Different chain,
 test keys, no faucet, no public broadcast, no oracle attestation
 from live prices. WP5 still needs Signet faucet coins; when they
-arrive, the same builder (`regtest_cet cet ...`) produces the CET
-for the real funding outpoints.
+arrive, the same builder (`regtest_cet cet <p0> <p1> ...`) produces
+the CET for the real funding outpoints.

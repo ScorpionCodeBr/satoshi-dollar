@@ -284,8 +284,12 @@ Once coins exist, in order:
    locks M / P1 BTC, HP withdrawal/top-up matches the simulation.
    Reference: +30% from $90,000 → new vault at $117,000, each side
    0.085470 BTC, HP withdraws 0.051282 BTC. Two-leg chain
-   $90,000 → $117,000 → $81,000: HP net P&L −$153.85 on $10,000
-   notional (injected $16,153.85, withdrew $6,000).
+   $90,000 → $117,000 → $81,000: `simulate.py` exact-price HP net
+   P&L −$153.85 on $10,000 notional (injected $16,153.85, withdrew
+   $6,000), but on-chain the $81,000 attestation settles on the
+   $80,730 CET grid step, so expect ≈ −$188.19 at 1 sat/vB
+   (−$153.85 − $33.44 quantization − $0.90 HP-borne fees; regtest
+   rehearsal 2026-12-13, `prototype/regtest/`).
 6. Fill the table below from the actual run. Expected vs actual split
    for every transaction; any Signet reorg is logged as an incident,
    never silently retried.
@@ -297,7 +301,7 @@ Once coins exist, in order:
 | Funding (HP side) | 11,111,111 sats to P2TR vault output (canonical) | — | |
 | Settlement CET | §8 row for attested P1, within 1 sat | — | |
 | Roll: new funding + HP top-up/withdrawal | M / P1 per side; HP diff per §4 | — | |
-| Roll-chain second leg | HP net P&L −$153.85 (canonical prices) | — | |
+| Roll-chain second leg | HP net P&L ≈ −$188.19 at 1 sat/vB (quantized; exact-price −$153.85) | — | |
 
 ## 6. Known limitations (Phase 1, by design)
 
