@@ -961,6 +961,25 @@ gates cannot prove UTXOs exist or are unspent. 66 Rust tests
 (was 61). WP5 itself still needs faucet coins (`satd-user` /
 `satd-hp` re-checked 2026-12-13: 0 sats both sides).
 
+**Funding pair gates DONE 2026-12-13**
+(`prototype/satd-vault/src/tx.rs` `SideFundingPlan` /
+`verify_funding_psbt_pair` / `verify_final_funding_tx_pair`):
+premise finding — each side's funding transaction was gated
+only in isolation, so both sides spending the same wallet UTXO
+passed every gate (different change or fee gives different
+txids, so the CET builder's same-outpoint guard never fires),
+yet only one funding transaction could ever confirm and the
+funded side would sit locked until the refund locktime
+(maturity + 7 days) with the vault never activating. The pair
+gates run before co-signing (unsigned PSBTs) and again before
+broadcast (finalized transactions): disjoint wallet inputs
+across the sides (partial overlap refused), each side passing
+its existing gate against its own plan, distinct funding
+outpoints returned in (user, HP) order. Reproduced in tests:
+the shared-UTXO PSBT and final transaction each verify alone,
+both pair gates refuse. 68 Rust tests (was 66). WP5 itself
+still needs faucet coins.
+
 ### WP6 — Gap-crash and insurance-fund draw demonstration
 
 Demonstrate the failure path that the fund exists for, on the local ledger

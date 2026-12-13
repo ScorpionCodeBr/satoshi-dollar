@@ -137,9 +137,16 @@ transaction. Both sides sign the terms before either locks funds.
    transaction is verified again before broadcast: any rebuild
    (different inputs, change, or fee) changes the txid, and the
    pre-signed exit set spends the old outpoint, leaving the
-   broadcast lock with no unilateral exit. (Prototype:
+   broadcast lock with no unilateral exit. The two funding
+   transactions are also checked as a pair, before co-signing
+   and again before broadcast: they must spend disjoint wallet
+   UTXOs, because two funding transactions spending one UTXO
+   each verify in isolation (different change or fee, different
+   txids) yet only one can ever confirm, stranding the funded
+   side until the refund locktime. (Prototype:
    `side_funding_psbt` / `verify_side_funding_psbt` /
-   `verify_final_side_funding_tx` in
+   `verify_final_side_funding_tx` / `verify_funding_psbt_pair` /
+   `verify_final_funding_tx_pair` in
    `prototype/satd-vault/src/tx.rs`; the gates prove the agreed
    shape and signatures, not that the inputs exist or are
    unspent.)

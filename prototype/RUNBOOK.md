@@ -265,7 +265,11 @@ Once coins exist, in order:
    `side_funding_psbt` (output 0 exactly `C` to the vault script,
    explicit fee, no RBF) and have the counterparty verify each
    handed-over PSBT with `verify_side_funding_psbt` against inputs
-   taken from the chain view, never copied from the PSBT — a wallet
+   taken from the chain view, never copied from the PSBT, and gate
+   the two PSBTs as a pair with `verify_funding_psbt_pair` — the
+   sides must spend disjoint wallet UTXOs, since two funding
+   transactions spending one UTXO each verify alone yet only one
+   can confirm. A wallet
    rebuild after co-signing would change the txid and strand the
    funding output with no pre-signed exit. Do **not** broadcast
    yet: with the two funding outpoints known, co-sign and
@@ -281,11 +285,13 @@ Once coins exist, in order:
    at maturity + 7 days (spec §4.3), and the sign/verify gates
    refuse a past, early, or far-future height — never pick a
    height by hand. Only then sign each funding transaction in its
-   own wallet, gate the finalized transaction with
-   `verify_final_side_funding_tx` (it returns the funding outpoint
-   the exit set was co-signed against; a redirected change, fee
-   shave, RBF sequence, or weaker-sighash signature is refused),
-   and broadcast both funding transactions.
+   own wallet, gate the finalized pair with
+   `verify_final_funding_tx_pair` (disjoint inputs re-checked;
+   per side it is `verify_final_side_funding_tx`, returning the
+   funding outpoint the exit set was co-signed against; a
+   redirected change, fee shave, RBF sequence, or weaker-sighash
+   signature is refused), and broadcast both funding
+   transactions.
    Funding first would strand the lock in the 2-of-2 if co-signing
    then fails or is refused. CET fee rule (waterfall, spec §4.2): the
    miner fee comes out of the HP share first — the user is paid

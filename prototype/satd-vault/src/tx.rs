@@ -800,6 +800,132 @@ pub fn verify_final_side_funding_tx(
     Ok(OutPoint::new(tx.compute_txid(), 0))
 }
 
+/// One side's agreed funding plan: the wallet inputs it spends,
+/// where its change goes, and its explicit fee. The pair gates
+/// below take one plan per side so the two funding transactions
+/// are checked against each other, not only in isolation.
+#[derive(Debug, Clone, Copy)]
+pub struct SideFundingPlan<'a> {
+    pub inputs: &'a [FundingInput],
+    pub change_script: &'a ScriptBuf,
+    pub fee_sats: u64,
+}
+
+/// The two sides must spend disjoint wallet UTXOs. Each funding
+/// transaction verifies in isolation even when both spend the
+/// same UTXO — different change or fee gives different txids, so
+/// the CET builder's same-outpoint guard never fires — yet only
+/// one of the two can ever confirm. Co-signing the exit set
+/// against both outpoints would strand whichever side does fund
+/// until the refund locktime (maturity + 7 days), with the vault
+/// never activating. A shared input is refused before any
+/// co-signing or broadcast, whichever pair gate runs first.
+fn ensure_disjoint_funding_inputs(
+    user: &SideFundingPlan<'_>,
+    hp: &SideFundingPlan<'_>,
+) -> Result<(), TxError> {
+    for input in user.inputs {
+        if hp
+            .inputs
+            .iter()
+            .any(|other| other.outpoint == input.outpoint)
+        {
+            return Err(TxError::InvalidTransaction(format!(
+                "user and HP funding both spend wallet UTXO {}; \
+                 only one funding transaction could ever confirm, \
+                 so the exit set must not be co-signed against both",
+                input.outpoint
+            )));
+        }
+    }
+    Ok(())
+}
+
+/// The pair gate for the two unsigned funding PSBTs, run before
+/// co-signing: each PSBT passes `verify_side_funding_psbt`
+/// against its own side's plan, the plans spend disjoint wallet
+/// UTXOs, and the two funding outpoints differ. Returns the
+/// (user, HP) funding outpoints the exit set is co-signed
+/// against.
+pub fn verify_funding_psbt_pair(
+    user_psbt: &Psbt,
+    hp_psbt: &Psbt,
+    terms: &VaultTerms,
+    user: &SideFundingPlan<'_>,
+    hp: &SideFundingPlan<'_>,
+) -> Result<(OutPoint, OutPoint), TxError> {
+    ensure_disjoint_funding_inputs(user, hp)?;
+    verify_side_funding_psbt(
+        user_psbt,
+        terms,
+        VaultSide::User,
+        user.inputs,
+        user.change_script,
+        user.fee_sats,
+    )?;
+    verify_side_funding_psbt(
+        hp_psbt,
+        terms,
+        VaultSide::Hp,
+        hp.inputs,
+        hp.change_script,
+        hp.fee_sats,
+    )?;
+    let outpoints = (
+        OutPoint::new(user_psbt.unsigned_tx.compute_txid(), 0),
+        OutPoint::new(hp_psbt.unsigned_tx.compute_txid(), 0),
+    );
+    if outpoints.0 == outpoints.1 {
+        return Err(TxError::InvalidTransaction(
+            "user and HP funding are the same outpoint; each side \
+             funds its own UTXO"
+                .to_string(),
+        ));
+    }
+    Ok(outpoints)
+}
+
+/// The pair gate for the two finalized funding transactions, run
+/// before broadcast: disjoint wallet inputs (checked again here,
+/// since this gate is the last one before the transactions leave
+/// the machine), each transaction passes
+/// `verify_final_side_funding_tx` against its own side's plan,
+/// and the funding outpoints differ. Returns the (user, HP)
+/// funding outpoints the ledger evidence must later report.
+pub fn verify_final_funding_tx_pair(
+    user_tx: &Transaction,
+    hp_tx: &Transaction,
+    terms: &VaultTerms,
+    user: &SideFundingPlan<'_>,
+    hp: &SideFundingPlan<'_>,
+) -> Result<(OutPoint, OutPoint), TxError> {
+    ensure_disjoint_funding_inputs(user, hp)?;
+    let user_outpoint = verify_final_side_funding_tx(
+        user_tx,
+        terms,
+        VaultSide::User,
+        user.inputs,
+        user.change_script,
+        user.fee_sats,
+    )?;
+    let hp_outpoint = verify_final_side_funding_tx(
+        hp_tx,
+        terms,
+        VaultSide::Hp,
+        hp.inputs,
+        hp.change_script,
+        hp.fee_sats,
+    )?;
+    if user_outpoint == hp_outpoint {
+        return Err(TxError::InvalidTransaction(
+            "user and HP funding are the same outpoint; each side \
+             funds its own UTXO"
+                .to_string(),
+        ));
+    }
+    Ok((user_outpoint, hp_outpoint))
+}
+
 /// P2TR scriptPubKey paying one party's share to that party alone:
 /// a key-path-only output tweaked from the party's own compressed
 /// pubkey. The party spends it with its own key; the vault does not
@@ -6513,6 +6639,164 @@ mod tests {
             std::slice::from_ref(&p2wsh),
             &change_script(0x33),
             500,
+        )
+        .is_err());
+    }
+    #[test]
+    fn funding_pair_gates_refuse_a_shared_wallet_utxo() {
+        let terms = canonical_terms();
+        let (user_sk, hp_sk) = (secret(11), secret(12));
+        let user_input = owned_p2wpkh_input(&user_sk, 0x51, terms.collateral_sats + 10_500);
+        let hp_input = owned_p2tr_input(&hp_sk, 0x52, terms.collateral_sats + 20_500);
+        let (user_change, hp_change) = (change_script(0x33), change_script(0x34));
+        let user_plan = SideFundingPlan {
+            inputs: std::slice::from_ref(&user_input),
+            change_script: &user_change,
+            fee_sats: 500,
+        };
+        let hp_plan = SideFundingPlan {
+            inputs: std::slice::from_ref(&hp_input),
+            change_script: &hp_change,
+            fee_sats: 500,
+        };
+        let user_psbt = side_funding_psbt(
+            &terms,
+            VaultSide::User,
+            user_plan.inputs,
+            user_plan.change_script,
+            user_plan.fee_sats,
+        )
+        .expect("user funding PSBT builds");
+        let hp_psbt = side_funding_psbt(
+            &terms,
+            VaultSide::Hp,
+            hp_plan.inputs,
+            hp_plan.change_script,
+            hp_plan.fee_sats,
+        )
+        .expect("HP funding PSBT builds");
+        // Disjoint plans pass and return the two funding outpoints.
+        let (user_outpoint, hp_outpoint) =
+            verify_funding_psbt_pair(&user_psbt, &hp_psbt, &terms, &user_plan, &hp_plan)
+                .expect("disjoint funding pair verifies");
+        assert_eq!(
+            user_outpoint,
+            OutPoint::new(user_psbt.unsigned_tx.compute_txid(), 0)
+        );
+        assert_eq!(
+            hp_outpoint,
+            OutPoint::new(hp_psbt.unsigned_tx.compute_txid(), 0)
+        );
+        assert_ne!(user_outpoint, hp_outpoint);
+
+        // The premise gap: both sides spend the SAME wallet UTXO
+        // with different change, so the txids (and funding
+        // outpoints) differ and each PSBT verifies in isolation —
+        // yet only one funding transaction could ever confirm.
+        let shared_plan = SideFundingPlan {
+            inputs: std::slice::from_ref(&user_input),
+            change_script: &hp_change,
+            fee_sats: 600,
+        };
+        let shared_psbt = side_funding_psbt(
+            &terms,
+            VaultSide::Hp,
+            shared_plan.inputs,
+            shared_plan.change_script,
+            shared_plan.fee_sats,
+        )
+        .expect("shared-input HP funding PSBT builds");
+        assert_ne!(
+            shared_psbt.unsigned_tx.compute_txid(),
+            user_psbt.unsigned_tx.compute_txid()
+        );
+        verify_side_funding_psbt(
+            &shared_psbt,
+            &terms,
+            VaultSide::Hp,
+            shared_plan.inputs,
+            shared_plan.change_script,
+            shared_plan.fee_sats,
+        )
+        .expect("shared-input PSBT verifies in isolation");
+        assert!(verify_funding_psbt_pair(
+            &user_psbt,
+            &shared_psbt,
+            &terms,
+            &user_plan,
+            &shared_plan,
+        )
+        .is_err());
+
+        // Partial overlap across several inputs is refused too.
+        let extra = owned_p2wpkh_input(&hp_sk, 0x53, 5_000);
+        let overlap_inputs = [extra, user_input.clone()];
+        let overlap_plan = SideFundingPlan {
+            inputs: &overlap_inputs,
+            change_script: &hp_change,
+            fee_sats: 500,
+        };
+        assert!(ensure_disjoint_funding_inputs(&user_plan, &overlap_plan).is_err());
+        assert!(ensure_disjoint_funding_inputs(&user_plan, &hp_plan).is_ok());
+    }
+
+    #[test]
+    fn final_funding_pair_gate_refuses_a_shared_wallet_utxo() {
+        let terms = canonical_terms();
+        let (user_sk, hp_sk) = (secret(11), secret(12));
+        let user_input = owned_p2wpkh_input(&user_sk, 0x51, terms.collateral_sats + 10_500);
+        let hp_input = owned_p2tr_input(&hp_sk, 0x52, terms.collateral_sats + 20_500);
+        let (user_change, hp_change) = (change_script(0x33), change_script(0x34));
+        let user_plan = SideFundingPlan {
+            inputs: std::slice::from_ref(&user_input),
+            change_script: &user_change,
+            fee_sats: 500,
+        };
+        let hp_plan = SideFundingPlan {
+            inputs: std::slice::from_ref(&hp_input),
+            change_script: &hp_change,
+            fee_sats: 500,
+        };
+        let sign_plan = |side: VaultSide, plan: &SideFundingPlan<'_>, sk: &SecretKey| {
+            let mut tx =
+                side_funding_psbt(&terms, side, plan.inputs, plan.change_script, plan.fee_sats)
+                    .expect("funding PSBT builds")
+                    .unsigned_tx;
+            sign_side_funding(&mut tx, plan.inputs, &[sk]);
+            tx
+        };
+        let user_tx = sign_plan(VaultSide::User, &user_plan, &user_sk);
+        let hp_tx = sign_plan(VaultSide::Hp, &hp_plan, &hp_sk);
+        let (user_outpoint, hp_outpoint) =
+            verify_final_funding_tx_pair(&user_tx, &hp_tx, &terms, &user_plan, &hp_plan)
+                .expect("disjoint final funding pair verifies");
+        assert_eq!(user_outpoint, OutPoint::new(user_tx.compute_txid(), 0));
+        assert_eq!(hp_outpoint, OutPoint::new(hp_tx.compute_txid(), 0));
+
+        // Same wallet UTXO on both sides, validly signed in both
+        // transactions: each final transaction verifies alone,
+        // the pair must not reach broadcast.
+        let shared_plan = SideFundingPlan {
+            inputs: std::slice::from_ref(&user_input),
+            change_script: &hp_change,
+            fee_sats: 600,
+        };
+        let shared_tx = sign_plan(VaultSide::Hp, &shared_plan, &user_sk);
+        verify_final_side_funding_tx(
+            &shared_tx,
+            &terms,
+            VaultSide::Hp,
+            shared_plan.inputs,
+            shared_plan.change_script,
+            shared_plan.fee_sats,
+        )
+        .expect("shared-input final tx verifies in isolation");
+        assert!(verify_final_funding_tx_pair(
+            &user_tx,
+            &shared_tx,
+            &terms,
+            &user_plan,
+            &shared_plan,
         )
         .is_err());
     }
