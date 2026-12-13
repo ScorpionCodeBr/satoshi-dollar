@@ -338,6 +338,24 @@ prototype/
   `activation_mismatch_vaults` and
   `insurance_fund_cents_mismatch`. WP5 itself still needs faucet
   coins.
+- **Settlement-record re-derivation: done 2026-12-13**
+  (`cli/ledger.py` `_settlement_mismatches`, 68 CLI tests). The
+  settlement record and BTC insurance-fund balance were trusted
+  as recorded: editing an ACTIVE vault to SETTLED presented a
+  completed exit with no attestation or CET, editing a redeemed
+  CET split paid the user the whole vault, and inflating
+  `insurance_fund_sats` paid a gap shortfall from phantom sats
+  (all reproduced, none flagged). A terminal vault now needs
+  the exact event path and pinned-oracle attestation its writer
+  booked (signature re-verified at the event time), the exact
+  CET/gap math, bound CET evidence, and -- for a roll -- exactly
+  the successor or fail-closed record it opened; a claimed
+  `rolled_from` lineage must be the successor that roll opened.
+  The BTC fund balance must equal recorded seeds minus recorded
+  gap draws before another seed or draw. `status()` flags
+  `settlement_mismatch_vaults` and
+  `insurance_fund_sats_mismatch`. WP5 itself still needs faucet
+  coins.
 
 ## Build and test
 

@@ -1410,5 +1410,150 @@ class TestActivationRecordRederivation(unittest.TestCase):
         self.assertEqual(status["insurance_fund_cents"], 1_115)
 
 
+class TestSettlementRecordRederivation(unittest.TestCase):
+    """Premise check 2026-12-13: the settlement record and the BTC
+    insurance-fund balance were trusted as recorded -- editing
+    ACTIVE -> SETTLED presented a completed exit with no
+    attestation or CET, editing a redeemed CET split paid the
+    user the whole vault, and inflating insurance_fund_sats paid
+    a gap shortfall from phantom sats, all unflagged."""
+
+    def test_state_edited_to_settled_is_flagged(self):
+        led = ledger_mod.Ledger()
+        vault = active_vault(led)
+        vid = vault["vault_id"]
+        record = led.data["vaults"][vid]
+        record["state"] = "SETTLED"
+        record["settlement"] = {
+            "attested_price_cents": 9_900_000,
+            "trigger": "maturity",
+            "verification_clock": "wall",
+            "cet": ledger_mod.cet_for_price(
+                MINT_CENTS, P0_CENTS, record["total_sats"], 9_900_000),
+            "cet_txid": None,
+            "cet_evidence": None,
+        }
+        self.assertEqual(led.status()["settlement_mismatch_vaults"],
+                         [vid])
+
+    def test_fake_settlement_on_active_vault_cannot_redeem(self):
+        led = ledger_mod.Ledger()
+        vault = active_vault(led)
+        vid = vault["vault_id"]
+        record = led.data["vaults"][vid]
+        record["settlement"] = {"trigger": "user_redeem"}
+        self.assertEqual(led.status()["settlement_mismatch_vaults"],
+                         [vid])
+        with self.assertRaises(ledger_mod.LedgerError):
+            led.redeem(vid, attestation(vid, 9_900_000), ORACLE_PK,
+                       now=CREATED + 3600)
+        self.assertEqual(record["state"], "ACTIVE")
+        self.assertEqual(len(record["fees"]), 1)  # mint fee only
+
+    def test_edited_cet_split_and_trigger_are_flagged(self):
+        edits = {
+            "payout": lambda r: r["settlement"]["cet"].update(
+                user_sats=r["total_sats"], hp_sats=0),
+            "trigger": lambda r: r["settlement"].update(
+                trigger="maturity"),
+            "price": lambda r: r["settlement"].update(
+                attested_price_cents=8_100_000),
+            "extra_field": lambda r: r["settlement"].update(
+                note="trust me"),
+        }
+        for field, edit in edits.items():
+            led = ledger_mod.Ledger()
+            vault = active_vault(led)
+            vid = vault["vault_id"]
+            led.redeem(vid, attestation(vid, 9_900_000), ORACLE_PK,
+                       now=CREATED + 3600)
+            self.assertEqual(
+                led.status()["settlement_mismatch_vaults"], [], field)
+            edit(led.data["vaults"][vid])
+            self.assertEqual(
+                led.status()["settlement_mismatch_vaults"], [vid],
+                field)
+
+    def test_phantom_fund_sats_cannot_pay_gap_default(self):
+        led = ledger_mod.Ledger()
+        vault = active_vault(led)
+        vid = vault["vault_id"]
+        led.data["insurance_fund_sats"] = 10_000_000  # no seed booked
+        self.assertTrue(led.status()["insurance_fund_sats_mismatch"])
+        with self.assertRaises(ledger_mod.LedgerError):
+            led.gap_default(
+                vid,
+                attestation(vid, 3_000_000,
+                            attestation_type="default"),
+                ORACLE_PK, now=CREATED + 3600)
+        # Refusal is before the draw: nothing moved.
+        self.assertEqual(led.status(vid)["state"], "ACTIVE")
+        self.assertIsNone(led.status(vid)["settlement"])
+        self.assertEqual(led.data["haircuts"], [])
+        with self.assertRaises(ledger_mod.LedgerError):
+            led.seed_insurance_fund_sats(1, now=CREATED)
+
+    def test_edited_seed_and_haircut_are_flagged(self):
+        led = ledger_mod.Ledger()
+        vault = active_vault(led)
+        vid = vault["vault_id"]
+        led.seed_insurance_fund_sats(1_166_667, note="demo",
+                                     now=CREATED)
+        led.gap_default(
+            vid, attestation(vid, 4_000_000,
+                             attestation_type="default"),
+            ORACLE_PK, now=CREATED + 3600)
+        status = led.status()
+        self.assertEqual(status["settlement_mismatch_vaults"], [])
+        self.assertFalse(status["insurance_fund_sats_mismatch"])
+        led.data["haircuts"][0]["fund_paid_sats"] = 0
+        status = led.status()
+        self.assertEqual(status["settlement_mismatch_vaults"], [vid])
+        self.assertTrue(status["insurance_fund_sats_mismatch"])
+
+    def test_fake_roll_lineage_cannot_fund(self):
+        led = ledger_mod.Ledger()
+        vault = active_vault(led)
+        fake = led.propose(
+            user_pubkey33=USER_PK, hp_pubkey33=HP_PK,
+            oracle_pubkey32=ORACLE_PK, mint_cents=MINT_CENTS,
+            p0_cents=P0_CENTS, created_at=CREATED + 7200,
+            rolled_from=vault["vault_id"])  # predecessor still ACTIVE
+        self.assertEqual(led.status()["settlement_mismatch_vaults"],
+                         [fake["vault_id"]])
+        with self.assertRaises(ledger_mod.LedgerError):
+            led.fund(fake["vault_id"], user_txid="fixture-fake-u",
+                     hp_txid="fixture-fake-h", user_confirmations=1,
+                     hp_confirmations=1, mode="offline-fixture",
+                     now=CREATED + 7200)
+        self.assertEqual(led.status(fake["vault_id"])["state"],
+                         "PROPOSED")
+
+    def test_clean_roll_and_gap_have_no_settlement_mismatch(self):
+        led = ledger_mod.Ledger()
+        vault = active_vault(led)
+        old, new, _ = led.roll(
+            vault["vault_id"],
+            attestation(vault["vault_id"], 11_700_000), ORACLE_PK,
+            now=CREATED + 3600,
+            new_funding=dict(user_txid="fixture-roll-u",
+                             hp_txid="fixture-roll-h",
+                             user_confirmations=1, hp_confirmations=1,
+                             mode="offline-fixture"))
+        self.assertEqual(new["state"], "ACTIVE")
+        status = led.status()
+        self.assertEqual(status["settlement_mismatch_vaults"], [])
+        self.assertFalse(status["insurance_fund_sats_mismatch"])
+        # Fail-closed roll is clean too.
+        led2 = ledger_mod.Ledger()
+        vault2 = active_vault(led2)
+        led2.roll(vault2["vault_id"],
+                  attestation(vault2["vault_id"], 6_300_000),
+                  ORACLE_PK, now=CREATED + 3600,
+                  hp_available_topup_sats=0)
+        self.assertEqual(led2.status()["settlement_mismatch_vaults"],
+                         [])
+
+
 if __name__ == "__main__":
     unittest.main()

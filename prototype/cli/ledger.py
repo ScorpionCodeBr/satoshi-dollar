@@ -80,6 +80,28 @@ def _cet_waterfall(user_sats, hp_sats, fee_sats):
     return user_sats - from_user, hp_after
 
 
+# Attestation-verification cache: status() re-verifies every settled
+# vault's attestation against its pinned key at the event time, and
+# pure-Python Schnorr verification is the slow part. The verdict is a
+# pure function of (attestation, pinned key, entry price, event time).
+_attestation_cache = {}
+
+
+def _attestation_verifies(attestation, pinned, p0_cents, now):
+    try:
+        key = (json.dumps(attestation, sort_keys=True), pinned,
+               p0_cents, now)
+    except (TypeError, ValueError):
+        return False
+    verdict = _attestation_cache.get(key)
+    if verdict is None:
+        verdict = not oracle.verify_attestation(
+            attestation, pinned, p0_cents, now=now)
+        if len(_attestation_cache) < 4096:
+            _attestation_cache[key] = verdict
+    return verdict
+
+
 # Point-validation cache: status() re-derives every vault's terms,
 # and pure-Python point parsing is the slow part. Keys are public;
 # caching the verdict by key bytes is safe.
@@ -608,6 +630,526 @@ class Ledger:
                 "from the booked fee shares; refusing to charge "
                 "another fee into an edited balance")
 
+    def _cet_evidence_mismatches(self, vault, settlement, user_sats,
+                                 hp_sats):
+        """Recorded CET evidence re-derived from the funding record,
+        party keys, and settlement shares; [] when it is exactly
+        what _verify_cet_evidence would have stored."""
+        def is_int(value):
+            return isinstance(value, int) and not isinstance(value, bool)
+
+        mismatches = []
+        funding = vault.get("funding") \
+            if isinstance(vault.get("funding"), dict) else {}
+        mode = funding.get("mode")
+        cet_txid = settlement.get("cet_txid")
+        evidence = settlement.get("cet_evidence")
+        if mode == "signet":
+            if not isinstance(cet_txid, str) or len(cet_txid) != 64 \
+                    or cet_txid != cet_txid.lower() or any(
+                        c not in "0123456789abcdef" for c in cet_txid):
+                mismatches.append("cet_txid")
+            if evidence is None:
+                mismatches.append("cet_evidence")
+        elif mode == "offline-fixture":
+            if cet_txid is not None and not (
+                    isinstance(cet_txid, str)
+                    and cet_txid.startswith("fixture-")):
+                mismatches.append("cet_txid")
+        else:
+            mismatches.append("cet_evidence_mode")
+        if isinstance(cet_txid, str):
+            holders = self._booked_txids().get(cet_txid) or []
+            if len(holders) > 1:
+                mismatches.append("duplicate_txid")
+        if evidence is None:
+            return mismatches
+        if not isinstance(evidence, dict) or set(evidence) != {
+                "mode", "confirmations", "inputs",
+                "user_payout_address", "user_paid_sats",
+                "hp_payout_address", "hp_paid_sats", "fee_sats"}:
+            return mismatches + ["cet_evidence_fields"]
+        if evidence.get("mode") != mode:
+            mismatches.append("cet_evidence_mode")
+        if not is_int(evidence.get("confirmations")) \
+                or evidence["confirmations"] < 1:
+            mismatches.append("cet_confirmations")
+        expected_inputs = []
+        for role in ("user", "hp"):
+            output = funding.get(f"{role}_output")
+            expected_inputs.append((
+                funding.get(f"{role}_txid"),
+                output.get("vout") if isinstance(output, dict)
+                else None))
+        inputs = evidence.get("inputs")
+        actual_inputs = []
+        if isinstance(inputs, list):
+            for entry in inputs:
+                if isinstance(entry, dict) \
+                        and set(entry) == {"txid", "vout"}:
+                    actual_inputs.append(
+                        (entry.get("txid"), entry.get("vout")))
+        if len(actual_inputs) != 2:
+            mismatches.append("cet_inputs")
+        elif any(vout is None for _, vout in expected_inputs):
+            if sorted(t for t, _ in actual_inputs) != sorted(
+                    t for t, _ in expected_inputs) or any(
+                        not is_int(vout) or vout < 0
+                        for _, vout in actual_inputs):
+                mismatches.append("cet_inputs")
+        elif sorted(actual_inputs) != sorted(expected_inputs):
+            mismatches.append("cet_inputs")
+        try:
+            user_address = vault_address.payout_address(
+                bytes.fromhex(vault.get("user_pubkey") or ""))
+            hp_address = vault_address.payout_address(
+                bytes.fromhex(vault.get("hp_pubkey") or ""))
+        except (ValueError, vault_address.VaultAddressError):
+            user_address = hp_address = None
+        if evidence.get("user_payout_address") != user_address:
+            mismatches.append("cet_user_payout_address")
+        if evidence.get("hp_payout_address") != hp_address:
+            mismatches.append("cet_hp_payout_address")
+        user_paid = evidence.get("user_paid_sats")
+        hp_paid = evidence.get("hp_paid_sats")
+        fee_sats = evidence.get("fee_sats")
+        if not all(is_int(v) and v >= 0
+                   for v in (user_paid, hp_paid, fee_sats)) \
+                or user_paid <= P2TR_DUST_SATS \
+                or 0 < hp_paid <= P2TR_DUST_SATS \
+                or fee_sats != user_sats + hp_sats - user_paid - hp_paid \
+                or (user_paid, hp_paid) != _cet_waterfall(
+                    user_sats, hp_sats, fee_sats):
+            mismatches.append("cet_outputs")
+        return mismatches
+
+    def _settlement_mismatches(self, vault):
+        """Every way the recorded settlement disagrees with the
+        state, terms, funding, transition log, pinned oracle
+        attestation, CET evidence, roll successor, and haircut
+        record; [] when it is exactly what settle/redeem/roll/
+        gap_default would have written.
+
+        Premise check 2026-12-13: the settlement record was
+        trusted as recorded, so hand-editing an ACTIVE vault to
+        SETTLED with a maturity label presented a completed exit
+        with no attestation, no transition, and no CET; editing a
+        redeemed vault's CET split to pay the user the whole
+        vault was likewise invisible. The BTC insurance-fund
+        balance was also trusted, so inflating it paid a gap
+        shortfall from phantom sats and recorded a near-zero
+        haircut. A terminal vault now needs the exact event path
+        and attestation its writer booked (signature re-verified
+        against the pinned oracle key at the event time), the
+        exact CET/gap math, bound CET evidence, and -- for a
+        roll -- exactly the successor (or fail-closed record)
+        the roll opened. Before settlement the record and the
+        redeemable flag must still be empty. Honest limit:
+        rewriting the record, events, attestation, and evidence
+        together with a valid oracle signature still passes; that
+        is what the node evidence at settlement time is for.
+        Never raises, so status() can flag hand-edited state."""
+        def is_int(value):
+            return isinstance(value, int) and not isinstance(value, bool)
+
+        state = vault.get("state")
+        if state not in TRANSITIONS:
+            return ["state"]
+        mint, p0 = vault.get("mint_cents"), vault.get("p0_cents")
+        if not is_int(mint) or mint <= 0 \
+                or not is_int(p0) or p0 <= 0:
+            return ["terms"]
+        total_sats = 2 * collateral_sats(mint, p0)
+        settlement = vault.get("settlement")
+        events = [
+            e for e in self.data.get("events") or []
+            if isinstance(e, dict)
+            and e.get("vault_id") == vault.get("vault_id")]
+        terminal_events = [
+            e for e in events
+            if e.get("from") in ("ACTIVE", "SETTLING", "ROLLING",
+                                 "SETTLED")
+            and e.get("to") in ("SETTLING", "ROLLING", "SETTLED",
+                                "DEFAULTED")]
+        haircuts = [
+            h for h in self.data.get("haircuts") or []
+            if isinstance(h, dict)
+            and h.get("vault_id") == vault.get("vault_id")]
+        mismatches = []
+
+        # A claimed roll successor must be the one its predecessor's
+        # roll actually opened: same parties/oracle/mint, entry
+        # price the attested roll price, created at the roll.
+        rolled_from = vault.get("rolled_from")
+        if rolled_from is not None:
+            predecessor = self.data.get("vaults", {}).get(rolled_from)
+            pred_settlement = predecessor.get("settlement") \
+                if isinstance(predecessor, dict) else None
+            pred_events = [
+                e for e in self.data.get("events") or []
+                if isinstance(e, dict)
+                and e.get("vault_id") == rolled_from
+                and e.get("from") == "ROLLING"
+                and e.get("to") == "SETTLED"]
+            successors = [
+                v for v in self.data.get("vaults", {}).values()
+                if isinstance(v, dict)
+                and v.get("rolled_from") == rolled_from]
+            if not isinstance(predecessor, dict) \
+                    or predecessor.get("state") != "SETTLED" \
+                    or not isinstance(pred_settlement, dict) \
+                    or pred_settlement.get("rolled") is not True \
+                    or len(successors) != 1 \
+                    or successors[0].get("vault_id") \
+                    != vault.get("vault_id") \
+                    or len(pred_events) != 1 \
+                    or not isinstance(pred_events[0].get("detail"), dict) \
+                    or pred_events[0]["detail"].get("new_vault_id") \
+                    != vault.get("vault_id") \
+                    or vault.get("user_pubkey") \
+                    != predecessor.get("user_pubkey") \
+                    or vault.get("hp_pubkey") \
+                    != predecessor.get("hp_pubkey") \
+                    or vault.get("oracle_pubkey") \
+                    != predecessor.get("oracle_pubkey") \
+                    or mint != predecessor.get("mint_cents") \
+                    or p0 != pred_settlement.get(
+                        "attested_price_cents") \
+                    or not is_int(vault.get("created_at")) \
+                    or not is_int(pred_events[0].get("ts")) \
+                    or abs(vault["created_at"]
+                           - pred_events[0]["ts"]) > 2:
+                mismatches.append("rolled_from")
+
+        if state in ("PROPOSED", "FUNDED", "ACTIVE", "CANCELLED"):
+            if settlement is not None:
+                mismatches.append("settlement")
+            if vault.get("redeemable_immediately") is not False:
+                mismatches.append("redeemable_immediately")
+            if terminal_events:
+                mismatches.append("settlement_event")
+            if haircuts:
+                mismatches.append("haircut")
+            return mismatches
+        if state in ("SETTLING", "ROLLING"):
+            # Writers pass through these states inside one call; a
+            # persisted record here is an interrupted or edited exit.
+            return mismatches + ["settlement_event"]
+        if not isinstance(settlement, dict):
+            return mismatches + ["settlement"]
+
+        paths = [(e.get("from"), e.get("to"))
+                 for e in terminal_events]
+        if state == "SETTLED" and paths in (
+                [("ACTIVE", "SETTLING"), ("SETTLING", "SETTLED")],
+                [("ACTIVE", "ROLLING"), ("ROLLING", "SETTLED")],
+                [("ACTIVE", "ROLLING"), ("ROLLING", "SETTLED"),
+                 ("SETTLED", "SETTLED")]):
+            kind = "roll" if paths[0][1] == "ROLLING" else "settle"
+        elif state == "DEFAULTED" and paths == [
+                ("ACTIVE", "SETTLING"), ("SETTLING", "DEFAULTED")]:
+            kind = "gap_default"
+        else:
+            return mismatches + ["settlement_event"]
+        first, second = terminal_events[0], terminal_events[1]
+        for event in terminal_events:
+            if set(event) != {"ts", "vault_id", "from", "to",
+                              "attestation", "txids", "detail"} \
+                    or not is_int(event.get("ts")) \
+                    or event["ts"] < 0 \
+                    or not isinstance(event.get("detail"), dict) \
+                    or not isinstance(event.get("txids"), dict):
+                mismatches.append("settlement_event")
+                break
+        attestation = first.get("attestation")
+        if not isinstance(attestation, dict) \
+                or second.get("attestation") != attestation \
+                or first.get("txids") != second.get("txids"):
+            mismatches.append("settlement_attestation")
+            attestation = attestation \
+                if isinstance(attestation, dict) else {}
+        price = attestation.get("price_usd_cents")
+        if settlement.get("attested_price_cents") != price \
+                or not is_int(price) or price <= 0:
+            mismatches.append("attested_price_cents")
+            price = price if is_int(price) and price > 0 else p0
+        pinned = self._pinned_oracle_pubkey(vault)
+        if pinned is None \
+                or attestation.get("vault_id") != vault.get("vault_id") \
+                or attestation.get("oracle_set_id") \
+                != vault.get("oracle_set_id") \
+                or not is_int(first.get("ts")) \
+                or not _attestation_verifies(
+                    attestation, pinned, p0, first["ts"]):
+            mismatches.append("settlement_attestation")
+        cet_txid = settlement.get("cet_txid")
+        if first.get("txids") != (
+                {"cet": cet_txid} if cet_txid else {}):
+            mismatches.append("cet_txid")
+        clock = settlement.get("verification_clock")
+        funding_mode = (vault.get("funding") or {}).get("mode") \
+            if isinstance(vault.get("funding"), dict) else None
+        if clock not in ("wall", "rehearsal-fixture") \
+                or (clock == "rehearsal-fixture"
+                    and funding_mode != "offline-fixture"):
+            mismatches.append("verification_clock")
+        event_ts = max(
+            (e["ts"] for e in (first, second) if is_int(e.get("ts"))),
+            default=0)
+        maturity_at = vault.get("created_at", 0) + MATURITY_SECONDS \
+            if is_int(vault.get("created_at")) else None
+        triggered = abs(price - p0) * 10_000 >= ROLL_TRIGGER_BPS * p0
+        atype = attestation.get("attestation_type")
+
+        if kind in ("settle", "roll"):
+            cet = cet_for_price(mint, p0, total_sats, price)
+            if cet is None or settlement.get("cet") != cet:
+                mismatches.append("cet")
+                cet = cet or {"user_sats": 0, "hp_sats": 0}
+            trigger = settlement.get("trigger")
+            if kind == "settle":
+                expected_fields = {
+                    "attested_price_cents", "trigger",
+                    "verification_clock", "cet", "cet_txid",
+                    "cet_evidence"}
+                if trigger == "user_redeem":
+                    expected_fields.add("redeem_fee_cents")
+                    trigger_ok = atype == "settlement"
+                elif trigger == "maturity":
+                    trigger_ok = atype == "maturity" \
+                        and maturity_at is not None \
+                        and event_ts >= maturity_at
+                elif trigger == "manual":
+                    trigger_ok = atype == "settlement"
+                else:
+                    trigger_ok = False
+                if first.get("detail") != {} \
+                        or second.get("detail") != {
+                            "user_sats": cet["user_sats"],
+                            "hp_sats": cet["hp_sats"],
+                            "trigger": trigger}:
+                    mismatches.append("settlement_event")
+                if vault.get("redeemable_immediately") is not False:
+                    mismatches.append("redeemable_immediately")
+                if haircuts:
+                    mismatches.append("haircut")
+            else:
+                expected_fields = {
+                    "attested_price_cents", "cet", "trigger",
+                    "verification_clock", "cet_txid", "cet_evidence",
+                    "rolled"}
+                if settlement.get("rolled") is not True:
+                    mismatches.append("rolled")
+                if trigger == "roll_trigger":
+                    trigger_ok = triggered and atype in (
+                        "roll_check", "settlement")
+                elif trigger == "maturity":
+                    trigger_ok = atype in ("maturity", "settlement") \
+                        and maturity_at is not None \
+                        and event_ts >= maturity_at
+                elif trigger == "manual":
+                    trigger_ok = atype == "settlement"
+                else:
+                    trigger_ok = False
+                new_lock = collateral_sats(mint, price)
+                hp_diff = new_lock - cet["hp_sats"]
+                detail = {
+                    "attested_price_cents": price,
+                    "trigger": trigger,
+                    "cet": cet,
+                    "new_lock_sats_per_side": new_lock,
+                    "hp_topup_sats": max(0, hp_diff),
+                    "hp_withdraw_sats": max(0, -hp_diff),
+                    "roll_fee_cents": 0,
+                    "roll_fee_note":
+                        "open question 11.7, not decided; none charged",
+                }
+                successors = [
+                    v for v in self.data.get("vaults", {}).values()
+                    if isinstance(v, dict)
+                    and v.get("rolled_from") == vault.get("vault_id")]
+                fail_closed = new_lock <= P2TR_DUST_SATS or (
+                    hp_diff > 0 and len(terminal_events) == 3)
+                if fail_closed:
+                    detail["fail_closed"] = True
+                    fail_event = terminal_events[2] \
+                        if len(terminal_events) == 3 else {}
+                    available = (fail_event.get("detail") or {}).get(
+                        "hp_available_topup_sats") \
+                        if isinstance(fail_event.get("detail"), dict) \
+                        else None
+                    if len(terminal_events) != 3 \
+                            or successors \
+                            or vault.get("redeemable_immediately") \
+                            is not True \
+                            or fail_event.get("attestation") \
+                            != attestation \
+                            or fail_event.get("txids") \
+                            != first.get("txids") \
+                            or fail_event.get("detail") != {
+                                "roll_fail_closed": True,
+                                "hp_topup_needed_sats": hp_diff,
+                                "hp_available_topup_sats": available,
+                                "new_lock_sats_per_side": new_lock} \
+                            or not (new_lock <= P2TR_DUST_SATS or (
+                                is_int(available)
+                                and available < hp_diff)):
+                        mismatches.append("roll_fail_closed")
+                else:
+                    if len(successors) != 1:
+                        mismatches.append("roll_successor")
+                    else:
+                        detail["new_vault_id"] = \
+                            successors[0].get("vault_id")
+                    if vault.get("redeemable_immediately") is not False:
+                        mismatches.append("redeemable_immediately")
+                if first.get("detail") != detail \
+                        or second.get("detail") != detail:
+                    mismatches.append("settlement_event")
+                if haircuts:
+                    mismatches.append("haircut")
+            if set(settlement) != expected_fields:
+                mismatches.append("settlement_fields")
+            if not trigger_ok:
+                mismatches.append("trigger")
+            mismatches.extend(self._cet_evidence_mismatches(
+                vault, settlement, cet["user_sats"], cet["hp_sats"]))
+            return mismatches
+
+        # Gap default: floor CET plus the fund draw/haircut math.
+        owed = owed_sats(mint, price)
+        shortfall = owed - total_sats
+        fund_paid = settlement.get("fund_paid_sats")
+        remaining = settlement.get("remaining_shortfall_sats")
+        fund_after = settlement.get("insurance_fund_sats_after")
+        if not all(is_int(v) and v >= 0
+                   for v in (fund_paid, remaining, fund_after)) \
+                or shortfall <= 0 \
+                or fund_paid > shortfall \
+                or remaining != shortfall - fund_paid \
+                or not (fund_paid == shortfall or fund_after == 0):
+            mismatches.append("gap_math")
+            fund_paid = fund_paid if is_int(fund_paid) else 0
+            remaining = remaining if is_int(remaining) else 0
+            fund_after = fund_after if is_int(fund_after) else 0
+        num = remaining * price * 10_000
+        den = SATS_PER_BTC * mint
+        haircut_bps = -(-num // den) if remaining else 0
+        detail = {
+            "kind": "gap_default",
+            "verification_clock": clock,
+            "attested_price_cents": price,
+            "owed_sats": owed,
+            "vault_total_sats": total_sats,
+            "shortfall_sats": shortfall,
+            "fund_paid_sats": fund_paid,
+            "remaining_shortfall_sats": remaining,
+            "haircut_bps": haircut_bps,
+            "user_sats": total_sats + fund_paid,
+            "hp_sats": 0,
+            "insurance_fund_sats_after": fund_after,
+        }
+        if atype != "default":
+            mismatches.append("trigger")
+        if set(settlement) != set(detail) | {"cet_txid",
+                                             "cet_evidence"} \
+                or any(settlement.get(k) != v
+                       for k, v in detail.items()):
+            mismatches.append("settlement_fields")
+        if first.get("detail") != detail \
+                or second.get("detail") != detail:
+            mismatches.append("settlement_event")
+        if vault.get("redeemable_immediately") is not False:
+            mismatches.append("redeemable_immediately")
+        if haircuts != [{
+                "vault_id": vault.get("vault_id"),
+                "attested_price_cents": price,
+                "haircut_bps": haircut_bps,
+                "remaining_shortfall_sats": remaining,
+                "fund_paid_sats": fund_paid}]:
+            mismatches.append("haircut")
+        mismatches.extend(self._cet_evidence_mismatches(
+            vault, settlement, total_sats, 0))
+        return mismatches
+
+    def _require_settlement(self, vault):
+        """Refuse to move a vault whose recorded settlement (or
+        claimed roll lineage) does not re-derive (see
+        _settlement_mismatches), state unchanged. Cancel is
+        exempt: it is the safe exit for a bad record."""
+        mismatches = self._settlement_mismatches(vault)
+        if mismatches:
+            raise LedgerError(
+                "vault settlement record does not re-derive from "
+                "the state, terms, transition log, and attestation: "
+                f"{', '.join(mismatches)}; refusing to fund, mint, "
+                "accrue, settle, roll, or draw the insurance fund "
+                "against an edited record")
+
+    def _insurance_fund_sats_mismatch(self):
+        """True when the BTC insurance-fund balance is not exactly
+        the recorded seeds minus the recorded gap-default draws,
+        with every haircut record matching a defaulted vault's
+        draw. The balance was trusted as recorded, so inflating
+        it paid a shortfall from phantom sats; it now re-derives
+        before another seed is credited or draw is paid. Never
+        raises."""
+        def is_int(value):
+            return isinstance(value, int) and not isinstance(value, bool)
+
+        seeds = self.data.get("insurance_fund_seeds")
+        haircuts = self.data.get("haircuts")
+        balance = self.data.get("insurance_fund_sats")
+        if not isinstance(seeds, list) \
+                or not isinstance(haircuts, list) \
+                or not is_int(balance) or balance < 0:
+            return True
+        seeded = 0
+        for seed in seeds:
+            if not isinstance(seed, dict) or set(seed) != {
+                    "ts", "sats", "note", "balance_sats"} \
+                    or not is_int(seed.get("ts")) or seed["ts"] < 0 \
+                    or not is_int(seed.get("sats")) \
+                    or seed["sats"] <= 0 \
+                    or not isinstance(seed.get("note"), str) \
+                    or not is_int(seed.get("balance_sats")):
+                return True
+            seeded += seed["sats"]
+            # Balance after a seed is cumulative seeds minus draws
+            # already paid: at least the seed itself, never more
+            # than everything seeded so far.
+            if not seed["sats"] <= seed["balance_sats"] <= seeded:
+                return True
+        draws = {}
+        for vault in self.data.get("vaults", {}).values():
+            if not isinstance(vault, dict) \
+                    or vault.get("state") != "DEFAULTED":
+                continue
+            settlement = vault.get("settlement")
+            paid = settlement.get("fund_paid_sats") \
+                if isinstance(settlement, dict) else None
+            if not is_int(paid) or paid < 0:
+                return True
+            draws[vault.get("vault_id")] = paid
+        recorded = {}
+        for haircut in haircuts:
+            if not isinstance(haircut, dict) \
+                    or haircut.get("vault_id") in recorded \
+                    or not is_int(haircut.get("fund_paid_sats")):
+                return True
+            recorded[haircut.get("vault_id")] = \
+                haircut["fund_paid_sats"]
+        return recorded != draws \
+            or balance != seeded - sum(draws.values())
+
+    def _require_insurance_fund_sats(self):
+        if self._insurance_fund_sats_mismatch():
+            raise LedgerError(
+                "insurance fund balance (sats) does not re-derive "
+                "from the recorded seeds and gap-default draws; "
+                "refusing to credit or draw against an edited "
+                "balance")
+
     def _require_clock(self, vault, now):
         """The verification clock is not a caller declaration.
 
@@ -892,6 +1434,7 @@ class Ledger:
         self._require_terms(vault)
         self._require_funding(vault)
         self._require_activation(vault)
+        self._require_settlement(vault)
         allowed = ({"settlement"} if action == "redeem"
                    else {"maturity", "settlement"})
         clock = self._verify_attestation(
@@ -1104,6 +1647,7 @@ class Ledger:
         self._require_terms(vault)
         self._require_funding(vault)
         self._require_activation(vault)
+        self._require_settlement(vault)
         if mode not in ("signet", "offline-fixture"):
             raise LedgerError(f"unknown funding mode: {mode}")
         if mode == "offline-fixture" and not (
@@ -1175,6 +1719,7 @@ class Ledger:
         self._require_terms(vault)
         self._require_funding(vault)
         self._require_activation(vault)
+        self._require_settlement(vault)
         self._require_insurance_fund_cents()
         fee_cents = vault["mint_cents"] * MINT_FEE_BPS // 10_000
         self._transition(vault, "ACTIVE", now=now,
@@ -1192,6 +1737,7 @@ class Ledger:
         self._require_terms(vault)
         self._require_funding(vault)
         self._require_activation(vault)
+        self._require_settlement(vault)
         if vault["state"] != "ACTIVE":
             raise LedgerError("stability fee accrues only on an ACTIVE vault")
         if days <= 0:
@@ -1252,6 +1798,7 @@ class Ledger:
         """
         if sats <= 0:
             raise LedgerError("fund seed must be positive")
+        self._require_insurance_fund_sats()
         self.data["insurance_fund_sats"] += int(sats)
         self.data["insurance_fund_seeds"].append({
             "ts": int(time.time()) if now is None else int(now),
@@ -1282,6 +1829,8 @@ class Ledger:
         self._require_terms(vault)
         self._require_funding(vault)
         self._require_activation(vault)
+        self._require_settlement(vault)
+        self._require_insurance_fund_sats()
         if attestation.get("attestation_type") != "default":
             raise LedgerError(
                 "gap_default needs a 'default' attestation, not "
@@ -1368,6 +1917,7 @@ class Ledger:
         self._require_terms(vault)
         self._require_funding(vault)
         self._require_activation(vault)
+        self._require_settlement(vault)
         clock = self._verify_attestation(
             vault, attestation, oracle_pubkey32, now,
             {"roll_check", "settlement", "maturity"})
@@ -1545,8 +2095,23 @@ class Ledger:
             # Fee-income fund balance that is not the sum of the
             # booked fee shares: fee-charging operations refuse
             # until it re-derives.
+            # Settlement records that do not re-derive from the
+            # state, terms, transition log, pinned attestation,
+            # CET evidence, roll successor, and haircut record
+            # (state edited to SETTLED, CET split edited, fake
+            # roll lineage): fund/activate/accrue/settle/roll/
+            # gap-default refuse these vaults (premise check
+            # 2026-12-13).
+            "settlement_mismatch_vaults": sorted(
+                v["vault_id"] for v in self.data["vaults"].values()
+                if self._settlement_mismatches(v)),
             "insurance_fund_cents_mismatch":
                 self._insurance_fund_cents_mismatch(),
+            # BTC fund balance that is not recorded seeds minus
+            # recorded gap-default draws: seeding and drawing
+            # refuse until it re-derives.
+            "insurance_fund_sats_mismatch":
+                self._insurance_fund_sats_mismatch(),
             "insurance_fund_cents": self.data["insurance_fund_cents"],
             "insurance_fund_sats": self.data["insurance_fund_sats"],
             "haircuts": self.data["haircuts"],

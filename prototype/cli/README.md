@@ -180,11 +180,36 @@ operation charges another fee into it. `status` flags
 Honest limit: rewriting the record and the event together still
 passes.
 
+## Settlement-record re-derivation (2026-12-13 premise check)
+
+The settlement record and the BTC insurance-fund balance were
+trusted as recorded: editing an ACTIVE vault to SETTLED presented
+a completed exit with no attestation, transition, or CET; editing
+a redeemed vault's CET split paid the user the whole vault; and
+inflating `insurance_fund_sats` paid a gap shortfall from phantom
+sats and recorded a near-zero haircut. A terminal vault now needs
+the exact event path and attestation its writer booked (signature
+re-verified against the pinned oracle key at the event time), the
+exact CET or gap-default math, CET evidence bound to the funding
+outpoints and payout addresses under the fee waterfall, and — for
+a roll — exactly the successor (or fail-closed record) the roll
+opened; a claimed `rolled_from` lineage must be the successor that
+roll opened, with the same parties, oracle, and mint at the
+attested roll price. Before settlement the settlement record and
+redeemable flag must still be empty. The BTC fund balance must
+equal the recorded seeds minus the recorded gap-default draws,
+with every haircut record matching its vault's draw, before
+another seed is credited or draw is paid. `status` flags
+`settlement_mismatch_vaults` and `insurance_fund_sats_mismatch`.
+Honest limit: rewriting the record, events, attestation, and
+evidence together with a valid oracle signature still passes; that
+is what the node evidence at settlement time is for.
+
 ## Tests
 
 ```
 cd prototype/cli
-python3 -m unittest discover -s tests -v   # 61 tests, no network
+python3 -m unittest discover -s tests -v   # 68 tests, no network
 ```
 
 Test keys in the tests are the integers 1, 2, 3 as secrets — public,
