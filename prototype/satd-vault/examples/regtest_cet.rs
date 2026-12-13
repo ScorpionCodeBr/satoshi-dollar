@@ -29,15 +29,19 @@
 //!       fresh OS randomness per run.
 //!   regtest_cet refund <p0_cents> <user_txid> <user_vout>
 //!                      <hp_txid> <hp_vout> <locktime_height>
-//!                      <fee_per_side_sats>
+//!                      <fee_per_side_sats> <current_height> <now>
 //!       Co-sign the timeout refund (spec sections 4.3/5.5) for the
 //!       vault at p0 spending those funding outpoints: plain MuSig2,
 //!       no oracle secret, each side back C minus its fee share,
 //!       valid only after the locktime height. Print the raw
 //!       transaction hex. MuSig2 nonce seeds are fresh OS randomness
-//!       per run.
+//!       per run. `current_height`/`now` are the chain clock the
+//!       locktime is validated against (maturity + 7 days, spec
+//!       section 4.3); the rehearsal compresses that wait into a
+//!       few regtest blocks and passes the matching clock.
 //!   regtest_cet partial-refund <p0_cents> <user|hp> <txid> <vout>
 //!                      <locktime_height> <fee_sats>
+//!                      <current_height> <now>
 //!       Co-sign one side's partial-funding refund (spec section 3
 //!       failure mode): spends only that side's funding output,
 //!       returns C minus the fee to that side, valid only after
@@ -165,9 +169,10 @@ fn parse_outpoint(txid: &str, vout: &str) -> Result<OutPoint, String> {
 }
 
 fn cmd_refund(args: &[String]) -> Result<(), String> {
-    if args.len() < 7 {
+    if args.len() < 9 {
         return Err("usage: refund <p0_cents> <user_txid> <user_vout> \
-             <hp_txid> <hp_vout> <locktime_height> <fee_per_side_sats>"
+             <hp_txid> <hp_vout> <locktime_height> <fee_per_side_sats> \
+             <current_height> <now>"
             .into());
     }
     let p0_cents = parse_cents(&args[0], "p0_cents")?;
@@ -179,6 +184,12 @@ fn cmd_refund(args: &[String]) -> Result<(), String> {
     let fee_per_side: u64 = args[6]
         .parse()
         .map_err(|e| format!("bad fee_per_side_sats {:?}: {e}", args[6]))?;
+    let current_height: u32 = args[7]
+        .parse()
+        .map_err(|e| format!("bad current_height {:?}: {e}", args[7]))?;
+    let now: u64 = args[8]
+        .parse()
+        .map_err(|e| format!("bad now {:?}: {e}", args[8]))?;
 
     let terms = terms_at(p0_cents)?;
     let side = side_funding_txout(&terms).map_err(|e| e.to_string())?;
@@ -193,6 +204,8 @@ fn cmd_refund(args: &[String]) -> Result<(), String> {
         locktime,
         fee_per_side,
         fee_per_side,
+        current_height,
+        now,
         [fresh_seed(), fresh_seed()],
         [fresh_seed(), fresh_seed()],
     )
@@ -225,9 +238,9 @@ fn cmd_refund(args: &[String]) -> Result<(), String> {
 }
 
 fn cmd_partial_refund(args: &[String]) -> Result<(), String> {
-    if args.len() < 6 {
+    if args.len() < 8 {
         return Err("usage: partial-refund <p0_cents> <user|hp> <txid> <vout> \
-             <locktime_height> <fee_sats>"
+             <locktime_height> <fee_sats> <current_height> <now>"
             .into());
     }
     let p0_cents = parse_cents(&args[0], "p0_cents")?;
@@ -243,6 +256,12 @@ fn cmd_partial_refund(args: &[String]) -> Result<(), String> {
     let fee_sats: u64 = args[5]
         .parse()
         .map_err(|e| format!("bad fee_sats {:?}: {e}", args[5]))?;
+    let current_height: u32 = args[6]
+        .parse()
+        .map_err(|e| format!("bad current_height {:?}: {e}", args[6]))?;
+    let now: u64 = args[7]
+        .parse()
+        .map_err(|e| format!("bad now {:?}: {e}", args[7]))?;
 
     let terms = terms_at(p0_cents)?;
     let funding = side_funding_txout(&terms).map_err(|e| e.to_string())?;
@@ -255,6 +274,8 @@ fn cmd_partial_refund(args: &[String]) -> Result<(), String> {
         &funding,
         locktime,
         fee_sats,
+        current_height,
+        now,
         fresh_seed(),
         fresh_seed(),
     )

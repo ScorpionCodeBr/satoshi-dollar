@@ -110,7 +110,7 @@ transaction. Both sides sign the terms before either locks funds.
 | `range_low_bps` | uint16 | `5000` (0.5x floor) |
 | `range_high_bps` | uint16 | `20000` (2.0x cap) |
 | `oracle_set_id` | 32-byte hash | Identifies the 7-oracle set and its aggregate key |
-| `refund_locktime` | uint32 | Block height; refund path unlocks at `maturity_at + 48 h` if never funded |
+| `refund_locktime` | uint32 | Block height estimating `maturity_at + 7 days` (§4.3 timeout); one height shared by the joint refund and both partial-funding refunds, derived and validated as below |
 | `stability_fee_bps_annual` | uint16 | Default `300` (3% APY); 100–800 allowed |
 | `mint_fee_bps` | uint16 | `10` (0.10%) |
 | `redeem_fee_bps` | uint16 | `10` (0.10%) |
@@ -143,7 +143,20 @@ so with one side missing neither can ever confirm — without the partial
 refund a lone lock would sit in the 2-of-2 forever if the counterparty
 disappears. Both partial refunds carry the same `refund_locktime` as the
 joint refund, so they never unwind a live vault earlier than the timeout
-path already could. The vault goes to `CANCELLED`. No SATD is minted until
+path already could. That shared height is derived from the current
+height and wall-clock time to estimate an unlock at `maturity_at +
+7 days` (§4.3), rounded up at the 600-second target interval, and both
+signing and pre-funding verification refuse a height that is already
+past, estimates to unlock before `maturity_at + 7 days`, or estimates
+more than 48 hours past it — an arbitrary nonzero height is not
+accepted, because a past height makes the refund (each side back its
+`C`, whatever the price did) valid immediately and lets the losing
+side unwind instead of settling, while a far-future height locks both
+collaterals far past the timeout if the oracle dies. (Prototype:
+`VaultTerms::refund_locktime_height` / `validate_refund_locktime` in
+`prototype/satd-vault/src/terms.rs` / `tx.rs`, enforced by the refund
+sign/verify gates; completion at or after the locktime does not
+re-check the window.) The vault goes to `CANCELLED`. No SATD is minted until
 both sides are confirmed. (Prototype: `partial_refund_tx` /
 `sign_partial_refund_tx` / `verify_signed_partial_refund` /
 `complete_signed_partial_refund` in `prototype/satd-vault/src/tx.rs`;

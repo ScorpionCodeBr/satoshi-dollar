@@ -646,6 +646,28 @@ never funds, partial refund non-final before locktime, confirms
 after returning C3 − 200 sats): 52/52 checks. 52 Rust tests,
 clippy + fmt clean. WP5 itself still needs faucet coins.
 
+**Refund locktime bound to maturity + 7 days DONE 2026-12-13**
+(`satd-vault/src/terms.rs` `refund_locktime_height` +
+`satd-vault/src/tx.rs` `validate_refund_locktime`, enforced by the
+joint and partial refund sign/verify gates): the locktime was any
+nonzero caller-chosen height — reproduced with height 1 signing and
+completing, a refund valid immediately, so the losing side could
+unwind at `C` per side instead of settling; a far-future height was
+the mirror failure, locking both collaterals far past the timeout
+if the oracle dies. The spec's two readings are reconciled: one
+shared height for the joint and both partial refunds (a partial
+unlocking earlier could unwind a live vault), derived from the
+current height and wall-clock time to estimate an unlock at
+maturity + 7 days (section 4.3), rounded up at the 600-second
+target interval; signing and pre-funding verification refuse a
+past height, an estimate before maturity + 7 days, or an estimate
+more than 48 hours past it. Completion at or after the locktime
+does not re-check the window. Stale terms (unlock already passed)
+are refused at derivation. Regtest rehearsal passes its compressed
+clock explicitly (five blocks standing in for the 14 days).
+54 Rust tests, clippy + fmt clean. WP5 itself still needs faucet
+coins (wallets re-checked 2026-12-13: 0 sats both sides).
+
 ### WP6 — Gap-crash and insurance-fund draw demonstration
 
 Demonstrate the failure path that the fund exists for, on the local ledger

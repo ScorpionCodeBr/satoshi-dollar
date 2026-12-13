@@ -14,6 +14,26 @@ use sha2::{Digest, Sha256};
 /// One week, in seconds (spec section 3: maturity `created_at + 604800`).
 pub const MATURITY_SECONDS: u64 = 604_800;
 
+/// Refund delay after maturity, in seconds (spec section 4.3: if
+/// still no attestation 7 days after maturity, either party may
+/// spend via the refund path). The joint refund and both
+/// partial-funding refunds share this one unlock time: a partial
+/// refund unlocking earlier could unwind a live, fully funded
+/// vault, so the later of the spec's two refund readings governs
+/// (section 3's `maturity_at + 48 h` is the never-funded case,
+/// section 4.3's maturity + 7 days the funded timeout; one shared
+/// locktime must satisfy the funded case).
+pub const REFUND_AFTER_MATURITY_SECONDS: u64 = 604_800;
+
+/// How far past the refund unlock time an agreed locktime height
+/// may estimate to, in seconds: 48 hours of operator slack for
+/// height/clock estimation, not an open-ended lock.
+pub const REFUND_LOCKTIME_MAX_DELAY_SECONDS: u64 = 172_800;
+
+/// Target block interval, in seconds, used only to translate
+/// between wall-clock unlock times and locktime heights.
+pub const BLOCK_TARGET_SECONDS: u64 = 600;
+
 /// Early-roll trigger: 3,000 bps = 30% (spec section 6.2).
 pub const ROLL_TRIGGER_BPS: u32 = 3_000;
 
@@ -86,13 +106,48 @@ impl VaultTerms {
             mint_cents,
             collateral_sats,
             created_at,
-            maturity: created_at + MATURITY_SECONDS,
+            maturity: created_at
+                .checked_add(MATURITY_SECONDS)
+                .ok_or("creation time overflows maturity")?,
         })
     }
 
     /// Total BTC locked in the vault, satoshis: `2 * C`.
     pub fn total_sats(&self) -> u64 {
         2 * self.collateral_sats
+    }
+
+    /// Wall-clock time at which the refund path unlocks:
+    /// maturity + 7 days (spec section 4.3).
+    pub fn refund_unlock_at(&self) -> u64 {
+        self.maturity.saturating_add(REFUND_AFTER_MATURITY_SECONDS)
+    }
+
+    /// Derive the refund locktime height from the current chain
+    /// height and wall-clock time: enough target-interval blocks
+    /// to reach `refund_unlock_at`, rounded up so the estimate
+    /// never unlocks early. Refuses stale terms (the unlock time
+    /// already passed — a vault proposed now would be refundable
+    /// immediately) and heights outside the locktime-height range.
+    pub fn refund_locktime_height(
+        &self,
+        current_height: u32,
+        now: u64,
+    ) -> Result<u32, &'static str> {
+        let unlock_at = self.refund_unlock_at();
+        if now >= unlock_at {
+            return Err(
+                "terms are stale: the refund unlock time already passed, so a refund would be valid immediately",
+            );
+        }
+        let blocks_ahead = (unlock_at - now).div_ceil(BLOCK_TARGET_SECONDS);
+        let height = (current_height as u64)
+            .checked_add(blocks_ahead)
+            .ok_or("refund locktime height overflows")?;
+        if height >= 500_000_000 {
+            return Err("refund locktime height is outside the height-locktime range");
+        }
+        Ok(height as u32)
     }
 
     /// The vault id as lowercase hex (for logs and the runbook).
@@ -177,6 +232,31 @@ pub(crate) mod tests {
             .expect("valid terms");
         assert_ne!(a.vault_id, d.vault_id);
         assert_eq!(a.vault_id_hex().len(), 64);
+    }
+
+    #[test]
+    fn refund_locktime_derives_from_maturity_plus_seven_days() {
+        let t = canonical_terms();
+        // created 1_700_000_000, maturity +7d, refund unlock +7d
+        // more: 14 days = 2,016 target-interval blocks from creation.
+        assert_eq!(t.refund_unlock_at(), 1_700_000_000 + 1_209_600);
+        assert_eq!(
+            t.refund_locktime_height(397_984, 1_700_000_000),
+            Ok(400_000)
+        );
+        // One second before a whole block boundary rounds up, never
+        // down into an early unlock.
+        assert_eq!(
+            t.refund_locktime_height(397_984, 1_700_000_001),
+            Ok(400_000)
+        );
+        // At or after the unlock time the terms are stale.
+        assert!(t
+            .refund_locktime_height(400_000, t.refund_unlock_at())
+            .is_err());
+        assert!(t
+            .refund_locktime_height(400_000, t.refund_unlock_at() + 1)
+            .is_err());
     }
 
     #[test]

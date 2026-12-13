@@ -273,11 +273,22 @@ prototype/
   Regtest rehearsal covers the lone-lock leg: 52/52 checks. WP5
   itself still needs faucet coins.
 
+- **Refund locktime bound: done 2026-12-13**
+  (`satd-vault/src/terms.rs` `refund_locktime_height` +
+  `satd-vault/src/tx.rs` `validate_refund_locktime`, 54 Rust
+  tests). The refund locktime was any nonzero caller-chosen
+  height — height 1 signed and completed, a refund valid
+  immediately, letting the losing side unwind at `C` per side
+  instead of settling. The shared joint/partial locktime is now
+  derived to estimate an unlock at maturity + 7 days (spec
+  §4.3) and the sign/verify gates refuse past, early, or
+  far-future heights. WP5 itself still needs faucet coins.
+
 ## Build and test
 
 ```bash
 cd prototype
-cargo test --offline   # 52 tests; dependencies are in the local cargo cache
+cargo test --offline   # 54 tests; dependencies are in the local cargo cache
 cargo clippy --offline --all-targets
 cargo fmt --check
 ```

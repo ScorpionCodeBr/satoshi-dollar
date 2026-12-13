@@ -462,11 +462,19 @@ def main():
         # C3 minus each side's fee share.
         height_now = node.rpc("getblockchaininfo")["blocks"]
         locktime = height_now + 5
+        # Rehearsal clock: the example's terms are created at
+        # 1_700_000_000, so the spec section 4.3 refund unlock
+        # (maturity + 7 days) is 1_209_600 s later. Five regtest
+        # blocks stand in for that wait; `now` is set five target
+        # intervals before the unlock so the locktime validates
+        # as maturity + 7 days, exactly as on Signet.
+        refund_now = 1_700_000_000 + 1_209_600 - 5 * 600
         refund = cargo_example(
             "refund", 8_100_000,
             funding["user"][0], funding["user"][1],
             funding["hp"][0], funding["hp"][1],
             locktime, REFUND_FEE_PER_SIDE_SATS,
+            height_now, refund_now,
         )
         refund_each = C3_SATS - REFUND_FEE_PER_SIDE_SATS
         check("refund outputs are C3 minus the per-side fee share",
@@ -521,11 +529,13 @@ def main():
         check("lone user funding locks exactly C3, HP never funds",
               lone_sats == C3_SATS, f"{lone_txid}:{lone_vout} {lone_sats} sats")
         mine()
-        partial_locktime = node.rpc("getblockchaininfo")["blocks"] + 5
+        partial_height_now = node.rpc("getblockchaininfo")["blocks"]
+        partial_locktime = partial_height_now + 5
         partial = cargo_example(
             "partial-refund", 8_100_000, "user",
             lone_txid, lone_vout, partial_locktime,
             PARTIAL_REFUND_FEE_SATS,
+            partial_height_now, refund_now,
         )
         check("partial refund returns C3 minus its fee",
               int(partial["partial_refund_sats"])

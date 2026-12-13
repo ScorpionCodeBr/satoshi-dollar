@@ -69,7 +69,7 @@ use crate::adaptor::{
 };
 use crate::cet::{all_cets, CetPayout, CET_COUNT};
 use crate::oracle::{outcome_message, OracleAnnouncement};
-use crate::terms::VaultTerms;
+use crate::terms::{VaultTerms, BLOCK_TARGET_SECONDS, REFUND_LOCKTIME_MAX_DELAY_SECONDS};
 
 /// Error building a CET transaction or its sighash.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -642,6 +642,55 @@ pub fn sign_cet_tx_adaptor_two_inputs(
 /// builder refuses to create one.
 const P2TR_DUST_SATS: u64 = 330;
 
+/// Validate an agreed refund locktime height against the terms
+/// and the current chain clock, before any refund is co-signed or
+/// accepted. Until now the locktime was any nonzero caller-chosen
+/// height: a locktime in the past (reproduced with height 1) signs
+/// and completes fine, and the refund — each side back its `C`,
+/// whatever the price did — is valid immediately, so the losing
+/// side unwinds the vault instead of settling. A locktime far in
+/// the future is the mirror failure: a dead oracle locks both
+/// collaterals for years. The agreed height must estimate, at the
+/// target block interval, to an unlock in
+/// `[maturity + 7 days, maturity + 7 days + 48 h]` (spec section
+/// 4.3; derivation in `VaultTerms::refund_locktime_height`), and
+/// must still be in the future. Block intervals vary, so the
+/// wall-clock unlock can drift either way — the height is the
+/// commitment, this gate only refuses heights that cannot mean
+/// the agreed timeout.
+pub fn validate_refund_locktime(
+    terms: &VaultTerms,
+    refund_locktime: u32,
+    current_height: u32,
+    now: u64,
+) -> Result<(), TxError> {
+    if refund_locktime == 0 {
+        return Err(TxError::InvalidTransaction(
+            "refund locktime must be nonzero: an immediately-valid refund unwinds the vault before maturity"
+                .into(),
+        ));
+    }
+    if refund_locktime <= current_height {
+        return Err(TxError::InvalidTransaction(format!(
+            "refund locktime {refund_locktime} is not past the current height {current_height}: the refund would already be valid and either side could unwind the vault instead of settling"
+        )));
+    }
+    let estimated_unlock =
+        now as u128 + (refund_locktime - current_height) as u128 * BLOCK_TARGET_SECONDS as u128;
+    let unlock_at = terms.refund_unlock_at() as u128;
+    if estimated_unlock < unlock_at {
+        return Err(TxError::InvalidTransaction(format!(
+            "refund locktime {refund_locktime} estimates to unlock before maturity + 7 days: the refund could unwind the vault before the spec section 4.3 timeout"
+        )));
+    }
+    if estimated_unlock > unlock_at + REFUND_LOCKTIME_MAX_DELAY_SECONDS as u128 {
+        return Err(TxError::InvalidTransaction(format!(
+            "refund locktime {refund_locktime} estimates to unlock more than 48 hours past maturity + 7 days: a dead oracle would lock both collaterals far past the timeout"
+        )));
+    }
+    Ok(())
+}
+
 /// Build the refund transaction (spec section 4.3 timeout, section
 /// 5.5): spends BOTH funding outputs and returns each side its own
 /// `C` minus an explicit per-side fee share — the 50/50 split of
@@ -773,6 +822,8 @@ pub fn sign_refund_tx_two_inputs(
     refund_locktime: u32,
     user_fee_sats: u64,
     hp_fee_sats: u64,
+    current_height: u32,
+    now: u64,
     user_nonce_seeds: [[u8; 32]; 2],
     hp_nonce_seeds: [[u8; 32]; 2],
 ) -> Result<SignedRefund, TxError> {
@@ -792,6 +843,7 @@ pub fn sign_refund_tx_two_inputs(
             }
         }
     }
+    validate_refund_locktime(terms, refund_locktime, current_height, now)?;
     let tx = refund_tx_two_inputs(
         terms,
         user_funding_outpoint,
@@ -862,6 +914,43 @@ pub fn verify_signed_refund(
     expected_locktime: u32,
     expected_user_fee_sats: u64,
     expected_hp_fee_sats: u64,
+    current_height: u32,
+    now: u64,
+) -> Result<(), TxError> {
+    // The agreed locktime itself must mean the spec section 4.3
+    // timeout, not merely match what was signed: both parties
+    // agreeing on height 1 would otherwise verify.
+    validate_refund_locktime(terms, expected_locktime, current_height, now)?;
+    verify_signed_refund_inner(
+        refund,
+        terms,
+        user_pk,
+        hp_pk,
+        user_funding_outpoint,
+        hp_funding_outpoint,
+        funding_txouts,
+        expected_locktime,
+        expected_user_fee_sats,
+        expected_hp_fee_sats,
+    )
+}
+
+/// The received-refund check without the locktime-window gate:
+/// completion happens at or after the locktime, when the window
+/// check would refuse the very refund it exists to release. The
+/// window is enforced at signing and at pre-funding verification.
+#[allow(clippy::too_many_arguments)]
+fn verify_signed_refund_inner(
+    refund: &SignedRefund,
+    terms: &VaultTerms,
+    user_pk: &PublicKey,
+    hp_pk: &PublicKey,
+    user_funding_outpoint: OutPoint,
+    hp_funding_outpoint: OutPoint,
+    funding_txouts: [&TxOut; 2],
+    expected_locktime: u32,
+    expected_user_fee_sats: u64,
+    expected_hp_fee_sats: u64,
 ) -> Result<(), TxError> {
     check_party_keys(terms, user_pk, hp_pk, &funding_txouts)?;
     if refund.locktime != expected_locktime
@@ -922,7 +1011,7 @@ pub fn complete_signed_refund(
     expected_user_fee_sats: u64,
     expected_hp_fee_sats: u64,
 ) -> Result<Transaction, TxError> {
-    verify_signed_refund(
+    verify_signed_refund_inner(
         refund,
         terms,
         user_pk,
@@ -1083,6 +1172,8 @@ pub fn sign_partial_refund_tx(
     funding_txout: &TxOut,
     refund_locktime: u32,
     fee_sats: u64,
+    current_height: u32,
+    now: u64,
     user_nonce_seed: [u8; 32],
     hp_nonce_seed: [u8; 32],
 ) -> Result<SignedPartialRefund, TxError> {
@@ -1091,6 +1182,7 @@ pub fn sign_partial_refund_tx(
             "nonce seeds must differ between signers".into(),
         ));
     }
+    validate_refund_locktime(terms, refund_locktime, current_height, now)?;
     let tx = partial_refund_tx(
         terms,
         side,
@@ -1137,6 +1229,37 @@ pub fn sign_partial_refund_tx(
 /// Taproot-tweaked aggregate key.
 #[allow(clippy::too_many_arguments)]
 pub fn verify_signed_partial_refund(
+    refund: &SignedPartialRefund,
+    terms: &VaultTerms,
+    user_pk: &PublicKey,
+    hp_pk: &PublicKey,
+    expected_side: VaultSide,
+    funding_outpoint: OutPoint,
+    funding_txout: &TxOut,
+    expected_locktime: u32,
+    expected_fee_sats: u64,
+    current_height: u32,
+    now: u64,
+) -> Result<(), TxError> {
+    validate_refund_locktime(terms, expected_locktime, current_height, now)?;
+    verify_signed_partial_refund_inner(
+        refund,
+        terms,
+        user_pk,
+        hp_pk,
+        expected_side,
+        funding_outpoint,
+        funding_txout,
+        expected_locktime,
+        expected_fee_sats,
+    )
+}
+
+/// The received-partial-refund check without the locktime-window
+/// gate, for completion at or after the locktime (see
+/// `verify_signed_refund_inner`).
+#[allow(clippy::too_many_arguments)]
+fn verify_signed_partial_refund_inner(
     refund: &SignedPartialRefund,
     terms: &VaultTerms,
     user_pk: &PublicKey,
@@ -1197,7 +1320,7 @@ pub fn complete_signed_partial_refund(
     expected_locktime: u32,
     expected_fee_sats: u64,
 ) -> Result<Transaction, TxError> {
-    verify_signed_partial_refund(
+    verify_signed_partial_refund_inner(
         refund,
         terms,
         user_pk,
@@ -1698,6 +1821,12 @@ mod tests {
     use bitcoin::Txid;
     use secp256k1::Secp256k1;
     use std::str::FromStr;
+
+    /// Chain clock at canonical setup: terms created at
+    /// 1_700_000_000, refund locktime 400_000 is maturity + 7 days
+    /// = 2,016 target-interval blocks later.
+    const SETUP_HEIGHT: u32 = 397_984;
+    const SETUP_NOW: u64 = 1_700_000_000;
 
     fn secret(byte: u8) -> SecretKey {
         let mut b = [0u8; 32];
@@ -2641,6 +2770,8 @@ mod tests {
             400_000,
             500,
             500,
+            SETUP_HEIGHT,
+            SETUP_NOW,
             [[0x31; 32], [0x32; 32]],
             [[0x41; 32], [0x42; 32]],
         )
@@ -2697,6 +2828,8 @@ mod tests {
             400_000,
             0,
             0,
+            SETUP_HEIGHT,
+            SETUP_NOW,
             [[0x31; 32], [0x32; 32]],
             [[0x41; 32], [0x42; 32]],
         )
@@ -2772,6 +2905,8 @@ mod tests {
             400_000,
             0,
             0,
+            SETUP_HEIGHT,
+            SETUP_NOW,
             [[0x31; 32], [0x31; 32]],
             [[0x41; 32], [0x42; 32]],
         )
@@ -2791,6 +2926,8 @@ mod tests {
             locktime,
             fee,
             fee,
+            SETUP_HEIGHT,
+            SETUP_NOW,
             [[0x31; 32], [0x32; 32]],
             [[0x41; 32], [0x42; 32]],
         )
@@ -2814,6 +2951,8 @@ mod tests {
                 locktime,
                 fee,
                 fee,
+                SETUP_HEIGHT,
+                SETUP_NOW,
             )
         };
         verify(&refund, 400_000, 106).expect("received refund verifies");
@@ -2863,6 +3002,8 @@ mod tests {
             400_000,
             106,
             106,
+            SETUP_HEIGHT,
+            SETUP_NOW,
         )
         .is_err());
         // Party key that is not in the terms.
@@ -2877,6 +3018,8 @@ mod tests {
             400_000,
             106,
             106,
+            SETUP_HEIGHT,
+            SETUP_NOW,
         )
         .is_err());
     }
@@ -2896,6 +3039,8 @@ mod tests {
             400_000,
             106,
             106,
+            SETUP_HEIGHT,
+            SETUP_NOW,
             [[0x31; 32], [0x32; 32]],
             [[0x41; 32], [0x42; 32]],
         )
@@ -2914,6 +3059,8 @@ mod tests {
             400_000,
             106,
             106,
+            SETUP_HEIGHT,
+            SETUP_NOW,
             [[0x31; 32], [0x32; 32]],
             [[0x41; 32], [0x42; 32]],
         )
@@ -2932,6 +3079,8 @@ mod tests {
             400_000,
             0,
             0,
+            SETUP_HEIGHT,
+            SETUP_NOW,
         )
         .expect("zero-fee refund is validly signed");
         assert!(complete_signed_refund(
@@ -2945,6 +3094,91 @@ mod tests {
             400_000,
             0,
             0,
+        )
+        .is_err());
+    }
+
+    #[test]
+    fn refund_locktime_must_mean_maturity_plus_seven_days() {
+        // The hole this closes: any nonzero locktime used to sign,
+        // so height 1 produced a refund valid immediately — the
+        // losing side unwinds at C per side instead of settling.
+        let terms = canonical_terms();
+        let (user_funding, hp_funding) = side_fundings();
+        let sign = |locktime: u32, current_height: u32, now: u64| {
+            sign_refund_tx_two_inputs(
+                &secret(1),
+                &secret(2),
+                &terms,
+                funding_outpoint(),
+                hp_funding_outpoint(),
+                [&user_funding, &hp_funding],
+                locktime,
+                106,
+                106,
+                current_height,
+                now,
+                [[0x31; 32], [0x32; 32]],
+                [[0x41; 32], [0x42; 32]],
+            )
+        };
+        // Past / present heights: already valid, refused.
+        assert!(sign(1, SETUP_HEIGHT, SETUP_NOW).is_err());
+        assert!(sign(SETUP_HEIGHT, SETUP_HEIGHT, SETUP_NOW).is_err());
+        // Future but before maturity + 7 days (one block early,
+        // and at maturity itself): refused.
+        assert!(sign(399_999, SETUP_HEIGHT, SETUP_NOW).is_err());
+        assert!(sign(SETUP_HEIGHT + 1_008, SETUP_HEIGHT, SETUP_NOW).is_err());
+        // Exactly maturity + 7 days, and the 48-hour slack edge
+        // (288 blocks later): accepted.
+        assert!(sign(400_000, SETUP_HEIGHT, SETUP_NOW).is_ok());
+        assert!(sign(400_288, SETUP_HEIGHT, SETUP_NOW).is_ok());
+        // Past the slack: a dead oracle would lock collateral far
+        // beyond the timeout, refused.
+        assert!(sign(400_289, SETUP_HEIGHT, SETUP_NOW).is_err());
+        assert!(sign(499_999_999, SETUP_HEIGHT, SETUP_NOW).is_err());
+        // The derived height is the accepted one.
+        assert_eq!(
+            terms.refund_locktime_height(SETUP_HEIGHT, SETUP_NOW),
+            Ok(400_000)
+        );
+        // Verification enforces the same window on the agreed
+        // locktime, even for a validly signed refund: agreeing on
+        // an early height together does not verify.
+        let refund = signed_canonical_refund(400_000, 106);
+        assert!(verify_signed_refund(
+            &refund,
+            &terms,
+            &pubkey_of(&secret(1)),
+            &pubkey_of(&secret(2)),
+            funding_outpoint(),
+            hp_funding_outpoint(),
+            [&user_funding, &hp_funding],
+            400_000,
+            106,
+            106,
+            SETUP_HEIGHT,
+            // Clock a week later: 400_000 now estimates before
+            // maturity + 7 days from this `now`... it is the same
+            // height, so the estimate lands a week past the
+            // window and is refused as too late.
+            SETUP_NOW + 604_800,
+        )
+        .is_err());
+        // Partial refunds share the window.
+        assert!(sign_partial_refund_tx(
+            &secret(1),
+            &secret(2),
+            &terms,
+            VaultSide::User,
+            funding_outpoint(),
+            &user_funding,
+            1,
+            200,
+            SETUP_HEIGHT,
+            SETUP_NOW,
+            [0x51; 32],
+            [0x61; 32],
         )
         .is_err());
     }
@@ -2966,6 +3200,8 @@ mod tests {
             &user_funding,
             400_000,
             200,
+            SETUP_HEIGHT,
+            SETUP_NOW,
             [0x51; 32],
             [0x61; 32],
         )
@@ -2994,6 +3230,8 @@ mod tests {
             &hp_funding,
             400_000,
             200,
+            SETUP_HEIGHT,
+            SETUP_NOW,
             [0x52; 32],
             [0x62; 32],
         )
@@ -3033,6 +3271,8 @@ mod tests {
             &user_funding,
             400_000,
             200,
+            SETUP_HEIGHT,
+            SETUP_NOW,
             [0x51; 32],
             [0x61; 32],
         )
@@ -3048,6 +3288,8 @@ mod tests {
                 &user_funding,
                 locktime,
                 fee,
+                SETUP_HEIGHT,
+                SETUP_NOW,
             )
         };
         verify(&refund, VaultSide::User, 400_000, 200).expect("honest partial refund verifies");
@@ -3087,6 +3329,8 @@ mod tests {
             &user_funding,
             400_000,
             200,
+            SETUP_HEIGHT,
+            SETUP_NOW,
         )
         .is_err());
         // Builder guards: zero locktime, dust-leaving fee, short
@@ -3142,6 +3386,8 @@ mod tests {
             &user_funding,
             400_000,
             200,
+            SETUP_HEIGHT,
+            SETUP_NOW,
             [0x51; 32],
             [0x61; 32],
         )
@@ -3155,6 +3401,8 @@ mod tests {
             &user_funding,
             400_000,
             200,
+            SETUP_HEIGHT,
+            SETUP_NOW,
             [0x51; 32],
             [0x61; 32],
         )
@@ -3168,6 +3416,8 @@ mod tests {
             &user_funding,
             400_000,
             200,
+            SETUP_HEIGHT,
+            SETUP_NOW,
             [0x51; 32],
             [0x51; 32],
         )
@@ -3183,6 +3433,8 @@ mod tests {
             &user_funding,
             400_000,
             0,
+            SETUP_HEIGHT,
+            SETUP_NOW,
             [0x53; 32],
             [0x63; 32],
         )

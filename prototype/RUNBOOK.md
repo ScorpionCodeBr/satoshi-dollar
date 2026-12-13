@@ -263,7 +263,12 @@ Once coins exist, in order:
    `verify_signed_refund`), and one partial-funding refund per side
    (`sign_partial_refund_tx` / `verify_signed_partial_refund`, the
    exit if the counterparty never funds; same locktime as the
-   joint refund). Only then broadcast both funding transactions.
+   joint refund). Derive that one `refund_locktime` height from
+   the current Signet height and wall-clock time
+   (`VaultTerms::refund_locktime_height`): it estimates an unlock
+   at maturity + 7 days (spec §4.3), and the sign/verify gates
+   refuse a past, early, or far-future height — never pick a
+   height by hand. Only then broadcast both funding transactions.
    Funding first would strand the lock in the 2-of-2 if co-signing
    then fails or is refused. CET fee rule (waterfall, spec §4.2): the
    miner fee comes out of the HP share first — the user is paid
