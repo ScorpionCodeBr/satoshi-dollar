@@ -161,11 +161,30 @@ a fund draw. `status` flags `funding_mismatch_vaults`. Honest
 limit: rewriting the record and the event together still passes;
 that is what the node evidence at fund time is for.
 
+## Activation-record re-derivation (2026-12-13 premise check)
+
+Activation was trusted as recorded: editing a FUNDED vault to
+ACTIVE — nothing minted, no mint fee, no FUNDED -> ACTIVE event —
+redeemed the full CET payout for SATD that was never minted, and
+the fee-income fund balance was whatever the record said. A vault
+past FUNDED now needs exactly the activation its single FUNDED ->
+ACTIVE event booked (minted = mint minus the 0.10% fee, that fee
+first in the fee list at its 50% fund share; later entries only
+stability fees at their 20% share and at most one exact redeem
+fee, last, on a user-redeem settlement) before fee accrual,
+settlement, roll, or a fund draw, and the minted amount and fee
+list must still be empty before activation. The fund balance in
+cents must equal the sum of the booked fee shares before any
+operation charges another fee into it. `status` flags
+`activation_mismatch_vaults` and `insurance_fund_cents_mismatch`.
+Honest limit: rewriting the record and the event together still
+passes.
+
 ## Tests
 
 ```
 cd prototype/cli
-python3 -m unittest discover -s tests -v   # 55 tests, no network
+python3 -m unittest discover -s tests -v   # 61 tests, no network
 ```
 
 Test keys in the tests are the integers 1, 2, 3 as secrets — public,

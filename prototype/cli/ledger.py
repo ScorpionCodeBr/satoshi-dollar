@@ -463,6 +463,151 @@ class Ledger:
                 "settle, roll, or draw the insurance fund against "
                 "an edited record")
 
+    def _activation_mismatches(self, vault):
+        """Every way the recorded mint/fee accounting disagrees
+        with the state, the mint, and the transition log; [] when
+        the record is exactly what activate() (plus any later fee
+        accrual/redeem) would have written.
+
+        Premise check 2026-12-13: activation was trusted as
+        recorded, so hand-editing a FUNDED vault to ACTIVE --
+        satd_minted_cents still 0, no mint fee, no FUNDED -> ACTIVE
+        event -- redeemed the full CET payout with status()
+        flagging nothing: the user collected the settlement split
+        for SATD that was never minted and never paid the mint
+        fee. Editing satd_minted_cents or deleting fee entries on
+        a live vault was likewise invisible. A vault past FUNDED
+        now needs exactly the activation its single FUNDED ->
+        ACTIVE event booked (minted = mint minus the 0.10% fee,
+        that fee first in the fee list at its 50% fund share);
+        later entries must be stability fees (20% share) and at
+        most one redeem fee, exact and last, only on a vault
+        settled by user redeem. Before activation the minted
+        amount and fee list must still be empty. Honest limit:
+        rewriting the record and the event together still passes.
+        Never raises, so status() can flag hand-edited state."""
+        def is_int(value):
+            return isinstance(value, int) and not isinstance(value, bool)
+
+        state = vault.get("state")
+        if state not in TRANSITIONS:
+            return ["state"]
+        mint = vault.get("mint_cents")
+        if not is_int(mint) or mint <= 0:
+            return ["mint_cents"]
+        mint_fee = mint * MINT_FEE_BPS // 10_000
+        events = [
+            e for e in self.data.get("events") or []
+            if isinstance(e, dict)
+            and e.get("vault_id") == vault.get("vault_id")
+            and e.get("from") == "FUNDED" and e.get("to") == "ACTIVE"]
+        fees = vault.get("fees")
+        if state in ("PROPOSED", "FUNDED", "CANCELLED"):
+            mismatches = []
+            if events:
+                mismatches.append("activation_event")
+            if vault.get("satd_minted_cents") != 0:
+                mismatches.append("satd_minted_cents")
+            if fees != []:
+                mismatches.append("fees")
+            return mismatches
+        mismatches = []
+        if len(events) != 1 or events[0].get("attestation") is not None \
+                or events[0].get("txids") != {} \
+                or events[0].get("detail") != {
+                    "mint_fee_cents": mint_fee}:
+            mismatches.append("activation_event")
+        if vault.get("satd_minted_cents") != mint - mint_fee:
+            mismatches.append("satd_minted_cents")
+        if not isinstance(fees, list) or not fees:
+            return mismatches + ["fees"]
+        shares = {"mint": FUND_SHARE_MINT_REDEEM_BPS,
+                  "redeem": FUND_SHARE_MINT_REDEEM_BPS,
+                  "stability": FUND_SHARE_STABILITY_BPS}
+        kinds = []
+        for entry in fees:
+            if not isinstance(entry, dict) \
+                    or set(entry) != {"kind", "fee_cents",
+                                      "to_insurance_fund_cents"} \
+                    or entry.get("kind") not in shares \
+                    or not is_int(entry.get("fee_cents")) \
+                    or entry["fee_cents"] < 0 \
+                    or entry.get("to_insurance_fund_cents") != (
+                        entry["fee_cents"] * shares[entry["kind"]]
+                        // 10_000):
+                mismatches.append("fees")
+                break
+            kinds.append(entry["kind"])
+        else:
+            # Mint first, stability accruals while ACTIVE, the
+            # redeem fee last: the only order the writers produce.
+            if kinds[0] != "mint" or kinds.count("mint") != 1 \
+                    or fees[0]["fee_cents"] != mint_fee \
+                    or any(k not in ("stability", "redeem")
+                           for k in kinds[1:]) \
+                    or kinds.count("redeem") > 1 \
+                    or ("redeem" in kinds and kinds[-1] != "redeem"):
+                mismatches.append("fees")
+            settlement = vault.get("settlement")
+            trigger = settlement.get("trigger") \
+                if isinstance(settlement, dict) else None
+            redeem_fee = mint * REDEEM_FEE_BPS // 10_000
+            if kinds.count("redeem") == 1 and not (
+                    state == "SETTLED" and trigger == "user_redeem"
+                    and fees[-1]["fee_cents"] == redeem_fee
+                    and settlement.get("redeem_fee_cents")
+                    == redeem_fee):
+                mismatches.append("redeem_fee")
+            if state == "SETTLED" and trigger == "user_redeem" \
+                    and kinds.count("redeem") != 1:
+                mismatches.append("redeem_fee")
+        return mismatches
+
+    def _require_activation(self, vault):
+        """Refuse to fund, mint, accrue, settle, roll, or draw the
+        fund against mint/fee accounting that does not re-derive
+        (see _activation_mismatches), state unchanged. Cancel is
+        exempt: it is the safe exit for a bad record."""
+        mismatches = self._activation_mismatches(vault)
+        if mismatches:
+            raise LedgerError(
+                "vault activation/fee record does not re-derive "
+                "from the state, mint, and transition log: "
+                f"{', '.join(mismatches)}; refusing to fund, mint, "
+                "settle, roll, or draw the insurance fund against "
+                "an edited record")
+
+    def _insurance_fund_cents_mismatch(self):
+        """True when the fee-income fund balance is not exactly
+        the sum of the fund shares booked in every vault's fee
+        list. The balance was trusted as recorded, so editing it
+        (or deleting a stability-fee entry, whose amount no other
+        record pins) inflated the fund invisibly; it now
+        re-derives before any operation charges another fee into
+        it. Never raises."""
+        total = 0
+        for vault in self.data.get("vaults", {}).values():
+            fees = vault.get("fees") if isinstance(vault, dict) else None
+            if not isinstance(fees, list):
+                return True
+            for entry in fees:
+                share = entry.get("to_insurance_fund_cents") \
+                    if isinstance(entry, dict) else None
+                if not isinstance(share, int) \
+                        or isinstance(share, bool) or share < 0:
+                    return True
+                total += share
+        balance = self.data.get("insurance_fund_cents")
+        return not isinstance(balance, int) \
+            or isinstance(balance, bool) or balance != total
+
+    def _require_insurance_fund_cents(self):
+        if self._insurance_fund_cents_mismatch():
+            raise LedgerError(
+                "insurance fund balance (cents) does not re-derive "
+                "from the booked fee shares; refusing to charge "
+                "another fee into an edited balance")
+
     def _require_clock(self, vault, now):
         """The verification clock is not a caller declaration.
 
@@ -746,6 +891,7 @@ class Ledger:
         """ACTIVE -> SETTLING -> SETTLED at the attested price's CET."""
         self._require_terms(vault)
         self._require_funding(vault)
+        self._require_activation(vault)
         allowed = ({"settlement"} if action == "redeem"
                    else {"maturity", "settlement"})
         clock = self._verify_attestation(
@@ -957,6 +1103,7 @@ class Ledger:
                 f"fund needs a PROPOSED vault, not {vault['state']}")
         self._require_terms(vault)
         self._require_funding(vault)
+        self._require_activation(vault)
         if mode not in ("signet", "offline-fixture"):
             raise LedgerError(f"unknown funding mode: {mode}")
         if mode == "offline-fixture" and not (
@@ -1027,6 +1174,8 @@ class Ledger:
         vault = self._vault(vault_id_hex)
         self._require_terms(vault)
         self._require_funding(vault)
+        self._require_activation(vault)
+        self._require_insurance_fund_cents()
         fee_cents = vault["mint_cents"] * MINT_FEE_BPS // 10_000
         self._transition(vault, "ACTIVE", now=now,
                          detail={"mint_fee_cents": fee_cents})
@@ -1042,10 +1191,12 @@ class Ledger:
         vault = self._vault(vault_id_hex)
         self._require_terms(vault)
         self._require_funding(vault)
+        self._require_activation(vault)
         if vault["state"] != "ACTIVE":
             raise LedgerError("stability fee accrues only on an ACTIVE vault")
         if days <= 0:
             raise LedgerError("days must be positive")
+        self._require_insurance_fund_cents()
         fee_cents = (vault["mint_cents"] * STABILITY_FEE_BPS_ANNUAL
                      * days // (10_000 * 365))
         self._charge_fee(vault, "stability", fee_cents,
@@ -1078,6 +1229,10 @@ class Ledger:
         if vault["state"] != "ACTIVE":
             raise LedgerError(
                 f"redeem needs an ACTIVE vault, not {vault['state']}")
+        # The redeem fee is charged after settlement; an edited
+        # fund balance must refuse before the vault settles, not
+        # after.
+        self._require_insurance_fund_cents()
         cet = self._settle_at(vault, attestation, oracle_pubkey32,
                               now, cet_txid, cet_evidence,
                               action="redeem")
@@ -1126,6 +1281,7 @@ class Ledger:
                 f"gap_default needs an ACTIVE vault, not {vault['state']}")
         self._require_terms(vault)
         self._require_funding(vault)
+        self._require_activation(vault)
         if attestation.get("attestation_type") != "default":
             raise LedgerError(
                 "gap_default needs a 'default' attestation, not "
@@ -1211,6 +1367,7 @@ class Ledger:
                 f"roll needs an ACTIVE vault, not {vault['state']}")
         self._require_terms(vault)
         self._require_funding(vault)
+        self._require_activation(vault)
         clock = self._verify_attestation(
             vault, attestation, oracle_pubkey32, now,
             {"roll_check", "settlement", "maturity"})
@@ -1241,7 +1398,10 @@ class Ledger:
             # Pre-validate the new vault's funding BEFORE settling
             # the old vault: fund() refusing afterwards would leave
             # the old vault settled with no successor and the SATD
-            # neither rolled nor marked redeemable.
+            # neither rolled nor marked redeemable. The successor's
+            # activation charges a mint fee, so an edited fund
+            # balance refuses here too, before the old vault settles.
+            self._require_insurance_fund_cents()
             nf = new_funding
             if nf.get("user_txid") == nf.get("hp_txid"):
                 raise LedgerError(
@@ -1373,6 +1533,20 @@ class Ledger:
             "funding_mismatch_vaults": sorted(
                 v["vault_id"] for v in self.data["vaults"].values()
                 if self._funding_mismatches(v)),
+            # Mint/fee accounting that does not re-derive from the
+            # state, mint, and transition log (state edited to
+            # ACTIVE with nothing minted, minted amount or fee
+            # entries edited): fund/activate/accrue/settle/roll/
+            # gap-default refuse these vaults (premise check
+            # 2026-12-13).
+            "activation_mismatch_vaults": sorted(
+                v["vault_id"] for v in self.data["vaults"].values()
+                if self._activation_mismatches(v)),
+            # Fee-income fund balance that is not the sum of the
+            # booked fee shares: fee-charging operations refuse
+            # until it re-derives.
+            "insurance_fund_cents_mismatch":
+                self._insurance_fund_cents_mismatch(),
             "insurance_fund_cents": self.data["insurance_fund_cents"],
             "insurance_fund_sats": self.data["insurance_fund_sats"],
             "haircuts": self.data["haircuts"],

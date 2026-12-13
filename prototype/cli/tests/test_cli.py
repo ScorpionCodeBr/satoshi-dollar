@@ -1297,5 +1297,118 @@ class TestFundingRecordRederivation(unittest.TestCase):
         self.assertEqual(led.status()["funding_mismatch_vaults"], [])
 
 
+class TestActivationRecordRederivation(unittest.TestCase):
+    """Premise check 2026-12-13: activation was trusted as
+    recorded -- editing FUNDED -> ACTIVE (nothing minted, no mint
+    fee, no activation event) redeemed the full CET payout
+    unflagged, and the fee-income fund balance was whatever the
+    record said."""
+
+    def funded(self, led):
+        vault = led.propose(user_pubkey33=USER_PK, hp_pubkey33=HP_PK,
+                            oracle_pubkey32=ORACLE_PK,
+                            mint_cents=MINT_CENTS, p0_cents=P0_CENTS,
+                            created_at=CREATED)
+        led.fund(vault["vault_id"], user_txid="fixture-act-u",
+                 hp_txid="fixture-act-h", user_confirmations=1,
+                 hp_confirmations=1, mode="offline-fixture",
+                 now=CREATED)
+        return vault["vault_id"]
+
+    def test_state_edited_to_active_cannot_redeem(self):
+        led = ledger_mod.Ledger()
+        vid = self.funded(led)
+        record = led.data["vaults"][vid]
+        record["state"] = "ACTIVE"  # minted 0, fees [], no event
+        self.assertEqual(led.status()["activation_mismatch_vaults"],
+                         [vid])
+        with self.assertRaises(ledger_mod.LedgerError):
+            led.redeem(vid, attestation(vid, 9_900_000), ORACLE_PK,
+                       now=CREATED + 3600)
+        self.assertEqual(record["state"], "ACTIVE")
+        self.assertIsNone(record["settlement"])
+        self.assertEqual(record["fees"], [])
+        self.assertEqual(led.data["insurance_fund_cents"], 0)
+
+    def test_edited_minted_and_fees_are_flagged(self):
+        edits = {
+            "minted": lambda r: r.update(
+                satd_minted_cents=r["satd_minted_cents"] * 10),
+            "mint_fee_deleted": lambda r: r.update(fees=[]),
+            "mint_fee_share": lambda r: r["fees"][0].update(
+                to_insurance_fund_cents=0),
+            "extra_fee": lambda r: r["fees"].append(
+                {"kind": "redeem", "fee_cents": 1_000,
+                 "to_insurance_fund_cents": 500}),
+            "fee_note": lambda r: r["fees"][0].update(note="trust me"),
+        }
+        for field, edit in edits.items():
+            led = ledger_mod.Ledger()
+            vault = active_vault(led)
+            vid = vault["vault_id"]
+            edit(led.data["vaults"][vid])
+            self.assertEqual(
+                led.status()["activation_mismatch_vaults"], [vid],
+                field)
+            with self.assertRaises(ledger_mod.LedgerError, msg=field):
+                led.accrue_stability_fee(vid, 7)
+
+    def test_pre_activation_record_must_be_empty(self):
+        led = ledger_mod.Ledger()
+        vid = self.funded(led)
+        led.data["vaults"][vid]["satd_minted_cents"] = 999_000
+        self.assertEqual(led.status()["activation_mismatch_vaults"],
+                         [vid])
+        with self.assertRaises(ledger_mod.LedgerError):
+            led.activate(vid, now=CREATED)
+        self.assertEqual(led.status(vid)["state"], "FUNDED")
+        self.assertEqual(led.data["insurance_fund_cents"], 0)
+        # Cancel stays available: the safe exit for a bad record.
+        led.cancel(vid, now=CREATED)
+        self.assertEqual(led.status(vid)["state"], "CANCELLED")
+
+    def test_edited_fund_balance_refuses_fee_charges(self):
+        led = ledger_mod.Ledger()
+        vault = active_vault(led)
+        vid = vault["vault_id"]
+        led.data["insurance_fund_cents"] += 1_000_000  # no fee booked
+        self.assertTrue(led.status()["insurance_fund_cents_mismatch"])
+        with self.assertRaises(ledger_mod.LedgerError):
+            led.accrue_stability_fee(vid, 7)
+        with self.assertRaises(ledger_mod.LedgerError):
+            led.redeem(vid, attestation(vid, 9_900_000), ORACLE_PK,
+                       now=CREATED + 3600)
+        # Refusal is before settlement: nothing moved.
+        self.assertEqual(led.status(vid)["state"], "ACTIVE")
+        self.assertIsNone(led.status(vid)["settlement"])
+
+    def test_deleted_stability_fee_breaks_fund_balance(self):
+        led = ledger_mod.Ledger()
+        vault = active_vault(led)
+        vid = vault["vault_id"]
+        led.accrue_stability_fee(vid, 7)
+        # The stability amount itself is pinned by no other record;
+        # deleting the entry is caught by the fund balance alone.
+        del led.data["vaults"][vid]["fees"][1]
+        self.assertEqual(led.status()["activation_mismatch_vaults"],
+                         [])
+        self.assertTrue(led.status()["insurance_fund_cents_mismatch"])
+        with self.assertRaises(ledger_mod.LedgerError):
+            led.accrue_stability_fee(vid, 7)
+
+    def test_clean_lifecycle_has_no_activation_mismatch(self):
+        led = ledger_mod.Ledger()
+        vault = active_vault(led)
+        vid = vault["vault_id"]
+        led.accrue_stability_fee(vid, 7)
+        led.redeem(vid, attestation(vid, 9_900_000), ORACLE_PK,
+                   now=CREATED + 3600)
+        status = led.status()
+        self.assertEqual(status["activation_mismatch_vaults"], [])
+        self.assertFalse(status["insurance_fund_cents_mismatch"])
+        # 500 mint share + 115 stability share + 500 redeem share.
+        self.assertEqual(status["insurance_fund_cents"], 1_115)
+
+
 if __name__ == "__main__":
     unittest.main()

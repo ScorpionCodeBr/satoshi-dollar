@@ -325,6 +325,19 @@ prototype/
   exactly the collateral -- before activation, fee accrual,
   settlement, roll, or a fund draw; `status()` flags
   `funding_mismatch_vaults`. WP5 itself still needs faucet coins.
+- **Activation-record re-derivation: done 2026-12-13**
+  (`cli/ledger.py` `_activation_mismatches`, 61 CLI tests).
+  Activation was trusted as recorded: editing a FUNDED vault to
+  ACTIVE (nothing minted, no mint fee, no activation event)
+  redeemed the full CET payout unflagged, and the fee-income fund
+  balance was whatever the record said (both reproduced). A vault
+  past FUNDED now needs exactly the mint/fee accounting its
+  single FUNDED -> ACTIVE event booked, and the fund balance in
+  cents must equal the sum of booked fee shares before another
+  fee is charged; `status()` flags
+  `activation_mismatch_vaults` and
+  `insurance_fund_cents_mismatch`. WP5 itself still needs faucet
+  coins.
 
 ## Build and test
 
