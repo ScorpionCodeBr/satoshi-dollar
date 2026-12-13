@@ -339,6 +339,130 @@ class Ledger:
                 "refusing to fund, mint, settle, roll, or draw the "
                 "insurance fund against an edited record")
 
+    def _funding_mismatches(self, vault):
+        """Every way the recorded funding disagrees with the state,
+        the vault terms, and the transition log; [] when the record
+        is exactly what fund() would have written.
+
+        Premise check 2026-12-13: the state field and the funding
+        record were trusted as recorded, so hand-editing a PROPOSED
+        vault to FUNDED (funding still None) minted the full
+        $9,990 against no lock at all, and downgrading a
+        Signet-funded vault's mode to offline-fixture redeemed it
+        with no CET evidence while the real lock sat untouched --
+        status() flagged neither. The mode decides the CET-evidence
+        and verification-clock gates, so it must be re-derived,
+        never declared: a vault past PROPOSED needs exactly the
+        funding record its single PROPOSED -> FUNDED event booked
+        (mode, both txids, bound address), well-formed for its
+        mode, paying exactly the collateral to the address derived
+        from the keys, with no txid booked anywhere else. Honest
+        limit: rewriting the record and the event together still
+        passes; that is what the node evidence at fund time is for.
+        Never raises, so status() can flag hand-edited state."""
+        def is_int(value):
+            return isinstance(value, int) and not isinstance(value, bool)
+
+        state = vault.get("state")
+        if state not in TRANSITIONS:
+            return ["state"]
+        funding = vault.get("funding")
+        funded_events = [
+            e for e in self.data.get("events") or []
+            if isinstance(e, dict)
+            and e.get("vault_id") == vault.get("vault_id")
+            and e.get("from") == "PROPOSED" and e.get("to") == "FUNDED"]
+        if state == "PROPOSED" or (
+                state == "CANCELLED" and funding is None
+                and not funded_events):
+            # Not yet funded (or cancelled before funding): any
+            # funding record or FUNDED event is unaudited.
+            return [] if funding is None and not funded_events \
+                else ["funding"]
+        mismatches = []
+        if len(funded_events) != 1:
+            mismatches.append("funding_event")
+        if not isinstance(funding, dict):
+            return mismatches + ["funding"]
+        if set(funding) != {"mode", "user_txid", "hp_txid",
+                            "user_confirmations", "hp_confirmations",
+                            "funding_address", "user_output",
+                            "hp_output"}:
+            mismatches.append("funding_fields")
+        mode = funding.get("mode")
+        if mode not in ("signet", "offline-fixture"):
+            mismatches.append("funding_mode")
+        user_txid, hp_txid = funding.get("user_txid"), \
+            funding.get("hp_txid")
+        for role, txid in (("user", user_txid), ("hp", hp_txid)):
+            if not isinstance(txid, str) or not txid:
+                mismatches.append(f"{role}_txid")
+            elif mode == "offline-fixture" \
+                    and not txid.startswith("fixture-"):
+                mismatches.append(f"{role}_txid")
+            elif mode == "signet" and not (
+                    len(txid) == 64 and txid == txid.lower() and all(
+                        c in "0123456789abcdef" for c in txid)):
+                mismatches.append(f"{role}_txid")
+        if isinstance(user_txid, str) and user_txid == hp_txid:
+            mismatches.append("funding_txids")
+        for role in ("user", "hp"):
+            if not is_int(funding.get(f"{role}_confirmations")) \
+                    or funding[f"{role}_confirmations"] < 1:
+                mismatches.append(f"{role}_confirmations")
+        try:
+            bound = vault_address.funding_address(
+                bytes.fromhex(vault.get("user_pubkey") or ""),
+                bytes.fromhex(vault.get("hp_pubkey") or ""))["address"]
+        except (ValueError, vault_address.VaultAddressError):
+            bound = None
+        if bound is None or funding.get("funding_address") != bound:
+            mismatches.append("funding_address")
+        mint, p0 = vault.get("mint_cents"), vault.get("p0_cents")
+        collateral = collateral_sats(mint, p0) if (
+            is_int(mint) and is_int(p0) and mint > 0 and p0 > 0) else None
+        for role in ("user", "hp"):
+            output = funding.get(f"{role}_output")
+            if output is None:
+                if mode == "signet":
+                    mismatches.append(f"{role}_output")
+                continue
+            if not isinstance(output, dict) \
+                    or set(output) != {"address", "sats", "vout"} \
+                    or output.get("address") != bound \
+                    or output.get("sats") != collateral \
+                    or not is_int(output.get("vout")) \
+                    or output["vout"] < 0:
+                mismatches.append(f"{role}_output")
+        if len(funded_events) == 1:
+            event = funded_events[0]
+            if event.get("txids") != {"user_funding": user_txid,
+                                      "hp_funding": hp_txid} \
+                    or event.get("detail") != {
+                        "mode": mode, "funding_address": bound}:
+                mismatches.append("funding_event")
+        booked = self._booked_txids()
+        for txid in (user_txid, hp_txid):
+            holders = booked.get(txid) or []
+            if len(holders) > 1:
+                mismatches.append("duplicate_txid")
+                break
+        return mismatches
+
+    def _require_funding(self, vault):
+        """Refuse to mint, accrue, settle, roll, or draw the fund
+        against a funding record that does not re-derive (see
+        _funding_mismatches), state unchanged. Cancel is exempt:
+        it is the safe exit for a bad record."""
+        mismatches = self._funding_mismatches(vault)
+        if mismatches:
+            raise LedgerError(
+                "vault funding record does not re-derive from the "
+                "state, terms, and transition log: "
+                f"{', '.join(mismatches)}; refusing to mint, "
+                "settle, roll, or draw the insurance fund against "
+                "an edited record")
+
     def _require_clock(self, vault, now):
         """The verification clock is not a caller declaration.
 
@@ -621,6 +745,7 @@ class Ledger:
                    manual=False):
         """ACTIVE -> SETTLING -> SETTLED at the attested price's CET."""
         self._require_terms(vault)
+        self._require_funding(vault)
         allowed = ({"settlement"} if action == "redeem"
                    else {"maturity", "settlement"})
         clock = self._verify_attestation(
@@ -756,11 +881,11 @@ class Ledger:
             for role in ("user_txid", "hp_txid"):
                 if funding.get(role):
                     booked.setdefault(funding[role], []).append(
-                        (v["vault_id"], role))
+                        (v.get("vault_id"), role))
             settlement = v.get("settlement") or {}
             if settlement.get("cet_txid"):
                 booked.setdefault(settlement["cet_txid"], []).append(
-                    (v["vault_id"], "cet_txid"))
+                    (v.get("vault_id"), "cet_txid"))
         return booked
 
     def _check_txid_free(self, txid, role):
@@ -831,6 +956,7 @@ class Ledger:
             raise LedgerError(
                 f"fund needs a PROPOSED vault, not {vault['state']}")
         self._require_terms(vault)
+        self._require_funding(vault)
         if mode not in ("signet", "offline-fixture"):
             raise LedgerError(f"unknown funding mode: {mode}")
         if mode == "offline-fixture" and not (
@@ -900,6 +1026,7 @@ class Ledger:
         """FUNDED -> ACTIVE; mints M minus the 0.10% mint fee."""
         vault = self._vault(vault_id_hex)
         self._require_terms(vault)
+        self._require_funding(vault)
         fee_cents = vault["mint_cents"] * MINT_FEE_BPS // 10_000
         self._transition(vault, "ACTIVE", now=now,
                          detail={"mint_fee_cents": fee_cents})
@@ -914,6 +1041,7 @@ class Ledger:
         (300 bps annual default; 20% to the insurance fund)."""
         vault = self._vault(vault_id_hex)
         self._require_terms(vault)
+        self._require_funding(vault)
         if vault["state"] != "ACTIVE":
             raise LedgerError("stability fee accrues only on an ACTIVE vault")
         if days <= 0:
@@ -997,6 +1125,7 @@ class Ledger:
             raise LedgerError(
                 f"gap_default needs an ACTIVE vault, not {vault['state']}")
         self._require_terms(vault)
+        self._require_funding(vault)
         if attestation.get("attestation_type") != "default":
             raise LedgerError(
                 "gap_default needs a 'default' attestation, not "
@@ -1081,6 +1210,7 @@ class Ledger:
             raise LedgerError(
                 f"roll needs an ACTIVE vault, not {vault['state']}")
         self._require_terms(vault)
+        self._require_funding(vault)
         clock = self._verify_attestation(
             vault, attestation, oracle_pubkey32, now,
             {"roll_check", "settlement", "maturity"})
@@ -1234,6 +1364,15 @@ class Ledger:
                 and (v.get("funding") or {}).get("mode") == "signet"
                 and not (v.get("settlement") or {}).get(
                     "cet_evidence")),
+            # Funding records that do not re-derive from the state,
+            # terms, and transition log (state edited to FUNDED with
+            # no lock, signet mode downgraded to offline-fixture,
+            # txids/outputs edited): activate/settle/roll/
+            # gap-default refuse these vaults (premise check
+            # 2026-12-13).
+            "funding_mismatch_vaults": sorted(
+                v["vault_id"] for v in self.data["vaults"].values()
+                if self._funding_mismatches(v)),
             "insurance_fund_cents": self.data["insurance_fund_cents"],
             "insurance_fund_sats": self.data["insurance_fund_sats"],
             "haircuts": self.data["haircuts"],

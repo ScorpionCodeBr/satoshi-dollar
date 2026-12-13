@@ -1194,5 +1194,108 @@ class TestTermsRederivation(unittest.TestCase):
         self.assertEqual(led.status()["terms_mismatch_vaults"], [])
 
 
+class TestFundingRecordRederivation(unittest.TestCase):
+    """Premise check 2026-12-13: the state field and the funding
+    record were trusted as recorded -- editing PROPOSED -> FUNDED
+    minted against no lock, and downgrading a Signet vault's mode
+    to offline-fixture redeemed it with no CET evidence."""
+
+    def propose(self, led, created_at=CREATED):
+        return led.propose(user_pubkey33=USER_PK, hp_pubkey33=HP_PK,
+                           oracle_pubkey32=ORACLE_PK,
+                           mint_cents=MINT_CENTS, p0_cents=P0_CENTS,
+                           created_at=created_at)
+
+    def signet_active(self, led):
+        vault = self.propose(led)
+        output = {"address": vault["funding_address"],
+                  "sats": vault["collateral_sats_per_side"], "vout": 0}
+        led.fund(vault["vault_id"], user_txid="a" * 64,
+                 hp_txid="b" * 64, user_confirmations=1,
+                 hp_confirmations=1, mode="signet", now=CREATED,
+                 user_funding_output=output,
+                 hp_funding_output=dict(output, vout=1))
+        led.activate(vault["vault_id"], now=CREATED)
+        return vault["vault_id"]
+
+    def test_state_edited_to_funded_cannot_mint(self):
+        led = ledger_mod.Ledger()
+        vault = self.propose(led)
+        vid = vault["vault_id"]
+        led.data["vaults"][vid]["state"] = "FUNDED"  # funding still None
+        self.assertEqual(led.status()["funding_mismatch_vaults"], [vid])
+        with self.assertRaises(ledger_mod.LedgerError):
+            led.activate(vid, now=CREATED)
+        record = led.status(vid)
+        self.assertEqual(record["state"], "FUNDED")
+        self.assertEqual(record["satd_minted_cents"], 0)
+        self.assertEqual(led.data["insurance_fund_cents"], 0)
+        # Cancel stays available: the safe exit for a bad record.
+        led.cancel(vid, now=CREATED)
+        self.assertEqual(record["state"], "CANCELLED")
+
+    def test_signet_mode_downgrade_cannot_redeem(self):
+        led = ledger_mod.Ledger()
+        vid = self.signet_active(led)
+        led.data["vaults"][vid]["funding"]["mode"] = "offline-fixture"
+        self.assertEqual(led.status()["funding_mismatch_vaults"], [vid])
+        with self.assertRaises(ledger_mod.LedgerError):
+            led.redeem(vid, attestation(vid, 9_900_000), ORACLE_PK,
+                       now=CREATED + 3600)
+        self.assertEqual(led.status(vid)["state"], "ACTIVE")
+        self.assertIsNone(led.status(vid)["settlement"])
+
+    def test_edited_funding_fields_are_flagged(self):
+        edits = {
+            "user_txid": lambda f: f.update(user_txid="c" * 64),
+            "user_confirmations": lambda f: f.update(
+                user_confirmations=0),
+            "funding_address": lambda f: f.update(
+                funding_address="tb1p" + "q" * 58),
+            "user_output": lambda f: f["user_output"].update(
+                sats=f["user_output"]["sats"] - 1),
+            "extra_field": lambda f: f.update(note="trust me"),
+        }
+        for field, edit in edits.items():
+            led = ledger_mod.Ledger()
+            vid = self.signet_active(led)
+            edit(led.data["vaults"][vid]["funding"])
+            self.assertEqual(
+                led.status()["funding_mismatch_vaults"], [vid], field)
+            with self.assertRaises(ledger_mod.LedgerError, msg=field):
+                led.accrue_stability_fee(vid, 7)
+
+    def test_hand_written_funding_cannot_be_overwritten_by_fund(self):
+        led = ledger_mod.Ledger()
+        vault = self.propose(led)
+        vid = vault["vault_id"]
+        led.data["vaults"][vid]["funding"] = {"mode": "signet"}
+        self.assertEqual(led.status()["funding_mismatch_vaults"], [vid])
+        with self.assertRaises(ledger_mod.LedgerError):
+            led.fund(vid, user_txid="fixture-user-x",
+                     hp_txid="fixture-hp-x", user_confirmations=1,
+                     hp_confirmations=1, mode="offline-fixture",
+                     now=CREATED)
+        self.assertEqual(led.status(vid)["state"], "PROPOSED")
+
+    def test_duplicated_funding_txid_flags_both_vaults(self):
+        led = ledger_mod.Ledger()
+        first = active_vault(led)
+        second = active_vault(led, created_at=CREATED + 1)
+        led.data["vaults"][second["vault_id"]]["funding"][
+            "user_txid"] = first["funding"]["user_txid"]
+        self.assertEqual(
+            led.status()["funding_mismatch_vaults"],
+            sorted([first["vault_id"], second["vault_id"]]))
+
+    def test_clean_lifecycle_has_no_funding_mismatch(self):
+        led = ledger_mod.Ledger()
+        vault = active_vault(led)
+        led.redeem(vault["vault_id"],
+                   attestation(vault["vault_id"], 9_900_000),
+                   ORACLE_PK, now=CREATED + 3600)
+        self.assertEqual(led.status()["funding_mismatch_vaults"], [])
+
+
 if __name__ == "__main__":
     unittest.main()

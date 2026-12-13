@@ -313,6 +313,18 @@ prototype/
   $82,125 as 1-hour TWAPs. Both signing paths now refuse fewer
   than 60 distinct samples or any gap over 120s. 39 oracle tests.
   WP5 itself still needs faucet coins.
+- **Funding-record re-derivation: done 2026-12-13**
+  (`cli/ledger.py` `_funding_mismatches`, 55 CLI tests). The state
+  field and funding record were trusted as recorded: editing a
+  PROPOSED vault to FUNDED minted $9,990 against no lock, and
+  downgrading a Signet-funded vault's mode to offline-fixture
+  redeemed it with no CET evidence while the lock sat untouched
+  (both reproduced, neither flagged). A vault past PROPOSED now
+  needs exactly the funding record its single PROPOSED -> FUNDED
+  event booked -- mode, both txids, bound address, outputs paying
+  exactly the collateral -- before activation, fee accrual,
+  settlement, roll, or a fund draw; `status()` flags
+  `funding_mismatch_vaults`. WP5 itself still needs faucet coins.
 
 ## Build and test
 

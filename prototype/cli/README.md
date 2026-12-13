@@ -145,11 +145,27 @@ Signet-looking settlement. `status` flags
 `settled_without_cet_evidence_vaults` in pre-guard or hand-edited
 state.
 
+## Funding-record re-derivation (2026-12-13 premise check)
+
+The state field and the funding record were trusted as recorded:
+editing a PROPOSED vault to FUNDED minted against no lock, and
+downgrading a Signet-funded vault's mode to offline-fixture
+redeemed it with no CET evidence. The mode decides the
+CET-evidence and verification-clock gates, so it is now
+re-derived, never declared: a vault past PROPOSED must carry
+exactly the funding record its single PROPOSED -> FUNDED event
+booked (mode, both txids, bound address, outputs paying exactly
+the collateral to the derived funding address, no txid booked
+elsewhere) before activation, fee accrual, settlement, roll, or
+a fund draw. `status` flags `funding_mismatch_vaults`. Honest
+limit: rewriting the record and the event together still passes;
+that is what the node evidence at fund time is for.
+
 ## Tests
 
 ```
 cd prototype/cli
-python3 -m unittest discover -s tests -v   # 35 tests, no network
+python3 -m unittest discover -s tests -v   # 55 tests, no network
 ```
 
 Test keys in the tests are the integers 1, 2, 3 as secrets — public,
