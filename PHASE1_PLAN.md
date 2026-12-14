@@ -1042,6 +1042,32 @@ extra fields, non-64-hex or out-of-range secrets refuse
 cleanly, never a traceback, never echoing the secret).
 45 oracle tests (was 44). WP5 itself still needs faucet coins.
 
+**Oracle event-state gate DONE 2026-12-13**
+(`prototype/satd-oracle/attest.py` `_load_event` / `_write_event` /
+`cmd_announce` / `cmd_attest_outcome`): premise finding — the burn
+that stops a second outcome under one nonce was only as strong as
+a plain `json.load` of the event file, and only `status` was read:
+a hand-edited burned state carrying `"status": "attested"` first
+and `"status": "announced"` second loaded last-wins as announced,
+the burn was undone, and a second outcome attested under the same
+nonce (reproduced end to end; two signatures under one nonce leak
+the oracle secret). Extra fields, a copied announcement for
+another vault, and a nonce secret not deriving the announced
+point also passed the loader, malformed files crashed with a
+traceback, the burn write was neither fsynced nor created mode
+0600 (a crash could resurrect the announced state after the
+signature was released), and announce overwrote through a
+predictable temp path. The loader now refuses anything but
+exactly the writer's state for its status (strict JSON, no
+duplicate keys), bound to this vault and the loaded oracle key,
+with the nonce secret in range and deriving the announced point;
+announce creates the state exclusively (`os.link`, dangling
+symlink counts as existing) and every event write is a 0600 temp
+file fsynced before it takes the event's name, directory fsynced
+after. 46 oracle tests (was 45). WP5 itself still needs faucet
+coins (node restarted 2026-12-13, Signet block 0, `satd-user` /
+`satd-hp` re-checked: 0 sats both sides).
+
 ### WP6 — Gap-crash and insurance-fund draw demonstration
 
 Demonstrate the failure path that the fund exists for, on the local ledger

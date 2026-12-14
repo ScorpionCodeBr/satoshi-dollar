@@ -29,15 +29,19 @@ Usage (run from prototype/satd-oracle/):
       CET under T(m) = R + e(m)*P derived from this announcement.
       The nonce secret stays outside the repo
       (~/.config/satd-oracle/events/, mode 0600), one event per
-      vault; announcing twice for the same vault is refused.
+      vault; announcing twice for the same vault is refused and
+      the state file is created exclusively, never overwritten.
   python3 attest.py attest-outcome --vault-id HEX --p0-cents N [--price-cents N]
       Attest the outcome for the 1-hour TWAP price (or, with
       --price-cents, a crafted rehearsal price, labelled as such):
       sign the nearest CET step's outcome message with the
       announced nonce. The signature scalar adapts exactly that
-      step's CET. The event is burned before the signature is
-      released — a second outcome under one nonce would leak the
-      oracle secret, so it is refused, always.
+      step's CET. The event is burned (durably, fsynced) before
+      the signature is released — a second outcome under one
+      nonce would leak the oracle secret, so it is refused,
+      always. The event state is loaded strictly: a hand-edited
+      or duplicate-key state that tries to un-burn the event
+      refuses instead of attesting.
   python3 attest.py verify-outcome --file outcome.json \
       --announcement announcement.json --p0-cents N
       Check an outcome attestation against its announcement:
@@ -51,6 +55,7 @@ import json
 import math
 import os
 import sys
+import tempfile
 import time
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
@@ -369,21 +374,143 @@ def _event_path(vault_id_hex):
     return os.path.join(EVENTS_DIR, f"{vault_id_hex.lower()}.json")
 
 
-def _write_event(path, state):
+def _write_event(path, state, exclusive=False):
+    """Persist one event state durably, mode 0600 from creation.
+
+    The burn record is the only thing standing between one
+    outcome attestation and a second one under the same nonce
+    (which leaks the oracle secret), so it must survive a crash:
+    the temp file is created 0600 (`mkstemp`, never briefly
+    world-readable and never a pre-planted symlink), fsynced
+    before it takes the event's name, and the directory is
+    fsynced after. With `exclusive=True` (announce) the state
+    takes its name via `os.link`, which refuses if the name
+    already exists — a racing or repeated announce can never
+    overwrite a nonce secret CETs may already be signed under.
+    The burn write replaces, atomically, the announced state."""
     os.makedirs(EVENTS_DIR, exist_ok=True)
     os.chmod(EVENTS_DIR, 0o700)
-    tmp = path + ".tmp"
-    with open(tmp, "w") as f:
-        json.dump(state, f, indent=2, sort_keys=True)
-    os.chmod(tmp, 0o600)
-    os.replace(tmp, path)
+    fd, tmp = tempfile.mkstemp(dir=EVENTS_DIR, prefix=".event-",
+                               suffix=".tmp")
+    try:
+        with os.fdopen(fd, "w") as f:
+            json.dump(state, f, indent=2, sort_keys=True)
+            f.flush()
+            os.fsync(f.fileno())
+        if exclusive:
+            try:
+                os.link(tmp, path)
+            except FileExistsError:
+                sys.exit(
+                    "REFUSE TO ANNOUNCE: an event already exists for "
+                    "this vault (created concurrently); it was not "
+                    "overwritten.")
+        else:
+            os.replace(tmp, path)
+            tmp = None
+        dir_fd = os.open(EVENTS_DIR, os.O_RDONLY)
+        try:
+            os.fsync(dir_fd)
+        finally:
+            os.close(dir_fd)
+    finally:
+        if tmp is not None:
+            try:
+                os.unlink(tmp)
+            except OSError:
+                pass
+
+
+def _load_event(path, vault_id_hex, oracle_pub):
+    """The event state, exactly as `announce`/the burn wrote it.
+
+    Premise check 2026-12-13: the loader was a plain `json.load`
+    and only `status` was read, so a hand-edited state carrying
+    `"status": "attested"` first and `"status": "announced"`
+    second loaded last-wins as announced — the burn was undone
+    and a second outcome attested under the same nonce
+    (reproduced end to end; two signatures under one nonce leak
+    the oracle secret). Extra fields, a copied announcement for
+    another vault, and a nonce secret that does not match the
+    announced point likewise passed until self-verification
+    happened to catch them, and malformed files crashed with a
+    traceback. The burn record is a signing input: strict JSON
+    (no duplicate keys, no non-finite constants), exactly the
+    writer's fields for its status, the announcement bound to
+    this vault and the loaded oracle key, and the nonce secret
+    in range and deriving the announced nonce point. Any doubt
+    refuses; the refusal never echoes the nonce secret."""
+    try:
+        with open(path) as f:
+            state = json.load(
+                f, object_pairs_hook=_strict_json_object,
+                parse_constant=_reject_json_constant)
+    except (OSError, ValueError) as exc:
+        sys.exit(f"REFUSE TO ATTEST: cannot read event state "
+                 f"{path}: {exc}")
+    if not isinstance(state, dict):
+        sys.exit("REFUSE TO ATTEST: event state is not a JSON object")
+    status = state.get("status")
+    announced_fields = {"announcement", "nonce_secret_hex", "status"}
+    attested_fields = announced_fields | {
+        "attested_cet_step", "attested_price_usd_cents"}
+    if status == "announced" and set(state) != announced_fields:
+        sys.exit("REFUSE TO ATTEST: announced event state is not "
+                 "exactly the object announce writes")
+    if status == "attested" and set(state) != attested_fields:
+        sys.exit("REFUSE TO ATTEST: attested event state is not "
+                 "exactly the object the burn writes")
+    if status not in ("announced", "attested"):
+        sys.exit(f"REFUSE TO ATTEST: event status {status!r} is "
+                 "neither announced nor attested")
+    announcement = state["announcement"]
+    if not isinstance(announcement, dict) or set(announcement) != {
+            "version", "vault_id", "oracle_pubkey", "nonce_point"}:
+        sys.exit("REFUSE TO ATTEST: announcement is not exactly "
+                 "the object announce writes")
+    version = announcement["version"]
+    if isinstance(version, bool) \
+            or version != oracle.ATTESTATION_VERSION:
+        sys.exit("REFUSE TO ATTEST: announcement version is not "
+                 f"{oracle.ATTESTATION_VERSION}")
+    if announcement["vault_id"] != vault_id_hex.lower():
+        sys.exit("REFUSE TO ATTEST: announcement is for a "
+                 "different vault than the event file")
+    if announcement["oracle_pubkey"] != oracle_pub.hex():
+        sys.exit("REFUSE TO ATTEST: announced oracle key does not "
+                 "match the loaded oracle key")
+    nonce_hex = state["nonce_secret_hex"]
+    if not isinstance(nonce_hex, str) or len(nonce_hex) != 64 \
+            or any(c not in "0123456789abcdef" for c in nonce_hex):
+        sys.exit("REFUSE TO ATTEST: nonce_secret_hex is not the "
+                 "64 lowercase hex digits announce writes")
+    try:
+        nonce_point = pubkey_from_secret(bytes.fromhex(nonce_hex))
+    except ValueError:
+        sys.exit("REFUSE TO ATTEST: nonce secret is out of "
+                 "secp256k1 range")
+    if nonce_point.hex() != announcement["nonce_point"]:
+        sys.exit("REFUSE TO ATTEST: nonce secret does not derive "
+                 "the announced nonce point")
+    if status == "attested":
+        step = state["attested_cet_step"]
+        price = state["attested_price_usd_cents"]
+        if isinstance(step, bool) or not isinstance(step, int) \
+                or not 0 <= step < oracle.CET_COUNT:
+            sys.exit("REFUSE TO ATTEST: attested_cet_step is not "
+                     "a CET step")
+        if isinstance(price, bool) or not isinstance(price, int) \
+                or price <= 0:
+            sys.exit("REFUSE TO ATTEST: attested_price_usd_cents "
+                     "is not a positive integer")
+    return state
 
 
 def cmd_announce(args):
     secret = _load_key()
-    vault_id = bytes.fromhex(args.vault_id)
     path = _event_path(args.vault_id)
-    if os.path.exists(path):
+    vault_id = bytes.fromhex(args.vault_id)
+    if os.path.lexists(path):
         sys.exit(
             "REFUSE TO ANNOUNCE: an event already exists for this vault. "
             "CETs may already be adaptor-signed under its nonce point; "
@@ -397,12 +524,13 @@ def cmd_announce(args):
         except ValueError:
             continue  # out-of-range nonce secret; draw again
     # State first, announcement second: never publish an R whose
-    # nonce secret was not durably stored.
+    # nonce secret was not durably stored. Exclusive: the state
+    # file takes its name only if no event exists yet.
     _write_event(path, {
         "announcement": announcement,
         "nonce_secret_hex": nonce_secret.hex(),
         "status": "announced",
-    })
+    }, exclusive=True)
     os.makedirs(RUNS_DIR, exist_ok=True)
     out = os.path.join(RUNS_DIR, f"announcement-{args.vault_id.lower()}.json")
     with open(out, "w") as f:
@@ -415,20 +543,17 @@ def cmd_announce(args):
 
 def cmd_attest_outcome(args):
     secret = _load_key()
-    vault_id = bytes.fromhex(args.vault_id)
     path = _event_path(args.vault_id)
-    if not os.path.exists(path):
+    vault_id = bytes.fromhex(args.vault_id)
+    if not os.path.lexists(path):
         sys.exit("no announced event for this vault: run `announce` first")
-    with open(path) as f:
-        state = json.load(f)
-    if state.get("status") != "announced":
+    state = _load_event(path, args.vault_id, pubkey_from_secret(secret))
+    if state["status"] != "announced":
         sys.exit(
             "REFUSE TO ATTEST: this event was already attested. A second "
             "outcome under one nonce leaks the oracle secret."
         )
     announcement = state["announcement"]
-    if announcement["oracle_pubkey"] != pubkey_from_secret(secret).hex():
-        sys.exit("announced oracle key does not match the loaded oracle key")
     price_attestation = None
     if args.price_cents is not None:
         price_cents = args.price_cents

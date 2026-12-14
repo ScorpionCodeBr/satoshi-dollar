@@ -686,6 +686,121 @@ class TestOutcomeAttestation(unittest.TestCase):
                 evidence = f.read()
             self.assertNotIn("nonce_secret", evidence)
 
+    def test_cli_event_state_cannot_be_unburned_or_forged(self):
+        # Premise check 2026-12-13: the event state was loaded
+        # with a plain json.load and only `status` was read, so
+        # a hand-edited burned state carrying
+        # `"status": "attested"` first and `"status": "announced"`
+        # second loaded last-wins as announced — the burn was
+        # undone and a second outcome attested under the same
+        # nonce (reproduced end to end; two signatures under one
+        # nonce leak the oracle secret). The loader now refuses
+        # anything but exactly the writer's state, bound to this
+        # vault, the loaded oracle key, and a nonce secret that
+        # derives the announced point; announce creates the
+        # state exclusively and never overwrites an existing
+        # (even malformed or dangling-symlink) event file.
+        import glob
+        import stat
+        import subprocess
+        import tempfile
+        here = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+        with tempfile.TemporaryDirectory() as tmp:
+            env = dict(os.environ, HOME=tmp,
+                       SATD_ORACLE_RUNS_DIR=os.path.join(tmp, "runs"))
+
+            def run(*argv):
+                return subprocess.run(
+                    [sys.executable, os.path.join(here, "attest.py"), *argv],
+                    capture_output=True, text=True, env=env)
+
+            def attest():
+                return run("attest-outcome", "--vault-id", vid,
+                           "--p0-cents", str(self.P0),
+                           "--price-cents", "9900000")
+
+            self.assertEqual(run("keygen").returncode, 0)
+            vid = self.VAULT_ID.hex()
+            events = os.path.join(
+                tmp, ".config", "satd-oracle", "events")
+            event_file = os.path.join(events, vid + ".json")
+            # A dangling symlink is an existing event name:
+            # announce refuses and leaves it untouched.
+            os.makedirs(events)
+            os.symlink(os.path.join(tmp, "nowhere"), event_file)
+            refused = run("announce", "--vault-id", vid)
+            self.assertNotEqual(refused.returncode, 0)
+            self.assertTrue(os.path.islink(event_file))
+            os.unlink(event_file)
+            self.assertEqual(
+                run("announce", "--vault-id", vid).returncode, 0)
+            self.assertEqual(
+                stat.S_IMODE(os.stat(event_file).st_mode), 0o600)
+            with open(event_file) as f:
+                announced_raw = f.read()
+            announced = json.loads(announced_raw)
+            other_vault = dict(
+                announced,
+                announcement=dict(announced["announcement"],
+                                  vault_id=(bytes(32)).hex()))
+            wrong_nonce = dict(
+                announced, nonce_secret_hex=SECRET_4.hex())
+            forged = (
+                # Duplicate status: the un-burn spelling.
+                '{"status": "attested", "status": "announced", '
+                '"announcement": %s, "nonce_secret_hex": "%s"}'
+                % (json.dumps(announced["announcement"]),
+                   announced["nonce_secret_hex"]),
+                json.dumps(dict(announced, note="unaudited")),
+                json.dumps(dict(announced, status="pending")),
+                json.dumps(other_vault),
+                json.dumps(wrong_nonce),
+                json.dumps(dict(announced,
+                                nonce_secret_hex="00" * 32)),
+                "not json",
+                "[]",
+            )
+            for raw in forged:
+                with open(event_file, "w") as f:
+                    f.write(raw)
+                refused = attest()
+                self.assertNotEqual(refused.returncode, 0, raw)
+                self.assertIn("REFUSE TO ATTEST",
+                              refused.stdout + refused.stderr)
+                self.assertNotIn("Traceback",
+                                 refused.stdout + refused.stderr)
+                self.assertNotIn(announced["nonce_secret_hex"],
+                                 refused.stdout + refused.stderr)
+            self.assertEqual(
+                glob.glob(os.path.join(tmp, "runs", "outcome-*.json")),
+                [])
+            # The genuine announced state still attests, once.
+            with open(event_file, "w") as f:
+                f.write(announced_raw)
+            self.assertEqual(attest().returncode, 0)
+            with open(event_file) as f:
+                burned = json.load(f)
+            self.assertEqual(burned["status"], "attested")
+            # The reproduced un-burn now refuses, and so does a
+            # burned state missing its burn fields.
+            unburn = (
+                '{"status": "attested", "status": "announced", '
+                '"announcement": %s, "nonce_secret_hex": "%s"}'
+                % (json.dumps(burned["announcement"]),
+                   burned["nonce_secret_hex"]))
+            for raw in (unburn, json.dumps(
+                    {k: v for k, v in burned.items()
+                     if k != "attested_cet_step"})):
+                with open(event_file, "w") as f:
+                    f.write(raw)
+                refused = attest()
+                self.assertNotEqual(refused.returncode, 0, raw)
+                self.assertIn("REFUSE TO ATTEST",
+                              refused.stdout + refused.stderr)
+            self.assertEqual(
+                len(glob.glob(os.path.join(tmp, "runs",
+                                           "outcome-*.json"))), 1)
+
     def test_cli_keygen_refuses_to_overwrite_oracle_key(self):
         # Premise check 2026-12-13: keygen ran twice and silently
         # replaced the oracle key, orphaning vaults that pinned

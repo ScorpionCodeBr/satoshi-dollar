@@ -484,6 +484,20 @@ prototype/
   an in-range secret validated before writing, and the loader
   refuses anything but exactly the object keygen writes.
   WP5 itself still needs faucet coins.
+- **Oracle event-state gate: done 2026-12-13**
+  (`satd-oracle/attest.py` `_load_event` / `_write_event`, 46
+  oracle tests). The burn stopping a second outcome under one
+  nonce was loaded with a plain `json.load` reading only
+  `status`: a burned state with `"status": "attested"` first
+  and `"status": "announced"` second loaded last-wins as
+  announced, un-burning the event for a second attestation
+  under the same nonce (which leaks the oracle secret;
+  reproduced). The loader now refuses anything but exactly
+  the writer's state, bound to the vault, the oracle key, and
+  a nonce secret deriving the announced point; announce
+  creates the state exclusively and every event write is
+  fsynced at mode 0600 before it takes the event's name.
+  WP5 itself still needs faucet coins.
 
 ## Build and test
 

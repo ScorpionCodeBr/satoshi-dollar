@@ -40,9 +40,12 @@ python3 attest.py verify-outcome --file runs/<outcome>.json \
   nonce point `R` per vault before funding, then signs the nearest
   CET step's outcome message with that nonce — the signature scalar
   adapts exactly that step's CET, and the oracle secret is never
-  revealed. One event per vault; the event is burned before the
-  signature is released, so a second outcome under one nonce (which
-  would leak the oracle secret) is refused always. Cross-checked
+  revealed. One event per vault; the event is burned durably
+  (fsynced, mode 0600) before the signature is released, so a
+  second outcome under one nonce (which would leak the oracle
+  secret) is refused always — including a hand-edited event
+  state that tries to un-burn it, which the strict loader
+  refuses. Cross-checked
   byte for byte against the Rust `satd-vault` oracle module.
 
 ## Live status (2026-12-11)

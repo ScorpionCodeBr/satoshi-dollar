@@ -457,9 +457,12 @@ re-issue §5.3 price evidence, but it can never re-attest an outcome for
 CETs already pre-signed under the burned `R`; a conflicting outcome
 signature is proof of oracle compromise and routes the vault to the
 §5.5 fallback / refund path, not to a fresh attestation. The Phase 1
-service enforces this by burning the event state before releasing the
-signature (fail closed: a crash after the burn leaves the vault to the
-fallback, which is recoverable; a leaked oracle secret is not).
+service enforces this by burning the event state durably (fsynced,
+mode 0600) before releasing the signature, and by loading that state
+strictly — a hand-edited or duplicate-key state that tries to
+un-burn the event refuses instead of attesting (fail closed: a crash
+after the burn leaves the vault to the fallback, which is
+recoverable; a leaked oracle secret is not).
 
 ### 5.4 Circuit breaker (automatic, no human in the loop)
 
