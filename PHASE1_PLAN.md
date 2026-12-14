@@ -1419,6 +1419,31 @@ mid-read refuses for a rerun instead of pairing a height with a
 re-checked 0/0. 122 CLI tests (was 119). WP5 itself still needs
 faucet coins.
 
+**Confirmation gate DONE 2026-12-14**
+(`prototype/cli/satd.py` `signet-tx`): premise finding — after
+`broadcast`, WP5 says "wait for >= 1 confirmation" (WP1 test
+payment, funding pair, CET) but no tool read that state: a
+manual curl nothing checked, or retrying `fund`/`settle` until
+the evidence gate stops refusing. Neither distinguishes
+confirmed, mempool at 0 confirmations, and not known to the
+API at all (never broadcast, dropped for a low fee, or a
+wrong txid pasted) — the last waits forever if read as the
+second. `signet-tx` (pinned public API only, explicit
+`--signet-source public-api`; the node source refuses, since
+a confirmed tx reads as unknown on the unsynced node)
+reports all three states per txid, derives confirmations
+from block height against the tip, cross-checks a confirmed
+tx's block hash/height/time against that block's own record,
+refuses an unconfirmed answer carrying block fields or a
+block above the tip, and carries fee/vsize so a stuck tx
+shows its fee rate; `--require-confirmations N` prints every
+status, then refuses naming each shortfall, unknown as
+unknown. Live-checked 2026-12-14: tip block 335113's
+coinbase at 1 confirmation with its block record agreeing,
+an all-zero txid reported unknown and refusing the
+requirement as unknown; both WP5 wallets re-checked 0/0.
+125 CLI tests (was 122). WP5 itself still needs faucet coins.
+
 ### WP6 — Gap-crash and insurance-fund draw demonstration
 
 Demonstrate the failure path that the fund exists for, on the local ledger

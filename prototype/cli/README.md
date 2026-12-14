@@ -37,6 +37,8 @@ python3 satd.py --signet-source public-api broadcast \
 python3 satd.py --signet-source public-api signet-balance \
     [--require-sats N] <tb1... address> [<tb1... address> ...]
 python3 satd.py --signet-source public-api signet-tip
+python3 satd.py --signet-source public-api signet-tx \
+    [--require-confirmations N] <txid> [<txid> ...]
 ```
 
 `broadcast` is the one network-writing command (WP5): it submits
@@ -76,6 +78,21 @@ for a rerun. Public API only, chosen explicitly: a locktime
 derived from the local node's block-0 height is already past
 on the real chain, so the joint refund would be spendable as
 soon as funding confirms. No ledger is loaded.
+
+`signet-tx` is the WP5 confirmation read (RUNBOOK section 5
+steps 1, 3, 4): each txid's state from the pinned public API
+-- `known` / `confirmed` / `confirmations` (derived from
+block height against the tip), block height/hash/time
+cross-checked against that block's own record, fee and vsize
+so a stuck mempool tx shows its fee rate. The three states
+stay distinct: confirmed, mempool at 0 confirmations, and
+not known to the API at all (never broadcast, dropped, or a
+wrong txid), which must never read as a wait.
+`--require-confirmations N` prints every status, then
+refuses unless each tx is known with at least N
+confirmations. Public API only, chosen explicitly: on the
+unsynced local node a confirmed tx would read as unknown.
+No ledger is loaded.
 
 States are exactly the spec section 2 machine
 (`PROPOSED -> FUNDED -> ACTIVE -> SETTLING -> SETTLED`, with

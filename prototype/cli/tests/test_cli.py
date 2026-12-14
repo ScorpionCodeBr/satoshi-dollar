@@ -3644,5 +3644,190 @@ class TestSignetTip(unittest.TestCase):
             restore()
 
 
+class TestSignetTx(unittest.TestCase):
+    """Premise check 2026-12-14: after `broadcast`, WP5 says
+    "wait for >= 1 confirmation" (funding pair, CET, WP1 test
+    payment) but no tool read that state -- a manual curl, or
+    retrying fund/settle until the evidence gate stops
+    refusing; neither distinguishes confirmed, mempool 0-conf,
+    and not-known-at-all (never broadcast, dropped, wrong
+    txid), and the last waits forever if read as the second.
+    signet-tx reports all three, derives confirmations from
+    block height against the tip, and cross-checks the block
+    record. Live-checked the same day: tip block 335113's
+    coinbase at 1 confirmation, an all-zero txid unknown."""
+
+    TXID = "ab" * 32
+    HASH = "00" * 31 + "cd"
+    TIP = 335_113
+
+    def tx(self, **over):
+        tx = {"txid": self.TXID, "fee": 212, "weight": 848,
+              "status": {"confirmed": True,
+                         "block_height": self.TIP - 2,
+                         "block_hash": self.HASH,
+                         "block_time": 1_797_246_101}}
+        tx.update(over)
+        return tx
+
+    def serve(self, tx, block=None, tip=None):
+        saved = (satd_mod._public_api_get,
+                 satd_mod._public_api_get_json)
+
+        def get(path, content_type):
+            self.assertEqual(path, "/blocks/tip/height")
+            return str(self.TIP if tip is None else tip)
+
+        def get_json(path, allow_not_found=False):
+            if path == "/tx/" + self.TXID:
+                return tx
+            self.assertEqual(path, "/block/" + self.HASH)
+            return block if block is not None else {
+                "id": self.HASH, "height": self.TIP - 2,
+                "timestamp": 1_797_246_101}
+
+        satd_mod._public_api_get = get
+        satd_mod._public_api_get_json = get_json
+
+        def restore():
+            satd_mod._public_api_get = saved[0]
+            satd_mod._public_api_get_json = saved[1]
+        return restore
+
+    def test_confirmed_mempool_and_unknown_states(self):
+        restore = self.serve(self.tx())
+        try:
+            status = satd_mod._signet_tx_status(self.TXID)
+            self.assertTrue(status["known"])
+            self.assertTrue(status["confirmed"])
+            self.assertEqual(status["confirmations"], 3)
+            self.assertEqual(status["block_height"],
+                             self.TIP - 2)
+            self.assertEqual(status["fee_sats"], 212)
+            self.assertEqual(status["vsize"], 212)
+        finally:
+            restore()
+        restore = self.serve(self.tx(
+            status={"confirmed": False}))
+        try:
+            status = satd_mod._signet_tx_status(self.TXID)
+            self.assertTrue(status["known"])
+            self.assertFalse(status["confirmed"])
+            self.assertEqual(status["confirmations"], 0)
+            self.assertIsNone(status["block_height"])
+        finally:
+            restore()
+        restore = self.serve(None)
+        try:
+            status = satd_mod._signet_tx_status(self.TXID)
+            self.assertFalse(status["known"])
+            self.assertEqual(status["confirmations"], 0)
+            self.assertEqual(status["tip_height"], self.TIP)
+        finally:
+            restore()
+
+    def test_inconsistent_answers_refuse(self):
+        cases = [
+            # Answer names another tx.
+            (self.tx(txid="ef" * 32), None, None),
+            # Bool / negative fee, zero weight.
+            (self.tx(fee=True), None, None),
+            (self.tx(fee=-1), None, None),
+            (self.tx(weight=0), None, None),
+            # Malformed status.
+            (self.tx(status={"confirmed": "yes"}), None, None),
+            # Unconfirmed but carrying block fields.
+            (self.tx(status={"confirmed": False,
+                             "block_height": self.TIP}),
+             None, None),
+            # Confirmed with malformed block fields.
+            (self.tx(status={"confirmed": True,
+                             "block_height": True,
+                             "block_hash": self.HASH,
+                             "block_time": 1_797_246_101}),
+             None, None),
+            (self.tx(status={"confirmed": True,
+                             "block_height": self.TIP,
+                             "block_hash": "not-a-hash",
+                             "block_time": 1_797_246_101}),
+             None, None),
+            # Block above the tip.
+            (self.tx(), None, self.TIP - 3),
+            # Block record disagrees on height / time / id.
+            (self.tx(), {"id": self.HASH,
+                         "height": self.TIP - 3,
+                         "timestamp": 1_797_246_101}, None),
+            (self.tx(), {"id": self.HASH,
+                         "height": self.TIP - 2,
+                         "timestamp": 1_797_246_102}, None),
+            (self.tx(), {"id": "ef" * 32,
+                         "height": self.TIP - 2,
+                         "timestamp": 1_797_246_101}, None),
+        ]
+        for tx, block, tip in cases:
+            restore = self.serve(tx, block, tip)
+            try:
+                with self.assertRaises(
+                        ledger_mod.LedgerError,
+                        msg=repr((tx, block, tip))):
+                    satd_mod._signet_tx_status(self.TXID)
+            finally:
+                restore()
+        # A fixture/uppercase txid refuses before any request.
+        for txid in ("fixture-" + "ab" * 28, self.TXID.upper()):
+            with self.assertRaises(ledger_mod.LedgerError,
+                                   msg=txid):
+                satd_mod._signet_tx_status(txid)
+
+    def test_cli_require_confirmations_and_source_gate(self):
+        restore = self.serve(self.tx(
+            status={"confirmed": False}))
+        try:
+            out = io.StringIO()
+            with contextlib.redirect_stdout(out):
+                rc = satd_mod.main(
+                    ["--signet-source", "public-api",
+                     "signet-tx", self.TXID])
+            self.assertEqual(rc, 0)
+            self.assertEqual(
+                json.loads(out.getvalue())[0]
+                ["confirmations"], 0)
+            # Requirement unmet: status still prints, then a
+            # clean refusal naming the shortfall.
+            out = io.StringIO()
+            with contextlib.redirect_stdout(out):
+                with self.assertRaises(SystemExit) as ctx:
+                    satd_mod.main(
+                        ["--signet-source", "public-api",
+                         "signet-tx",
+                         "--require-confirmations", "1",
+                         self.TXID])
+            self.assertIn("confirmation requirement not met",
+                          str(ctx.exception))
+            self.assertEqual(
+                len(json.loads(out.getvalue())), 1)
+            # Node source refuses: never a false "unknown".
+            with self.assertRaises(SystemExit) as ctx:
+                satd_mod.main(["signet-tx", self.TXID])
+            self.assertIn("public-api", str(ctx.exception))
+        finally:
+            restore()
+        # Unknown tx refuses the requirement as unknown, not
+        # as a mempool wait.
+        restore = self.serve(None)
+        try:
+            out = io.StringIO()
+            with contextlib.redirect_stdout(out):
+                with self.assertRaises(SystemExit) as ctx:
+                    satd_mod.main(
+                        ["--signet-source", "public-api",
+                         "signet-tx",
+                         "--require-confirmations", "1",
+                         self.TXID])
+            self.assertIn("not known", str(ctx.exception))
+        finally:
+            restore()
+
+
 if __name__ == "__main__":
     unittest.main()

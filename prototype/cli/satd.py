@@ -803,6 +803,109 @@ def _signet_tip(now=None):
     }
 
 
+def _signet_tx_status(txid):
+    """One tx's confirmation state from the pinned public API,
+    cross-checked, or a clean refusal.
+
+    Premise check 2026-12-14: after `broadcast`, WP5 says "wait
+    for >= 1 confirmation" (funding pair, CET, WP1 test payment)
+    but no tool read that state -- a manual curl, or retrying
+    `fund`/`settle` until the evidence gate stops refusing.
+    Neither distinguishes the three states the operator must
+    tell apart: confirmed, in the mempool at 0 confirmations,
+    and not known to the API at all (never broadcast, dropped
+    for a low fee, or a wrong txid pasted) -- the last waits
+    forever if read as the second. This read reports all three
+    (`known` / `confirmed` / `confirmations`), derives
+    confirmations from the block height against the tip, and
+    cross-checks a confirmed tx's block hash, height, and time
+    against that block's own record; an unconfirmed answer
+    carrying block fields, a block above the tip, or a block
+    record that disagrees refuses as inconsistent evidence.
+    Fee and vsize ride along so a stuck mempool tx shows its
+    fee rate instead of just its age. Live-checked 2026-12-14:
+    tip block 335113's coinbase at 1 confirmation with its
+    block record agreeing, an all-zero txid reported unknown.
+    """
+    _require_txid(txid)
+    data = _public_api_get_json(f"/tx/{txid}",
+                                allow_not_found=True)
+    tip_height = _public_tip_height()
+    if data is None:
+        return {"txid": txid, "known": False,
+                "confirmed": False, "confirmations": 0,
+                "block_height": None, "block_hash": None,
+                "block_time": None, "fee_sats": None,
+                "vsize": None, "tip_height": tip_height,
+                "source": "public-api"}
+    if data.get("txid") != txid:
+        raise LedgerError(
+            f"public Signet API answered tx "
+            f"{data.get('txid')!r} for requested tx {txid}")
+    fee = data.get("fee")
+    weight = data.get("weight")
+    if type(fee) is not int or fee < 0 \
+            or type(weight) is not int or weight <= 0:
+        raise LedgerError(
+            f"public Signet API reported malformed fee/weight "
+            f"for tx {txid}: fee {fee!r}, weight {weight!r}")
+    status = data.get("status")
+    if not isinstance(status, dict) \
+            or not isinstance(status.get("confirmed"), bool):
+        raise LedgerError(
+            f"public Signet API reported malformed status "
+            f"for tx {txid}")
+    result = {"txid": txid, "known": True,
+              "confirmed": status["confirmed"],
+              "confirmations": 0, "block_height": None,
+              "block_hash": None, "block_time": None,
+              "fee_sats": fee, "vsize": (weight + 3) // 4,
+              "tip_height": tip_height, "source": "public-api"}
+    if not status["confirmed"]:
+        if any(status.get(field) is not None for field in
+               ("block_height", "block_hash", "block_time")):
+            raise LedgerError(
+                f"public Signet API reports tx {txid} "
+                f"unconfirmed but carrying block fields; "
+                f"refusing inconsistent evidence")
+        return result
+    block_height = status.get("block_height")
+    block_hash = status.get("block_hash")
+    block_time = status.get("block_time")
+    if type(block_height) is not int or block_height < 0 \
+            or not isinstance(block_hash, str) \
+            or not _TXID_TEXT.fullmatch(block_hash) \
+            or type(block_time) is not int or block_time <= 0:
+        raise LedgerError(
+            f"public Signet API reported malformed block "
+            f"fields for confirmed tx {txid}: height "
+            f"{block_height!r}, hash {block_hash!r}, time "
+            f"{block_time!r}")
+    if block_height > tip_height:
+        raise LedgerError(
+            f"public Signet API places tx {txid} at height "
+            f"{block_height}, above its own tip {tip_height}; "
+            f"refusing inconsistent evidence")
+    block = _public_api_get_json(f"/block/{block_hash}")
+    if block.get("id") != block_hash \
+            or block.get("height") != block_height \
+            or block.get("timestamp") != block_time:
+        raise LedgerError(
+            f"public Signet API block record for "
+            f"{block_hash} (height {block.get('height')!r}, "
+            f"timestamp {block.get('timestamp')!r}) does not "
+            f"match tx {txid}'s status (height "
+            f"{block_height}, time {block_time}); refusing "
+            f"inconsistent evidence")
+    result.update({
+        "confirmations": tip_height - block_height + 1,
+        "block_height": block_height,
+        "block_hash": block_hash,
+        "block_time": block_time,
+    })
+    return result
+
+
 def _signet_tx(txid, source="node"):
     _require_txid(txid)
     if source == "public-api":
@@ -1441,6 +1544,16 @@ def main(argv=None):
         help="the Signet chain clock (height + now, cross-"
              "checked) the refund locktime is derived from")
 
+    p = sub.add_parser("signet-tx")
+    p.add_argument("txids", nargs="+",
+                   help="Signet txid(s) to read (64 lowercase "
+                        "hex); WP5 confirmation waits are the "
+                        "funding pair in one call")
+    p.add_argument("--require-confirmations", type=int,
+                   help="refuse (after printing every status) "
+                        "unless each tx is known with at least "
+                        "this many confirmations")
+
     args = parser.parse_args(argv)
     try:
         if args.cmd == "broadcast":
@@ -1502,6 +1615,51 @@ def main(argv=None):
                 if short:
                     raise LedgerError(
                         "WP5 readiness not met: "
+                        + "; ".join(short))
+            return 0
+        if args.cmd == "signet-tx":
+            # No ledger either: a confirmation read. Public API
+            # only, chosen explicitly -- the local node cannot
+            # sync, so a real Signet tx would read as unknown
+            # there and a confirmed funding pair would look
+            # dropped; never substituted silently.
+            if args.signet_source != "public-api":
+                raise LedgerError(
+                    "signet-tx reads the pinned public Signet "
+                    "API only; pass --signet-source public-api "
+                    "before the subcommand (the local node "
+                    "cannot sync, so a confirmed tx would read "
+                    "as unknown there)")
+            if args.require_confirmations is not None \
+                    and args.require_confirmations <= 0:
+                raise LedgerError(
+                    "--require-confirmations must be a "
+                    "positive number of confirmations")
+            statuses = [_signet_tx_status(t)
+                        for t in args.txids]
+            _print(statuses)
+            if args.require_confirmations is not None:
+                short = []
+                for s in statuses:
+                    if s["confirmations"] \
+                            >= args.require_confirmations:
+                        continue
+                    if not s["known"]:
+                        short.append(
+                            f"{s['txid']} is not known to "
+                            f"the public Signet API (never "
+                            f"broadcast, dropped, or a wrong "
+                            f"txid)")
+                    else:
+                        short.append(
+                            f"{s['txid']} has "
+                            f"{s['confirmations']} "
+                            f"confirmation(s), short of the "
+                            f"required "
+                            f"{args.require_confirmations}")
+                if short:
+                    raise LedgerError(
+                        "confirmation requirement not met: "
                         + "; ".join(short))
             return 0
         # Inside the try: a refused ledger file is a clean

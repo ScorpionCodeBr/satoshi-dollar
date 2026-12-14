@@ -742,6 +742,22 @@ prototype/
   only, explicit. Live-checked: height 335111, block
   timestamp 143 s before `now`, both WP5 wallets 0/0. WP5
   itself still needs faucet coins.
+- **Confirmation gate: done 2026-12-14** (`cli/satd.py
+  signet-tx`, 125 CLI tests). After `broadcast`, WP5's "wait
+  for >= 1 confirmation" (test payment, funding pair, CET)
+  had no tool -- a manual curl, or retrying `fund`/`settle`
+  until the evidence gate stops refusing; neither
+  distinguishes confirmed, mempool 0-conf, and not known to
+  the API at all (never broadcast, dropped, wrong txid),
+  and the last waits forever if read as the second.
+  `signet-tx` reports all three states per txid, derives
+  confirmations from block height against the tip,
+  cross-checks the block record, carries fee/vsize, and
+  `--require-confirmations N` refuses naming each shortfall,
+  unknown as unknown. Public API only, explicit.
+  Live-checked: tip block 335113's coinbase at 1
+  confirmation, an all-zero txid unknown, both WP5 wallets
+  0/0. WP5 itself still needs faucet coins.
 
 ## Build and test
 

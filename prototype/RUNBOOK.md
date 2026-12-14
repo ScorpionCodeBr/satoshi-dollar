@@ -281,7 +281,21 @@ Once coins exist, in order:
    funding fee; readiness counts confirmed unspent sats only,
    and the UTXO list must sum exactly to the reported balance).
    Then one plain user → HP test payment confirming on Signet
-   (WP1 acceptance). Record the txid below.
+   (WP1 acceptance), its confirmation read with the gated
+   confirmation command (never a manual curl, and never
+   retrying a booking command until it stops refusing — that
+   cannot tell a mempool wait from a tx the API does not know
+   at all, which waits forever):
+   `python3 prototype/cli/satd.py --signet-source public-api
+   signet-tx --require-confirmations 1 <txid>` prints each
+   tx's state (`known` / `confirmed` / `confirmations`, block
+   height/hash/time cross-checked against that block's record,
+   fee and vsize so a stuck tx shows its fee rate) and refuses
+   unless every tx named is known with at least that many
+   confirmations; an unknown txid refuses as unknown (never
+   broadcast, dropped, or wrong txid), not as a wait. The same
+   read, both txids in one call, is the funding-pair wait in
+   step 3 and the CET wait in step 4. Record the txid below.
 2. Propose the vault at the live TWAP entry price (or the canonical
    $90,000 with vectors recomputed from the actual entry price);
    build the P2TR funding output to the Taproot-tweaked MuSig2
@@ -341,7 +355,11 @@ Once coins exist, in order:
    form spending both funding UTXOs (`cet_tx_two_inputs`), measured
    178 vB unsigned / 212 vB signed, adaptor-signed per input with
    four distinct nonce seeds.
-3. `fund` with `--mode signet` and, on this machine,
+3. Wait for both funding transactions to confirm with the
+   gated `signet-tx --require-confirmations 1 <user-txid>
+   <hp-txid>` read (step 1) — one side confirmed and the
+   other unknown is a dropped/wrong tx to diagnose, not a
+   wait. Then `fund` with `--mode signet` and, on this machine,
    `--signet-source public-api` before the subcommand
    (confirmations and funding output read from the pinned public
    Signet API, each funding output re-read as still unspent via
@@ -359,8 +377,9 @@ Once coins exist, in order:
    no joint funding transaction is needed.
 4. Attest the live TWAP (§3), broadcast the CET with the same
    gated `broadcast` command (`--expect-txid` from the completed
-   CET gate), wait for >= 1
-   confirmation, then `settle` with the attestation and the CET txid
+   CET gate), wait for >= 1 confirmation with the gated
+   `signet-tx --require-confirmations 1 <cet-txid>` read
+   (step 1), then `settle` with the attestation and the CET txid
    (`--cet-txid`, required for a Signet-funded vault, same
    `--signet-source` as step 3): the CLI reads
    the CET back from that source and the ledger refuses it unless it
