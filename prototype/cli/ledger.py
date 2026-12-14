@@ -19,6 +19,7 @@
 
 import copy
 import json
+import math
 import os
 import stat
 import sys
@@ -207,6 +208,22 @@ def _reject_json_constant(name):
     raise LedgerError(f"non-JSON constant in ledger file: {name}")
 
 
+def _finite_json_float(text):
+    # parse_constant catches only the literal Infinity/NaN tokens.
+    # A syntactically valid JSON number that overflows float
+    # (1e999) parses to inf silently -- premise check 2026-12-14:
+    # an insurance_fund_cents of 1e999 loaded, status() printed
+    # the invalid JSON token Infinity, and save() then crashed
+    # with a raw ValueError (allow_nan=False) instead of the
+    # loader refusing the file whole. The oracle's exchange
+    # parser already gates this; the ledger loader now matches.
+    value = float(text)
+    if not math.isfinite(value):
+        raise LedgerError(
+            f"non-finite JSON number in ledger file: {text}")
+    return value
+
+
 # The exact top-level shape save() writes. The WP6 trio is absent
 # in pre-WP6 files (all three or none -- a partial trio is a
 # hand-edit, not a writer shape); anything else is refused at
@@ -262,7 +279,8 @@ def _load_ledger_file(path):
         with open(path) as f:
             data = json.load(
                 f, object_pairs_hook=_strict_json_object,
-                parse_constant=_reject_json_constant)
+                parse_constant=_reject_json_constant,
+                parse_float=_finite_json_float)
     except LedgerError:
         raise
     except (OSError, ValueError, RecursionError) as exc:

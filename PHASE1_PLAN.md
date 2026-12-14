@@ -1648,6 +1648,22 @@ under the addressed dict key while the record stays flagged
 unaudited. 146 CLI tests (was 144); both WP5 wallets re-checked
 0/0, tip height 335153. WP5 itself still needs faucet coins.
 
+**Non-finite JSON number gate DONE 2026-12-14** (CLI
+`ledger.py`/`satd.py`, oracle `attest.py`): premise finding —
+`parse_constant` refuses only the literal `Infinity`/`NaN`
+tokens, while `1e999` is valid JSON syntax that overflows
+float to inf, so the ledger, evidence, public-API, oracle-file
+and sample parsers all loaded it silently (reproduced: a ledger
+with `insurance_fund_cents: 1e999` made `status` print the
+invalid JSON token `Infinity` and `save()` crash with a raw
+`ValueError`). Every JSON read now refuses a non-finite float,
+matching the oracle's exchange parser; the node read-back also
+refuses duplicate keys instead of last-wins (a tx answering
+`confirmations` 0 then 6 read as 6). 147 CLI tests (was 146),
+58 oracle tests (was 57); the pinned public Signet API timed
+out again, so the WP5 wallets were not re-checked. WP5 itself
+still needs faucet coins.
+
 ### WP6 — Gap-crash and insurance-fund draw demonstration
 
 Demonstrate the failure path that the fund exists for, on the local ledger

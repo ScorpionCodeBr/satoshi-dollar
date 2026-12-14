@@ -128,6 +128,19 @@ def _reject_json_constant(name):
     raise ValueError(f"non-finite JSON constant {name}")
 
 
+def _finite_json_float(text):
+    # parse_constant catches only the literal Infinity/NaN
+    # tokens; a valid JSON number overflowing float (1e999)
+    # parses to inf silently (premise check 2026-12-14). The
+    # exchange parser in oracle.py already refuses it; the
+    # file and sample loaders now match, so no inf can ride
+    # into a key/event/attestation record or a sample row.
+    value = float(text)
+    if not math.isfinite(value):
+        raise ValueError(f"non-finite JSON number {text}")
+    return value
+
+
 def _strict_json_object(pairs):
     obj = {}
     for key, value in pairs:
@@ -204,7 +217,8 @@ def _read_json_bounded(path, secret=False):
         return json.loads(
             raw.decode("utf-8"),
             object_pairs_hook=_strict_json_object,
-            parse_constant=_reject_json_constant)
+            parse_constant=_reject_json_constant,
+            parse_float=_finite_json_float)
     except RecursionError:
         raise ValueError("JSON nesting too deep") from None
 
@@ -377,7 +391,8 @@ def _load_samples_with_sources():
                     row = json.loads(
                         line,
                         object_pairs_hook=_strict_json_object,
-                        parse_constant=_reject_json_constant)
+                        parse_constant=_reject_json_constant,
+                        parse_float=_finite_json_float)
                 except RecursionError:
                     sys.exit(
                         f"REFUSE TO SIGN: {SAMPLES_FILE} line "

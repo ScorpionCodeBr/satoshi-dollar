@@ -818,6 +818,20 @@ prototype/
   WP5 wallets were not re-checked; WP5 itself still needs
   faucet coins.
 
+- **Non-finite JSON number gate: done 2026-12-14**
+  (`cli/ledger.py`, `cli/satd.py`, `satd-oracle/attest.py`,
+  147 CLI tests, 58 oracle tests). `parse_constant` refused
+  only the literal `Infinity`/`NaN` tokens; `1e999` is valid
+  JSON syntax overflowing float to inf, and the ledger,
+  evidence, public-API, oracle-file and sample parsers all
+  loaded it (reproduced: `status` printed the invalid token
+  `Infinity`, `save()` crashed with a raw `ValueError`). Every
+  JSON read now refuses a non-finite float, as the oracle's
+  exchange parser already did; the node read-back additionally
+  refuses duplicate keys instead of last-wins. The pinned
+  public Signet API timed out again this round, so the WP5
+  wallets were not re-checked; WP5 still needs faucet coins.
+
 ## Build and test
 
 ```bash

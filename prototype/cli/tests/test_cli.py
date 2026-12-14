@@ -846,6 +846,10 @@ class TestPersistenceAndCli(unittest.TestCase):
             "{" + base + ', "insurance_fund_sats": 0}',    # partial WP6
             "{" + base + ', "insurance_fund_sats": NaN, '
             '"insurance_fund_seeds": [], "haircuts": []}',
+            # Float-overflow number: valid JSON syntax, parses
+            # to inf past parse_constant (premise 2026-12-14).
+            '{"version": 1, "vaults": {}, "events": [], '
+            '"insurance_fund_cents": 1e999}',
             '{"version": 1, "vaults": [], "events": [], '
             '"insurance_fund_cents": 0}',                  # vaults list
             "not json at all",
@@ -891,6 +895,7 @@ class TestPersistenceAndCli(unittest.TestCase):
             '{"attestation": [1, 2]}',
             "[1, 2]",
             '{"price_usd_cents": NaN}',
+            '{"price_usd_cents": 1e999}',
             "not json at all",
         ]
         with tempfile.TemporaryDirectory() as tmp:
@@ -3287,7 +3292,14 @@ class TestCliBoundaryGate(unittest.TestCase):
                 satd_mod.subprocess.run = run
                 with self.assertRaises(ledger_mod.LedgerError):
                     satd_mod._signet_tx("ab" * 32)
-            for stdout in ("not json", "[1, 2]", '"a string"'):
+            for stdout in ("not json", "[1, 2]", '"a string"',
+                           # Duplicate keys last-wins and a
+                           # float-overflow number both read as
+                           # evidence before the strict parse.
+                           '{"confirmations": 0, '
+                           '"confirmations": 6}',
+                           '{"confirmations": 1, "value": 1e999}',
+                           '{"confirmations": Infinity}'):
                 satd_mod.subprocess.run = (
                     lambda *_a, _out=stdout, **_k:
                     subprocess.CompletedProcess(
@@ -3298,6 +3310,26 @@ class TestCliBoundaryGate(unittest.TestCase):
                     satd_mod._signet_tx_out("ab" * 32, 0)
         finally:
             satd_mod.subprocess.run = saved
+
+    def test_float_overflow_number_refused_everywhere(self):
+        # Premise check 2026-12-14: parse_constant refuses the
+        # literal Infinity/NaN tokens, but 1e999 is valid JSON
+        # syntax that overflows float to inf, so the ledger,
+        # evidence and public-API parsers all loaded it (status
+        # printed the invalid token Infinity; save crashed with
+        # a raw ValueError). Finite floats still parse.
+        with self.assertRaises(ledger_mod.LedgerError):
+            satd_mod._parse_public_json(
+                '{"value": 1e999}', "/tx/" + "ab" * 32)
+        self.assertEqual(
+            satd_mod._parse_public_json('{"value": 1.5}', "/tx/x"),
+            {"value": 1.5})
+        with tempfile.TemporaryDirectory() as tmp:
+            path = os.path.join(tmp, "refund.json")
+            with open(path, "w") as f:
+                f.write('{"confirmations": 1e999}')
+            with self.assertRaises(ledger_mod.LedgerError):
+                satd_mod._load_refund_evidence(path)
 
     def test_malformed_node_tx_shapes_refused(self):
         address = "tb1qexample"

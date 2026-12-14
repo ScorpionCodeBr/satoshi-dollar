@@ -558,6 +558,10 @@ class TestTwap(unittest.TestCase):
             '{"ts": 1796000060, "median_usd": "90000"}',
             '{"ts": 1796000060, "median_usd": NaN}',
             '{"ts": 1796000060, "median_usd": Infinity}',
+            # Float-overflow: valid JSON syntax, inf past
+            # parse_constant, in a field no check reads.
+            '{"ts": 1796000060, "median_usd": 90000, '
+            '"note": 1e999}',
             '{"ts": 1796000060, "ts": 1796000120, '
             '"median_usd": 90000}',
             '{"ts": 1796000000, "median_usd": 180000}',
@@ -579,6 +583,22 @@ class TestTwap(unittest.TestCase):
                         attest._load_samples()
         finally:
             attest.SAMPLES_FILE = original
+
+    def test_bounded_json_loader_refuses_float_overflow(self):
+        # 1e999 is valid JSON syntax overflowing float to inf;
+        # parse_constant alone never sees it (premise 2026-12-14).
+        import tempfile
+        import attest
+        with tempfile.TemporaryDirectory() as tmp:
+            path = os.path.join(tmp, "attestation.json")
+            with open(path, "w") as f:
+                f.write('{"price_cents": 1e999}')
+            with self.assertRaises(ValueError):
+                attest._read_json_bounded(path)
+            with open(path, "w") as f:
+                f.write('{"price_cents": 9000000}')
+            self.assertEqual(attest._read_json_bounded(path),
+                             {"price_cents": 9000000})
 
     def test_signed_sources_come_from_sample_provenance(self):
         # Premise check 2026-12-14: cmd_attest and cmd_attest_outcome

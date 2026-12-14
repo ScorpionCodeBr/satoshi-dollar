@@ -439,11 +439,24 @@ stays the safe exit for an identity-edited record, booking its
 event under the addressed dict key while the record stays flagged
 unaudited.
 
+## Non-finite JSON number gate (2026-12-14 premise check)
+
+`parse_constant` refuses only the literal `Infinity`/`NaN`
+tokens; `1e999` is valid JSON syntax that overflows float to
+inf, so the ledger, evidence and public-API parsers loaded it
+silently -- a ledger with `insurance_fund_cents: 1e999` made
+`status` print the invalid JSON token `Infinity` and `save()`
+crash with a raw `ValueError`. Every JSON read now refuses a
+non-finite float, matching the oracle's exchange parser. The
+node read-back also parses strictly now: duplicate keys refuse
+instead of last-wins (a tx answering `confirmations` 0 then 6
+read as 6).
+
 ## Tests
 
 ```
 cd prototype/cli
-python3 -m unittest discover -s tests -v   # 146 tests, no network
+python3 -m unittest discover -s tests -v   # 147 tests, no network
 ```
 
 Test keys in the tests are the integers 1, 2, 3 as secrets — public,

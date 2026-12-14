@@ -8,7 +8,7 @@ real funds.
 ## Quick start
 
 ```sh
-python3 -m unittest discover -s tests   # 57 tests
+python3 -m unittest discover -s tests   # 58 tests
 python3 attest.py keygen                 # once only (re-runs refused, never
                                          # an overwrite); test key, outside repo
 python3 attest.py bootstrap --minutes 60 # rebuild the last hour from candles

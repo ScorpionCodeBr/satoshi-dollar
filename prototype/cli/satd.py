@@ -89,6 +89,7 @@ Signet only. No mainnet, no token, no real funds.
 import argparse
 import hashlib
 import json
+import math
 import os
 import re
 import shutil
@@ -125,6 +126,19 @@ def _reject_json_constant(name):
         f"non-JSON constant in evidence file: {name}")
 
 
+def _finite_json_float(text):
+    # parse_constant catches only the literal Infinity/NaN tokens;
+    # a valid JSON number overflowing float (1e999) parses to inf
+    # silently (premise check 2026-12-14, reproduced in the
+    # evidence loader, the public-API parser and the node
+    # read-back). Every JSON read in this CLI refuses it, matching
+    # the oracle's exchange parser.
+    value = float(text)
+    if not math.isfinite(value):
+        raise LedgerError(f"non-finite JSON number: {text}")
+    return value
+
+
 # An attestation or refund-evidence file is ~1 KB of JSON. The cap
 # is three orders of magnitude above that, so no honest file is
 # refused, and a hostile or corrupted one cannot make the CLI
@@ -153,7 +167,8 @@ def _load_json_object(path, what):
         data = json.loads(
             raw.decode("utf-8"),
             object_pairs_hook=_strict_json_object,
-            parse_constant=_reject_json_constant)
+            parse_constant=_reject_json_constant,
+            parse_float=_finite_json_float)
     except LedgerError:
         raise
     except (OSError, ValueError, RecursionError) as exc:
@@ -248,9 +263,20 @@ def _node_json(proc, what):
     Premise check 2026-12-14: non-JSON stdout raised
     JSONDecodeError and a JSON array raised AttributeError on
     .get() (both reproduced) -- the read-back trusted the
-    shape of whatever answered on the RPC port."""
+    shape of whatever answered on the RPC port. The parse is
+    the strict one every other evidence read uses: duplicate
+    keys refuse instead of last-wins (a tx answering
+    confirmations 0 then 6 read as 6, reproduced), and
+    non-finite numbers -- literal or float-overflow -- refuse
+    instead of entering the funding/CET evidence."""
     try:
-        data = json.loads(proc.stdout)
+        data = json.loads(
+            proc.stdout,
+            object_pairs_hook=_strict_json_object,
+            parse_constant=_reject_json_constant,
+            parse_float=_finite_json_float)
+    except LedgerError:
+        raise
     except (ValueError, RecursionError):
         raise LedgerError(
             f"Signet node returned non-JSON {what}: "
@@ -453,7 +479,8 @@ def _parse_public_json(text, path):
         return json.loads(
             text,
             object_pairs_hook=_strict_json_object,
-            parse_constant=_reject_json_constant)
+            parse_constant=_reject_json_constant,
+            parse_float=_finite_json_float)
     except LedgerError:
         raise
     except (ValueError, RecursionError) as exc:
