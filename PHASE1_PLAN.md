@@ -1299,6 +1299,26 @@ corrected). WP5 itself still needs faucet coins
 `satd-user` / `satd-hp` loaded; public-API balance re-check
 timed out this run, so no fresh balance claim).
 
+**Samples-write gate DONE 2026-12-14**
+(`prototype/satd-oracle/attest.py` `sample` / `bootstrap`):
+premise finding — the samples file is the TWAP evidence the
+signed source list is derived from, but `sample` appended and
+`bootstrap` rewrote it with plain `open()`, so a symlink planted
+at `samples.jsonl` was followed: bootstrap truncated the link's
+target outright and sample appended a JSON row into it (both
+reproduced); a crash mid-bootstrap also destroyed the previous
+samples, leaving a partial file. Append now refuses a symlink
+(`O_NOFOLLOW`) and fsyncs the row before reporting success;
+bootstrap serializes all rows first (a non-finite price refuses
+with the old file intact), writes an exclusive temp file in the
+same directory (existing mode preserved), fsyncs it, renames it
+over the samples path — replacing a planted link itself, never
+its target — and fsyncs the directory. 56 oracle tests (was
+55). WP5 itself still needs faucet coins (environment check
+green 2026-12-14; node at Signet block 0, `satd-user` /
+`satd-hp` balances re-checked via the local node: 0 sats both
+sides).
+
 ### WP6 — Gap-crash and insurance-fund draw demonstration
 
 Demonstrate the failure path that the fund exists for, on the local ledger

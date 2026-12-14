@@ -1347,5 +1347,82 @@ class TestOutcomeAttestation(unittest.TestCase):
                     self.assertEqual(f.read(), malformed)
 
 
+class TestSamplesWriteGate(unittest.TestCase):
+    def test_sample_and_bootstrap_never_write_through_symlink(self):
+        # Premise check 2026-12-14: `sample` appended and
+        # `bootstrap` rewrote samples.jsonl with plain open(), so
+        # a symlink planted there was followed -- bootstrap
+        # truncated the link's target and sample appended a JSON
+        # row into it (both reproduced). Sample must refuse the
+        # link; bootstrap must replace the link itself atomically,
+        # leaving the target byte-identical; and a non-finite
+        # bootstrap row must refuse with the old samples intact.
+        import tempfile
+        import types
+
+        import attest
+        with tempfile.TemporaryDirectory() as tmp:
+            victim = os.path.join(tmp, "victim.txt")
+            samples = os.path.join(tmp, "samples.jsonl")
+            with open(victim, "w") as f:
+                f.write("IMPORTANT\n")
+            os.symlink(victim, samples)
+            original_file = attest.SAMPLES_FILE
+            original_spot = oracle.fetch_spot_all
+            original_candles = oracle.fetch_minute_medians
+            original_window = oracle.latest_full_window
+            attest.SAMPLES_FILE = samples
+            try:
+                oracle.fetch_spot_all = lambda: (
+                    {"coinbase": 90000.0, "kraken": 90010.0,
+                     "bitstamp": 89990.0}, {})
+                with self.assertRaises(SystemExit):
+                    attest.cmd_sample(None)
+                with open(victim) as f:
+                    self.assertEqual(f.read(), "IMPORTANT\n")
+
+                window = [(1000 + i, 90000.0) for i in range(61)]
+                evidence = [{
+                    "ts": ts,
+                    "sources": ["coinbase", "kraken", "bitstamp"],
+                    "discarded": [], "fallback": False,
+                } for ts, _price in window]
+                oracle.fetch_minute_medians = \
+                    lambda minutes: (window, evidence)
+                oracle.latest_full_window = \
+                    lambda s: (s[0][0], s[-1][0], s)
+                attest.cmd_bootstrap(types.SimpleNamespace(minutes=60))
+                with open(victim) as f:
+                    self.assertEqual(f.read(), "IMPORTANT\n")
+                self.assertFalse(os.path.islink(samples))
+                with open(samples) as f:
+                    rows = [json.loads(line) for line in f]
+                self.assertEqual(len(rows), 61)
+                self.assertEqual(rows[0]["sources"],
+                                 ["coinbase", "kraken", "bitstamp"])
+
+                # Normal append still works on the real file.
+                attest.cmd_sample(None)
+                with open(samples) as f:
+                    self.assertEqual(len(f.readlines()), 62)
+
+                # A non-finite price refuses before touching disk.
+                with open(samples, "rb") as f:
+                    before = f.read()
+                bad = [(1000 + i, float("nan")) for i in range(61)]
+                oracle.fetch_minute_medians = \
+                    lambda minutes: (bad, evidence)
+                with self.assertRaises(ValueError):
+                    attest.cmd_bootstrap(
+                        types.SimpleNamespace(minutes=60))
+                with open(samples, "rb") as f:
+                    self.assertEqual(f.read(), before)
+            finally:
+                attest.SAMPLES_FILE = original_file
+                oracle.fetch_spot_all = original_spot
+                oracle.fetch_minute_medians = original_candles
+                oracle.latest_full_window = original_window
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -65,6 +65,7 @@ import argparse
 import json
 import math
 import os
+import stat
 import sys
 import tempfile
 import time
@@ -358,6 +359,90 @@ def cmd_keygen(_args):
     print(f"secret stored at {KEY_FILE} (mode 0600, outside the repo; test key only)")
 
 
+def _append_sample(row):
+    """Append one sample row, never through a planted symlink.
+
+    Premise check 2026-12-14: `sample` appended with a plain
+    open("a") and `bootstrap` rewrote with a plain open("w"), so a
+    symlink planted at samples.jsonl was followed -- bootstrap
+    truncated the link's target outright and sample appended a
+    JSON row into it (both reproduced), the same planted-path
+    failure the ledger-save and evidence-file gates closed for
+    their files. The samples are the TWAP evidence the signed
+    source list is derived from, so they get the same treatment:
+    append refuses a symlink (O_NOFOLLOW) instead of writing
+    through it, and the row is fsynced before the command reports
+    success, so a crash cannot silently lose a sample the
+    operator believes was recorded.
+    """
+    line = (json.dumps(row, allow_nan=False) + "\n").encode()
+    flags = os.O_WRONLY | os.O_CREAT | os.O_APPEND
+    flags |= getattr(os, "O_NOFOLLOW", 0)
+    try:
+        fd = os.open(SAMPLES_FILE, flags, 0o644)
+    except OSError as exc:
+        sys.exit(f"REFUSE TO SAMPLE: cannot append to "
+                 f"{SAMPLES_FILE}: {exc} (a symlink there is "
+                 f"refused, never followed)")
+    try:
+        if os.write(fd, line) != len(line):
+            sys.exit(f"REFUSE TO SAMPLE: short write to "
+                     f"{SAMPLES_FILE}")
+        os.fsync(fd)
+    except OSError as exc:
+        sys.exit(f"REFUSE TO SAMPLE: cannot append to "
+                 f"{SAMPLES_FILE}: {exc}")
+    finally:
+        os.close(fd)
+
+
+def _replace_samples(rows):
+    """Replace the samples file atomically, never through a link.
+
+    The bootstrap half of the premise check above: the old plain
+    open("w") truncated whatever samples.jsonl pointed at, and a
+    crash mid-rewrite destroyed the previous samples -- the only
+    TWAP evidence on disk -- leaving a partial file. Rows are
+    serialized before anything is touched (a non-finite price
+    refuses with the old file intact), written to an exclusive
+    temp file in the same directory (existing mode preserved,
+    0644 for a new file), fsynced, then renamed over the samples
+    path -- rename replaces a planted symlink itself, never its
+    target -- and the directory is fsynced after.
+    """
+    payload = "".join(json.dumps(row, allow_nan=False) + "\n"
+                      for row in rows)
+    directory = os.path.dirname(os.path.abspath(SAMPLES_FILE))
+    try:
+        info = os.lstat(SAMPLES_FILE)
+        mode = stat.S_IMODE(info.st_mode) \
+            if stat.S_ISREG(info.st_mode) else 0o644
+    except OSError:
+        mode = 0o644
+    fd, tmp = tempfile.mkstemp(
+        dir=directory,
+        prefix=os.path.basename(SAMPLES_FILE) + ".",
+        suffix=".tmp")
+    try:
+        os.fchmod(fd, mode)
+        with os.fdopen(fd, "w") as f:
+            f.write(payload)
+            f.flush()
+            os.fsync(f.fileno())
+        os.replace(tmp, SAMPLES_FILE)
+    except BaseException:
+        try:
+            os.unlink(tmp)
+        except OSError:
+            pass
+        raise
+    dir_fd = os.open(directory, os.O_RDONLY)
+    try:
+        os.fsync(dir_fd)
+    finally:
+        os.close(dir_fd)
+
+
 def cmd_sample(_args):
     prices, errors = oracle.fetch_spot_all()
     for source, err in errors.items():
@@ -373,8 +458,7 @@ def cmd_sample(_args):
         "discarded": discarded,
         "fallback": fallback,
     }
-    with open(SAMPLES_FILE, "a") as f:
-        f.write(json.dumps(row, allow_nan=False) + "\n")
+    _append_sample(row)
     print(f"sample ts={now} median=${price:,.2f} kept={kept} "
           f"discarded={discarded} fallback={fallback}")
 
@@ -390,20 +474,20 @@ def cmd_bootstrap(args):
         sys.exit(f"no fully covered 60-minute window in {len(samples)} medians")
     start, end, window = found
     by_ts = {e["ts"]: e for e in evidence if not e.get("skipped")}
-    with open(SAMPLES_FILE, "w") as f:
-        for ts, price in window:
-            # Provenance travels with the row (premise check
-            # 2026-12-14): the signed source list is derived from
-            # these, so a bootstrap row must say which sources were
-            # actually present that minute, and which the discard
-            # rule dropped.
-            minute = by_ts[ts]
-            row = {"ts": ts, "median_usd": price,
-                   "source": "candle-bootstrap",
-                   "sources": minute["sources"],
-                   "discarded": minute["discarded"],
-                   "fallback": minute["fallback"]}
-            f.write(json.dumps(row, allow_nan=False) + "\n")
+    rows = []
+    for ts, price in window:
+        # Provenance travels with the row (premise check
+        # 2026-12-14): the signed source list is derived from
+        # these, so a bootstrap row must say which sources were
+        # actually present that minute, and which the discard
+        # rule dropped.
+        minute = by_ts[ts]
+        rows.append({"ts": ts, "median_usd": price,
+                     "source": "candle-bootstrap",
+                     "sources": minute["sources"],
+                     "discarded": minute["discarded"],
+                     "fallback": minute["fallback"]})
+    _replace_samples(rows)
     skipped = [e for e in evidence if e.get("skipped")]
     print(f"bootstrapped {len(window)} per-minute medians "
           f"({start}..{end}), {len(skipped)} minutes skipped in the fetch")

@@ -610,6 +610,18 @@ prototype/
   different price/P0 refuses as a second outcome). Evidence
   files are written exclusively. WP5 itself still needs
   faucet coins.
+- **Samples-write gate: done 2026-12-14**
+  (`satd-oracle/attest.py` `sample` / `bootstrap`, 56 oracle
+  tests). The samples file is the TWAP evidence the signed
+  source list is derived from, but both writers used plain
+  `open()`: a symlink planted at `samples.jsonl` was followed —
+  bootstrap truncated the link's target, sample appended a JSON
+  row into it (both reproduced) — and a crash mid-bootstrap
+  destroyed the previous samples. Append now refuses a symlink
+  (`O_NOFOLLOW`) and fsyncs; bootstrap serializes first,
+  writes an exclusive fsynced temp file, and renames it over
+  the samples path, replacing a planted link itself. WP5
+  itself still needs faucet coins.
 
 ## Build and test
 
