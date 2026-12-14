@@ -1759,5 +1759,52 @@ class TestOracleBoundaryGate(unittest.TestCase):
                 attest.SAMPLES_FILE = original_file
 
 
+class TestCanonicalIntegerGate(unittest.TestCase):
+    """Every integer argument has one canonical spelling.
+
+    Premise check 2026-12-14, reproduced before the fix:
+    argparse type=int is Python int(), so `--p0-cents
+    9_000_000` and non-ASCII digit spellings parsed silently
+    -- the price a reviewer reads in the transcript could be
+    spelled differently from the value attested against.
+    Non-canonical spellings now refuse at parse time, before
+    any key is loaded or price fetched; canonical negatives
+    still reach the domain gates."""
+
+    def test_spellings_refuse_at_parse_time(self):
+        import argparse
+        import subprocess
+        import attest
+        self.assertEqual(attest._canonical_int("9000000"),
+                         9_000_000)
+        self.assertEqual(attest._canonical_int("-500"), -500)
+        for spelling in ("9_000_000", "+9000000", "09000000",
+                         "-0", "٩٠٠٠٠٠٠", " 9000000", "9e6", "",
+                         "9" * 5000):
+            with self.assertRaises(argparse.ArgumentTypeError,
+                                   msg=repr(spelling[:20])):
+                attest._canonical_int(spelling)
+        # Through the real CLI: a non-canonical price refuses
+        # before the evidence file is even read, while the
+        # canonical spelling reaches the file refusal.
+        here = os.path.dirname(os.path.dirname(
+            os.path.abspath(__file__)))
+        for spelling, marker in (
+                ("9_000_000", "not a canonical integer"),
+                ("9000000", "cannot read attestation file")):
+            proc = subprocess.run(
+                [sys.executable, os.path.join(here, "attest.py"),
+                 "verify", "--file", "/nonexistent.json",
+                 "--oracle-pubkey", "aa",
+                 "--p0-cents", spelling],
+                capture_output=True, text=True, timeout=60)
+            self.assertNotEqual(proc.returncode, 0,
+                                msg=repr(spelling))
+            self.assertIn(marker, proc.stdout + proc.stderr,
+                          msg=repr(spelling))
+            self.assertNotIn("Traceback",
+                             proc.stdout + proc.stderr)
+
+
 if __name__ == "__main__":
     unittest.main()

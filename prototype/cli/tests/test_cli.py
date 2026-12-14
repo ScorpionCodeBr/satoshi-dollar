@@ -4598,15 +4598,18 @@ class TestSignetTx(unittest.TestCase):
             with self.assertRaises(ledger_mod.LedgerError,
                                    msg=str(value)[:20]):
                 satd_mod._value_sats({"value": value}, "output")
-        # In-range values still read exactly, leading zeros too.
+        # In-range values still read exactly. The floor's
+        # spelling is canonical since the canonical-integer
+        # gate (TestCanonicalIntegerGate): a leading-zero floor
+        # refuses cleanly instead of reading as 1.
         self.assertEqual(
             satd_mod._value_sats({"value": "0.11111111"}, "o"),
             11_111_111)
-        self.assertEqual(
+        with self.assertRaises(ledger_mod.LedgerError):
             satd_mod._parse_expect_payment(
                 "tb1q67kkpw78au6636408pckl7zyw03326t4z9xyx7:"
                 "tb1qenu33gghr3pmh604kdmq9xgmqhczpvmal5d9jr:"
-                + "0" * 5000 + "1")[2], 1)
+                + "0" * 5000 + "1")
 
     def test_confirmed_mempool_and_unknown_states(self):
         restore = self.serve(self.tx())
@@ -5261,6 +5264,78 @@ class TestRunbookWalkthrough(unittest.TestCase):
         self.assertIn(f"# {count} tests", runbook)
         with open(os.path.join(CLI_DIR, "README.md")) as f:
             self.assertIn(f"# {count} tests", f.read())
+
+
+class TestCanonicalIntegerGate(unittest.TestCase):
+    """Every integer argument has one canonical spelling.
+
+    Premise check 2026-12-14, reproduced before the fix:
+    argparse type=int is Python int(), so `seed-fund --sats
+    1_000` and `--sats` in Arabic-Indic digits booked
+    silently -- the amount a reviewer reads in the transcript
+    could be spelled differently from the value booked, for
+    every price, fee, clock and floor argument alike. The
+    --expect-payment floor already demanded ASCII digits but
+    still accepted leading zeros. Non-canonical spellings now
+    refuse at parse time, before the ledger is loaded;
+    canonical negatives still reach the domain gates, which
+    refuse them by name."""
+
+    SPELLINGS = ("1_000", "+1000", "01000", "-0", "٥٠٠",
+                 " 1000", "1000 ", "1e3", "")
+
+    def test_spellings_refuse_before_any_booking(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            ledger_path = os.path.join(tmp, "ledger.json")
+            for spelling in self.SPELLINGS:
+                proc = subprocess.run(
+                    [sys.executable,
+                     os.path.join(CLI_DIR, "satd.py"),
+                     "--ledger", ledger_path, "seed-fund",
+                     "--sats", spelling, "--note", "x"],
+                    capture_output=True, text=True, timeout=60)
+                self.assertNotEqual(proc.returncode, 0,
+                                    msg=repr(spelling))
+                self.assertIn("not a canonical integer",
+                              proc.stderr, msg=repr(spelling))
+                self.assertNotIn("Traceback", proc.stderr)
+            # Refused at parse time: no ledger was even created.
+            self.assertFalse(os.path.exists(ledger_path))
+            # The canonical spelling still books, and a canonical
+            # negative still reaches the domain refusal by name.
+            proc = subprocess.run(
+                [sys.executable, os.path.join(CLI_DIR, "satd.py"),
+                 "--ledger", ledger_path, "seed-fund",
+                 "--sats", "1000", "--note", "x"],
+                capture_output=True, text=True, timeout=60)
+            self.assertEqual(proc.returncode, 0, proc.stderr)
+            self.assertEqual(
+                json.loads(proc.stdout)["insurance_fund_sats"],
+                1000)
+            proc = subprocess.run(
+                [sys.executable, os.path.join(CLI_DIR, "satd.py"),
+                 "--ledger", ledger_path, "seed-fund",
+                 "--sats", "-500", "--note", "x"],
+                capture_output=True, text=True, timeout=60)
+            self.assertNotEqual(proc.returncode, 0)
+            self.assertIn("positive integer", proc.stderr)
+
+    def test_canonical_int_and_expect_payment_floor(self):
+        self.assertEqual(satd_mod._canonical_int("0"), 0)
+        self.assertEqual(satd_mod._canonical_int("-500"), -500)
+        self.assertEqual(
+            satd_mod._canonical_int("11111111"), 11_111_111)
+        for spelling in self.SPELLINGS + ("9" * 5000,):
+            with self.assertRaises(
+                    satd_mod.argparse.ArgumentTypeError,
+                    msg=repr(spelling[:20])):
+                satd_mod._canonical_int(spelling)
+        pair = ("tb1q67kkpw78au6636408pckl7zyw03326t4z9xyx7:"
+                "tb1qenu33gghr3pmh604kdmq9xgmqhczpvmal5d9jr:")
+        self.assertEqual(
+            satd_mod._parse_expect_payment(pair + "500")[2], 500)
+        with self.assertRaises(ledger_mod.LedgerError):
+            satd_mod._parse_expect_payment(pair + "0500")
 
 
 if __name__ == "__main__":

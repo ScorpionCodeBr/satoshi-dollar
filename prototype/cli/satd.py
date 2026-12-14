@@ -112,6 +112,38 @@ def _print(obj):
     print(json.dumps(obj, indent=2, sort_keys=True))
 
 
+def _canonical_int(text):
+    """One integer argument in its one canonical spelling.
+
+    Premise check 2026-12-14, reproduced before the fix:
+    argparse type=int is Python int(), so `seed-fund --sats
+    1_000` and `--sats` with Arabic-Indic digits both booked
+    silently -- the amount a reviewer reads in the transcript
+    could be spelled differently from the value booked, and
+    the same applied to every price, fee, clock and floor
+    argument. Canonical here is ASCII digits with an optional
+    leading '-' (kept so the domain gates still refuse
+    negatives by name), no leading zeros, no '-0', no plus
+    sign, underscores, spaces or non-ASCII digits. Refusal is
+    at parse time, before the ledger is loaded or any request
+    is made. Duplicated in satd-oracle/attest.py: the two CLIs
+    share no module and each runs standalone.
+    """
+    if not re.fullmatch(r"-?(?:0|[1-9][0-9]*)", text) \
+            or text == "-0":
+        raise argparse.ArgumentTypeError(
+            "not a canonical integer (ASCII digits, optional "
+            "leading '-', no leading zeros, plus sign, "
+            "underscores or spaces)")
+    if len(text) > 4300:
+        # Past Python's int() digit limit the conversion itself
+        # crashes; refuse by length instead. Shorter magnitudes
+        # still reach the domain gates, which refuse by name.
+        raise argparse.ArgumentTypeError(
+            f"integer of {len(text)} digits is out of range")
+    return int(text)
+
+
 def _strict_json_object(pairs):
     obj = {}
     for key, value in pairs:
@@ -928,10 +960,11 @@ def _parse_expect_payment(text):
         raise LedgerError(
             "--expect-payment sender and recipient must differ; "
             "a self-payment proves no user -> HP transfer")
-    if not re.fullmatch(r"[0-9]+", parts[2]):
+    if not re.fullmatch(r"0|[1-9][0-9]*", parts[2]):
         raise LedgerError(
             "--expect-payment MIN_SATS must be a positive "
-            f"integer satoshi count, not {parts[2][:100]!r}")
+            "integer satoshi count in canonical spelling "
+            f"(no leading zeros), not {parts[2][:100]!r}")
     # Bound the digit count before int(): the money supply is
     # 16 digits, and a longer floor crashed int() itself past
     # Python's 4300-digit conversion limit instead of refusing
@@ -1844,15 +1877,15 @@ def main(argv=None):
     p.add_argument("--user-pubkey", required=True, help="33-byte compressed hex")
     p.add_argument("--hp-pubkey", required=True, help="33-byte compressed hex")
     p.add_argument("--oracle-pubkey", required=True, help="32-byte x-only hex")
-    p.add_argument("--mint-cents", type=int, default=1_000_000)
-    p.add_argument("--p0-cents", type=int, default=9_000_000)
-    p.add_argument("--created-at", type=int)
-    p.add_argument("--cet-fee-sats", type=int, default=212,
+    p.add_argument("--mint-cents", type=_canonical_int, default=1_000_000)
+    p.add_argument("--p0-cents", type=_canonical_int, default=9_000_000)
+    p.add_argument("--created-at", type=_canonical_int)
+    p.add_argument("--cet-fee-sats", type=_canonical_int, default=212,
                    help="agreed CET miner fee recorded in the vault "
                         "terms (default: %(default)s, the signed "
                         "212 vB CET at 1 sat/vB); settlement "
                         "evidence must carry exactly this fee")
-    p.add_argument("--refund-fee-per-side-sats", type=int, default=106,
+    p.add_argument("--refund-fee-per-side-sats", type=_canonical_int, default=106,
                    help="agreed joint-refund fee share per side "
                         "(default: %(default)s)")
 
@@ -1862,14 +1895,14 @@ def main(argv=None):
     p.add_argument("--hp-txid", required=True)
     p.add_argument("--mode", choices=("signet", "offline-fixture"),
                    default="signet")
-    p.add_argument("--now", type=int,
+    p.add_argument("--now", type=_canonical_int,
                    help="rehearsal funding time within the 24 h "
                         "proposal window, offline-fixture only "
                         "(default: wall clock)")
 
     p = sub.add_parser("activate")
     p.add_argument("vault_id")
-    p.add_argument("--now", type=int,
+    p.add_argument("--now", type=_canonical_int,
                    help="rehearsal activation time before maturity, "
                         "offline-fixture only (default: wall clock)")
 
@@ -1880,7 +1913,7 @@ def main(argv=None):
                        help="attestation JSON (or oracle evidence file)")
         p.add_argument("--oracle-pubkey", required=True)
         p.add_argument("--cet-txid")
-        p.add_argument("--now", type=int,
+        p.add_argument("--now", type=_canonical_int,
                        help="rehearsal verification time, "
                             "offline-fixture vaults only "
                             "(default: wall clock)")
@@ -1895,15 +1928,15 @@ def main(argv=None):
     p.add_argument("--attestation", required=True)
     p.add_argument("--oracle-pubkey", required=True)
     p.add_argument("--cet-txid")
-    p.add_argument("--now", type=int,
+    p.add_argument("--now", type=_canonical_int,
                    help="rehearsal verification time, "
                         "offline-fixture vaults only")
     p.add_argument("--manual", action="store_true",
                    help="label a below-trigger roll as manual "
                         "(Phase 1 WP5 acceptance only; recorded)")
-    p.add_argument("--hp-available-topup-sats", type=int,
+    p.add_argument("--hp-available-topup-sats", type=_canonical_int,
                    help="fail closed if the top-up exceeds this")
-    p.add_argument("--successor-created-at", type=int,
+    p.add_argument("--successor-created-at", type=_canonical_int,
                    help="epoch second the successor vault's terms "
                         "were agreed (at/after the attestation "
                         "twap_end, before its funding/exit set "
@@ -1919,7 +1952,7 @@ def main(argv=None):
                    default="signet")
 
     p = sub.add_parser("seed-fund")
-    p.add_argument("--sats", type=int, required=True)
+    p.add_argument("--sats", type=_canonical_int, required=True)
     p.add_argument("--note", default="")
 
     p = sub.add_parser("gap-default")
@@ -1928,7 +1961,7 @@ def main(argv=None):
                    help="default attestation JSON (below the DLC floor)")
     p.add_argument("--oracle-pubkey", required=True)
     p.add_argument("--cet-txid")
-    p.add_argument("--now", type=int,
+    p.add_argument("--now", type=_canonical_int,
                    help="rehearsal verification time, "
                         "offline-fixture vaults only")
 
@@ -1944,18 +1977,18 @@ def main(argv=None):
                         "{confirmations, inputs, outputs} "
                         "(offline-fixture vaults only)")
     p.add_argument("--reason", default="funding timeout")
-    p.add_argument("--now", type=int,
+    p.add_argument("--now", type=_canonical_int,
                    help="rehearsal cancellation time, "
                         "offline-fixture vaults only "
                         "(default: wall clock)")
 
     p = sub.add_parser("accrue-stability-fee")
     p.add_argument("vault_id")
-    p.add_argument("--days", type=int, required=True,
+    p.add_argument("--days", type=_canonical_int, required=True,
                    help="whole days already elapsed since activation "
                         "(or since the last accrual); the ledger "
                         "refuses a period ending after now")
-    p.add_argument("--now", type=int,
+    p.add_argument("--now", type=_canonical_int,
                    help="rehearsal accrual time, "
                         "offline-fixture vaults only "
                         "(default: wall clock)")
@@ -1977,7 +2010,7 @@ def main(argv=None):
                    help="Signet wallet address(es) to read "
                         "(tb1q.../tb1p...); WP5 readiness is "
                         "both wallets in one call")
-    p.add_argument("--require-sats", type=int,
+    p.add_argument("--require-sats", type=_canonical_int,
                    help="refuse (after printing every balance) "
                         "unless each address holds at least this "
                         "many confirmed, unspent satoshis -- the "
@@ -1994,7 +2027,7 @@ def main(argv=None):
                    help="Signet txid(s) to read (64 lowercase "
                         "hex); WP5 confirmation waits are the "
                         "funding pair in one call")
-    p.add_argument("--require-confirmations", type=int,
+    p.add_argument("--require-confirmations", type=_canonical_int,
                    help="refuse (after printing every status) "
                         "unless each tx is known with at least "
                         "this many confirmations")

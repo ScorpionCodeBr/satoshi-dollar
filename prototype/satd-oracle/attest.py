@@ -71,6 +71,7 @@ import contextlib
 import json
 import math
 import os
+import re
 import stat
 import sys
 import tempfile
@@ -91,6 +92,38 @@ SAMPLES_FILE = os.path.join(HERE, "samples.jsonl")
 RUNS_DIR = os.environ.get("SATD_ORACLE_RUNS_DIR", os.path.join(HERE, "runs"))
 KEY_FILE = os.path.expanduser("~/.config/satd-oracle/oracle_key.json")
 EVENTS_DIR = os.path.expanduser("~/.config/satd-oracle/events")
+
+
+def _canonical_int(text):
+    """One integer argument in its one canonical spelling.
+
+    Premise check 2026-12-14, reproduced before the fix:
+    argparse type=int is Python int(), so `--p0-cents
+    9_000_000` and non-ASCII digit spellings parsed silently
+    -- the price a reviewer reads in the transcript could be
+    spelled differently from the value attested against, and
+    the same applied to --price-cents and --minutes.
+    Canonical here is ASCII digits with an optional leading
+    '-' (kept so the domain gates still refuse negatives by
+    name), no leading zeros, no '-0', no plus sign,
+    underscores, spaces or non-ASCII digits. Refusal is at
+    parse time, before any key is loaded or price fetched.
+    Duplicated in cli/satd.py: the two CLIs share no module
+    and each runs standalone.
+    """
+    if not re.fullmatch(r"-?(?:0|[1-9][0-9]*)", text) \
+            or text == "-0":
+        raise argparse.ArgumentTypeError(
+            "not a canonical integer (ASCII digits, optional "
+            "leading '-', no leading zeros, plus sign, "
+            "underscores or spaces)")
+    if len(text) > 4300:
+        # Past Python's int() digit limit the conversion itself
+        # crashes; refuse by length instead. Shorter magnitudes
+        # still reach the domain gates, which refuse by name.
+        raise argparse.ArgumentTypeError(
+            f"integer of {len(text)} digits is out of range")
+    return int(text)
 
 
 def _load_key():
@@ -1311,27 +1344,27 @@ def main():
     sub.add_parser("keygen")
     sub.add_parser("sample")
     boot = sub.add_parser("bootstrap")
-    boot.add_argument("--minutes", type=int, default=60)
+    boot.add_argument("--minutes", type=_canonical_int, default=60)
     att = sub.add_parser("attest")
     att.add_argument("--vault-id", required=True)
-    att.add_argument("--p0-cents", type=int, required=True)
+    att.add_argument("--p0-cents", type=_canonical_int, required=True)
     att.add_argument("--type", default="settlement",
                      choices=oracle.ATTESTATION_TYPES)
     ver = sub.add_parser("verify")
     ver.add_argument("--file", required=True)
     ver.add_argument("--oracle-pubkey", required=True)
-    ver.add_argument("--p0-cents", type=int, required=True)
+    ver.add_argument("--p0-cents", type=_canonical_int, required=True)
     ann = sub.add_parser("announce")
     ann.add_argument("--vault-id", required=True)
     out = sub.add_parser("attest-outcome")
     out.add_argument("--vault-id", required=True)
-    out.add_argument("--p0-cents", type=int, required=True)
-    out.add_argument("--price-cents", type=int, default=None,
+    out.add_argument("--p0-cents", type=_canonical_int, required=True)
+    out.add_argument("--price-cents", type=_canonical_int, default=None,
                      help="crafted rehearsal price (labelled as such)")
     vout = sub.add_parser("verify-outcome")
     vout.add_argument("--file", required=True)
     vout.add_argument("--announcement", required=True)
-    vout.add_argument("--p0-cents", type=int, required=True)
+    vout.add_argument("--p0-cents", type=_canonical_int, required=True)
     args = parser.parse_args()
     {"keygen": cmd_keygen, "sample": cmd_sample, "bootstrap": cmd_bootstrap,
      "attest": cmd_attest, "verify": cmd_verify, "announce": cmd_announce,
