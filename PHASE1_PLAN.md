@@ -332,7 +332,7 @@ the state machine and the math only — the on-chain leg of this
 acceptance criterion is WP5. Settlement pays the nearest 0.5% CET step
 with the same integer math as `satd-vault` (the five §8 rows reproduce
 exactly); a roll records the HP difference in satoshis (+30%: withdraw
-5,128,205 sats; −30%: top up 9,523,809 sats) and fails closed when the
+5,127,993 sats net of the 212-sat CET fee; −30%: top up 9,524,021 sats including that fee) and fails closed when the
 HP cannot top up. No roll fee is charged (open question 11.7).
 
 **Funding-binding guards, 2026-12-12 (premise check on the WP5

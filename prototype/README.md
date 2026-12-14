@@ -107,7 +107,7 @@ prototype/
   15 tests). The spec section 2 state machine with no other
   transitions, nearest-CET settlement reproducing the five section 8
   rows exactly, roll top-up/withdrawal in satoshis (+30%: HP withdraws
-  5,128,205 sats; -30%: HP tops up 9,523,809 sats) with the
+  5,127,993 sats net of the 212-sat CET fee; -30%: HP tops up 9,524,021 sats including that fee) with the
   fail-closed path, and mint/redeem/stability fee accounting with the
   insurance-fund shares. No roll fee is charged (open question 11.7
   stays undecided). Funding confirmations are read from the local

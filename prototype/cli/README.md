@@ -69,8 +69,8 @@ in the ledger JSON with the vault id, the attestation that caused it
   recorded with every settlement.
 - `roll` settles at the attested P1, opens the new vault at
   `P0_new = P1`, and records the HP top-up or withdrawal in satoshis
-  (+30% example: HP withdraws 5,128,205 sats; -30%: HP tops up
-  9,523,809 sats). If the HP cannot top up, the roll fails closed:
+  (+30% example: HP withdraws 5,127,993 sats net of the 212-sat CET fee; -30%: HP tops up
+  9,524,021 sats including that fee). If the HP cannot top up, the roll fails closed:
   the vault settles, no new vault opens, and the user's SATD is
   marked redeemable immediately (spec section 6.2). No roll fee is
   charged, and the zero is recorded explicitly: whether a roll

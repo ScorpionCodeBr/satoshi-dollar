@@ -1349,11 +1349,25 @@ class Ledger:
                 else:
                     trigger_ok = False
                 new_lock = collateral_sats(mint, price)
-                hp_diff = new_lock - cet["hp_sats"]
+                # The HP relocks from what the CET actually pays
+                # it, not the gross §8 split: the agreed CET fee
+                # comes out of its share first (waterfall), so a
+                # top-up computed on the gross share understates
+                # the need by the fee and a withdrawal overstates
+                # the excess by the fee (premise check 2026-12-14).
+                cet_fee, _ = _agreed_exit_fees(vault)
+                cet_user_paid, cet_hp_paid = _cet_waterfall(
+                    cet["user_sats"], cet["hp_sats"], cet_fee or 0)
+                hp_diff = new_lock - cet_hp_paid
                 detail = {
                     "attested_price_cents": price,
                     "trigger": trigger,
                     "cet": cet,
+                    "cet_user_paid_sats": cet_user_paid,
+                    "cet_hp_paid_sats": cet_hp_paid,
+                    "cet_effective_fee_sats":
+                        cet["user_sats"] + cet["hp_sats"]
+                        - cet_user_paid - cet_hp_paid,
                     "new_lock_sats_per_side": new_lock,
                     "hp_topup_sats": max(0, hp_diff),
                     "hp_withdraw_sats": max(0, -hp_diff),
@@ -2742,7 +2756,8 @@ class Ledger:
         """Roll per spec section 6.2: settle the old vault at P1, open
         the new vault at P0_new = P1 with each side locking M / P1.
 
-        The HP difference (new lock minus its CET payout) is a top-up
+        The HP difference (new lock minus what the CET actually
+        pays it, after the agreed CET fee waterfall) is a top-up
         when positive, a withdrawal when negative. If the HP cannot
         top up (`hp_available_topup_sats` below the need), the roll
         fails closed: the old vault settles, no new vault opens, and
@@ -2780,11 +2795,26 @@ class Ledger:
             vault, cet_txid, cet_evidence,
             cet["user_sats"], cet["hp_sats"])
         new_lock_sats = collateral_sats(vault["mint_cents"], p1_cents)
-        hp_diff_sats = new_lock_sats - cet["hp_sats"]  # >0 top-up, <0 withdraw
+        # Net of the CET fee waterfall, never the gross split: the
+        # HP relocks from its actual CET payout. On the gross share
+        # a top-up was understated by the agreed fee (212 sats at
+        # the default), so an HP declaring exactly the recorded
+        # need still came up short for the new lock, and a
+        # withdrawal overstated the excess by the same fee
+        # (premise check 2026-12-14, reproduced).
+        cet_fee_sats, _ = _agreed_exit_fees(vault)
+        cet_user_paid_sats, cet_hp_paid_sats = _cet_waterfall(
+            cet["user_sats"], cet["hp_sats"], cet_fee_sats)
+        hp_diff_sats = new_lock_sats - cet_hp_paid_sats
         detail = {
             "attested_price_cents": p1_cents,
             "trigger": trigger,
             "cet": cet,
+            "cet_user_paid_sats": cet_user_paid_sats,
+            "cet_hp_paid_sats": cet_hp_paid_sats,
+            "cet_effective_fee_sats":
+                cet["user_sats"] + cet["hp_sats"]
+                - cet_user_paid_sats - cet_hp_paid_sats,
             "new_lock_sats_per_side": new_lock_sats,
             "hp_topup_sats": max(0, hp_diff_sats),
             "hp_withdraw_sats": max(0, -hp_diff_sats),

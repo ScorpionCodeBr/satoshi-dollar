@@ -596,17 +596,26 @@ class TestRoll(unittest.TestCase):
                              mode="offline-fixture"))
         self.assertEqual(old["state"], "SETTLED")
         self.assertEqual(detail["cet"]["hp_sats"], 13_675_213)
+        # Net of the agreed 212-sat CET fee, which the waterfall
+        # takes from the HP share: the HP relocks from what the
+        # CET pays it, so the withdrawal is the gross excess
+        # minus the fee.
+        self.assertEqual(detail["cet_hp_paid_sats"], 13_675_001)
+        self.assertEqual(detail["cet_effective_fee_sats"], 212)
         self.assertEqual(detail["new_lock_sats_per_side"], 8_547_008)
-        self.assertEqual(detail["hp_withdraw_sats"], 5_128_205)
+        self.assertEqual(detail["hp_withdraw_sats"], 5_127_993)
         self.assertEqual(detail["hp_topup_sats"], 0)
         self.assertEqual(detail["roll_fee_cents"], 0)  # Q11.7 undecided
         self.assertEqual(new["state"], "ACTIVE")
         self.assertEqual(new["p0_cents"], 11_700_000)
         self.assertEqual(new["rolled_from"], vault["vault_id"])
-        # simulate.py roll chain first leg: HP withdraws $6,000.
+        # simulate.py roll chain first leg: HP withdraws $6,000
+        # before the on-chain CET fee; net of the 212-sat fee it
+        # is $5,999.75.
         legs, _ = simulate.roll_chain(10_000, 90_000, [117_000])
         self.assertAlmostEqual(detail["hp_withdraw_sats"] / 1e8 * 117_000,
-                               -legs[0]["topup_usd"], delta=0.01)
+                               -legs[0]["topup_usd"] - 212 / 1e8 * 117_000,
+                               delta=0.01)
 
     def test_roll_down_30_percent_hp_tops_up(self):
         led = ledger_mod.Ledger()
@@ -617,8 +626,11 @@ class TestRoll(unittest.TestCase):
         self.assertEqual(detail["cet"]["user_sats"], 15_873_016)
         self.assertEqual(detail["cet"]["hp_sats"], 6_349_206)
         self.assertEqual(detail["new_lock_sats_per_side"], 15_873_015)
-        # $6,000 top-up at $63,000 (whitepaper section 6.4).
-        self.assertEqual(detail["hp_topup_sats"], 9_523_809)
+        # $6,000 top-up at $63,000 (whitepaper section 6.4), plus
+        # the 212-sat CET fee taken from the HP share: the HP
+        # relocks from its net CET payout, not the gross split.
+        self.assertEqual(detail["cet_hp_paid_sats"], 6_348_994)
+        self.assertEqual(detail["hp_topup_sats"], 9_524_021)
         self.assertEqual(new["state"], "PROPOSED")  # no funding supplied
 
     def test_roll_fails_closed_when_hp_cannot_top_up(self):
@@ -627,12 +639,43 @@ class TestRoll(unittest.TestCase):
         att = attestation(vault["vault_id"], 6_300_000)
         old, new, detail = led.roll(
             vault["vault_id"], att, ORACLE_PK, now=CREATED + 3600,
-            hp_available_topup_sats=9_523_808)  # one satoshi short
+            hp_available_topup_sats=9_524_020)  # one satoshi short
         self.assertIsNone(new)
         self.assertTrue(detail["fail_closed"])
         self.assertEqual(old["state"], "SETTLED")
         self.assertTrue(old["redeemable_immediately"])
         self.assertEqual(len(led.data["vaults"]), 1)
+
+    def test_roll_topup_counts_cet_fee_from_hp_share(self):
+        # Premise check 2026-12-14: the top-up was computed on
+        # the gross CET split, so an HP declaring exactly the
+        # recorded need (9,523,809) opened the successor while
+        # still 212 sats short of the new lock -- the agreed CET
+        # fee comes out of its share. The gross need now fails
+        # closed; the net need (9,524,021) rolls.
+        led = ledger_mod.Ledger()
+        vault = active_vault(led)
+        att = attestation(vault["vault_id"], 6_300_000)
+        old, new, detail = led.roll(
+            vault["vault_id"], att, ORACLE_PK, now=CREATED + 3600,
+            hp_available_topup_sats=9_523_809)  # gross-split need
+        self.assertIsNone(new)
+        self.assertTrue(detail["fail_closed"])
+        self.assertEqual(detail["hp_topup_sats"], 9_524_021)
+
+        led = ledger_mod.Ledger()
+        vault = active_vault(led)
+        att = attestation(vault["vault_id"], 6_300_000)
+        old, new, detail = led.roll(
+            vault["vault_id"], att, ORACLE_PK, now=CREATED + 3600,
+            hp_available_topup_sats=9_524_021)  # net-of-fee need
+        self.assertIsNotNone(new)
+        self.assertEqual(detail["cet_user_paid_sats"], 15_873_016)
+        self.assertEqual(detail["cet_hp_paid_sats"], 6_348_994)
+        self.assertEqual(detail["cet_effective_fee_sats"], 212)
+        # status() re-derives the same net detail, no mismatch.
+        self.assertEqual(
+            led.status()["settlement_mismatch_vaults"], [])
 
     def test_full_cycle_settle_then_roll_then_settle(self):
         # WP4 acceptance cycle across vaults: propose -> fund ->

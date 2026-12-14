@@ -689,7 +689,12 @@ after the fact.
 2. Open the new vault at `P0_new = P1`. Each side locks `M / P1` BTC.
 3. The HP's balance difference is settled in the same flow: if the HP is owed
    more than `M / P1` it withdraws the excess; if less, it tops up from its
-   own funds. A roll fails closed if the HP cannot top up: the vault settles
+   own funds. The difference is computed on what the CET actually pays the
+   HP, net of the agreed CET fee waterfall (§4.2), never on the gross split:
+   at the default 212-sat fee a −30% roll tops up 9,524,021 sats (not the
+   gross 9,523,809) and a +30% roll withdraws 5,127,993 sats (premise check
+   2026-12-14: on the gross split an HP declaring exactly the recorded need
+   still came up one CET fee short of the new lock). A roll fails closed if the HP cannot top up: the vault settles
    and does not reopen, and the user's SATD is redeemable immediately. The
    top-up is uncapped in a sustained downtrend — each -30% leg costs the HP
    60% of the leg notional (US$ 6,000 per US$ 10,000 vault); see the
