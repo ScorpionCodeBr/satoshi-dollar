@@ -43,7 +43,12 @@ Usage (run from prototype/satd-oracle/):
       step's CET. The event is burned (durably, fsynced) before
       the signature is released — a second outcome under one
       nonce would leak the oracle secret, so it is refused,
-      always. The burn record also stores the released
+      always, including from a second process running at the
+      same time: announce/attest-outcome hold a per-event
+      advisory lock (`<vault-id>.lock` beside the event state,
+      never unlinked) across the load-sign-burn sequence, so a
+      concurrent run waits and then sees the burned state. The
+      burn record also stores the released
       signature (public), so re-running the command after a
       lost evidence file re-releases the identical outcome —
       never a new signature — and an evidence-write failure
@@ -62,6 +67,7 @@ Usage (run from prototype/satd-oracle/):
 Signet only. No mainnet, no token, no real funds.
 """
 import argparse
+import contextlib
 import json
 import math
 import os
@@ -69,6 +75,11 @@ import stat
 import sys
 import tempfile
 import time
+
+try:
+    import fcntl
+except ImportError:  # non-POSIX: outcome signing refuses, below
+    fcntl = None
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 
@@ -747,6 +758,54 @@ def _event_path(vault_id_hex):
     return os.path.join(EVENTS_DIR, f"{vault_id_hex.lower()}.json")
 
 
+@contextlib.contextmanager
+def _event_lock(vault_id_hex):
+    """Exclusive per-event lock across load-sign-burn.
+
+    Premise check 2026-12-14: the burn refused a second outcome
+    only sequentially. Two `attest-outcome` processes started
+    together (a double-run, cron plus manual) both loaded the
+    announced state, both signed — at different prices, two
+    signatures under one nonce, which leaks the oracle secret
+    — and both burned and released (reproduced 30/30 concurrent
+    pairs). The check-then-burn sequence is only sound under
+    mutual exclusion, so announce and attest-outcome hold an
+    advisory `flock` on `<vault-id>.lock` beside the event
+    state for their whole run; the second process waits, then
+    loads the burned state and re-releases the identical
+    outcome or refuses. The lock file is created 0600, never
+    followed through a symlink, and never unlinked (unlinking
+    would let a waiter and a newcomer hold locks on different
+    inodes); an empty `.lock` file beside each event is
+    expected. Without `fcntl` (non-POSIX) signing refuses
+    rather than running unlocked.
+    """
+    if fcntl is None:
+        sys.exit("REFUSE TO SIGN: no fcntl on this platform, so "
+                 "the per-event outcome lock cannot be held; "
+                 "run the oracle on a POSIX machine")
+    os.makedirs(EVENTS_DIR, exist_ok=True)
+    os.chmod(EVENTS_DIR, 0o700)
+    lock_path = os.path.join(
+        EVENTS_DIR, f"{vault_id_hex.lower()}.lock")
+    try:
+        fd = os.open(lock_path,
+                     os.O_RDWR | os.O_CREAT
+                     | getattr(os, "O_NOFOLLOW", 0),
+                     0o600)
+    except OSError as exc:
+        sys.exit(f"REFUSE TO SIGN: cannot open event lock "
+                 f"{lock_path}: {exc}")
+    try:
+        if not stat.S_ISREG(os.fstat(fd).st_mode):
+            sys.exit(f"REFUSE TO SIGN: event lock {lock_path} "
+                     "is not a regular file")
+        fcntl.flock(fd, fcntl.LOCK_EX)
+        yield
+    finally:
+        os.close(fd)  # closing releases the flock
+
+
 def _write_event(path, state, exclusive=False):
     """Persist one event state durably, mode 0600 from creation.
 
@@ -1006,6 +1065,12 @@ def _write_runs_json(filename, obj, unique=False):
 
 
 def cmd_announce(args):
+    _event_path(args.vault_id)  # validate before locking
+    with _event_lock(args.vault_id):
+        _announce(args)
+
+
+def _announce(args):
     secret = _load_key()
     path = _event_path(args.vault_id)
     vault_id = bytes.fromhex(args.vault_id)
@@ -1096,6 +1161,12 @@ def _release_outcome(args, announcement, outcome, price_cents,
 
 
 def cmd_attest_outcome(args):
+    _event_path(args.vault_id)  # validate before locking
+    with _event_lock(args.vault_id):
+        _attest_outcome(args)
+
+
+def _attest_outcome(args):
     secret = _load_key()
     path = _event_path(args.vault_id)
     vault_id = bytes.fromhex(args.vault_id)

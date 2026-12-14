@@ -859,6 +859,22 @@ prototype/
   timed out again this round, so the WP5 wallets were not
   re-checked; WP5 still needs faucet coins.
 
+- **Oracle outcome-lock gate: done 2026-12-14**
+  (`satd-oracle/attest.py`, 59 oracle tests). The event burn
+  refused a second outcome only sequentially: two
+  `attest-outcome` processes started together (a double-run,
+  cron plus manual) both loaded the announced state, both
+  signed at different prices — two signatures under one nonce,
+  which leaks the oracle secret — and both burned and released
+  (reproduced 30/30 concurrent pairs). Announce and
+  attest-outcome now hold a per-event advisory `flock`
+  (`<vault-id>.lock` beside the event state, 0600, never
+  followed through a symlink, never unlinked) across the
+  whole load-sign-burn sequence; the second process waits,
+  sees the burn, and re-releases the identical outcome or
+  refuses. Without `fcntl` signing refuses rather than
+  running unlocked. WP5 still needs faucet coins.
+
 ## Build and test
 
 ```bash

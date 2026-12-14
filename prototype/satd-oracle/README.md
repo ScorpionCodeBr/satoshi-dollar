@@ -8,7 +8,7 @@ real funds.
 ## Quick start
 
 ```sh
-python3 -m unittest discover -s tests   # 58 tests
+python3 -m unittest discover -s tests   # 59 tests
 python3 attest.py keygen                 # once only (re-runs refused, never
                                          # an overwrite); test key, outside repo
 python3 attest.py bootstrap --minutes 60 # rebuild the last hour from candles
@@ -52,7 +52,13 @@ python3 attest.py verify-outcome --file runs/<outcome>.json \
   second outcome under one nonce (which would leak the oracle
   secret) is refused always — including a hand-edited event
   state that tries to un-burn it, which the strict loader
-  refuses. The burn records the released signature (public),
+  refuses, and including a second `attest-outcome` process
+  running at the same time: announce/attest-outcome hold a
+  per-event advisory lock (`<vault-id>.lock` beside the event
+  state, created 0600, never followed through a symlink,
+  never unlinked — an empty `.lock` file is expected) across
+  the load-sign-burn sequence, so a concurrent run waits and
+  then sees the burned state. The burn records the released signature (public),
   re-verified on load, so a lost evidence file is recoverable:
   re-running `announce` re-prints the recorded announcement
   (never a new nonce) and re-running `attest-outcome`

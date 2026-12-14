@@ -565,7 +565,15 @@ signature is proof of oracle compromise and routes the vault to the
 service enforces this by burning the event state durably (fsynced,
 mode 0600) before releasing the signature, and by loading that state
 strictly — a hand-edited or duplicate-key state that tries to
-un-burn the event refuses instead of attesting. The burn record
+un-burn the event refuses instead of attesting. The
+load-sign-burn sequence also runs under a per-event advisory lock
+(`flock` on `<vault-id>.lock` beside the event state): two
+`attest-outcome` processes started together otherwise both load
+the announced state and both sign, which is exactly the two
+signatures under one nonce that leak the secret (reproduced
+2026-12-14, 30/30 concurrent pairs); under the lock the second
+process waits, sees the burn, and re-releases the identical
+outcome or refuses. The burn record
 also stores the released signature (public), re-verified in full on
 load, so a crash or evidence-write failure after the burn is
 recoverable by re-releasing the identical outcome — never a new

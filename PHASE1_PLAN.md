@@ -1701,6 +1701,25 @@ refuse with `LedgerError` before any node read. 150 CLI tests
 the WP5 wallets were not re-checked. WP5 itself still needs
 faucet coins.
 
+**Oracle outcome-lock gate DONE 2026-12-14** (oracle
+`attest.py`): premise finding — the event burn refused a second
+outcome only sequentially. Two `attest-outcome` processes
+started together (a double-run, cron plus manual) both loaded
+the announced state, both signed at different prices — two
+signatures under one nonce, which leaks the oracle secret — and
+both burned and released (reproduced 30/30 concurrent pairs).
+Announce and attest-outcome now hold a per-event advisory
+`flock` (`<vault-id>.lock` beside the event state, created
+0600, never followed through a symlink, never unlinked —
+unlinking would let a waiter and a newcomer lock different
+inodes) across the whole load-sign-burn sequence; the second
+process waits, loads the burned state, and re-releases the
+identical outcome or refuses. A planted symlink at the lock
+path refuses before signing with the event still announced;
+without `fcntl` (non-POSIX) signing refuses rather than
+running unlocked. 59 oracle tests (was 58). WP5 itself still
+needs faucet coins.
+
 ### WP6 — Gap-crash and insurance-fund draw demonstration
 
 Demonstrate the failure path that the fund exists for, on the local ledger

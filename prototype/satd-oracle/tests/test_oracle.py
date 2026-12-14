@@ -1084,6 +1084,104 @@ class TestOutcomeAttestation(unittest.TestCase):
                 evidence = f.read()
             self.assertNotIn("nonce_secret", evidence)
 
+    def test_cli_concurrent_attest_outcome_signs_once(self):
+        # Premise check 2026-12-14: the burn refused a second
+        # outcome only sequentially — two attest-outcome
+        # processes started together both loaded the announced
+        # state, both signed at different prices (two signatures
+        # under one nonce leak the oracle secret), and both
+        # released (reproduced 30/30 concurrent pairs). Under
+        # the per-event lock exactly one signs; the other waits,
+        # sees the burn, and refuses. A concurrent pair at the
+        # same price re-releases the identical signature. A
+        # planted symlink at the lock path refuses untouched.
+        import subprocess
+        import tempfile
+        here = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+        with tempfile.TemporaryDirectory() as tmp:
+            env = dict(os.environ, HOME=tmp,
+                       SATD_ORACLE_RUNS_DIR=os.path.join(tmp, "runs"))
+
+            def run(*argv):
+                return subprocess.run(
+                    [sys.executable, os.path.join(here, "attest.py"),
+                     *argv],
+                    capture_output=True, text=True, env=env)
+
+            def concurrent(vid, prices):
+                procs = [subprocess.Popen(
+                    [sys.executable, os.path.join(here, "attest.py"),
+                     "attest-outcome", "--vault-id", vid,
+                     "--p0-cents", str(self.P0),
+                     "--price-cents", price],
+                    stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                    text=True, env=env) for price in prices]
+                results = []
+                for proc in procs:
+                    out, err = proc.communicate()
+                    results.append((proc.returncode, out, err))
+                return results
+
+            def signatures(results):
+                return [[line for line in out.splitlines()
+                         if line.startswith("signature: ")]
+                        for _code, out, _err in results]
+
+            self.assertEqual(run("keygen").returncode, 0)
+            vid = self.VAULT_ID.hex()
+            self.assertEqual(
+                run("announce", "--vault-id", vid).returncode, 0)
+            results = concurrent(vid, ("9900000", "8100000"))
+            self.assertEqual(
+                sorted(code for code, _o, _e in results), [0, 1],
+                results)
+            refused = [out + err for code, out, err in results
+                       if code != 0][0]
+            self.assertIn("already attested", refused)
+            # Exactly one signature was ever released.
+            released = [sig for sig in signatures(results) if sig]
+            self.assertEqual(len(released), 1, results)
+
+            # Same price concurrently: one signs, the other
+            # re-releases the identical recorded signature.
+            vid2 = (bytes(31) + b"\x02").hex()
+            self.assertEqual(
+                run("announce", "--vault-id", vid2).returncode, 0)
+            results = concurrent(vid2, ("9900000", "9900000"))
+            self.assertEqual(
+                [code for code, _o, _e in results], [0, 0], results)
+            sigs = signatures(results)
+            self.assertEqual(sigs[0], sigs[1])
+            self.assertEqual(len(sigs[0]), 1)
+
+            # A planted symlink at the lock path refuses before
+            # signing and leaves the event announced.
+            vid3 = (bytes(31) + b"\x03").hex()
+            self.assertEqual(
+                run("announce", "--vault-id", vid3).returncode, 0)
+            events = os.path.join(tmp, ".config", "satd-oracle",
+                                  "events")
+            lock = os.path.join(events, f"{vid3}.lock")
+            target = os.path.join(tmp, "lock-target")
+            with open(target, "w") as f:
+                f.write("untouched")
+            os.unlink(lock)
+            os.symlink(target, lock)
+            refused = run("attest-outcome", "--vault-id", vid3,
+                          "--p0-cents", str(self.P0),
+                          "--price-cents", "9900000")
+            self.assertNotEqual(refused.returncode, 0)
+            self.assertIn("event lock",
+                          refused.stdout + refused.stderr)
+            with open(target) as f:
+                self.assertEqual(f.read(), "untouched")
+            os.unlink(lock)
+            attested = run("attest-outcome", "--vault-id", vid3,
+                           "--p0-cents", str(self.P0),
+                           "--price-cents", "9900000")
+            self.assertEqual(attested.returncode, 0,
+                             attested.stderr + attested.stdout)
+
     def test_cli_oracle_recovery_after_lost_evidence(self):
         # Premise check 2026-12-14: the burn record stored only
         # step + price and the signature lived solely in the
