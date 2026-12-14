@@ -173,13 +173,21 @@ in `prototype/cli/ledger.py`, enforced before
 fund/activate/settle/roll/gap-default and flagged in `status` as
 `terms_mismatch_vaults`; cancelling a bad record stays allowed.)
 
-**Proposal window:** funding must land within 24 h of `created_at`
-and activation at/after funding and before `maturity_at`, on the
-clock the funding mode allows — wall time for a real (Signet)
-funding, a rehearsal clock only for an offline fixture. Backdating
-either step would move maturity into the past and mint against a
-hedge that never ran. The recorded funding/activation event
-timestamps must re-derive inside those windows. Terms are integer
+**Proposal window:** funding must confirm within 24 h of
+`created_at` and activation land at/after funding and before
+`maturity_at`, on the clock the funding mode allows — wall time
+for a real (Signet) funding, a rehearsal clock only for an
+offline fixture. The window judges each funding block's
+timestamp (miner skew up to 2 h allowed at both edges), not the
+booking: a lock confirmed inside the window but booked after it
+is labelled `confirmed-funding` (premise check 2026-12-14:
+judging the booking refused an in-window lock and left a plain
+PROPOSED cancel booking CANCELLED over 2C locked on-chain),
+while a funding block confirmed after the window refuses as
+stale-`P0`. Backdating either step would move maturity into the
+past and mint against a hedge that never ran. The recorded
+funding block timestamps and activation event timestamp must
+re-derive inside those windows. Terms are integer
 cents/seconds: a float mint truncated on store while collateral
 derived from the untruncated value is refused at proposal.
 
@@ -359,8 +367,10 @@ Phase 2+ generalization of the same equations).
    maturity/refund unlock later than its co-signed refund by the whole
    confirmation wait (premise check 2026-12-14). The agreed time is bounded —
    at/after the attestation's `twap_end` (`P0_new = P1` exists only then), not
-   after booking, and booking inside its 24 h proposal window; older terms
-   are re-agreed and the refund re-signed, never booked expired.
+   after booking, and its funding confirming inside the 24 h proposal
+   window (a late booking over in-window blocks is `confirmed-funding`);
+   older terms are re-agreed and the refund re-signed, never booked
+   expired.
 
 **Timeout:** if no valid attestation arrives within 24 h of maturity, the
 fallback in §5.5 applies (4-of-7 after a 48-hour timelock, settlement only).

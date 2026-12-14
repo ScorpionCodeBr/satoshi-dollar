@@ -39,6 +39,13 @@ SATS_PER_BTC = 100_000_000
 DAY_SECONDS = 86_400
 MATURITY_SECONDS = 604_800  # 7 days, spec section 3
 PROPOSAL_TIMEOUT_SECONDS = 86_400  # 24 h funding window, spec s.2
+# A block timestamp is miner-chosen within consensus bounds (after
+# the median-time-past, at most 2 h ahead of network-adjusted time),
+# so it can lag or lead wall time by up to ~2 h. The proposal
+# window is judged on the funding blocks' timestamps (spec s.2:
+# the funding tx *confirms* within 24 h) with this skew allowed at
+# both edges; booking time is not the window's clock.
+BLOCK_TIME_SKEW_SECONDS = 7_200
 # Joint/partial refund unlock: maturity + 7 days (spec 4.3/3).
 REFUND_TIMEOUT_SECONDS = 604_800
 ROLL_TRIGGER_BPS = 3_000
@@ -742,37 +749,68 @@ class Ledger:
         mint, p0 = vault.get("mint_cents"), vault.get("p0_cents")
         collateral = collateral_sats(mint, p0) if (
             is_int(mint) and is_int(p0) and mint > 0 and p0 > 0) else None
+        block_times = {}
         for role in ("user", "hp"):
             output = funding.get(f"{role}_output")
             if output is None:
                 if mode == "signet":
                     mismatches.append(f"{role}_output")
                 continue
+            # Signet evidence carries the funding block's timestamp:
+            # the proposal window judges when the lock confirmed,
+            # not when the operator booked it. Fixture evidence may
+            # omit it (the rehearsal clock judges the window).
+            keys = {"address", "sats", "vout", "unspent"}
+            if mode == "signet" or (isinstance(output, dict)
+                                    and "block_time" in output):
+                keys = keys | {"block_time"}
             if not isinstance(output, dict) \
-                    or set(output) != {"address", "sats", "vout",
-                                       "unspent"} \
+                    or set(output) != keys \
                     or output.get("address") != bound \
                     or output.get("sats") != collateral \
                     or not is_int(output.get("vout")) \
                     or output["vout"] < 0 \
-                    or output.get("unspent") is not True:
+                    or output.get("unspent") is not True \
+                    or ("block_time" in keys
+                        and not is_int(output.get("block_time"))):
                 mismatches.append(f"{role}_output")
+            elif "block_time" in keys:
+                block_times[role] = output["block_time"]
         if len(funded_events) == 1:
             event = funded_events[0]
-            if event.get("txids") != {"user_funding": user_txid,
-                                      "hp_funding": hp_txid} \
-                    or event.get("detail") != {
-                        "mode": mode, "funding_address": bound}:
-                mismatches.append("funding_event")
-            # The funding must land inside the proposal window
-            # (spec section 2: 24 h timeout -> CANCELLED). A funding
-            # event stamped before creation or after the window is
-            # a backdated/stale-P0 lock the writer never books.
             created = vault.get("created_at")
             ts = event.get("ts")
-            if not is_int(created) or not is_int(ts) \
-                    or not created <= ts <= (
-                        created + PROPOSAL_TIMEOUT_SECONDS):
+            # A Signet booking after the window is labelled
+            # confirmed-funding (mirroring confirmed-cet): the lock
+            # confirmed inside the window, only the booking is late.
+            detail = {"mode": mode, "funding_address": bound}
+            if mode == "signet" and is_int(created) and is_int(ts) \
+                    and ts > created + PROPOSAL_TIMEOUT_SECONDS:
+                detail["booking"] = "confirmed-funding"
+            if event.get("txids") != {"user_funding": user_txid,
+                                      "hp_funding": hp_txid} \
+                    or event.get("detail") != detail:
+                mismatches.append("funding_event")
+            # The funding must land inside the proposal window
+            # (spec section 2: 24 h timeout -> CANCELLED). For
+            # Signet that is each funding block's timestamp (miner
+            # skew allowed), with the booking at/after both blocks;
+            # a fixture has no blocks, so its event stamp is the
+            # landing. A landing outside the window is a
+            # backdated/stale-P0 lock the writer never books.
+            if not is_int(created) or not is_int(ts):
+                mismatches.append("funding_event_ts")
+            elif mode == "signet":
+                if len(block_times) != 2 or any(
+                        not created - BLOCK_TIME_SKEW_SECONDS
+                        <= bt <= created + PROPOSAL_TIMEOUT_SECONDS
+                        + BLOCK_TIME_SKEW_SECONDS
+                        for bt in block_times.values()) \
+                        or ts < max(block_times.values()) \
+                        - BLOCK_TIME_SKEW_SECONDS:
+                    mismatches.append("funding_event_ts")
+            elif not created <= ts <= (
+                    created + PROPOSAL_TIMEOUT_SECONDS):
                 mismatches.append("funding_event_ts")
         booked = self._booked_txids()
         for txid in (user_txid, hp_txid):
@@ -2464,7 +2502,7 @@ class Ledger:
         different transactions; neither txid is already booked as
         funding or CET for any vault; in signet mode both txids are
         64-hex and each side carries output evidence
-        {address, sats, vout, unspent} paying exactly the collateral
+        {address, sats, vout, unspent, block_time} paying exactly the collateral
         to this vault's bound funding address (re-derived from the
         keys) and still unspent. Fixture mode may pass evidence too;
         if it does, it is checked the same way.
@@ -2480,15 +2518,25 @@ class Ledger:
         the evidence must say so exactly; anything else refuses.
 
         Proposal-window gate (spec section 2): funding must land
-        within 24 h of `created_at`, on a clock the mode allows --
-        wall time for Signet (a supplied rehearsal clock is
-        fixture-only, as at settlement), the rehearsal clock for a
-        fixture. Premise check 2026-12-13: neither bound existed,
-        so a vault proposed 30 days in the past funded and
-        activated today and settled at the maturity trigger the
-        same day, status() clean -- stale-P0 collateral, no hedge
-        period run, no stability fee. An expired proposal is
-        cancelled and re-proposed at a fresh P0, never funded."""
+        within 24 h of `created_at`. Premise check 2026-12-13:
+        neither bound existed, so a vault proposed 30 days in the
+        past funded and activated today and settled at the maturity
+        trigger the same day, status() clean -- stale-P0
+        collateral, no hedge period run, no stability fee. An
+        expired proposal is cancelled and re-proposed at a fresh
+        P0, never funded. Premise check 2026-12-14: the window was
+        then judged at booking time, but spec section 2 bounds when
+        the funding tx *confirms* -- WP5 co-signs the whole exit
+        set, broadcasts both funding txs, waits for confirmations,
+        and only then books, so a lock confirmed at T+2 h but
+        booked after T+24 h refused as stale-P0, and the only exit
+        offered was a plain PROPOSED cancel asserting nothing was
+        locked, booking CANCELLED clean over 2C locked on-chain.
+        Signet evidence now carries each funding block's timestamp
+        and the window judges those (miner skew allowed, mirroring
+        the confirmed-CET freshness rule); a late booking is
+        labelled confirmed-funding. A fixture has no blocks, so
+        its rehearsal clock still judges the window."""
         vault = self._vault(vault_id_hex)
         if vault["state"] != "PROPOSED":
             raise LedgerError(
@@ -2511,7 +2559,7 @@ class Ledger:
                 "vault (backdating a Signet funding would move "
                 "maturity into the past)")
         created = vault["created_at"]
-        if not created <= effective_now <= (
+        if mode == "offline-fixture" and not created <= effective_now <= (
                 created + PROPOSAL_TIMEOUT_SECONDS):
             raise LedgerError(
                 f"proposal window is {created}.."
@@ -2533,7 +2581,7 @@ class Ledger:
             if user_funding_output is None or hp_funding_output is None:
                 raise LedgerError(
                     "signet funding needs output evidence for both "
-                    "sides (address, sats, vout, unspent read from "
+                    "sides (address, sats, vout, unspent, block_time read from "
                     "the node); a confirmation count alone does not "
                     "prove the vault was paid and still holds it")
         if user_txid == hp_txid:
@@ -2557,12 +2605,14 @@ class Ledger:
                                ("hp", hp_funding_output)):
             if evidence is None:
                 continue
-            if not isinstance(evidence, dict) or set(evidence) != {
-                    "address", "sats", "vout", "unspent"}:
+            keys = {"address", "sats", "vout", "unspent"}
+            if mode == "signet" or (isinstance(evidence, dict)
+                                    and "block_time" in evidence):
+                keys = keys | {"block_time"}
+            if not isinstance(evidence, dict) or set(evidence) != keys:
                 raise LedgerError(
                     f"{role} funding output evidence must be exactly "
-                    "{address, sats, vout, unspent}, not "
-                    f"{evidence!r}")
+                    f"{sorted(keys)}, not {evidence!r}")
             if evidence.get("address") != bound_address:
                 raise LedgerError(
                     f"{role} funding pays {evidence.get('address')}, "
@@ -2582,9 +2632,43 @@ class Ledger:
                     f"({evidence.get('unspent')!r}); a spent lock "
                     "backs no mint -- the CET/refund that spent it "
                     "is the exit to book, not a new funding")
-            outputs[role] = {"address": bound_address,
-                             "sats": vault["collateral_sats_per_side"],
-                             "vout": vout, "unspent": True}
+            output = {"address": bound_address,
+                      "sats": vault["collateral_sats_per_side"],
+                      "vout": vout, "unspent": True}
+            if "block_time" in keys:
+                block_time = evidence.get("block_time")
+                if not isinstance(block_time, int) \
+                        or isinstance(block_time, bool) \
+                        or block_time <= 0:
+                    raise LedgerError(
+                        f"{role} funding block_time must be a "
+                        f"positive integer epoch second, not "
+                        f"{block_time!r}; without the confirmation "
+                        "time the proposal window cannot be judged")
+                if block_time > effective_now + BLOCK_TIME_SKEW_SECONDS:
+                    raise LedgerError(
+                        f"{role} funding block_time {block_time} is "
+                        f"more than the {BLOCK_TIME_SKEW_SECONDS} s "
+                        f"miner skew ahead of booking time "
+                        f"{effective_now}; refusing inconsistent "
+                        "evidence")
+                output["block_time"] = block_time
+            outputs[role] = output
+        if mode == "signet":
+            for role in ("user", "hp"):
+                block_time = outputs[role]["block_time"]
+                if not created - BLOCK_TIME_SKEW_SECONDS \
+                        <= block_time <= created \
+                        + PROPOSAL_TIMEOUT_SECONDS \
+                        + BLOCK_TIME_SKEW_SECONDS:
+                    raise LedgerError(
+                        f"proposal window is {created}.."
+                        f"{created + PROPOSAL_TIMEOUT_SECONDS} (24 h, "
+                        f"spec section 2); {role} funding confirmed "
+                        f"at block_time {block_time}, outside it -- "
+                        "the lock landed on a stale entry price; "
+                        "exit through the refund path and re-propose "
+                        "at a fresh P0, never book it as funded")
         vault["funding"] = {
             "mode": mode,
             "user_txid": user_txid,
@@ -2595,11 +2679,14 @@ class Ledger:
             "user_output": outputs.get("user"),
             "hp_output": outputs.get("hp"),
         }
+        detail = {"mode": mode, "funding_address": bound_address}
+        if mode == "signet" and effective_now > (
+                created + PROPOSAL_TIMEOUT_SECONDS):
+            detail["booking"] = "confirmed-funding"
         self._transition(
             vault, "FUNDED",
             txids={"user_funding": user_txid, "hp_funding": hp_txid},
-            detail={"mode": mode, "funding_address": bound_address},
-            now=effective_now)
+            detail=detail, now=effective_now)
         self.save()
         return vault
 
@@ -3042,16 +3129,41 @@ class Ledger:
                     f"successor terms created at "
                     f"{successor_created_at} are after the roll "
                     f"booking time {booking_now}")
+            # The window judges when the successor funding
+            # confirmed, not the booking (see fund()): a Signet
+            # successor whose both funding blocks landed inside
+            # the window books late as confirmed-funding. Without
+            # that evidence the booking itself must be in-window.
+            confirmed_in_window = False
+            if isinstance(new_funding, dict) \
+                    and new_funding.get("mode") == "signet":
+                block_times = [
+                    (new_funding.get(f"{role}_funding_output") or {})
+                    .get("block_time")
+                    if isinstance(
+                        new_funding.get(f"{role}_funding_output"),
+                        dict) else None
+                    for role in ("user", "hp")]
+                confirmed_in_window = all(
+                    isinstance(bt, int) and not isinstance(bt, bool)
+                    and successor_created_at - BLOCK_TIME_SKEW_SECONDS
+                    <= bt <= successor_created_at
+                    + PROPOSAL_TIMEOUT_SECONDS
+                    + BLOCK_TIME_SKEW_SECONDS
+                    for bt in block_times)
             if booking_now > successor_created_at \
-                    + PROPOSAL_TIMEOUT_SECONDS:
+                    + PROPOSAL_TIMEOUT_SECONDS \
+                    and not confirmed_in_window:
                 raise LedgerError(
                     f"successor proposal window is "
                     f"{successor_created_at}.."
                     f"{successor_created_at + PROPOSAL_TIMEOUT_SECONDS}"
                     f" (24 h, spec section 2); booking at "
-                    f"{booking_now} is outside it -- re-agree the "
-                    "successor terms and re-sign its refund at a "
-                    "fresh created_at, never book expired terms")
+                    f"{booking_now} is outside it and no funding "
+                    "block_time proves confirmation inside it -- "
+                    "re-agree the successor terms and re-sign its "
+                    "refund at a fresh created_at, never book "
+                    "expired terms")
             created_at = successor_created_at
         if not fail_closed:
             # Dry-run the whole successor opening on a clone BEFORE

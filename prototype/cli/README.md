@@ -298,13 +298,23 @@ The spec section 2 24 h proposal timeout was enforced nowhere:
 a vault proposed 30 days in the past funded and activated
 today and settled at the maturity trigger the same day —
 stale-P0 collateral, no hedge period run, no stability fee —
-with `status()` clean. Funding now must land within 24 h of
-`created_at` and activation at/after funding and before
+with `status()` clean. Funding now must confirm within 24 h of
+`created_at` and activation land at/after funding and before
 maturity, on the mode's clock (wall time for Signet, rehearsal
 only for offline-fixture; CLI `fund`/`activate` take `--now`
 for fixture rehearsals). An expired proposal is cancelled and
-re-proposed at a fresh entry price. Edited funding/activation
-event timestamps outside those windows flag
+re-proposed at a fresh entry price. Premise check 2026-12-14:
+the window was judged at booking, so a Signet lock confirmed
+inside the window but booked after it (WP5 co-signs, broadcasts,
+waits, then books) refused, leaving a plain PROPOSED cancel to
+book CANCELLED over 2C locked on-chain. Signet funding evidence
+now carries each funding block's timestamp (`block_time`, read
+from the node/public API) and the window judges those, miner
+skew up to 2 h allowed; a late booking is labelled
+`confirmed-funding`, a block confirmed after the window still
+refuses as stale-P0, and the roll successor inherits the rule.
+Edited funding block timestamps / activation event timestamps
+outside those windows flag
 `funding_mismatch_vaults` / `activation_mismatch_vaults`, and
 non-integer mint/price/`created_at` terms are refused at
 proposal instead of truncating into a self-mismatching record.
@@ -417,7 +427,7 @@ now flags `refund_mismatch_vaults`.
 
 ```
 cd prototype/cli
-python3 -m unittest discover -s tests -v   # 143 tests, no network
+python3 -m unittest discover -s tests -v   # 144 tests, no network
 ```
 
 Test keys in the tests are the integers 1, 2, 3 as secrets — public,

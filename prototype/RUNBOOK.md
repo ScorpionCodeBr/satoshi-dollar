@@ -65,7 +65,7 @@ section 4 is pinned by the CLI suite).
 python3 simulate.py            # exit 0; last line: "All rows match
                                # WHITEPAPER.md sections 4.3, ... 8, 8.1."
 python3 -m unittest discover -s tests            # 119 tests, OK
-cd prototype/cli        && python3 -m unittest discover -s tests   # 143 tests, OK
+cd prototype/cli        && python3 -m unittest discover -s tests   # 144 tests, OK
 cd ../satd-oracle       && python3 -m unittest discover -s tests   # 57 tests, OK
 cd ..                   && cargo test --offline  # 71 tests passed
 ```
@@ -401,7 +401,15 @@ Once coins exist, in order:
    bound funding address — printed by `propose`, re-derived by the
    ledger — and that output must not already be spent by a CET, a
    refund, or a conflicting spend, or funding is refused), then
-   `activate` (which re-proves both outputs unspent at mint time). The funding-model divergence recorded
+   `activate` (which re-proves both outputs unspent at mint time).
+   The 24 h proposal window judges each funding block's timestamp,
+   not the booking: a lock confirmed inside the window books after
+   it as `confirmed-funding` (never cancel a PROPOSED vault whose
+   funding already confirmed -- that would book CANCELLED over a
+   live lock), while a funding block confirmed after the window
+   refuses as stale-P0, so do not broadcast funding near the
+   deadline (funding is no-RBF) and exit a late lock through the
+   refund path instead. The funding-model divergence recorded
    here earlier is resolved (2026-12-12): the Rust builder now
    spends both C outputs in one two-input CET, matching spec §3 —
    no joint funding transaction is needed.
@@ -443,10 +451,12 @@ Once coins exist, in order:
    (same `--signet-source` as step 3). Booking without
    `--successor-created-at` stamps the successor with the
    booking time, which cannot match the exit set co-signed
-   before the confirmation waits; terms older than the 24 h
-   proposal window at booking refuse — re-agree them and
-   re-sign the successor refund at a fresh `created_at` instead
-   of booking expired terms.
+   before the confirmation waits; successor funding confirmed
+   inside its 24 h proposal window books after it as
+   `confirmed-funding`, but terms whose funding confirmed after
+   the window refuse — re-agree them and re-sign the successor
+   refund at a fresh `created_at` instead of booking expired
+   terms.
    Reference: +30% from $90,000 → new vault at $117,000, each side
    0.085470 BTC, HP withdraws 0.051282 BTC. Two-leg chain
    $90,000 → $117,000 → $81,000: `simulate.py` exact-price HP net

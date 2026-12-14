@@ -515,6 +515,11 @@ def _public_tx(txid):
             raise LedgerError(
                 f"public Signet API reported malformed block "
                 f"height for tx {txid}: {block_height!r}")
+        block_time = status.get("block_time")
+        if type(block_time) is not int or block_time <= 0:
+            raise LedgerError(
+                f"public Signet API reported malformed block "
+                f"time for tx {txid}: {block_time!r}")
         tip = _public_tip_height()
         confirmations = tip - block_height + 1
         if confirmations < 1:
@@ -524,6 +529,7 @@ def _public_tx(txid):
                 f"refusing inconsistent evidence")
     else:
         confirmations = 0
+        block_time = None
     inputs = []
     for entry in vin:
         in_txid = entry.get("txid")
@@ -556,6 +562,7 @@ def _public_tx(txid):
             "n": n, "value": _sats_text(sats),
             "scriptPubKey": {"address": address}})
     return {"txid": txid, "confirmations": confirmations,
+            "blocktime": block_time,
             "vin": inputs, "vout": outputs}
 
 
@@ -1476,9 +1483,21 @@ def _signet_funding_evidence(txid, address, sats, source="node"):
             f"{sats} sats to the vault funding address {address}; "
             "exactly one is required")
     _require_unspent(txid, matches[0], address, sats, source)
-    return _confirmations(tx, f"tx {txid}"), {
+    confirmations = _confirmations(tx, f"tx {txid}")
+    # The funding block's timestamp rides in the evidence: the
+    # ledger judges the 24 h proposal window on when the lock
+    # confirmed, not when the operator books it (a booking after
+    # the window over an in-window lock is confirmed-funding).
+    block_time = tx.get("blocktime")
+    if confirmations >= 1 and (type(block_time) is not int
+                               or block_time <= 0):
+        raise LedgerError(
+            f"Signet source reported malformed block time for "
+            f"confirmed tx {txid}: {block_time!r}; the proposal "
+            "window cannot be judged without it")
+    return confirmations, {
         "address": address, "sats": sats, "vout": matches[0],
-        "unspent": True}
+        "unspent": True, "block_time": block_time}
 
 
 def _cet_evidence_from_tx(tx):
@@ -1584,8 +1603,20 @@ def _expected_funding(ledger, vault_id, attestation=None):
             _hex_arg(vault.get("hp_pubkey"),
                      "recorded hp_pubkey"))["address"]
     if attestation is not None:
-        sats = collateral_sats(vault["mint_cents"],
-                               attestation["price_usd_cents"])
+        # Judged before the division: a roll attestation missing
+        # its price (or carrying 0/text) crashed here with
+        # KeyError/ZeroDivisionError/TypeError instead of the
+        # clean refusal every other gate gives (premise check
+        # 2026-12-14); the ledger re-verifies the attestation
+        # itself before booking anything.
+        price = attestation.get("price_usd_cents") \
+            if isinstance(attestation, dict) else None
+        if type(price) is not int or price <= 0:
+            raise LedgerError(
+                f"attestation price_usd_cents must be a positive "
+                f"integer, not {price!r}; refusing to read funding "
+                "evidence against an unpriced successor")
+        sats = collateral_sats(vault["mint_cents"], price)
     else:
         sats = vault["collateral_sats_per_side"]
     return address, sats
