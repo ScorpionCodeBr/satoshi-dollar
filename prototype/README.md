@@ -548,6 +548,17 @@ prototype/
   left the vault. Evidence must now prove each output unspent
   (`gettxout`, mempool included), and activation re-proves
   both at mint time. WP5 itself still needs faucet coins.
+- **Agreed-exit-fee gate: done 2026-12-13** (`cli/ledger.py`
+  `propose`/`_verify_cet_evidence`, 92 CLI tests). The ledger
+  recorded no agreed exit fees and required only a non-negative
+  implied fee, so evidence paying the user 331 sats and burning
+  22,221,891 as "miner fee" settled clean, a zero-fee spend settled
+  too, and a gap default booked 645 bps while the user received
+  ~5% of what was owed. Agreed fees are now vault terms (defaults
+  212-sat CET, 106/side refund), inherited by roll successors, and
+  evidence must carry exactly the agreed fee; gap shortfall is
+  charged against the floor payout, fee included. WP5 itself still
+  needs faucet coins.
 
 ## Build and test
 

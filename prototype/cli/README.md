@@ -76,8 +76,9 @@ in the ledger JSON with the vault id, the attestation that caused it
 - `gap-default` (WP6) is the failure path: a `default` attestation
   below the DLC floor (its price domain is disjoint from settlement's,
   spec section 5.3) moves the vault to `DEFAULTED`; the floor payout
-  gives the user the whole vault total and the HP 0, the shortfall
-  (owed minus total, in satoshis at the attested price) is paid from
+  gives the user the vault total minus the agreed CET fee and the
+  HP 0, the shortfall (owed minus that payout, in satoshis at the
+  attested price) is paid from
   the BTC insurance fund first, and any remainder is recorded as
   `haircut_bps` (rounded up, exact satoshis alongside) in `status`.
   `seed-fund` credits that fund balance explicitly, with a note, so a
@@ -149,7 +150,14 @@ where the HP share is 0). A fixture vault accepts only
 `fixture-` CET ids, so a fixture run can never record a
 Signet-looking settlement. `status` flags
 `settled_without_cet_evidence_vaults` in pre-guard or hand-edited
-state.
+state. The evidence fee must equal the agreed exit fee recorded at
+propose time (`cet_fee_sats`, default 212; joint refund
+`refund_fee_per_side_sats`, default 106 — `--cet-fee-sats` /
+`--refund-fee-per-side-sats` on `propose`): before this gate
+(2026-12-13) only a non-negative implied fee was required, so a
+spend paying the user 331 sats and burning 22,221,891 as "miner
+fee", and a zero-fee spend, both settled clean. Roll successors
+inherit the agreed fees.
 
 ## Funding-record re-derivation (2026-12-13 premise check)
 

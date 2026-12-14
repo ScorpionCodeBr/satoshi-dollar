@@ -226,9 +226,11 @@ Craft a `default` attestation at $42,750 (same snippet as above with
 python3 satd.py --ledger /tmp/satd-ledger2.json gap-default $V \
     --attestation /tmp/gap-42750.json --oracle-pubkey $O \
     --now 1796003600
-# expect: state DEFAULTED; detail shortfall_sats 1169591,
-#         fund_paid_sats 1166667, remaining_shortfall_sats 2924,
-#         haircut_bps 2, hp_sats 0, user_sats 23388889
+# expect: state DEFAULTED; detail shortfall_sats 1169803,
+#         fund_paid_sats 1166667, remaining_shortfall_sats 3136,
+#         haircut_bps 2, hp_sats 0, user_sats 23388677
+#         (shortfall includes the agreed 212-sat CET fee: the user
+#         receives the floor payout 22222010, not the gross total)
 ```
 
 Reference rows (fund at the 10.5% BTC target, per $10,000 vault at

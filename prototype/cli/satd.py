@@ -288,6 +288,14 @@ def main(argv=None):
     p.add_argument("--mint-cents", type=int, default=1_000_000)
     p.add_argument("--p0-cents", type=int, default=9_000_000)
     p.add_argument("--created-at", type=int)
+    p.add_argument("--cet-fee-sats", type=int, default=212,
+                   help="agreed CET miner fee recorded in the vault "
+                        "terms (default: %(default)s, the signed "
+                        "212 vB CET at 1 sat/vB); settlement "
+                        "evidence must carry exactly this fee")
+    p.add_argument("--refund-fee-per-side-sats", type=int, default=106,
+                   help="agreed joint-refund fee share per side "
+                        "(default: %(default)s)")
 
     p = sub.add_parser("fund")
     p.add_argument("vault_id")
@@ -369,7 +377,10 @@ def main(argv=None):
                 hp_pubkey33=bytes.fromhex(args.hp_pubkey),
                 oracle_pubkey32=bytes.fromhex(args.oracle_pubkey),
                 mint_cents=args.mint_cents, p0_cents=args.p0_cents,
-                created_at=args.created_at)
+                created_at=args.created_at,
+                cet_fee_sats=args.cet_fee_sats,
+                refund_fee_per_side_sats=(
+                    args.refund_fee_per_side_sats))
             _print(vault)
         elif args.cmd == "fund":
             _print(ledger.fund(

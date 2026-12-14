@@ -868,14 +868,16 @@ class TestPersistenceAndCli(unittest.TestCase):
 
 
 # WP6 gap-crash rows (PHASE1_PLAN.md WP6; spec section 7): one $10,000
+# Shortfall/remaining include the 212-sat agreed CET fee: the user
+# receives the floor payout 22,222,222 - 212, not the gross total.
 # vault at $90,000, fund seeded at the 10.5% BTC target for that vault
 # (1,166,667 sats). Amounts are 1/1000 of the $10,000,000-supply rows
 # in simulate.py; the percentages are identical.
 GAP_ROWS = [
     # P1 cents, owed, shortfall, fund paid, remaining, haircut_bps (ceil)
-    (4_275_000, 23_391_813, 1_169_591, 1_166_667, 2_924, 2),      # $42,750
-    (4_000_000, 25_000_000, 2_777_778, 1_166_667, 1_611_111, 645),  # $40,000
-    (3_000_000, 33_333_333, 11_111_111, 1_166_667, 9_944_444, 2_984),  # $30,000
+    (4_275_000, 23_391_813, 1_169_803, 1_166_667, 3_136, 2),      # $42,750
+    (4_000_000, 25_000_000, 2_777_990, 1_166_667, 1_611_323, 645),  # $40,000
+    (3_000_000, 33_333_333, 11_111_323, 1_166_667, 9_944_656, 2_984),  # $30,000
 ]
 
 
@@ -910,7 +912,7 @@ class TestGapDefault(unittest.TestCase):
                              f"P1={p1}")
             self.assertEqual(detail["haircut_bps"], bps, f"P1={p1}")
             self.assertEqual(detail["hp_sats"], 0)
-            self.assertEqual(detail["user_sats"], 22_222_222 + paid)
+            self.assertEqual(detail["user_sats"], 22_222_222 - 212 + paid)
             self.assertEqual(led.data["insurance_fund_sats"], 0)
             self.assertEqual(led.data["haircuts"][0]["haircut_bps"], bps)
             # Cross-check the USD split against simulate.py on the
@@ -924,8 +926,12 @@ class TestGapDefault(unittest.TestCase):
                     simulate.shortfall(10_000_000, 90_000, p1 / 100))
             self.assertAlmostEqual(paid / 1e8 * (p1 / 100),
                                    ref_paid / 1000, delta=0.01)
+            # Remaining includes the 212-sat agreed CET fee the
+            # user bears at the floor, which simulate.py's
+            # gross-share split does not model (212 sats is
+            # $0.09-$0.06 at these prices).
             self.assertAlmostEqual(remaining / 1e8 * (p1 / 100),
-                                   ref_remaining / 1000, delta=0.01)
+                                   ref_remaining / 1000, delta=0.10)
             self.assertAlmostEqual(
                 remaining / 1e8 * (p1 / 100) / 10_000, ref_haircut,
                 delta=0.0001)
@@ -964,7 +970,7 @@ class TestGapDefault(unittest.TestCase):
             vault["vault_id"], att, ORACLE_PK, now=CREATED + 3600)
         self.assertEqual(defaulted["state"], "DEFAULTED")
         self.assertEqual(detail["fund_paid_sats"], 0)
-        self.assertEqual(detail["remaining_shortfall_sats"], 1_169_591)
+        self.assertEqual(detail["remaining_shortfall_sats"], 1_169_803)
         # $500 on $10,000 = 5.00% = 500 bps (ceil of 500.0001...).
         self.assertEqual(detail["haircut_bps"], 501)
         self.assertEqual(led.status()["haircuts"][0]["haircut_bps"], 501)
@@ -1204,6 +1210,75 @@ class TestCetEvidence(unittest.TestCase):
         self.assertEqual(led2.status(vault2["vault_id"])["state"],
                          "ACTIVE")
 
+    def test_cet_evidence_fee_must_be_the_agreed_fee(self):
+        # Premise check 2026-12-13: the implied evidence fee was
+        # only required non-negative, so a spend paying the user
+        # 331 sats and burning 22,221,891 as "miner fee" settled
+        # clean at +10%, a zero-fee spend settled too, and a gap
+        # default booked a 645 bps haircut while the user received
+        # ~5% of the 25,000,000 sats owed. The agreed exit fees are
+        # now recorded at propose time (defaults: 212-sat CET,
+        # 106/side refund) and evidence must carry exactly them.
+        for user_paid, hp_paid in (
+                (331, None),                    # burn almost all
+                (10_101_010, 12_121_212),       # zero fee
+                (10_101_010, 12_121_212 - 213),  # one sat over
+                (10_101_010, 12_121_212 - 211)):  # one sat under
+            led = ledger_mod.Ledger()
+            vault = self.signet_active(led)
+            vid = vault["vault_id"]
+            self.assertEqual(vault["cet_fee_sats"], 212)
+            self.assertEqual(vault["refund_fee_per_side_sats"], 106)
+            att = attestation(vid, 9_900_000, end=self.wall)
+            with self.assertRaises(ledger_mod.LedgerError):
+                led.settle(vid, att, ORACLE_PK, now=self.wall,
+                           manual=True, cet_txid="ef" * 32,
+                           cet_evidence=self.evidence(user_paid,
+                                                      hp_paid))
+            self.assertEqual(led.status(vid)["state"], "ACTIVE")
+        # Gap default with a burning floor CET: refused, fund whole.
+        led = ledger_mod.Ledger()
+        vault = self.signet_active(led)
+        vid = vault["vault_id"]
+        led.seed_insurance_fund_sats(1_166_667, note="demo")
+        att = attestation(vid, 4_000_000, end=self.wall,
+                          attestation_type="default")
+        with self.assertRaises(ledger_mod.LedgerError):
+            led.gap_default(vid, att, ORACLE_PK, now=self.wall,
+                            cet_txid="ef" * 32,
+                            cet_evidence=self.evidence(331, None))
+        self.assertEqual(led.status(vid)["state"], "ACTIVE")
+        self.assertEqual(led.status()["insurance_fund_sats"],
+                         1_166_667)
+        self.assertEqual(led.data["haircuts"], [])
+        # A hand-edited agreed fee is flagged, and a settled record
+        # whose evidence fee no longer matches it is flagged too.
+        led2 = ledger_mod.Ledger()
+        vault2 = self.signet_active(led2)
+        vid2 = vault2["vault_id"]
+        att2 = attestation(vid2, 9_900_000, end=self.wall)
+        led2.settle(vid2, att2, ORACLE_PK, now=self.wall, manual=True,
+                    cet_txid="ef" * 32,
+                    cet_evidence=self.evidence(10_101_010,
+                                               12_121_212 - 212))
+        self.assertEqual(
+            led2.status()["settlement_mismatch_vaults"], [])
+        led2.data["vaults"][vid2]["cet_fee_sats"] = 22_222_222
+        self.assertIn(vid2,
+                      led2.status()["settlement_mismatch_vaults"])
+        self.assertIn(vid2, led2.status()["terms_mismatch_vaults"])
+        # Propose refuses dead or dust-leaving agreed fees.
+        for kwargs in ({"cet_fee_sats": 0},
+                       {"refund_fee_per_side_sats": 0},
+                       {"cet_fee_sats": 22_222_222},
+                       {"refund_fee_per_side_sats": 11_111_111},
+                       {"cet_fee_sats": True}):
+            with self.assertRaises(ledger_mod.LedgerError):
+                ledger_mod.Ledger().propose(
+                    user_pubkey33=USER_PK, hp_pubkey33=HP_PK,
+                    oracle_pubkey32=ORACLE_PK, mint_cents=MINT_CENTS,
+                    p0_cents=P0_CENTS, created_at=CREATED, **kwargs)
+
     def test_fixture_vault_rejects_signet_looking_cet(self):
         led = ledger_mod.Ledger()
         vault = active_vault(led)
@@ -1247,7 +1322,7 @@ class TestCetEvidence(unittest.TestCase):
         defaulted, _ = led.gap_default(
             vid, att, ORACLE_PK, now=self.wall,
             cet_txid="ef" * 32,
-            cet_evidence=self.evidence(22_222_222, None))
+            cet_evidence=self.evidence(22_222_222 - 212, None))
         self.assertEqual(defaulted["state"], "DEFAULTED")
 
         led2 = ledger_mod.Ledger()

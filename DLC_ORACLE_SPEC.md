@@ -263,7 +263,15 @@ agreed fee itself must be nonzero — for the CET grid, the joint
 refund (in total), and each partial refund: a zero-fee exit does not
 relay, so the prototype refuses it at co-signing, at the pre-funding
 receiving gates, and on stored-setup decode, never only at
-completion when funding is already locked against it.
+completion when funding is already locked against it. The agreed
+fees are terms, recorded per vault at propose time in the ledger
+(`cet_fee_sats`, `refund_fee_per_side_sats`; defaults 212 and 106,
+the signed 212 vB exits at 1 sat/vB), and settlement/refund
+evidence must carry exactly the agreed fee (effective, dust fold
+included): premise check 2026-12-13, the ledger required only a
+non-negative implied fee, so a spend paying the user 331 sats and
+burning 22,221,891 as "miner fee" — and a zero-fee spend — both
+settled clean. A roll successor inherits the agreed fees.
 
 The payout function is the only logic the CETs encode:
 
@@ -750,7 +758,10 @@ first, and the remainder is recorded as `haircut_bps`. On one $10,000 vault
 at $90,000 with the fund seeded at its 10.5% target (1,166,667 sats), gaps
 to $42,750 / $40,000 / $30,000 pay 1,166,667 sats from the fund and leave
 haircuts of 2 / 645 / 2,984 bps (ceil) — the $10,000,000-supply rows below
-scaled by 1/1000, cross-checked against `simulate.py` in the tests. This is
+scaled by 1/1000, cross-checked against `simulate.py` in the tests. The
+shortfall is owed minus the floor CET payout (vault total minus the
+agreed 212-sat CET fee), so at $42,750 it is 1,169,803 sats and the
+remainder 3,136 sats; the bps figures are unchanged. This is
 ledger accounting only; no BTC moved.
 
 **Verified numbers** (from `simulate.py`, whitepaper §8): per $10,000 vault

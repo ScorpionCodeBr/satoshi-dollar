@@ -50,6 +50,12 @@ STABILITY_FEE_BPS_ANNUAL = 300
 FUND_SHARE_MINT_REDEEM_BPS = 5_000   # 50% of mint/redeem fees, spec section 7
 FUND_SHARE_STABILITY_BPS = 2_000     # 20% of the stability fee
 FUND_TARGET_BPS = 1_050              # 10.5% of supply, held in BTC (spec s.7)
+# Agreed exit fees, recorded per vault at propose time (mirroring
+# satd-vault VaultSetupParams.cet_fee_sats / refund fee shares).
+# Defaults are the rehearsed WP5 sizes at 1 sat/vB: the signed
+# two-input CET and joint refund each measure 212 vB.
+DEFAULT_CET_FEE_SATS = 212
+DEFAULT_REFUND_FEE_PER_SIDE_SATS = 106
 
 # Spec section 2: exactly these transitions, no other path.
 TRANSITIONS = {
@@ -83,6 +89,28 @@ def _cet_waterfall(user_sats, hp_sats, fee_sats):
     if hp_after <= P2TR_DUST_SATS:
         hp_after = 0
     return user_sats - from_user, hp_after
+
+
+def _cet_effective_fee_sats(user_sats, hp_sats, agreed_fee_sats):
+    """The fee a pre-signed CET actually carries for the agreed fee
+    under the waterfall: the agreed fee, plus a folded dust HP
+    remainder when one is omitted. Mirrors tx.rs::cet_fee_sats."""
+    user_paid, hp_paid = _cet_waterfall(
+        user_sats, hp_sats, agreed_fee_sats)
+    return user_sats + hp_sats - user_paid - hp_paid
+
+
+def _agreed_exit_fees(vault):
+    """(cet_fee_sats, refund_fee_per_side_sats) as recorded, or
+    (None, None) when either is not a positive integer (legacy or
+    hand-edited record: no agreed fee was ever bound)."""
+    fees = []
+    for field in ("cet_fee_sats", "refund_fee_per_side_sats"):
+        value = vault.get(field) if isinstance(vault, dict) else None
+        fees.append(value if isinstance(value, int)
+                    and not isinstance(value, bool) and value > 0
+                    else None)
+    return tuple(fees)
 
 
 # Attestation-verification cache: status() re-verifies every settled
@@ -186,7 +214,8 @@ _VAULT_FIELDS = {
     "collateral_sats_per_side", "total_sats", "created_at",
     "maturity_at", "roll_trigger_bps", "range_min_bps",
     "range_max_bps", "mint_fee_bps", "redeem_fee_bps",
-    "stability_fee_bps_annual", "rolled_from", "funding_address",
+    "stability_fee_bps_annual", "cet_fee_sats",
+    "refund_fee_per_side_sats", "rolled_from", "funding_address",
     "funding_aggregate_pubkey", "funding_output_key",
     "user_payout_address", "hp_payout_address", "funding",
     "satd_minted_cents", "fees", "settlement", "refund",
@@ -527,6 +556,18 @@ class Ledger:
         for field, value in expected.items():
             if vault.get(field) != value and field not in mismatches:
                 mismatches.append(field)
+        # The agreed exit fees are primitive terms (like the mint):
+        # they cannot re-derive from other fields, but they must be
+        # present, positive, and leave every exit above dust -- the
+        # floor CET pays the user 2C - cet_fee, the joint refund
+        # returns each side C - refund_fee_per_side. A record with
+        # no agreed fee bound (legacy/hand-edited) is flagged, never
+        # settled against whatever fee the evidence implies.
+        cet_fee, refund_fee = _agreed_exit_fees(vault)
+        if cet_fee is None or 2 * c_sats - cet_fee <= P2TR_DUST_SATS:
+            mismatches.append("cet_fee_sats")
+        if refund_fee is None or c_sats - refund_fee <= P2TR_DUST_SATS:
+            mismatches.append("refund_fee_per_side_sats")
         return mismatches
 
     def _require_terms(self, vault):
@@ -1003,6 +1044,19 @@ class Ledger:
                     and hp_paid > P2TR_DUST_SATS
                     and fee_sats % 2 == 0)):
             mismatches.append("cet_outputs")
+        # The implied fee must be the agreed one (effective, with a
+        # folded dust HP remainder), never merely non-negative: a
+        # spend paying the user dust and burning the rest as "miner
+        # fee" is no pre-signed CET, and a zero fee never relays.
+        cet_fee, refund_fee = _agreed_exit_fees(vault)
+        agreed = None
+        if split == "cet" and cet_fee is not None:
+            agreed = _cet_effective_fee_sats(
+                user_sats, hp_sats, cet_fee)
+        elif split == "refund" and refund_fee is not None:
+            agreed = 2 * refund_fee
+        if agreed is None or fee_sats != agreed:
+            mismatches.append("cet_fee_sats")
         return mismatches
 
     def _settlement_mismatches(self, vault):
@@ -1094,6 +1148,10 @@ class Ledger:
                     != predecessor.get("hp_pubkey") \
                     or vault.get("oracle_pubkey") \
                     != predecessor.get("oracle_pubkey") \
+                    or vault.get("cet_fee_sats") \
+                    != predecessor.get("cet_fee_sats") \
+                    or vault.get("refund_fee_per_side_sats") \
+                    != predecessor.get("refund_fee_per_side_sats") \
                     or mint != predecessor.get("mint_cents") \
                     or p0 != pred_settlement.get(
                         "attested_price_cents") \
@@ -1299,8 +1357,14 @@ class Ledger:
             return mismatches
 
         # Gap default: floor CET plus the fund draw/haircut math.
+        # The user receives the floor CET payout (total minus the
+        # agreed CET fee), so the shortfall the fund must cover is
+        # owed minus that payout, fee included.
         owed = owed_sats(mint, price)
-        shortfall = owed - total_sats
+        cet_fee, _ = _agreed_exit_fees(vault)
+        user_paid = _cet_waterfall(
+            total_sats, 0, cet_fee)[0] if cet_fee is not None else 0
+        shortfall = owed - user_paid
         fund_paid = settlement.get("fund_paid_sats")
         remaining = settlement.get("remaining_shortfall_sats")
         fund_after = settlement.get("insurance_fund_sats_after")
@@ -1327,7 +1391,7 @@ class Ledger:
             "fund_paid_sats": fund_paid,
             "remaining_shortfall_sats": remaining,
             "haircut_bps": haircut_bps,
-            "user_sats": total_sats + fund_paid,
+            "user_sats": user_paid + fund_paid,
             "hp_sats": 0,
             "insurance_fund_sats_after": fund_after,
         }
@@ -1862,6 +1926,34 @@ class Ledger:
                     f"{hp_sats} with implied fee {fee_sats} pays "
                     f"{expected_user} / {expected_hp} -- no "
                     "pre-signed CET produces this split")
+        # Premise check 2026-12-13: the implied fee was only
+        # required non-negative, so a spend paying the user 331
+        # sats and burning the other 22,221,891 as "miner fee" --
+        # and a zero-fee spend that never relays -- both settled
+        # clean, and a gap default booked a 645 bps haircut while
+        # the user actually received ~5% of what was owed. The
+        # Rust setup treats the exit fees as agreed parameters
+        # (VaultSetupParams); the ledger now records them at
+        # propose time and the evidence fee must equal the agreed
+        # fee (effective, dust fold included) exactly.
+        cet_fee, refund_fee = _agreed_exit_fees(vault)
+        agreed = None
+        if split == "cet" and cet_fee is not None:
+            agreed = _cet_effective_fee_sats(
+                user_sats, hp_sats, cet_fee)
+        elif split == "refund" and refund_fee is not None:
+            agreed = 2 * refund_fee
+        if agreed is None:
+            raise LedgerError(
+                "vault record binds no agreed exit fees "
+                "(cet_fee_sats / refund_fee_per_side_sats); "
+                "refusing to settle against an unbound fee")
+        if fee_sats != agreed:
+            raise LedgerError(
+                f"{'CET' if split == 'cet' else 'refund'} evidence "
+                f"carries a {fee_sats}-sat fee, not the agreed "
+                f"{agreed} sats recorded at propose time; a split "
+                "no pre-signed exit produces is refused")
         return {
             "mode": mode,
             "confirmations": confirmations,
@@ -1920,14 +2012,20 @@ class Ledger:
     # -- lifecycle -----------------------------------------------------
 
     def propose(self, *, user_pubkey33, hp_pubkey33, oracle_pubkey32,
-                mint_cents, p0_cents, created_at=None, rolled_from=None):
+                mint_cents, p0_cents, created_at=None, rolled_from=None,
+                cet_fee_sats=DEFAULT_CET_FEE_SATS,
+                refund_fee_per_side_sats=(
+                    DEFAULT_REFUND_FEE_PER_SIDE_SATS)):
         # Integer cents/seconds only: a float mint truncated on
         # store while collateral derived from the untruncated
         # value, proposing a vault whose own record immediately
         # failed terms re-derivation (premise check 2026-12-13).
         for field, value in (("mint_cents", mint_cents),
                              ("p0_cents", p0_cents),
-                             ("created_at", created_at)):
+                             ("created_at", created_at),
+                             ("cet_fee_sats", cet_fee_sats),
+                             ("refund_fee_per_side_sats",
+                              refund_fee_per_side_sats)):
             if value is not None and (
                     not isinstance(value, int)
                     or isinstance(value, bool)):
@@ -1963,6 +2061,23 @@ class Ledger:
             raise LedgerError(
                 "collateral per side exceeds half the 21M BTC "
                 "money supply")
+        # Agreed exit fees (spec section 4.2): nonzero, and every
+        # exit still pays above dust -- the floor CET pays the user
+        # 2C - cet_fee, the joint refund C - refund_fee per side.
+        if cet_fee_sats <= 0 or refund_fee_per_side_sats <= 0:
+            raise LedgerError(
+                "agreed exit fees must be positive: a zero-fee CET "
+                "or refund never relays")
+        if 2 * c_sats - cet_fee_sats <= P2TR_DUST_SATS:
+            raise LedgerError(
+                f"agreed CET fee {cet_fee_sats} sats leaves the "
+                f"floor CET user output at or below the P2TR dust "
+                f"limit {P2TR_DUST_SATS}")
+        if c_sats - refund_fee_per_side_sats <= P2TR_DUST_SATS:
+            raise LedgerError(
+                f"agreed refund fee {refund_fee_per_side_sats} sats "
+                f"per side leaves a refund output at or below the "
+                f"P2TR dust limit {P2TR_DUST_SATS}")
         vault = {
             "vault_id": vid,
             "state": "PROPOSED",
@@ -1982,6 +2097,8 @@ class Ledger:
             "mint_fee_bps": MINT_FEE_BPS,
             "redeem_fee_bps": REDEEM_FEE_BPS,
             "stability_fee_bps_annual": STABILITY_FEE_BPS_ANNUAL,
+            "cet_fee_sats": int(cet_fee_sats),
+            "refund_fee_per_side_sats": int(refund_fee_per_side_sats),
             "rolled_from": rolled_from,
             # The one address funding may pay (spec section 4.1):
             # MuSig2 aggregate -> Taproot output key -> Signet P2TR,
@@ -2510,7 +2627,14 @@ class Ledger:
             vault, cet_txid, cet_evidence, vault["total_sats"], 0)
         p1_cents = attestation["price_usd_cents"]
         owed = owed_sats(vault["mint_cents"], p1_cents)
-        shortfall_sats = owed - vault["total_sats"]
+        # The user receives the floor CET payout, total minus the
+        # agreed CET fee; the fund covers owed minus that payout,
+        # so the recorded haircut never understates the loss by
+        # the fee (premise check 2026-12-13).
+        cet_fee, _ = _agreed_exit_fees(vault)
+        user_paid_sats = _cet_waterfall(
+            vault["total_sats"], 0, cet_fee)[0]
+        shortfall_sats = owed - user_paid_sats
         if shortfall_sats <= 0:  # verify already bounds price < floor
             raise LedgerError("no shortfall at the attested price")
         fund_paid_sats = min(self.data["insurance_fund_sats"],
@@ -2532,7 +2656,7 @@ class Ledger:
             "fund_paid_sats": fund_paid_sats,
             "remaining_shortfall_sats": remaining_sats,
             "haircut_bps": haircut_bps,
-            "user_sats": vault["total_sats"] + fund_paid_sats,
+            "user_sats": user_paid_sats + fund_paid_sats,
             "hp_sats": 0,
             "insurance_fund_sats_after":
                 self.data["insurance_fund_sats"] - fund_paid_sats,
@@ -2688,7 +2812,10 @@ class Ledger:
                     oracle_pubkey32=oracle_pubkey32,
                     mint_cents=vault["mint_cents"],
                     p0_cents=p1_cents,
-                    created_at=created_at)
+                    created_at=created_at,
+                    cet_fee_sats=vault["cet_fee_sats"],
+                    refund_fee_per_side_sats=(
+                        vault["refund_fee_per_side_sats"]))
                 if new_funding is not None:
                     clone.fund(successor["vault_id"], now=now,
                                **new_funding)
@@ -2737,6 +2864,9 @@ class Ledger:
             p0_cents=p1_cents,
             created_at=created_at,
             rolled_from=vault["vault_id"],
+            cet_fee_sats=vault["cet_fee_sats"],
+            refund_fee_per_side_sats=(
+                vault["refund_fee_per_side_sats"]),
         )
         detail["new_vault_id"] = new_vault["vault_id"]
         if new_funding is not None:

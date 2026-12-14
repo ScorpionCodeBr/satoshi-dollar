@@ -1160,6 +1160,25 @@ needs faucet coins (environment check green 2026-12-13; node
 Signet block 0, `satd-user` / `satd-hp` re-checked: 0 sats both
 sides).
 
+**Agreed-exit-fee gate DONE 2026-12-13** (`prototype/cli/ledger.py`
+`propose`/`_verify_cet_evidence`/`_cet_evidence_mismatches`,
+`prototype/cli/satd.py` `--cet-fee-sats` /
+`--refund-fee-per-side-sats`): premise finding — the Rust setup
+treats exit fees as agreed parameters (`VaultSetupParams`), but the
+ledger recorded none and required only a non-negative implied fee,
+so CET evidence paying the user 331 sats and burning 22,221,891 as
+"miner fee" settled clean at +10%, a zero-fee spend settled too, and
+a gap default booked a 645 bps haircut while the user received
+1,166,998 of 25,000,000 sats owed (all reproduced). The agreed fees
+are now vault terms recorded at propose time (defaults 212-sat CET,
+106/side refund — the signed 212 vB exits at 1 sat/vB), validated
+positive and dust-leaving, inherited by roll successors, and
+evidence must carry exactly the agreed fee (effective, dust fold
+included) at settlement and in re-derivation; a record with no
+agreed fee bound is flagged, never settled. Gap-default accounting
+now charges the shortfall against the floor payout (total minus
+fee). 92 CLI tests (was 91). WP5 itself still needs faucet coins.
+
 ### WP6 — Gap-crash and insurance-fund draw demonstration
 
 Demonstrate the failure path that the fund exists for, on the local ledger
@@ -1192,14 +1211,16 @@ $90,000, fund seeded at that vault's 10.5% BTC target (1,166,667 sats) —
 so the amounts are 1/1000 of the $10,000,000-supply rows above and the
 percentages are identical; the tests cross-check the USD split against
 `simulate.py` on the $10,000,000 ledger within a cent per vault of
-integer-satoshi rounding. Results: at $42,750 the shortfall is 1,169,591
-sats ($500.00), the fund pays 1,166,667 sats ($498.75), remainder 2,924
-sats ($1.25), `haircut_bps` 2 (ceil of 1.25 bps); at $40,000 shortfall
-2,777,778 sats ($1,111.11), remainder 1,611,111 sats ($644.44),
-`haircut_bps` 645 (6.44%); at $30,000 shortfall 11,111,111 sats
-($3,333.33), remainder 9,944,444 sats ($2,983.33), `haircut_bps` 2,984
-(29.83%). The vault enters `DEFAULTED`, the HP gets 0, the user gets the
-vault total plus the fund payment, and the haircut is in `status` output.
+integer-satoshi rounding. Results (updated 2026-12-13: the shortfall
+includes the agreed 212-sat CET fee, since the user receives the
+floor payout, not the gross total): at $42,750 the shortfall is
+1,169,803 sats, the fund pays 1,166,667 sats ($498.75), remainder
+3,136 sats, `haircut_bps` 2; at $40,000 shortfall 2,777,990 sats,
+remainder 1,611,323 sats, `haircut_bps` 645 (6.44%); at $30,000
+shortfall 11,111,323 sats, remainder 9,944,656 sats, `haircut_bps`
+2,984 (29.83%). The vault enters `DEFAULTED`, the HP gets 0, the user
+gets the floor payout plus the fund payment, and the haircut is in
+`status` output.
 A new `default` attestation type carries the gap price: its price domain
 (strictly below the floor) is disjoint from settlement's, so neither can
 be replayed as the other (spec §5.3). Guards tested: settlement
