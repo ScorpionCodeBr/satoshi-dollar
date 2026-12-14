@@ -8,7 +8,7 @@ real funds.
 ## Quick start
 
 ```sh
-python3 -m unittest discover -s tests   # 53 tests
+python3 -m unittest discover -s tests   # 55 tests
 python3 attest.py keygen                 # once only (re-runs refused, never
                                          # an overwrite); test key, outside repo
 python3 attest.py bootstrap --minutes 60 # rebuild the last hour from candles
@@ -52,8 +52,15 @@ python3 attest.py verify-outcome --file runs/<outcome>.json \
   second outcome under one nonce (which would leak the oracle
   secret) is refused always — including a hand-edited event
   state that tries to un-burn it, which the strict loader
-  refuses. Cross-checked
-  byte for byte against the Rust `satd-vault` oracle module.
+  refuses. The burn records the released signature (public),
+  re-verified on load, so a lost evidence file is recoverable:
+  re-running `announce` re-prints the recorded announcement
+  (never a new nonce) and re-running `attest-outcome`
+  re-releases the identical outcome (never a new signature);
+  evidence files are written exclusively, never overwriting an
+  earlier attestation or following a planted symlink.
+  Cross-checked byte for byte against the Rust `satd-vault`
+  oracle module.
 
 ## Live status (2026-12-11)
 

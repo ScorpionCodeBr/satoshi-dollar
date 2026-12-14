@@ -1274,6 +1274,31 @@ tests (was 97). WP5 itself still needs faucet coins (environment
 check green 2026-12-14; `satd-user` / `satd-hp` re-checked via two
 public Signet APIs: 0 sats both sides, both endpoints agreeing).
 
+**Oracle recovery gate DONE 2026-12-14**
+(`prototype/satd-oracle/attest.py` burn record + `announce` /
+`attest-outcome` re-release): the burn stored only step + price
+and the signature lived solely in the runs/ evidence written
+after the burn — reproduced, an evidence-write failure crashed
+with a traceback after the burn, the signature was never
+printed, and every retry refused as already attested, stranding
+the vault on its refund for want of a signature already made; a
+lost announcement file likewise had no recovery. The burn now
+records P0 and the released signature (public), the strict
+loader re-verifies the recorded outcome in full (nearest step,
+message, BIP340, `s*G == T(m)`) so a substituted signature
+refuses, re-running `announce` re-prints the recorded
+announcement (never a new nonce) and `attest-outcome`
+re-releases the identical outcome (a different price/P0 is a
+second outcome and refuses; a pre-2026-12-14 burn record loads
+as burned with nothing to re-release). Evidence files
+(attestation/announcement/outcome) are written exclusively —
+no planted-symlink follow, no same-second overwrite. 55 oracle
+tests (was 54; the oracle README count, stale at 53, is
+corrected). WP5 itself still needs faucet coins
+(environment check green 2026-12-14; node at Signet block 0,
+`satd-user` / `satd-hp` loaded; public-API balance re-check
+timed out this run, so no fresh balance claim).
+
 ### WP6 — Gap-crash and insurance-fund draw demonstration
 
 Demonstrate the failure path that the fund exists for, on the local ledger

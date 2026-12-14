@@ -595,6 +595,21 @@ prototype/
   live-checked 2026-12-14, the three reachable venues answer at
   the requested URL with no redirect. WP5 itself still needs
   faucet coins.
+- **Oracle recovery gate: done 2026-12-14**
+  (`satd-oracle/attest.py` burn record + re-release, 55 oracle
+  tests). The burn stored only step + price and the signature
+  lived solely in the runs/ evidence written after the burn —
+  an evidence-write failure crashed after the burn, the
+  signature was never printed, and every retry refused as
+  already attested (reproduced), stranding the vault on its
+  refund; a lost announcement file had no recovery either. The
+  burn now records P0 and the released signature (public),
+  re-verified in full on load; `announce` re-prints the
+  recorded announcement (never a new nonce) and
+  `attest-outcome` re-releases the identical outcome (a
+  different price/P0 refuses as a second outcome). Evidence
+  files are written exclusively. WP5 itself still needs
+  faucet coins.
 
 ## Build and test
 

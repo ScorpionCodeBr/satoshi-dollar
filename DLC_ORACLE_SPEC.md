@@ -527,9 +527,13 @@ signature is proof of oracle compromise and routes the vault to the
 service enforces this by burning the event state durably (fsynced,
 mode 0600) before releasing the signature, and by loading that state
 strictly — a hand-edited or duplicate-key state that tries to
-un-burn the event refuses instead of attesting (fail closed: a crash
-after the burn leaves the vault to the fallback, which is
-recoverable; a leaked oracle secret is not).
+un-burn the event refuses instead of attesting. The burn record
+also stores the released signature (public), re-verified in full on
+load, so a crash or evidence-write failure after the burn is
+recoverable by re-releasing the identical outcome — never a new
+signature, and a substituted recorded signature refuses. (Fail
+closed where it matters: a leaked oracle secret is unrecoverable;
+a lost evidence file no longer strands the vault on its refund.)
 
 ### 5.4 Circuit breaker (automatic, no human in the loop)
 

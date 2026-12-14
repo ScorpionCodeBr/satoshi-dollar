@@ -995,9 +995,12 @@ class TestOutcomeAttestation(unittest.TestCase):
             outcome, announcement, self.P0), [])
 
     def test_cli_announce_attest_burn_cycle(self):
-        # Full CLI cycle in a temp HOME: announce once, attest once,
-        # and both a second announcement and a second outcome under
-        # the same nonce are refused (nonce reuse leaks the secret).
+        # Full CLI cycle in a temp HOME: announce once, attest once.
+        # A second announcement creates no new nonce (it re-prints
+        # the recorded one), and a second outcome at a different
+        # price under the same nonce is refused (nonce reuse leaks
+        # the secret); re-running the same outcome re-releases the
+        # identical recorded signature.
         import glob
         import subprocess
         import tempfile
@@ -1015,21 +1018,40 @@ class TestOutcomeAttestation(unittest.TestCase):
             vid = self.VAULT_ID.hex()
             first = run("announce", "--vault-id", vid)
             self.assertEqual(first.returncode, 0, first.stderr + first.stdout)
-            self.assertNotEqual(
-                run("announce", "--vault-id", vid).returncode, 0)
+            announcement = json.loads(
+                first.stdout.split("\nnonce secret")[0])
+            # Re-announce: recovery only — the recorded
+            # announcement, byte for byte, and no new nonce.
+            again = run("announce", "--vault-id", vid)
+            self.assertEqual(again.returncode, 0,
+                             again.stderr + again.stdout)
+            self.assertIn(announcement["nonce_point"], again.stdout)
+            self.assertIn("no new nonce", again.stdout)
             attested = run("attest-outcome", "--vault-id", vid,
                            "--p0-cents", str(self.P0),
                            "--price-cents", "9900000")
             self.assertEqual(
                 attested.returncode, 0, attested.stderr + attested.stdout)
             self.assertIn("CET step 120", attested.stdout)
+            signature = [line for line in attested.stdout.splitlines()
+                         if line.startswith("signature: ")][0]
             second = run("attest-outcome", "--vault-id", vid,
                          "--p0-cents", str(self.P0),
                          "--price-cents", "9000000")
             self.assertNotEqual(second.returncode, 0)
             self.assertIn("already attested", second.stdout + second.stderr)
+            # Same outcome again: the identical recorded
+            # signature is re-released, never a new one.
+            released = run("attest-outcome", "--vault-id", vid,
+                           "--p0-cents", str(self.P0),
+                           "--price-cents", "9900000")
+            self.assertEqual(released.returncode, 0,
+                             released.stderr + released.stdout)
+            self.assertIn(signature, released.stdout)
+            self.assertIn("identical outcome re-released",
+                          released.stdout)
             outcomes = glob.glob(os.path.join(tmp, "runs", "outcome-*.json"))
-            self.assertEqual(len(outcomes), 1)
+            self.assertEqual(len(outcomes), 2)
             verified = run(
                 "verify-outcome", "--file", outcomes[0],
                 "--announcement",
@@ -1041,6 +1063,117 @@ class TestOutcomeAttestation(unittest.TestCase):
             with open(outcomes[0]) as f:
                 evidence = f.read()
             self.assertNotIn("nonce_secret", evidence)
+
+    def test_cli_oracle_recovery_after_lost_evidence(self):
+        # Premise check 2026-12-14: the burn record stored only
+        # step + price and the signature lived solely in the
+        # runs/ evidence written after the burn — an evidence
+        # write failure crashed with a traceback after the burn,
+        # the signature was never printed, and every retry
+        # refused as already attested, stranding the vault on
+        # its refund. A lost announcement file likewise had no
+        # recovery (re-announce refused). Now the burn records
+        # the released signature (public) and re-verifies it on
+        # load; announce/attest-outcome re-release the recorded
+        # public objects identically, never a new nonce or a
+        # second outcome, and a tampered recorded signature or
+        # a legacy burn record refuses.
+        import glob
+        import shutil
+        import subprocess
+        import tempfile
+        here = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+        with tempfile.TemporaryDirectory() as tmp:
+            runs = os.path.join(tmp, "runs")
+            env = dict(os.environ, HOME=tmp,
+                       SATD_ORACLE_RUNS_DIR=runs)
+
+            def run(*argv):
+                return subprocess.run(
+                    [sys.executable, os.path.join(here, "attest.py"), *argv],
+                    capture_output=True, text=True, env=env)
+
+            def attest(price="9900000", p0=None):
+                return run("attest-outcome", "--vault-id", vid,
+                           "--p0-cents", str(p0 or self.P0),
+                           "--price-cents", price)
+
+            self.assertEqual(run("keygen").returncode, 0)
+            vid = self.VAULT_ID.hex()
+            first = run("announce", "--vault-id", vid)
+            self.assertEqual(first.returncode, 0,
+                             first.stderr + first.stdout)
+            announcement = json.loads(
+                first.stdout.split("\nnonce secret")[0])
+            # Lost announcement file: re-announce recovers the
+            # recorded announcement, same R, file rewritten.
+            announcement_file = os.path.join(
+                runs, f"announcement-{vid}.json")
+            os.unlink(announcement_file)
+            recovered = run("announce", "--vault-id", vid)
+            self.assertEqual(recovered.returncode, 0,
+                             recovered.stderr + recovered.stdout)
+            self.assertIn(announcement["nonce_point"], recovered.stdout)
+            with open(announcement_file) as f:
+                self.assertEqual(json.load(f), announcement)
+            # Evidence directory broken after the burn: the
+            # signature is still released, no traceback.
+            shutil.rmtree(runs)
+            with open(runs, "w"):
+                pass
+            attested = attest()
+            self.assertEqual(attested.returncode, 0,
+                             attested.stderr + attested.stdout)
+            self.assertNotIn("Traceback", attested.stderr)
+            signature = [line for line in attested.stdout.splitlines()
+                         if line.startswith("signature: ")][0]
+            self.assertIn("evidence file NOT written", attested.stdout)
+            # Runs restored: identical re-release + evidence.
+            os.unlink(runs)
+            released = attest()
+            self.assertEqual(released.returncode, 0,
+                             released.stderr + released.stdout)
+            self.assertIn(signature, released.stdout)
+            outcomes = glob.glob(os.path.join(runs, "outcome-*.json"))
+            self.assertEqual(len(outcomes), 1)
+            # The announcement file went with the broken runs/;
+            # re-announce rewrites it (same R), then the
+            # re-released outcome verifies against it.
+            self.assertEqual(
+                run("announce", "--vault-id", vid).returncode, 0)
+            verified = run(
+                "verify-outcome", "--file", outcomes[0],
+                "--announcement", announcement_file,
+                "--p0-cents", str(self.P0))
+            self.assertEqual(verified.returncode, 0,
+                             verified.stderr + verified.stdout)
+            # A different price or P0 is a second outcome: refused.
+            self.assertNotEqual(attest(price="9000000").returncode, 0)
+            self.assertNotEqual(attest(p0=self.P0 + 100).returncode, 0)
+            # Tampered recorded signature refuses in the loader.
+            event_file = os.path.join(
+                tmp, ".config", "satd-oracle", "events", vid + ".json")
+            with open(event_file) as f:
+                burned = json.load(f)
+            tampered = dict(burned, attested_signature="00" * 64)
+            with open(event_file, "w") as f:
+                json.dump(tampered, f)
+            refused = attest()
+            self.assertNotEqual(refused.returncode, 0)
+            self.assertIn("recorded outcome does not verify",
+                          refused.stdout + refused.stderr)
+            self.assertNotIn(signature, refused.stdout)
+            # Legacy burn record (no recorded signature): still
+            # burned, nothing to re-release, never signs again.
+            legacy = {k: v for k, v in burned.items()
+                      if k not in ("attested_signature",
+                                   "attested_p0_usd_cents")}
+            with open(event_file, "w") as f:
+                json.dump(legacy, f)
+            refused = attest()
+            self.assertNotEqual(refused.returncode, 0)
+            self.assertIn("predates recorded signatures",
+                          refused.stdout + refused.stderr)
 
     def test_cli_event_state_cannot_be_unburned_or_forged(self):
         # Premise check 2026-12-13: the event state was loaded

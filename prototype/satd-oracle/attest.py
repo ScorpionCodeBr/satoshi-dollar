@@ -29,8 +29,12 @@ Usage (run from prototype/satd-oracle/):
       CET under T(m) = R + e(m)*P derived from this announcement.
       The nonce secret stays outside the repo
       (~/.config/satd-oracle/events/, mode 0600), one event per
-      vault; announcing twice for the same vault is refused and
-      the state file is created exclusively, never overwritten.
+      vault; the state file is created exclusively, never
+      overwritten. Re-running announce for a vault that already
+      has an event creates no new nonce: it re-prints the
+      recorded (public) announcement and rewrites its runs/
+      file if that was lost, so a lost announcement file never
+      strands CETs pre-signed under the recorded R.
   python3 attest.py attest-outcome --vault-id HEX --p0-cents N [--price-cents N]
       Attest the outcome for the 1-hour TWAP price (or, with
       --price-cents, a crafted rehearsal price, labelled as such):
@@ -39,9 +43,16 @@ Usage (run from prototype/satd-oracle/):
       step's CET. The event is burned (durably, fsynced) before
       the signature is released — a second outcome under one
       nonce would leak the oracle secret, so it is refused,
-      always. The event state is loaded strictly: a hand-edited
-      or duplicate-key state that tries to un-burn the event
-      refuses instead of attesting.
+      always. The burn record also stores the released
+      signature (public), so re-running the command after a
+      lost evidence file re-releases the identical outcome —
+      never a new signature — and an evidence-write failure
+      after the burn still prints the signature instead of
+      stranding the vault on its refund. The event state is
+      loaded strictly: a hand-edited or duplicate-key state
+      that tries to un-burn the event, or to substitute a
+      different recorded signature, refuses instead of
+      attesting or re-releasing.
   python3 attest.py verify-outcome --file outcome.json \
       --announcement announcement.json --p0-cents N
       Check an outcome attestation against its announcement:
@@ -454,7 +465,6 @@ def cmd_attest(args):
     if samples[0][0] <= prev_start:
         prev_twap = oracle.twap(samples, prev_start, start)
         breaker = oracle.breaker_reading(prev_twap, twap_1h, samples[0][1])
-    os.makedirs(RUNS_DIR, exist_ok=True)
     stamp = time.strftime("%Y-%m-%dT%H%M%SZ", time.gmtime(end))
     evidence = {
         "attestation": attestation,
@@ -471,15 +481,22 @@ def cmd_attest(args):
                 "decision (spec section 11.6 candidate (a)); it is not "
                 "used for settlement in Phase 1.",
     }
-    path = os.path.join(RUNS_DIR, f"attestation-{stamp}.json")
-    with open(path, "w") as f:
-        json.dump(evidence, f, indent=2, sort_keys=True, allow_nan=False)
+    # Exclusive, never overwriting an earlier attestation that
+    # shares the timestamp name (premise check 2026-12-14).
+    path = _write_runs_json(f"attestation-{stamp}.json", evidence,
+                            unique=True)
     print(f"attested TWAP (1h):  ${twap_1h:,.2f}")
     print(f"attested TWAP (15m): ${twap_15m:,.2f} (logged only, not for settlement)")
     print(f"price: ${price_cents / 100:,.2f}  vault P0: ${p0_cents / 100:,.2f}")
     print(f"breaker (hour-over-hour): {breaker}")
     print("self-verification: all four section 5.3 checks pass")
-    print(f"wrote {path}")
+    if path is not None:
+        print(f"wrote {path}")
+    else:
+        # The signed attestation itself must not be lost with
+        # the evidence file.
+        print("evidence file NOT written; the signed attestation:")
+        print(json.dumps(attestation, indent=2, sort_keys=True))
 
 
 def cmd_verify(args):
@@ -557,7 +574,35 @@ def _write_event(path, state, exclusive=False):
                 pass
 
 
-def _load_event(path, vault_id_hex, oracle_pub):
+def _outcome_from_state(state):
+    """The outcome attestation a burned state recorded, rebuilt
+    from its public fields (announcement, price, P0, step,
+    signature). The adaptation secret is the signature scalar,
+    exactly as `oracle.attest_outcome` returns it."""
+    announcement = state["announcement"]
+    step = state["attested_cet_step"]
+    p0_cents = state["attested_p0_usd_cents"]
+    signature = state["attested_signature"]
+    return {
+        "version": oracle.ATTESTATION_VERSION,
+        "vault_id": announcement["vault_id"],
+        "oracle_pubkey": announcement["oracle_pubkey"],
+        "nonce_point": announcement["nonce_point"],
+        "attested_price_usd_cents":
+            state["attested_price_usd_cents"],
+        "p0_usd_cents": p0_cents,
+        "cet_step": step,
+        "price_bps": oracle.RANGE_MIN_BPS + step * oracle.CET_STEP_BPS,
+        "grid_price_usd_cents":
+            oracle.cet_grid_price_cents(p0_cents, step),
+        "outcome_message": oracle.outcome_message(
+            bytes.fromhex(announcement["vault_id"]), step).hex(),
+        "signature": signature,
+        "adaptation_secret": signature[64:],
+    }
+
+
+def _load_event(path, vault_id_hex, oracle_pub, action="ATTEST"):
     """The event state, exactly as `announce`/the burn wrote it.
 
     Premise check 2026-12-13: the loader was a plain `json.load`
@@ -575,71 +620,169 @@ def _load_event(path, vault_id_hex, oracle_pub):
     writer's fields for its status, the announcement bound to
     this vault and the loaded oracle key, and the nonce secret
     in range and deriving the announced nonce point. Any doubt
-    refuses; the refusal never echoes the nonce secret."""
+    refuses; the refusal never echoes the nonce secret.
+
+    Premise check 2026-12-14: the burn record stored only the
+    step and price, and the signature lived solely in the
+    runs/ evidence file written after the burn — an evidence
+    write failure (reproduced: runs/ replaced by a plain file)
+    crashed with a traceback after the burn, the signature was
+    never printed, and every retry refused as already
+    attested, stranding the vault on its refund for want of a
+    signature the oracle had already made. The burn now also
+    records P0 and the released signature (public), and this
+    loader re-verifies that recorded outcome in full (nearest
+    step, message, BIP340 signature, s*G == T(m)) before any
+    re-release, so a hand-edited signature refuses instead of
+    adapting a different CET. A pre-2026-12-14 burn record
+    (step + price only) still loads as burned — it can never
+    sign again — but carries no signature to re-release."""
+    def refuse(why):
+        sys.exit(f"REFUSE TO {action}: {why}")
+
     try:
         with open(path) as f:
             state = json.load(
                 f, object_pairs_hook=_strict_json_object,
                 parse_constant=_reject_json_constant)
     except (OSError, ValueError) as exc:
-        sys.exit(f"REFUSE TO ATTEST: cannot read event state "
+        refuse(f"cannot read event state "
                  f"{path}: {exc}")
     if not isinstance(state, dict):
-        sys.exit("REFUSE TO ATTEST: event state is not a JSON object")
+        refuse("event state is not a JSON object")
     status = state.get("status")
     announced_fields = {"announcement", "nonce_secret_hex", "status"}
+    # The current burn shape, plus the pre-2026-12-14 shape
+    # (no recorded signature): both are burned, only the
+    # current one can re-release its outcome.
     attested_fields = announced_fields | {
+        "attested_cet_step", "attested_price_usd_cents",
+        "attested_p0_usd_cents", "attested_signature"}
+    legacy_attested_fields = announced_fields | {
         "attested_cet_step", "attested_price_usd_cents"}
     if status == "announced" and set(state) != announced_fields:
-        sys.exit("REFUSE TO ATTEST: announced event state is not "
+        refuse("announced event state is not "
                  "exactly the object announce writes")
-    if status == "attested" and set(state) != attested_fields:
-        sys.exit("REFUSE TO ATTEST: attested event state is not "
+    if status == "attested" and set(state) not in (
+            attested_fields, legacy_attested_fields):
+        refuse("attested event state is not "
                  "exactly the object the burn writes")
     if status not in ("announced", "attested"):
-        sys.exit(f"REFUSE TO ATTEST: event status {status!r} is "
+        refuse(f"event status {status!r} is "
                  "neither announced nor attested")
     announcement = state["announcement"]
     if not isinstance(announcement, dict) or set(announcement) != {
             "version", "vault_id", "oracle_pubkey", "nonce_point"}:
-        sys.exit("REFUSE TO ATTEST: announcement is not exactly "
+        refuse("announcement is not exactly "
                  "the object announce writes")
     version = announcement["version"]
     if isinstance(version, bool) \
             or version != oracle.ATTESTATION_VERSION:
-        sys.exit("REFUSE TO ATTEST: announcement version is not "
+        refuse("announcement version is not "
                  f"{oracle.ATTESTATION_VERSION}")
     if announcement["vault_id"] != vault_id_hex.lower():
-        sys.exit("REFUSE TO ATTEST: announcement is for a "
+        refuse("announcement is for a "
                  "different vault than the event file")
     if announcement["oracle_pubkey"] != oracle_pub.hex():
-        sys.exit("REFUSE TO ATTEST: announced oracle key does not "
+        refuse("announced oracle key does not "
                  "match the loaded oracle key")
     nonce_hex = state["nonce_secret_hex"]
     if not isinstance(nonce_hex, str) or len(nonce_hex) != 64 \
             or any(c not in "0123456789abcdef" for c in nonce_hex):
-        sys.exit("REFUSE TO ATTEST: nonce_secret_hex is not the "
+        refuse("nonce_secret_hex is not the "
                  "64 lowercase hex digits announce writes")
     try:
         nonce_point = pubkey_from_secret(bytes.fromhex(nonce_hex))
     except ValueError:
-        sys.exit("REFUSE TO ATTEST: nonce secret is out of "
+        refuse("nonce secret is out of "
                  "secp256k1 range")
     if nonce_point.hex() != announcement["nonce_point"]:
-        sys.exit("REFUSE TO ATTEST: nonce secret does not derive "
+        refuse("nonce secret does not derive "
                  "the announced nonce point")
     if status == "attested":
         step = state["attested_cet_step"]
         price = state["attested_price_usd_cents"]
         if isinstance(step, bool) or not isinstance(step, int) \
                 or not 0 <= step < oracle.CET_COUNT:
-            sys.exit("REFUSE TO ATTEST: attested_cet_step is not "
+            refuse("attested_cet_step is not "
                      "a CET step")
         if isinstance(price, bool) or not isinstance(price, int) \
                 or price <= 0:
-            sys.exit("REFUSE TO ATTEST: attested_price_usd_cents "
+            refuse("attested_price_usd_cents "
                      "is not a positive integer")
+        if "attested_signature" in state:
+            p0 = state["attested_p0_usd_cents"]
+            if isinstance(p0, bool) or not isinstance(p0, int) \
+                    or p0 <= 0:
+                refuse("attested_p0_usd_cents "
+                         "is not a positive integer")
+            signature = state["attested_signature"]
+            if not isinstance(signature, str) \
+                    or len(signature) != 128 \
+                    or any(c not in "0123456789abcdef"
+                           for c in signature):
+                refuse("attested_signature is not the 128 "
+                         "lowercase hex digits the burn writes")
+            # The recorded outcome must verify in full against
+            # the announcement before it can be re-released: a
+            # substituted signature/step/price/P0 refuses here,
+            # never adapts a CET the oracle did not attest.
+            failures = oracle.verify_outcome_attestation(
+                _outcome_from_state(state), announcement, p0)
+            if failures:
+                refuse("recorded outcome does not verify: "
+                       + "; ".join(failures))
     return state
+
+
+def _write_runs_json(filename, obj, unique=False):
+    """Write one public evidence file under runs/, exclusively.
+
+    Returns the path written, or None (with the reason printed
+    as a WARNING) when the file could not be written. Evidence
+    is public, but it is also the operator's copy of a
+    signature: a plain open("w") followed a planted symlink
+    and overwrote whatever it pointed at, and a same-second
+    timestamp name silently replaced the previous evidence.
+    Exclusive creation refuses both; with `unique=True` a
+    taken timestamp name steps to `-2`, `-3`, ... instead of
+    replacing the earlier file. Callers print the signature
+    regardless of the outcome — after a burn, a failed
+    evidence write must never be the reason the signature is
+    lost (premise check 2026-12-14)."""
+    stem, dot, ext = filename.rpartition(".")
+    names = [filename]
+    if unique:
+        names += [f"{stem}-{n}{dot}{ext}" for n in range(2, 102)]
+    try:
+        os.makedirs(RUNS_DIR, exist_ok=True)
+    except OSError as exc:
+        print(f"WARNING: cannot create evidence directory "
+              f"{RUNS_DIR}: {exc}")
+        return None
+    for name in names:
+        path = os.path.join(RUNS_DIR, name)
+        try:
+            fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL,
+                         0o644)
+        except FileExistsError:
+            continue
+        except OSError as exc:
+            print(f"WARNING: cannot write evidence file {path}: {exc}")
+            return None
+        try:
+            with os.fdopen(fd, "w") as f:
+                json.dump(obj, f, indent=2, sort_keys=True,
+                          allow_nan=False)
+                f.flush()
+                os.fsync(f.fileno())
+        except (OSError, ValueError) as exc:
+            print(f"WARNING: cannot write evidence file {path}: {exc}")
+            return None
+        return path
+    print(f"WARNING: evidence file {os.path.join(RUNS_DIR, filename)} "
+          "already exists; it was not overwritten")
+    return None
 
 
 def cmd_announce(args):
@@ -647,11 +790,26 @@ def cmd_announce(args):
     path = _event_path(args.vault_id)
     vault_id = bytes.fromhex(args.vault_id)
     if os.path.lexists(path):
-        sys.exit(
-            "REFUSE TO ANNOUNCE: an event already exists for this vault. "
-            "CETs may already be adaptor-signed under its nonce point; "
-            "a second announcement would orphan them."
-        )
+        # Recovery, never a second nonce (premise check
+        # 2026-12-14): the recorded announcement is public, and
+        # CETs may already be adaptor-signed under its R, so a
+        # lost runs/announcement file must not strand the vault
+        # — re-print the recorded announcement and rewrite its
+        # file if missing. A malformed or dangling-symlink state
+        # still refuses in the strict loader, untouched.
+        state = _load_event(path, args.vault_id,
+                            pubkey_from_secret(secret),
+                            action="ANNOUNCE")
+        announcement = state["announcement"]
+        print(json.dumps(announcement, indent=2, sort_keys=True))
+        print(f"event already exists for this vault "
+              f"(status: {state['status']}); no new nonce was "
+              "created — this is the recorded announcement")
+        out = _write_runs_json(
+            f"announcement-{args.vault_id.lower()}.json", announcement)
+        if out is not None:
+            print(f"announcement written to {out}")
+        return
     while True:
         nonce_secret = os.urandom(32)
         try:
@@ -667,14 +825,54 @@ def cmd_announce(args):
         "nonce_secret_hex": nonce_secret.hex(),
         "status": "announced",
     }, exclusive=True)
-    os.makedirs(RUNS_DIR, exist_ok=True)
-    out = os.path.join(RUNS_DIR, f"announcement-{args.vault_id.lower()}.json")
-    with open(out, "w") as f:
-        json.dump(announcement, f, indent=2, sort_keys=True)
     print(json.dumps(announcement, indent=2, sort_keys=True))
     print(f"nonce secret stored at {path} (mode 0600, outside the repo)")
-    print(f"announcement written to {out}")
+    out = _write_runs_json(
+        f"announcement-{args.vault_id.lower()}.json", announcement)
+    if out is not None:
+        print(f"announcement written to {out}")
+    else:
+        print("re-run `announce` to rewrite the announcement file; "
+              "the recorded event above is unchanged")
     print("announce BEFORE funding; attest at most one outcome with it")
+
+
+def _release_outcome(args, announcement, outcome, price_cents,
+                     price_attestation, price_source, headline):
+    """Print an outcome signature and write its evidence file.
+
+    The signature is printed whether or not the evidence write
+    succeeds: by the time this runs the event is burned, so
+    losing the signature to a runs/ failure would strand the
+    vault on its refund (premise check 2026-12-14). Re-running
+    `attest-outcome` re-releases the identical recorded
+    outcome and rewrites the evidence."""
+    evidence = {
+        "announcement": announcement,
+        "outcome_attestation": outcome,
+        "price_attestation": price_attestation,
+        "price_source": price_source,
+        "note": "The outcome signature scalar adapts exactly the "
+                "cet_step CET; the oracle secret is not revealed. "
+                "This event nonce is burned and must never attest again.",
+    }
+    stamp = time.strftime("%Y-%m-%dT%H%M%SZ", time.gmtime())
+    out = _write_runs_json(
+        f"outcome-{args.vault_id.lower()[:16]}-{stamp}.json",
+        evidence, unique=True)
+    print(f"attested price: ${price_cents / 100:,.2f} ({price_source})")
+    print(f"CET step {outcome['cet_step']} "
+          f"({outcome['price_bps']} bps, grid "
+          f"${outcome['grid_price_usd_cents'] / 100:,.2f})")
+    print(f"signature: {outcome['signature']}")
+    print("self-verification: outcome adapts exactly this step (s*G == T(m))")
+    if out is not None:
+        print(f"{headline}; evidence written to {out}")
+    else:
+        print(f"{headline}; evidence file NOT written — the "
+              "signature above is the release, and re-running "
+              "`attest-outcome` re-releases this identical "
+              "outcome and rewrites the evidence")
 
 
 def cmd_attest_outcome(args):
@@ -685,10 +883,39 @@ def cmd_attest_outcome(args):
         sys.exit("no announced event for this vault: run `announce` first")
     state = _load_event(path, args.vault_id, pubkey_from_secret(secret))
     if state["status"] != "announced":
-        sys.exit(
-            "REFUSE TO ATTEST: this event was already attested. A second "
-            "outcome under one nonce leaks the oracle secret."
-        )
+        # Burned: never a second outcome (that leaks the oracle
+        # secret), but the identical recorded outcome can be
+        # re-released — recovery for a lost evidence file, not
+        # a new attestation. The loader has already re-verified
+        # the recorded signature in full.
+        if "attested_signature" not in state:
+            sys.exit(
+                "REFUSE TO ATTEST: this event was already attested "
+                "and its burn record predates recorded signatures, "
+                "so there is no outcome to re-release. A second "
+                "outcome under one nonce leaks the oracle secret.")
+        if args.p0_cents != state["attested_p0_usd_cents"]:
+            sys.exit(
+                "REFUSE TO ATTEST: this event was already attested "
+                f"at P0 {state['attested_p0_usd_cents']} cents, not "
+                f"{args.p0_cents}; a second outcome under one nonce "
+                "leaks the oracle secret.")
+        if args.price_cents is not None and args.price_cents != \
+                state["attested_price_usd_cents"]:
+            sys.exit(
+                "REFUSE TO ATTEST: this event was already attested "
+                f"at {state['attested_price_usd_cents']} cents, not "
+                f"{args.price_cents}; a second outcome under one "
+                "nonce leaks the oracle secret.")
+        outcome = _outcome_from_state(state)
+        _release_outcome(
+            args, state["announcement"], outcome,
+            state["attested_price_usd_cents"], None,
+            "re-released identical recorded outcome "
+            "(no new signature; price evidence is in the "
+            "original evidence file)",
+            "event already burned; identical outcome re-released")
+        return
     announcement = state["announcement"]
     price_attestation = None
     if args.price_cents is not None:
@@ -741,37 +968,22 @@ def cmd_attest_outcome(args):
         outcome, announcement, args.p0_cents)
     if failures:
         sys.exit(f"outcome self-verification FAILED: {failures}")
-    # Burn the event BEFORE releasing the signature. If the process
-    # dies after this point the vault cannot settle under this
-    # announcement — fail closed. The alternative (release first,
-    # record later) risks a second outcome under one nonce, which
-    # leaks the oracle secret; that failure is unrecoverable.
+    # Burn the event BEFORE releasing the signature, recording
+    # the signature itself (public) in the burn. The alternative
+    # (release first, record later) risks a second outcome under
+    # one nonce, which leaks the oracle secret; that failure is
+    # unrecoverable. Recording the signature in the burn makes
+    # the release recoverable — a crash or evidence-write
+    # failure after this point re-releases the identical
+    # outcome instead of stranding the vault on its refund.
     state["status"] = "attested"
     state["attested_cet_step"] = outcome["cet_step"]
     state["attested_price_usd_cents"] = price_cents
+    state["attested_p0_usd_cents"] = args.p0_cents
+    state["attested_signature"] = outcome["signature"]
     _write_event(path, state)
-    evidence = {
-        "announcement": announcement,
-        "outcome_attestation": outcome,
-        "price_attestation": price_attestation,
-        "price_source": price_source,
-        "note": "The outcome signature scalar adapts exactly the "
-                "cet_step CET; the oracle secret is not revealed. "
-                "This event nonce is burned and must never attest again.",
-    }
-    os.makedirs(RUNS_DIR, exist_ok=True)
-    stamp = time.strftime("%Y-%m-%dT%H%M%SZ", time.gmtime())
-    out = os.path.join(
-        RUNS_DIR, f"outcome-{args.vault_id.lower()[:16]}-{stamp}.json")
-    with open(out, "w") as f:
-        json.dump(evidence, f, indent=2, sort_keys=True, allow_nan=False)
-    print(f"attested price: ${price_cents / 100:,.2f} ({price_source})")
-    print(f"CET step {outcome['cet_step']} "
-          f"({outcome['price_bps']} bps, grid "
-          f"${outcome['grid_price_usd_cents'] / 100:,.2f})")
-    print(f"signature: {outcome['signature']}")
-    print("self-verification: outcome adapts exactly this step (s*G == T(m))")
-    print(f"event burned; evidence written to {out}")
+    _release_outcome(args, announcement, outcome, price_cents,
+                     price_attestation, price_source, "event burned")
 
 
 def cmd_verify_outcome(args):
