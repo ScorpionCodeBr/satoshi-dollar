@@ -93,11 +93,25 @@ in the ledger JSON with the vault id, the attestation that caused it
 ## Funding modes — read this before trusting a run
 
 - `--mode signet` (default): confirmations and the funding output
-  are read from the local Signet node with
-  `bitcoin-cli getrawtransaction` (the transaction must be in a
-  wallet or the node needs txindex), and each funding output is
-  re-read as still unspent with `bitcoin-cli gettxout` (mempool
-  included). Both funding transactions need at least 1 confirmation
+  are read back from the chain, and each funding output is
+  re-read as still unspent (mempool spends included). The source
+  is the operator's explicit `--signet-source` (global flag,
+  before the subcommand): `node` (default) reads the local
+  Signet node with `bitcoin-cli getrawtransaction`/`gettxout`
+  (the transaction must be in a wallet or the node needs
+  txindex, and confirmations need a synced node); `public-api`
+  reads the pinned public Signet API
+  (`https://mempool.space/signet/api`: `/tx/<txid>`,
+  `/blocks/tip/height`, `/tx/<txid>/outspend/<vout>`) for a
+  machine whose node cannot sync — premise check 2026-12-14:
+  the local node sits at block 0, so a real confirmed Signet tx
+  was invisible to `fund`, and WP5 would have stayed unbookable
+  even after faucet coins arrive. The public API is a
+  third-party service, acceptable for the Phase 1 prototype
+  only; redirects are refused, the answer must name the
+  requested txid, and every evidence gate below applies
+  identically either way. The source is never silently
+  substituted. Both funding transactions need at least 1 confirmation
   before `activate`, and each must contain exactly one output
   paying the collateral to the vault's bound funding address
   (below), still unspent at funding and again at activation. A
@@ -142,7 +156,7 @@ ledger could charge the redeem fee, draw the insurance fund, or
 open a roll successor against a CET that does not exist or pays
 anyone any split. Now the recorded funding mode decides, never a
 caller flag. A Signet vault settles/redeems/rolls/gap-defaults
-only against CET evidence read back from the node (`--cet-txid`
+only against CET evidence read back from the chain (`--cet-txid`
 required): >= 1 confirmation, inputs exactly the two funding
 outpoints, user paid exactly the CET payout at the user payout
 address (derived from the recorded user key, printed by

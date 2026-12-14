@@ -404,14 +404,14 @@ class TestFundingBinding(unittest.TestCase):
                        "address": self.GOLDEN_ADDRESS}}
         saved = (satd_mod._signet_tx, satd_mod._signet_tx_out)
         try:
-            satd_mod._signet_tx = lambda txid: tx
+            satd_mod._signet_tx = lambda txid, source="node": tx
             satd_mod._signet_tx_out = (
-                lambda txid, vout: unspent)
+                lambda txid, vout, source="node": unspent)
             conf, evidence = satd_mod._signet_funding_evidence(
                 "ab" * 32, self.GOLDEN_ADDRESS, 11_111_111)
             self.assertEqual(conf, 3)
             self.assertEqual(evidence["unspent"], True)
-            satd_mod._signet_tx_out = lambda txid, vout: None
+            satd_mod._signet_tx_out = lambda txid, vout, source="node": None
             with self.assertRaises(ledger_mod.LedgerError):
                 satd_mod._signet_funding_evidence(
                     "ab" * 32, self.GOLDEN_ADDRESS, 11_111_111)
@@ -2383,7 +2383,7 @@ class TestCancelCli(unittest.TestCase):
                          "address": vault["hp_payout_address"]}}]}
             saved = satd_mod._signet_tx
             try:
-                satd_mod._signet_tx = lambda txid: refund_tx
+                satd_mod._signet_tx = lambda txid, source="node": refund_tx
                 # An evidence file can never substitute for the
                 # node on a Signet vault, even a correct one.
                 self.run_cli_rejected(
@@ -2871,17 +2871,17 @@ class TestCliBoundaryGate(unittest.TestCase):
         ]
         saved = (satd_mod._signet_tx, satd_mod._signet_tx_out)
         try:
-            satd_mod._signet_tx_out = lambda txid, vout: {
+            satd_mod._signet_tx_out = lambda txid, vout, source="node": {
                 "value": 0.11111111,
                 "scriptPubKey": {"address": address}}
             for tx in malformed:
-                satd_mod._signet_tx = lambda txid, _tx=tx: _tx
+                satd_mod._signet_tx = lambda txid, source="node", _tx=tx: _tx
                 with self.assertRaises(ledger_mod.LedgerError,
                                        msg=repr(tx)):
                     satd_mod._signet_funding_evidence(
                         "ab" * 32, address, 11_111_111)
             # The well-formed shape still reads back exactly.
-            satd_mod._signet_tx = lambda txid: {
+            satd_mod._signet_tx = lambda txid, source="node": {
                 "confirmations": 1, "vout": [good_vout]}
             conf, evidence = satd_mod._signet_funding_evidence(
                 "ab" * 32, address, 11_111_111)
@@ -2899,6 +2899,269 @@ class TestCliBoundaryGate(unittest.TestCase):
                     satd_mod._cet_evidence_from_tx(tx)
         finally:
             satd_mod._signet_tx, satd_mod._signet_tx_out = saved
+
+
+class TestPublicApiSignetSource(unittest.TestCase):
+    """Premise check 2026-12-14: Signet evidence could only be
+    read from the local node, which cannot sync on this machine
+    (WP1_ENVIRONMENT.md section 5, block 0 / 0 peers), so a real
+    confirmed Signet tx was invisible to fund/settle -- WP5 would
+    stay unbookable even after faucet coins arrive (reproduced
+    against a live tip-block tx). --signet-source public-api
+    reads the same evidence from the pinned public Signet API
+    under the same gates; node stays the default and the source
+    is never silently substituted."""
+
+    ADDRESS = "tb1pexamplefundingaddress"
+    TXID = "ab" * 32
+
+    def public_tx(self, **overrides):
+        tx = {
+            "txid": self.TXID,
+            "vin": [{"txid": "cd" * 32, "vout": 1}],
+            "vout": [
+                {"scriptpubkey_address": self.ADDRESS,
+                 "value": 11_111_111},
+                {"scriptpubkey_type": "op_return", "value": 0}],
+            "status": {"confirmed": True, "block_height": 100},
+        }
+        tx.update(overrides)
+        return tx
+
+    def serve(self, tx, spent=False, tip="102"):
+        """Install a fake public API; returns the restore fn."""
+        saved = (satd_mod._public_api_get_json,
+                 satd_mod._public_api_get)
+
+        def get_json(path):
+            if "/outspend/" in path:
+                return {"spent": spent}
+            return tx
+
+        def get(path, content_type):
+            self.assertEqual(path, "/blocks/tip/height")
+            return tip
+
+        satd_mod._public_api_get_json = get_json
+        satd_mod._public_api_get = get
+        return lambda: setattr(
+            satd_mod, "_public_api_get_json", saved[0]) or setattr(
+                satd_mod, "_public_api_get", saved[1])
+
+    def test_public_funding_evidence_matches_node_gates(self):
+        restore = self.serve(self.public_tx())
+        try:
+            conf, evidence = satd_mod._signet_funding_evidence(
+                self.TXID, self.ADDRESS, 11_111_111,
+                source="public-api")
+            self.assertEqual(conf, 3)  # tip 102 - height 100 + 1
+            self.assertEqual(evidence, {
+                "address": self.ADDRESS, "sats": 11_111_111,
+                "vout": 0, "unspent": True})
+            # CET extraction reads the same shape exactly,
+            # OP_RETURN address None and all.
+            cet = satd_mod._cet_evidence_from_tx(
+                satd_mod._signet_tx(self.TXID, "public-api"))
+            self.assertEqual(cet["confirmations"], 3)
+            self.assertEqual(cet["inputs"],
+                             [{"txid": "cd" * 32, "vout": 1}])
+            self.assertEqual(cet["outputs"], [
+                {"address": self.ADDRESS, "sats": 11_111_111},
+                {"address": None, "sats": 0}])
+        finally:
+            restore()
+        # A spent lock refuses, exactly as gettxout does.
+        restore = self.serve(self.public_tx(), spent=True)
+        try:
+            with self.assertRaises(ledger_mod.LedgerError):
+                satd_mod._signet_funding_evidence(
+                    self.TXID, self.ADDRESS, 11_111_111,
+                    source="public-api")
+        finally:
+            restore()
+
+    def test_public_malformed_answers_refuse(self):
+        cases = [
+            self.public_tx(txid="ef" * 32),          # wrong tx
+            self.public_tx(status={"confirmed": True,
+                                   "block_height": 200}),  # > tip
+            self.public_tx(status={"confirmed": "yes"}),
+            self.public_tx(status={"confirmed": True,
+                                   "block_height": True}),
+            self.public_tx(vout=[{"scriptpubkey_address":
+                                  self.ADDRESS, "value": True}]),
+            self.public_tx(vout=[{"scriptpubkey_address":
+                                  self.ADDRESS, "value": 0.11111111}]),
+            self.public_tx(vout=[{"scriptpubkey_address": 42,
+                                  "value": 11_111_111}]),
+            self.public_tx(vin=[{"txid": "../tip", "vout": 0}]),
+            self.public_tx(vin="x"),
+        ]
+        for tx in cases:
+            restore = self.serve(tx)
+            try:
+                with self.assertRaises(ledger_mod.LedgerError,
+                                       msg=repr(tx)):
+                    satd_mod._signet_tx(self.TXID, "public-api")
+            finally:
+                restore()
+        # Unconfirmed is 0 confirmations, never a refusal here;
+        # the ledger's >= 1 gate decides.
+        restore = self.serve(self.public_tx(
+            status={"confirmed": False}))
+        try:
+            tx = satd_mod._signet_tx(self.TXID, "public-api")
+            self.assertEqual(tx["confirmations"], 0)
+        finally:
+            restore()
+        # Malformed tip / outspend shapes refuse too.
+        restore = self.serve(self.public_tx(), tip="soon")
+        try:
+            with self.assertRaises(ledger_mod.LedgerError):
+                satd_mod._signet_tx(self.TXID, "public-api")
+        finally:
+            restore()
+        restore = self.serve(self.public_tx(), spent="no")
+        try:
+            with self.assertRaises(ledger_mod.LedgerError):
+                satd_mod._signet_tx_out(self.TXID, 0, "public-api")
+        finally:
+            restore()
+
+    def test_txid_validated_before_any_fetch(self):
+        calls = []
+        saved = satd_mod._public_api_get_json
+        satd_mod._public_api_get_json = (
+            lambda path: calls.append(path))
+        try:
+            for bad in ("../blocks/tip/height", "AB" * 32,
+                        "fixture-user", "ab" * 31, "", None):
+                with self.assertRaises(ledger_mod.LedgerError):
+                    satd_mod._signet_tx(bad, "public-api")
+                with self.assertRaises(ledger_mod.LedgerError):
+                    satd_mod._signet_tx_out(bad, 0, "public-api")
+            self.assertEqual(calls, [])
+        finally:
+            satd_mod._public_api_get_json = saved
+
+    def test_public_transport_refuses_redirect_and_bad_shape(self):
+        import urllib.error
+
+        class Headers:
+            def __init__(self, content_type):
+                self._content_type = content_type
+
+            def get_content_type(self):
+                return self._content_type
+
+        class Resp:
+            def __init__(self, url, body=b"{}", status=200,
+                         content_type="application/json"):
+                self._url = url
+                self._body = body
+                self.status = status
+                self.headers = Headers(content_type)
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *exc):
+                return False
+
+            def geturl(self):
+                return self._url
+
+            def read(self, _n=-1):
+                body, self._body = self._body, b""
+                return body
+
+        path = f"/tx/{self.TXID}"
+        url = satd_mod._PUBLIC_API_BASE + path
+        saved = satd_mod._open_public_api
+        try:
+            for resp in (
+                    Resp("https://example.com/tx"),       # redirect
+                    Resp(url, status=500),
+                    Resp(url, content_type="text/html")):
+                satd_mod._open_public_api = (
+                    lambda req, timeout, _r=resp: _r)
+                with self.assertRaises(ledger_mod.LedgerError):
+                    satd_mod._public_api_get(path,
+                                             "application/json")
+            def http_404(req, timeout):
+                raise urllib.error.HTTPError(
+                    url, 404, "not found", None, None)
+            satd_mod._open_public_api = http_404
+            with self.assertRaises(ledger_mod.LedgerError):
+                satd_mod._public_api_get(path, "application/json")
+            # Duplicate keys refuse, never last-wins.
+            satd_mod._open_public_api = (
+                lambda req, timeout: Resp(
+                    url, b'{"spent": false, "spent": true}'))
+            with self.assertRaises(ledger_mod.LedgerError):
+                satd_mod._public_api_get_json(path)
+            # The well-formed answer still reads back.
+            satd_mod._open_public_api = (
+                lambda req, timeout: Resp(url, b'{"spent": false}'))
+            self.assertEqual(satd_mod._public_api_get_json(path),
+                             {"spent": False})
+        finally:
+            satd_mod._open_public_api = saved
+        # The redirect handler itself refuses every redirect.
+        handler = satd_mod._NoRedirectHandler()
+        self.assertIsNone(handler.redirect_request(
+            None, None, 302, "found", None, "https://example.com"))
+
+    def test_cli_fund_and_activate_via_public_api(self):
+        with tempfile.TemporaryDirectory() as d:
+            path = os.path.join(d, "ledger.json")
+
+            def run(*argv):
+                out = io.StringIO()
+                with contextlib.redirect_stdout(out):
+                    rc = satd_mod.main(
+                        ["--ledger", path,
+                         "--signet-source", "public-api", *argv])
+                self.assertEqual(rc, 0)
+                return json.loads(out.getvalue())
+
+            vault = run("propose",
+                        "--user-pubkey", USER_PK.hex(),
+                        "--hp-pubkey", HP_PK.hex(),
+                        "--oracle-pubkey", ORACLE_PK.hex())
+            vid = vault["vault_id"]
+            address = vault["funding_address"]
+            txids = {"user": "ab" * 32, "hp": "cd" * 32}
+
+            def get_json(api_path):
+                if "/outspend/" in api_path:
+                    return {"spent": False}
+                txid = api_path.rsplit("/", 1)[1]
+                return {
+                    "txid": txid,
+                    "vin": [{"txid": "ef" * 32, "vout": 0}],
+                    "vout": [{"scriptpubkey_address": address,
+                              "value": 11_111_111}],
+                    "status": {"confirmed": True,
+                               "block_height": 100}}
+
+            saved = (satd_mod._public_api_get_json,
+                     satd_mod._public_api_get)
+            satd_mod._public_api_get_json = get_json
+            satd_mod._public_api_get = lambda p, c: "100"
+            try:
+                funded = run("fund", vid,
+                             "--user-txid", txids["user"],
+                             "--hp-txid", txids["hp"],
+                             "--mode", "signet")
+                self.assertEqual(funded["state"], "FUNDED")
+                self.assertEqual(
+                    funded["funding"]["user_confirmations"], 1)
+                active = run("activate", vid)
+                self.assertEqual(active["state"], "ACTIVE")
+            finally:
+                (satd_mod._public_api_get_json,
+                 satd_mod._public_api_get) = saved
 
 
 if __name__ == "__main__":

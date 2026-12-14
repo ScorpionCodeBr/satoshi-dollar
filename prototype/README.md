@@ -679,6 +679,23 @@ prototype/
   every subcommand takes exact arguments — a mistyped
   `--wrong-outcome` refuses instead of silently building the
   good CET. WP5 itself still needs faucet coins.
+- **Public-API evidence source: done 2026-12-14**
+  (`cli/satd.py` `--signet-source`, 111 CLI tests). Signet
+  evidence could only be read from the local node, which cannot
+  sync on this machine (block 0, 0 peers), so a real confirmed
+  Signet tx was invisible to `fund`/`settle` (reproduced live
+  against a tip-block tx) — WP5 would have stayed unbookable
+  even after faucet coins arrive. `--signet-source public-api`
+  (explicit, never a silent fallback; `node` stays the default)
+  reads the same evidence from the pinned public Signet API
+  (`/tx/<txid>`, `/blocks/tip/height`, `/outspend/<vout>`) with
+  the oracle transport's gates: redirects refused, final URL
+  pinned, one total deadline, byte cap, duplicate JSON keys
+  refused, the answer must name the requested txid (the node
+  answer is now held to that too), confirmations derived from
+  block height vs tip. Live-checked against a real tip-block
+  tx and an unknown txid (clean HTTP 404 refusal). WP5 itself
+  still needs faucet coins.
 
 ## Build and test
 

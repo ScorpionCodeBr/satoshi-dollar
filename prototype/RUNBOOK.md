@@ -318,10 +318,14 @@ Once coins exist, in order:
    form spending both funding UTXOs (`cet_tx_two_inputs`), measured
    178 vB unsigned / 212 vB signed, adaptor-signed per input with
    four distinct nonce seeds.
-3. `fund` with `--mode signet` (confirmations and funding output read
-   from the local node via `bitcoin-cli getrawtransaction`, and each
-   funding output re-read as still unspent via `gettxout` with
-   mempool inclusion; both funding txs need ≥1 confirmation and
+3. `fund` with `--mode signet` and, on this machine,
+   `--signet-source public-api` before the subcommand
+   (confirmations and funding output read from the pinned public
+   Signet API, each funding output re-read as still unspent via
+   `/outspend` with mempool inclusion — the local node cannot
+   sync, §1, so `--signet-source node`, the default, cannot see
+   a real Signet tx here; on a synced node use `node` and
+   `bitcoin-cli getrawtransaction`/`gettxout` instead; both funding txs need ≥1 confirmation and
    exactly one output each paying the collateral to the vault's
    bound funding address — printed by `propose`, re-derived by the
    ledger — and that output must not already be spent by a CET, a
@@ -332,8 +336,9 @@ Once coins exist, in order:
    no joint funding transaction is needed.
 4. Attest the live TWAP (§3), broadcast the CET, wait for >= 1
    confirmation, then `settle` with the attestation and the CET txid
-   (`--cet-txid`, required for a Signet-funded vault): the CLI reads
-   the CET back from the node and the ledger refuses it unless it
+   (`--cet-txid`, required for a Signet-funded vault, same
+   `--signet-source` as step 3): the CLI reads
+   the CET back from that source and the ledger refuses it unless it
    spends exactly the two funding outpoints and pays exactly the
    fee-waterfall split of the CET shares at the payout addresses
    printed by `propose` (implied fee must reproduce the outputs).

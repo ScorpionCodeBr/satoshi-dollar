@@ -21,28 +21,52 @@ records at most a `fixture-` CET id and never touches the node.
 
 Funding verification has two modes, and they are never confused:
   --mode signet           confirmations AND the funding output
-                          (address + amount + vout) are read from
-                          the local Signet node (bitcoin-cli
-                          getrawtransaction; needs the tx in a
-                          wallet or txindex). The output must pay
-                          exactly the collateral to the vault's bound
-                          funding address, derived at propose time
-                          from the two party keys; a confirmed tx
-                          paying anywhere else is refused.
+                          (address + amount + vout) are read back
+                          from the chain (see --signet-source
+                          below). The output must pay exactly the
+                          collateral to the vault's bound funding
+                          address, derived at propose time from the
+                          two party keys; a confirmed tx paying
+                          anywhere else is refused.
   --mode offline-fixture  no chain is involved; txids must start with
                           "fixture-". This exists so the lifecycle can
                           be exercised before faucet coins arrive. A
                           fixture run is NOT a Signet run and proves
                           nothing on-chain (that is WP5).
 
+Signet evidence has two sources, chosen explicitly by the operator
+(--signet-source, default node) and never silently substituted:
+  node        the local Signet node (bitcoin-cli getrawtransaction /
+              gettxout; needs the tx in a wallet or txindex, and a
+              synced node for confirmations).
+  public-api  the pinned public Signet API
+              (https://mempool.space/signet/api, PHASE1_PLAN.md
+              WP1 fallback): /tx/<txid> for the transaction and its
+              block height, /blocks/tip/height for confirmations,
+              /tx/<txid>/outspend/<vout> for the unspent check. This
+              is the only read-back that works on a machine whose
+              node cannot sync (WP1_ENVIRONMENT.md section 5: the
+              local node sits at block 0, so a real confirmed Signet
+              tx is invisible to it -- premise check 2026-12-14).
+              It is a third-party service, acceptable for the
+              Phase 1 prototype only; the same evidence gates apply
+              either way, and the ledger records the mode, not the
+              source, so a public-api read can never pass as a node
+              read in the docs -- the operator's command line is
+              the record of which source was trusted.
+
 Signet only. No mainnet, no token, no real funds.
 """
 import argparse
 import json
 import os
+import re
 import shutil
 import subprocess
 import sys
+import time
+import urllib.error
+import urllib.request
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 
@@ -189,16 +213,265 @@ def _node_json(proc, what):
     return data
 
 
-def _signet_tx(txid):
+_TXID_TEXT = re.compile(r"[0-9a-f]{64}\Z")
+
+
+def _require_txid(txid):
+    """A Signet txid as exactly 64 lowercase hex, before it reaches
+    bitcoin-cli or a URL path. Anything else (an uppercase id, a
+    fixture id, a path fragment) is refused here, cleanly, instead
+    of being interpolated into a request."""
+    if not isinstance(txid, str) or not _TXID_TEXT.fullmatch(txid):
+        raise LedgerError(
+            f"signet txid must be 64 lowercase hex, not {txid!r}")
+    return txid
+
+
+# Public Signet API transport, gated like the oracle's exchange
+# transport (satd-oracle/oracle.py, premise check 2026-12-14): the
+# base URL is pinned, redirects are refused (a 30x to another host
+# serving a plausible tx shape is a missing source, never followed
+# evidence), the final URL must equal the requested one, and the
+# body is read in chunks under one total deadline and a byte cap,
+# so a slow-drip answer cannot hold the CLI open past its timeout.
+# Live-checked 2026-12-14: /tx/<txid> and /tx/<txid>/outspend/0
+# answer 200 application/json at the requested URL, and
+# /blocks/tip/height answers 200 text/plain with the bare height.
+_PUBLIC_API_BASE = "https://mempool.space/signet/api"
+_MAX_HTTP_BYTES = 5_000_000
+_HTTP_CHUNK_BYTES = 65_536
+_HTTP_TIMEOUT_SECONDS = 30
+
+
+class _NoRedirectHandler(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        return None
+
+
+def _open_public_api(req, timeout):
+    opener = urllib.request.build_opener(_NoRedirectHandler())
+    return opener.open(req, timeout=timeout)
+
+
+def _public_api_get(path, content_type):
+    """One pinned public-API answer as text, or a clean refusal."""
+    url = _PUBLIC_API_BASE + path
+    req = urllib.request.Request(
+        url, headers={"User-Agent": "satd-cli/0.1"})
+    deadline = time.monotonic() + _HTTP_TIMEOUT_SECONDS
+    try:
+        with _open_public_api(req, _HTTP_TIMEOUT_SECONDS) as resp:
+            if resp.geturl() != url:
+                raise LedgerError(
+                    f"public Signet API answer came from "
+                    f"{resp.geturl()!r}, not the pinned URL {url!r}")
+            status = getattr(resp, "status", None)
+            if status != 200:
+                raise LedgerError(
+                    f"public Signet API answer status {status!r} "
+                    f"is not 200 for {url}")
+            headers = getattr(resp, "headers", None)
+            got = (headers.get_content_type()
+                   if headers is not None else None)
+            if got != content_type:
+                raise LedgerError(
+                    f"public Signet API answer content type {got!r} "
+                    f"is not {content_type} for {url}")
+            chunks = []
+            total = 0
+            read_chunk = getattr(resp, "read1", None) or resp.read
+            while True:
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    raise LedgerError(
+                        f"public Signet API answer for {url} did "
+                        f"not finish within "
+                        f"{_HTTP_TIMEOUT_SECONDS} seconds")
+                try:
+                    resp.fp.raw._sock.settimeout(remaining)
+                except (AttributeError, OSError):
+                    pass
+                chunk = read_chunk(_HTTP_CHUNK_BYTES)
+                if not chunk:
+                    break
+                total += len(chunk)
+                if total > _MAX_HTTP_BYTES:
+                    raise LedgerError(
+                        f"public Signet API payload for {url} "
+                        f"exceeds {_MAX_HTTP_BYTES} bytes")
+                chunks.append(chunk)
+    except LedgerError:
+        raise
+    except urllib.error.HTTPError as exc:
+        raise LedgerError(
+            f"public Signet API cannot report {url}: "
+            f"HTTP {exc.code}") from None
+    except (OSError, urllib.error.URLError) as exc:
+        raise LedgerError(
+            f"public Signet API unreachable for {url}: {exc}"
+        ) from None
+    try:
+        return b"".join(chunks).decode("utf-8")
+    except UnicodeDecodeError:
+        raise LedgerError(
+            f"public Signet API answer for {url} is not valid "
+            f"UTF-8") from None
+
+
+def _public_api_get_json(path):
+    text = _public_api_get(path, "application/json")
+    try:
+        data = json.loads(
+            text,
+            object_pairs_hook=_strict_json_object,
+            parse_constant=_reject_json_constant)
+    except LedgerError:
+        raise
+    except (ValueError, RecursionError) as exc:
+        raise LedgerError(
+            f"public Signet API returned malformed JSON for "
+            f"{path}: {exc}") from None
+    if not isinstance(data, dict):
+        raise LedgerError(
+            f"public Signet API returned a non-object answer "
+            f"for {path}")
+    return data
+
+
+def _public_tip_height():
+    text = _public_api_get("/blocks/tip/height", "text/plain")
+    stripped = text.strip()
+    if not re.fullmatch(r"[0-9]+", stripped):
+        raise LedgerError(
+            f"public Signet API reported malformed tip height "
+            f"{text[:100]!r}")
+    return int(stripped)
+
+
+def _sats_text(sats):
+    """Integer satoshis as the exact BTC decimal string the node
+    shape carries, so _value_sats reads both sources identically."""
+    return f"{sats // 100_000_000}.{sats % 100_000_000:08d}"
+
+
+def _public_tx(txid):
+    """One tx from the public API, in the node's tx shape
+    {txid, confirmations, vin, vout}, or a clean refusal.
+
+    The answer must name the requested txid, confirmations are
+    derived from the reported block height against the tip (an
+    unconfirmed tx is 0; a block height above the tip is an
+    inconsistent source and refuses), output values are integer
+    satoshis exactly as reported, and an output with no address
+    (OP_RETURN) carries None, which no evidence gate accepts as a
+    payout or a lock."""
+    data = _public_api_get_json(f"/tx/{txid}")
+    if data.get("txid") != txid:
+        raise LedgerError(
+            f"public Signet API answered tx "
+            f"{data.get('txid')!r} for requested tx {txid}")
+    vin = data.get("vin")
+    vout = data.get("vout")
+    if not isinstance(vin, list) or not all(
+            isinstance(e, dict) for e in vin) \
+            or not isinstance(vout, list) or not all(
+                isinstance(e, dict) for e in vout):
+        raise LedgerError(
+            f"public Signet API reported malformed vin/vout "
+            f"for tx {txid}")
+    status = data.get("status")
+    if not isinstance(status, dict) \
+            or not isinstance(status.get("confirmed"), bool):
+        raise LedgerError(
+            f"public Signet API reported malformed status "
+            f"for tx {txid}")
+    if status["confirmed"]:
+        block_height = status.get("block_height")
+        if type(block_height) is not int or block_height < 0:
+            raise LedgerError(
+                f"public Signet API reported malformed block "
+                f"height for tx {txid}: {block_height!r}")
+        tip = _public_tip_height()
+        confirmations = tip - block_height + 1
+        if confirmations < 1:
+            raise LedgerError(
+                f"public Signet API places tx {txid} at height "
+                f"{block_height}, above its own tip {tip}; "
+                f"refusing inconsistent evidence")
+    else:
+        confirmations = 0
+    inputs = []
+    for entry in vin:
+        in_txid = entry.get("txid")
+        in_vout = entry.get("vout")
+        if in_txid is not None and not (
+                isinstance(in_txid, str)
+                and _TXID_TEXT.fullmatch(in_txid)):
+            raise LedgerError(
+                f"public Signet API reported malformed input "
+                f"txid for tx {txid}: {in_txid!r}")
+        if in_vout is not None and (
+                type(in_vout) is not int or in_vout < 0):
+            raise LedgerError(
+                f"public Signet API reported malformed input "
+                f"vout for tx {txid}: {in_vout!r}")
+        inputs.append({"txid": in_txid, "vout": in_vout})
+    outputs = []
+    for n, entry in enumerate(vout):
+        sats = entry.get("value")
+        if type(sats) is not int or sats < 0:
+            raise LedgerError(
+                f"public Signet API reported malformed value "
+                f"for tx {txid} output {n}: {sats!r}")
+        address = entry.get("scriptpubkey_address")
+        if address is not None and not isinstance(address, str):
+            raise LedgerError(
+                f"public Signet API reported malformed address "
+                f"for tx {txid} output {n}: {address!r}")
+        outputs.append({
+            "n": n, "value": _sats_text(sats),
+            "scriptPubKey": {"address": address}})
+    return {"txid": txid, "confirmations": confirmations,
+            "vin": inputs, "vout": outputs}
+
+
+def _public_tx_out(txid, vout):
+    """The unspent output at txid:vout per the public API, or
+    None when spent. The outspend answer decides spentness
+    (mempool spends included, like gettxout); the output itself
+    is read from the tx, which is immutable."""
+    data = _public_api_get_json(f"/tx/{txid}/outspend/{vout}")
+    spent = data.get("spent")
+    if not isinstance(spent, bool):
+        raise LedgerError(
+            f"public Signet API reported malformed outspend "
+            f"for {txid}:{vout}: {spent!r}")
+    if spent:
+        return None
+    outputs = _public_tx(txid)["vout"]
+    if vout >= len(outputs):
+        return None
+    return outputs[vout]
+
+
+def _signet_tx(txid, source="node"):
+    _require_txid(txid)
+    if source == "public-api":
+        return _public_tx(txid)
     proc = _bitcoin_cli("getrawtransaction", txid, "true")
     if proc.returncode != 0:
         raise LedgerError(
             f"Signet node cannot report tx {txid}: "
             f"{proc.stderr.strip() or proc.stdout.strip()}")
-    return _node_json(proc, f"tx {txid}")
+    tx = _node_json(proc, f"tx {txid}")
+    if tx.get("txid") != txid:
+        raise LedgerError(
+            f"Signet node answered tx {tx.get('txid')!r} for "
+            f"requested tx {txid}")
+    return tx
 
 
-def _signet_tx_out(txid, vout):
+def _signet_tx_out(txid, vout, source="node"):
     """The unspent output {value, scriptPubKey, confirmations} at
     txid:vout, or None when it is spent (or never existed).
 
@@ -206,7 +479,15 @@ def _signet_tx_out(txid, vout):
     refund already spends reads as spent here, before it confirms.
     `getrawtransaction` alone cannot tell a live lock from a spent
     one -- it reports the funding transaction identically either
-    way (premise check 2026-12-13)."""
+    way (premise check 2026-12-13). The public-api source reads
+    the same fact from /outspend."""
+    _require_txid(txid)
+    if type(vout) is not int or vout < 0:
+        raise LedgerError(
+            f"output index must be a non-negative integer, "
+            f"not {vout!r}")
+    if source == "public-api":
+        return _public_tx_out(txid, vout)
     proc = _bitcoin_cli("gettxout", txid, str(vout), "true")
     if proc.returncode != 0:
         raise LedgerError(
@@ -270,10 +551,10 @@ def _tx_list(tx, field, txid):
     return entries
 
 
-def _require_unspent(txid, vout, address, sats):
+def _require_unspent(txid, vout, address, sats, source="node"):
     """Refuse unless txid:vout is still unspent, paying exactly
     `sats` to `address` -- the live lock, not its history."""
-    out = _signet_tx_out(txid, vout)
+    out = _signet_tx_out(txid, vout, source)
     if out is None:
         raise LedgerError(
             f"funding output {txid}:{vout} is already spent; "
@@ -288,7 +569,7 @@ def _require_unspent(txid, vout, address, sats):
             f"funding address {address}")
 
 
-def _signet_funding_evidence(txid, address, sats):
+def _signet_funding_evidence(txid, address, sats, source="node"):
     """(confirmations, output evidence) for one funding tx.
 
     The tx must contain exactly one output paying `sats` to the
@@ -299,7 +580,7 @@ def _signet_funding_evidence(txid, address, sats):
     collateral already left through a CET, a refund, or a
     conflicting spend. All are refused here, before the ledger is
     touched."""
-    tx = _signet_tx(txid)
+    tx = _signet_tx(txid, source)
     matches = []
     for vout in _tx_list(tx, "vout", txid):
         if _output_address(vout) == address and \
@@ -315,7 +596,7 @@ def _signet_funding_evidence(txid, address, sats):
             f"funding tx {txid} has {len(matches)} outputs paying "
             f"{sats} sats to the vault funding address {address}; "
             "exactly one is required")
-    _require_unspent(txid, matches[0], address, sats)
+    _require_unspent(txid, matches[0], address, sats, source)
     return _confirmations(tx, f"tx {txid}"), {
         "address": address, "sats": sats, "vout": matches[0],
         "unspent": True}
@@ -355,7 +636,7 @@ def _cet_args(args, ledger, vault_id):
                 "signet-funded vault settles only against a "
                 "broadcast CET: --cet-txid is required")
         return args.cet_txid, _cet_evidence_from_tx(
-            _signet_tx(args.cet_txid))
+            _signet_tx(args.cet_txid, args.signet_source))
     return args.cet_txid, None
 
 
@@ -387,13 +668,13 @@ def _refund_args(args, ledger, vault_id):
         if not args.refund_txid:
             return None, None  # ledger: plain safe exit or refusal
         return args.refund_txid, _cet_evidence_from_tx(
-            _signet_tx(args.refund_txid))
+            _signet_tx(args.refund_txid, args.signet_source))
     evidence = (_load_refund_evidence(args.refund_evidence)
                 if args.refund_evidence else None)
     return args.refund_txid, evidence
 
 
-def _funding_unspent(ledger, vault_id):
+def _funding_unspent(ledger, vault_id, source="node"):
     """{"user": True, "hp": True} re-read from the node for a
     Signet-funded vault, else None (fixture: no chain to read).
 
@@ -407,7 +688,7 @@ def _funding_unspent(ledger, vault_id):
     for role in ("user", "hp"):
         output = funding.get(f"{role}_output") or {}
         _require_unspent(funding[f"{role}_txid"], output["vout"],
-                         output["address"], output["sats"])
+                         output["address"], output["sats"], source)
     return {"user": True, "hp": True}
 
 
@@ -437,8 +718,9 @@ def _funding_args(args, ledger, vault_id, prefix="", attestation=None):
     if args.mode == "signet":
         address, sats = _expected_funding(ledger, vault_id, attestation)
         user_conf, user_out = _signet_funding_evidence(
-            user_txid, address, sats)
-        hp_conf, hp_out = _signet_funding_evidence(hp_txid, address, sats)
+            user_txid, address, sats, args.signet_source)
+        hp_conf, hp_out = _signet_funding_evidence(
+            hp_txid, address, sats, args.signet_source)
         return {
             "user_txid": user_txid, "hp_txid": hp_txid,
             "user_confirmations": user_conf,
@@ -458,6 +740,14 @@ def main(argv=None):
     parser = argparse.ArgumentParser(description="SATD Phase 1 CLI (WP4)")
     parser.add_argument("--ledger", default="satd-ledger.json",
                         help="ledger JSON file (default: %(default)s)")
+    parser.add_argument(
+        "--signet-source", choices=("node", "public-api"),
+        default="node",
+        help="where Signet evidence is read back from: the local "
+             "node (default) or the pinned public Signet API "
+             "(https://mempool.space/signet/api) for a machine "
+             "whose node cannot sync; the same evidence gates "
+             "apply either way")
     sub = parser.add_subparsers(dest="cmd", required=True)
 
     p = sub.add_parser("propose")
@@ -597,7 +887,7 @@ def main(argv=None):
             _print(ledger.activate(
                 args.vault_id, now=args.now,
                 funding_unspent=_funding_unspent(
-                    ledger, args.vault_id)))
+                    ledger, args.vault_id, args.signet_source)))
         elif args.cmd in ("settle", "redeem"):
             fn = ledger.settle if args.cmd == "settle" else ledger.redeem
             cet_txid, cet_evidence = _cet_args(
