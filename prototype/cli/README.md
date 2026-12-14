@@ -466,11 +466,28 @@ zeros normalized), and an output value outside 0..money
 supply refuses as malformed evidence before any int
 conversion.
 
+## CLI record-shape gate (2026-12-14 premise check)
+
+The helpers that read the vault record before the ledger
+judges it (`_cet_args`, `_refund_args`, `_funding_unspent`,
+`_expected_funding`) assumed writer shapes: `funding` edited
+to a string/array crashed settle/cancel with
+`AttributeError` (cancel is the safe exit for a bad record),
+a Signet funding record missing its txids/outputs crashed
+activate with `KeyError`/`TypeError` before any node read,
+and a missing/text/past-u64 mint or collateral was carried
+into the funding-evidence comparison — a past-u64 mint
+derived a per-side lock past the money supply. Non-object
+funding now has no mode and the ledger judges it (cancel's
+plain exit preserved); malformed Signet outpoints and
+expected funding refuse with `LedgerError` before any node
+read.
+
 ## Tests
 
 ```
 cd prototype/cli
-python3 -m unittest discover -s tests -v   # 148 tests, no network
+python3 -m unittest discover -s tests -v   # 150 tests, no network
 ```
 
 Test keys in the tests are the integers 1, 2, 3 as secrets — public,

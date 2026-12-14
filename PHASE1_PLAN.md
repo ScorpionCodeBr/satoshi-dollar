@@ -1681,6 +1681,26 @@ already applied. 148 CLI tests (was 147); the pinned public
 Signet API timed out again, so the WP5 wallets were not
 re-checked. WP5 itself still needs faucet coins.
 
+**CLI record-shape gate DONE 2026-12-14** (CLI `satd.py`):
+premise finding — the ledger checkers flag a hand-edited record
+and its operations refuse cleanly, but the CLI helpers that read
+the record first (`_cet_args`, `_refund_args`,
+`_funding_unspent`, `_expected_funding`) assumed writer shapes:
+`funding` edited to a string/array crashed settle/cancel with
+`AttributeError` (cancel is the safe exit for a bad record), a
+Signet funding record missing its txids/outputs crashed
+activate with `KeyError`/`TypeError` before any node read, and
+a missing/text/past-u64 mint or collateral was carried into
+the funding-evidence comparison (a past-u64 mint derived a
+per-side lock past the money supply; all reproduced). The
+helpers now judge the fields they read: non-object funding has
+no mode and the ledger judges it (cancel's plain exit
+preserved), malformed Signet outpoints and expected funding
+refuse with `LedgerError` before any node read. 150 CLI tests
+(was 148); the pinned public Signet API timed out again, so
+the WP5 wallets were not re-checked. WP5 itself still needs
+faucet coins.
+
 ### WP6 — Gap-crash and insurance-fund draw demonstration
 
 Demonstrate the failure path that the fund exists for, on the local ledger

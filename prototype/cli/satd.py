@@ -1572,6 +1572,23 @@ def _cet_evidence_from_tx(tx):
     }
 
 
+def _record_funding(vault):
+    """The vault's funding record as a dict, {} when absent or
+    malformed.
+
+    Premise check 2026-12-14: the CLI helpers that read the
+    record before the ledger judges it assumed `funding` is an
+    object, so a hand-edited record carrying a string/array
+    there crashed settle/cancel/activate with AttributeError
+    instead of reaching the ledger's clean refusal -- and
+    cancel, the safe exit for a bad record, crashed on exactly
+    the records it exists for. A non-object funding record has
+    no mode; the ledger's funding checker flags it and every
+    operation (or cancel's plain exit) judges it there."""
+    funding = vault.get("funding")
+    return funding if isinstance(funding, dict) else {}
+
+
 def _cet_args(args, ledger, vault_id):
     """(cet_txid, cet_evidence) for settle/redeem/roll/gap-default.
 
@@ -1580,7 +1597,7 @@ def _cet_args(args, ledger, vault_id):
     read back from the node, and a fixture vault never touches the
     node. The ledger re-checks all of it."""
     vault = ledger.status(vault_id)
-    mode = (vault.get("funding") or {}).get("mode")
+    mode = _record_funding(vault).get("mode")
     if mode == "signet":
         if not args.cet_txid:
             raise LedgerError(
@@ -1608,7 +1625,7 @@ def _refund_args(args, ledger, vault_id):
     or bad-record vault cancels plainly and the ledger refuses
     any refund claim attached to it."""
     vault = ledger.status(vault_id)
-    mode = (vault.get("funding") or {}).get("mode")
+    mode = _record_funding(vault).get("mode")
     if vault.get("state") == "FUNDED" and mode == "signet":
         if args.refund_evidence:
             raise LedgerError(
@@ -1633,13 +1650,41 @@ def _funding_unspent(ledger, vault_id, source="node"):
     unspent at that moment; a spend between fund and activate
     refuses here and in the ledger."""
     vault = ledger.status(vault_id)
-    funding = vault.get("funding") or {}
+    funding = _record_funding(vault)
     if funding.get("mode") != "signet":
         return None
+    # Both sides' recorded outpoints are judged before any node
+    # read: a Signet record missing its txids/outputs (or carrying
+    # them edited to text) crashed here with KeyError/TypeError
+    # before the ledger could refuse the edited record cleanly
+    # (premise check 2026-12-14), and a nonsense sats/address was
+    # carried into the node comparison instead of refused.
+    reads = []
     for role in ("user", "hp"):
-        output = funding.get(f"{role}_output") or {}
-        _require_unspent(funding[f"{role}_txid"], output["vout"],
-                         output["address"], output["sats"], source)
+        txid = _require_txid(funding.get(f"{role}_txid"))
+        output = funding.get(f"{role}_output")
+        if not isinstance(output, dict):
+            raise LedgerError(
+                f"recorded {role} funding output is not an "
+                f"object; refusing to activate against an edited "
+                f"funding record status() flags as unaudited")
+        vout, address, sats = (output.get("vout"),
+                               output.get("address"),
+                               output.get("sats"))
+        if type(vout) is not int or not 0 <= vout <= 0xFFFF_FFFF \
+                or not isinstance(address, str) or not address \
+                or type(sats) is not int \
+                or not 1 <= sats <= _MAX_MONEY_SATS:
+            raise LedgerError(
+                f"recorded {role} funding output "
+                f"{{vout: {vout!r:.60}, address: "
+                f"{address!r:.60}, sats: {sats!r:.60}}} is "
+                f"malformed; refusing to activate against an "
+                f"edited funding record status() flags as "
+                f"unaudited")
+        reads.append((txid, vout, address, sats))
+    for txid, vout, address, sats in reads:
+        _require_unspent(txid, vout, address, sats, source)
     return {"user": True, "hp": True}
 
 
@@ -1650,6 +1695,13 @@ def _expected_funding(ledger, vault_id, attestation=None):
     the same funding address) and locks M / P1 per side."""
     vault = ledger.status(vault_id)
     address = vault.get("funding_address")
+    if address is not None and address != "" and \
+            not isinstance(address, str):
+        raise LedgerError(
+            f"recorded funding_address is not a string "
+            f"({type(address).__name__}); refusing to read "
+            f"funding evidence against an edited record "
+            f"status() flags as unaudited")
     if not address:  # pre-binding record: derive from the keys
         address = vault_address.funding_address(
             _hex_arg(vault.get("user_pubkey"), "recorded user_pubkey"),
@@ -1669,9 +1721,28 @@ def _expected_funding(ledger, vault_id, attestation=None):
                 f"attestation price_usd_cents must be a positive "
                 f"integer, not {price!r}; refusing to read funding "
                 "evidence against an unpriced successor")
-        sats = collateral_sats(vault["mint_cents"], price)
+        # The recorded mint is judged the same way: missing or
+        # text crashed the division, and a hand-edited mint past
+        # u64 derived a per-side lock past the money supply that
+        # was carried into the node comparison (premise check
+        # 2026-12-14). The ledger re-derives the terms itself
+        # before booking; this only keeps the pre-read honest.
+        mint = vault.get("mint_cents")
+        if type(mint) is not int or not 1 <= mint <= 2**64 - 1:
+            raise LedgerError(
+                f"recorded mint_cents must be a positive u64 "
+                f"integer, not {mint!r:.60}; refusing to read "
+                f"funding evidence against an edited record "
+                f"status() flags as unaudited")
+        sats = collateral_sats(mint, price)
     else:
-        sats = vault["collateral_sats_per_side"]
+        sats = vault.get("collateral_sats_per_side")
+    if type(sats) is not int or not 1 <= sats <= _MAX_MONEY_SATS:
+        raise LedgerError(
+            f"expected per-side funding must be 1..money-supply "
+            f"satoshis, not {sats!r:.60}; refusing to read "
+            f"funding evidence against an edited record "
+            f"status() flags as unaudited")
     return address, sats
 
 

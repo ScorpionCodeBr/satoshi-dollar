@@ -844,6 +844,21 @@ prototype/
   API timed out again this round, so the WP5 wallets were
   not re-checked; WP5 still needs faucet coins.
 
+- **CLI record-shape gate: done 2026-12-14**
+  (`cli/satd.py`, 150 CLI tests). The CLI helpers that read
+  the vault record before the ledger judges it assumed writer
+  shapes: `funding` edited to a string/array crashed
+  settle/cancel with `AttributeError`, a Signet funding record
+  missing its txids/outputs crashed activate with
+  `KeyError`/`TypeError`, and a missing/text/past-u64 mint or
+  collateral was carried into the funding-evidence comparison
+  (all reproduced). Non-object funding now has no mode and
+  the ledger judges it (cancel's plain exit preserved);
+  malformed Signet outpoints and expected funding refuse
+  cleanly before any node read. The pinned public Signet API
+  timed out again this round, so the WP5 wallets were not
+  re-checked; WP5 still needs faucet coins.
+
 ## Build and test
 
 ```bash

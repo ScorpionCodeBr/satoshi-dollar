@@ -4682,6 +4682,97 @@ class TestUnhashableRecordGate(unittest.TestCase):
         self.assertEqual(led.status(vid)["state"], "ACTIVE")
 
 
+
+class TestCliRecordShapeGate(unittest.TestCase):
+    """Premise check 2026-12-14: the ledger checkers flag a
+    hand-edited record and its operations refuse cleanly, but the
+    CLI helpers that read the record first (_cet_args,
+    _refund_args, _funding_unspent, _expected_funding) assumed
+    writer shapes: funding edited to a string/array crashed
+    settle/cancel with AttributeError (cancel is the safe exit
+    for a bad record), a Signet funding record missing its
+    txids/outputs crashed activate with KeyError/TypeError
+    before any node read, and a missing/text/past-u64 mint or
+    collateral was carried into the funding-evidence comparison
+    (a past-u64 mint derived a lock past the money supply).
+    The helpers now judge the fields they read: non-object
+    funding has no mode and the ledger judges it (cancel's plain
+    exit preserved), malformed Signet outpoints and expected
+    funding refuse with LedgerError before any node read."""
+
+    def proposed(self, tamper):
+        led = ledger_mod.Ledger()
+        vault = led.propose(user_pubkey33=USER_PK, hp_pubkey33=HP_PK,
+                            oracle_pubkey32=ORACLE_PK,
+                            mint_cents=MINT_CENTS, p0_cents=P0_CENTS,
+                            created_at=CREATED)
+        vid = vault["vault_id"]
+        tamper(led.data["vaults"][vid])
+        return led, vid
+
+    def test_non_object_funding_reaches_ledger_judgement(self):
+        args = type("A", (), {"cet_txid": None,
+                              "refund_txid": None,
+                              "refund_evidence": None,
+                              "signet_source": "node"})()
+        for bad in ("signet", ["signet"], 42):
+            led, vid = self.proposed(
+                lambda r, bad=bad: r.update(funding=bad))
+            self.assertEqual(
+                satd_mod._cet_args(args, led, vid), (None, None))
+            self.assertEqual(
+                satd_mod._refund_args(args, led, vid), (None, None))
+            self.assertIsNone(satd_mod._funding_unspent(led, vid))
+            # Cancel stays the safe exit over the bad record.
+            self.assertEqual(
+                led.cancel(vid, now=CREATED)["state"], "CANCELLED")
+
+    def test_malformed_signet_record_refuses_before_node_read(self):
+        tampers = [
+            lambda r: r.update(state="FUNDED",
+                               funding={"mode": "signet"}),
+            lambda r: r.update(
+                state="FUNDED",
+                funding={"mode": "signet", "user_txid": "ab" * 32,
+                         "user_output": "x",
+                         "hp_txid": "cd" * 32, "hp_output": {}}),
+            lambda r: r.update(
+                state="FUNDED",
+                funding={"mode": "signet", "user_txid": "ab" * 32,
+                         "user_output": {"vout": "0",
+                                         "address": "tb1p",
+                                         "sats": 11_111_111},
+                         "hp_txid": "cd" * 32,
+                         "hp_output": {"vout": 1,
+                                       "address": "tb1p",
+                                       "sats": "11111111"}}),
+        ]
+        for tamper in tampers:
+            led, vid = self.proposed(tamper)
+            with self.assertRaises(ledger_mod.LedgerError):
+                satd_mod._funding_unspent(led, vid)
+            self.assertEqual(led.status(vid)["state"], "FUNDED")
+        # Expected funding: missing/text collateral, text and
+        # past-u64 mint, non-string funding address.
+        for tamper, att in [
+                (lambda r: r.pop("collateral_sats_per_side"), None),
+                (lambda r: r.update(collateral_sats_per_side="x"),
+                 None),
+                (lambda r: r.update(funding_address=42), None),
+                (lambda r: r.update(mint_cents="x"),
+                 {"price_usd_cents": 9_900_000}),
+                (lambda r: r.update(mint_cents=10**30),
+                 {"price_usd_cents": 9_900_000})]:
+            led, vid = self.proposed(tamper)
+            with self.assertRaises(ledger_mod.LedgerError):
+                satd_mod._expected_funding(led, vid, attestation=att)
+        # The honest record still derives the section 8 lock.
+        led, vid = self.proposed(lambda r: None)
+        address, sats = satd_mod._expected_funding(led, vid)
+        self.assertEqual(sats, 11_111_111)
+        self.assertTrue(address.startswith("tb1p"))
+
+
 class TestRunbookWalkthrough(unittest.TestCase):
     """RUNBOOK section 4 is the repeatable acceptance walkthrough;
     it must run as written, on any later date.
