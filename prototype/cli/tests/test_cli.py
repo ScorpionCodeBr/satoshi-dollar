@@ -3864,8 +3864,36 @@ class TestBroadcastGate(unittest.TestCase):
                     + coinbase_vin + b"\x01"
                     + (50 * 100_000_000).to_bytes(8, "little")
                     + b"\x01\x51" + (0).to_bytes(4, "little")).hex()
+        # Consensus-/relay-invalid shapes the strict parser
+        # used to wave through to the network (premise check
+        # 2026-12-14): a duplicated input outpoint (the
+        # two-input CET with one side pasted twice), segwit
+        # serialization with every witness empty (superfluous
+        # witness, BIP 144 -- scriptSig authorization does not
+        # save it), and version 0.
+        vin = (bytes.fromhex("11" * 32)
+               + (0).to_bytes(4, "little") + b"\x00"
+               + (0xFFFFFFFD).to_bytes(4, "little"))
+        vout = ((11_111_111).to_bytes(8, "little")
+                + b"\x22\x51\x20" + bytes.fromhex("22" * 32))
+        witness = b"\x01\x40" + bytes.fromhex("33" * 64)
+        duplicated = ((2).to_bytes(4, "little") + b"\x00\x01"
+                      + b"\x02" + vin + vin + b"\x01" + vout
+                      + witness + witness
+                      + (0).to_bytes(4, "little")).hex()
+        legacy_vin = (bytes.fromhex("11" * 32)
+                      + (0).to_bytes(4, "little") + b"\x02\x30\x44"
+                      + (0xFFFFFFFF).to_bytes(4, "little"))
+        superfluous = ((2).to_bytes(4, "little") + b"\x00\x01"
+                       + b"\x01" + legacy_vin + b"\x01" + vout
+                       + b"\x00"
+                       + (0).to_bytes(4, "little")).hex()
+        version_zero = ((0).to_bytes(4, "little") + b"\x01"
+                        + legacy_vin + b"\x01" + vout
+                        + (0).to_bytes(4, "little")).hex()
         cases = [
             "", "zz", raw_hex[:-1],          # not even hex
+            duplicated, superfluous, version_zero,
             raw_hex + "00",                  # trailing byte
             raw_hex[:-2],                    # truncated locktime
             unsigned,                        # no signature material

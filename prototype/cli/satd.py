@@ -1251,9 +1251,18 @@ def _raw_tx_txid(raw_hex):
     first and be discovered by the evidence gates only after it
     confirmed. This parser is the pre-broadcast half: strict
     wire-format parse (canonical varints, no trailing bytes,
-    bounded counts), non-coinbase, every input carrying
-    authorization material (scriptSig or witness -- an unsigned
-    draft refuses here, not at the network), output values
+    bounded counts), non-coinbase, no duplicated input outpoint
+    (consensus-invalid: the same coin cannot be spent twice in
+    one tx, and a two-input CET pasted with one side's outpoint
+    twice is exactly that shape), a version the network relays
+    (1..3; version 0 and negative versions are refused here,
+    not after the attest step has burned the oracle nonce), no
+    superfluous witness serialization (BIP 144: marker/flag
+    with every witness empty is non-canonical and unrelayable,
+    even when scriptSigs carry the authorization), every input
+    carrying authorization material (scriptSig or witness --
+    an unsigned draft refuses here, not at the network), output
+    values
     within the money supply, and the txid computed from the
     stripped serialization exactly as the network computes it.
     It does not verify signatures or scripts: that is the Rust
@@ -1295,6 +1304,12 @@ def _raw_tx_txid(raw_hex):
         return take(varint(what), what)
 
     version = take(4, "version")
+    version_number = int.from_bytes(version, "little", signed=True)
+    if not 1 <= version_number <= 3:
+        raise LedgerError(
+            f"raw transaction version {version_number} is "
+            "outside 1..3; no Phase 1 funding/CET/refund tx "
+            "carries it and the network will not relay it")
     segwit = False
     if raw[pos:pos + 1] == b"\x00":
         # SegWit marker; the flag must be exactly 0x01. A legacy
@@ -1312,6 +1327,7 @@ def _raw_tx_txid(raw_hex):
             f"raw transaction input count {n_in} is impossible "
             f"for {len(raw)} bytes")
     script_sigs = []
+    outpoints = set()
     for i in range(n_in):
         prev_txid = take(32, f"input {i} prev txid")
         prev_vout = int.from_bytes(
@@ -1320,6 +1336,13 @@ def _raw_tx_txid(raw_hex):
             raise LedgerError(
                 "raw transaction is a coinbase; Phase 1 "
                 "broadcasts funding/CET/refund txs only")
+        if (prev_txid, prev_vout) in outpoints:
+            raise LedgerError(
+                f"raw transaction spends outpoint "
+                f"{prev_txid[::-1].hex()}:{prev_vout} twice "
+                f"(input {i}); a duplicated input is "
+                "consensus-invalid and no node relays it")
+        outpoints.add((prev_txid, prev_vout))
         script_sigs.append(varbytes(f"input {i} scriptSig"))
         take(4, f"input {i} sequence")
     n_out = varint("output count")
@@ -1341,20 +1364,26 @@ def _raw_tx_txid(raw_hex):
         raise LedgerError(
             "raw transaction outputs exceed the money supply")
     body_end = pos
-    witnesses = [b""] * n_in
+    witnesses = [[] for _ in range(n_in)]
     if segwit:
         witnesses = []
         for i in range(n_in):
             items = [varbytes(f"input {i} witness item")
                      for _ in range(varint(f"input {i} witness"))]
-            witnesses.append(b"".join(items))
+            witnesses.append(items)
     locktime = take(4, "locktime")
     if pos != len(raw):
         raise LedgerError(
             f"raw transaction has {len(raw) - pos} trailing "
             f"bytes after the locktime")
+    if segwit and not any(witnesses):
+        raise LedgerError(
+            "raw transaction uses segwit serialization with "
+            "every witness empty (superfluous witness record, "
+            "BIP 144); no node relays it -- re-serialize it "
+            "in legacy form")
     for i in range(n_in):
-        if not script_sigs[i] and not witnesses[i]:
+        if not script_sigs[i] and not any(witnesses[i]):
             raise LedgerError(
                 f"raw transaction input {i} carries no "
                 f"signature material; refusing to broadcast an "

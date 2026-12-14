@@ -1792,6 +1792,25 @@ tests (was 153), 60 oracle tests (was 59), 72 Rust tests. The
 pinned public Signet API timed out again, so the WP5 wallets
 were not re-checked. WP5 itself still needs faucet coins.
 
+
+**Broadcast structural gate DONE 2026-12-14** (CLI `satd.py`
+`_raw_tx_txid`): premise finding — the pre-broadcast parser
+claimed a strict wire-format parse, but three consensus-/relay-
+invalid shapes passed it and were refused only by the network,
+after submission: a duplicated input outpoint (the two-input
+CET with one side's funding outpoint pasted twice -- the same
+coin spent twice in one tx), segwit serialization with every
+witness empty (superfluous witness record, BIP 144, even when
+scriptSigs carry the authorization), and version 0 (negative
+and above-3 versions likewise). All three now refuse before
+any network read, with the duplicated outpoint named; the
+witness stack is tracked as a stack, so a stack holding one
+empty item still counts as no signature material. 154 CLI
+tests (count unchanged; the broadcast malformed-hex test now
+covers the three shapes). The pinned public Signet API timed
+out again, so the WP5 wallets were not re-checked. WP5 itself
+still needs faucet coins.
+
 ### WP6 — Gap-crash and insurance-fund draw demonstration
 
 Demonstrate the failure path that the fund exists for, on the local ledger
