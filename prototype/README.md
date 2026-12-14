@@ -664,6 +664,21 @@ prototype/
   Signet and regtest only; Python accepts exactly `tb`,
   witness version 1, and a 32-byte program. WP5 itself still
   needs faucet coins.
+- **Net-split reporting gate: done 2026-12-14**
+  (`satd-vault/examples/regtest_cet.rs`, regtest rehearsal
+  55/55 checks). The rehearsal builder printed the CET split by
+  re-doing the fee arithmetic beside the transaction
+  (`hp_sats - fee_sats`): at the floor CET the HP share is 0, so
+  it panicked on underflow after printing half its output
+  (reproduced at $45,000), and a dust HP remainder folded into
+  the fee was reported as paid to the HP with the requested fee
+  instead of the effective one. Printed user/HP/fee now come
+  from the built transaction's outputs (floor: user 22,222,010,
+  HP 0, fee 212, 169 vB; dust fold: effective fee 220,022 on a
+  219,800 request), refund/partial-refund splits likewise, and
+  every subcommand takes exact arguments — a mistyped
+  `--wrong-outcome` refuses instead of silently building the
+  good CET. WP5 itself still needs faucet coins.
 
 ## Build and test
 

@@ -64,6 +64,13 @@ First run 2026-12-12 (single +10% settlement): 12/12 checks.
 Full roll chain 2026-12-13: 39/39 checks, height 109.
 Roll chain + refund leg 2026-12-13: 45/45 checks, height 115.
 Roll chain + refund + partial-funding leg 2026-12-13: 52/52 checks, height 123.
+Plus net-split edge checks 2026-12-14: 55/55 checks, height 123 —
+the floor CET (HP output omitted, 212-sat fee from the user, user
+22,222,010 sats, 169 vB), a dust HP remainder folding into the
+effective fee (requested 219,800, effective 220,022, HP 0), and a
+mistyped `--wrong-outcome` refusing instead of building the good
+CET. Printed splits are read from the built transaction's outputs;
+re-doing `hp_sats - fee` beside it panicked at the floor.
 
 What this does not prove: anything about Signet. Different chain,
 test keys, no faucet, no public broadcast, no oracle attestation

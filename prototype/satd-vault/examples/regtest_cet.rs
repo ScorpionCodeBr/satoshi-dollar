@@ -117,8 +117,27 @@ fn fresh_seed() -> [u8; 32] {
     seed
 }
 
+/// Satoshis a built transaction actually pays to one party's payout
+/// script (0 when that output is omitted, e.g. the HP output at the
+/// floor CET). Printed splits come from the transaction itself,
+/// never from re-doing the fee arithmetic beside it: the waterfall
+/// (fee from the HP share, dust remainder folded into the fee, any
+/// excess from the user) makes `hp_sats - fee_sats` wrong exactly
+/// where it matters — at the floor it underflowed and panicked
+/// after half the output was already printed.
+fn paid_sats(tx: &bitcoin::Transaction, secret_byte: u8) -> Result<u64, String> {
+    let script = payout_script_pubkey(&pubkey_of(&secret(secret_byte)).serialize())
+        .map_err(|e| e.to_string())?;
+    Ok(tx
+        .output
+        .iter()
+        .filter(|out| out.script_pubkey == script)
+        .map(|out| out.value.to_sat())
+        .sum())
+}
+
 fn cmd_address(args: &[String]) -> Result<(), String> {
-    if args.len() < 3 {
+    if args.len() != 3 {
         return Err("usage: address <regtest|signet> <p0_cents> <p1_cents>".into());
     }
     let network = match args[0].as_str() {
@@ -169,7 +188,7 @@ fn parse_outpoint(txid: &str, vout: &str) -> Result<OutPoint, String> {
 }
 
 fn cmd_refund(args: &[String]) -> Result<(), String> {
-    if args.len() < 9 {
+    if args.len() != 9 {
         return Err("usage: refund <p0_cents> <user_txid> <user_vout> \
              <hp_txid> <hp_vout> <locktime_height> <fee_per_side_sats> \
              <current_height> <now>"
@@ -227,18 +246,23 @@ fn cmd_refund(args: &[String]) -> Result<(), String> {
     )
     .map_err(|e| e.to_string())?;
 
+    let refund_user_sats = paid_sats(&tx, 1)?;
+    let refund_hp_sats = paid_sats(&tx, 2)?;
     println!("refund_txid={}", tx.compute_txid());
     println!("refund_vsize={}", tx.vsize());
     println!("refund_locktime={locktime}");
-    println!("refund_user_sats={}", terms.collateral_sats - fee_per_side);
-    println!("refund_hp_sats={}", terms.collateral_sats - fee_per_side);
-    println!("refund_fee_sats={}", 2 * fee_per_side);
+    println!("refund_user_sats={refund_user_sats}");
+    println!("refund_hp_sats={refund_hp_sats}");
+    println!(
+        "refund_fee_sats={}",
+        2 * terms.collateral_sats - refund_user_sats - refund_hp_sats
+    );
     println!("refund_hex={}", serialize_hex(&tx));
     Ok(())
 }
 
 fn cmd_partial_refund(args: &[String]) -> Result<(), String> {
-    if args.len() < 8 {
+    if args.len() != 8 {
         return Err("usage: partial-refund <p0_cents> <user|hp> <txid> <vout> \
              <locktime_height> <fee_sats> <current_height> <now>"
             .into());
@@ -294,22 +318,38 @@ fn cmd_partial_refund(args: &[String]) -> Result<(), String> {
     )
     .map_err(|e| e.to_string())?;
 
+    let partial_refund_sats = paid_sats(
+        &tx,
+        match side {
+            VaultSide::User => 1,
+            VaultSide::Hp => 2,
+        },
+    )?;
     println!("partial_refund_txid={}", tx.compute_txid());
     println!("partial_refund_vsize={}", tx.vsize());
     println!("partial_refund_locktime={locktime}");
-    println!("partial_refund_sats={}", terms.collateral_sats - fee_sats);
-    println!("partial_refund_fee_sats={fee_sats}");
+    println!("partial_refund_sats={partial_refund_sats}");
+    println!(
+        "partial_refund_fee_sats={}",
+        terms.collateral_sats - partial_refund_sats
+    );
     println!("partial_refund_hex={}", serialize_hex(&tx));
     Ok(())
 }
 
 fn cmd_cet(args: &[String]) -> Result<(), String> {
-    if args.len() < 7 {
-        return Err("usage: cet <p0_cents> <p1_cents> <user_txid> <user_vout> \
-             <hp_txid> <hp_vout> <fee_sats>  [--wrong-outcome]"
-            .into());
-    }
-    let wrong_outcome = args.iter().any(|a| a == "--wrong-outcome");
+    // Exact arity: a mistyped --wrong-outcome (or any extra argument)
+    // must refuse, not silently build the good CET the operator
+    // believes is the negative control.
+    let wrong_outcome = match args.len() {
+        7 => false,
+        8 if args[7] == "--wrong-outcome" => true,
+        _ => {
+            return Err("usage: cet <p0_cents> <p1_cents> <user_txid> <user_vout> \
+                 <hp_txid> <hp_vout> <fee_sats>  [--wrong-outcome]"
+                .into())
+        }
+    };
     let p0_cents = parse_cents(&args[0], "p0_cents")?;
     let p1_cents = parse_cents(&args[1], "p1_cents")?;
     let user_outpoint = parse_outpoint(&args[2], &args[3])?;
@@ -373,6 +413,14 @@ fn cmd_cet(args: &[String]) -> Result<(), String> {
         input.witness = Witness::from_slice(&[sig_bytes]);
     }
 
+    // Net split and effective fee from the built transaction: at
+    // the floor the HP output is omitted and the fee comes out of
+    // the user's share; a dust HP remainder folds into the fee, so
+    // the effective fee exceeds the request. Gross §8 shares are
+    // what `address` prints; these are what the chain will pay.
+    let cet_user_sats = paid_sats(&tx, 1)?;
+    let cet_hp_sats = paid_sats(&tx, 2)?;
+    let cet_fee_sats = 2 * terms.collateral_sats - cet_user_sats - cet_hp_sats;
     println!("oracle_xonly={}", hex(&announcement.oracle_xonly));
     println!("oracle_nonce_xonly={}", hex(&announcement.nonce_xonly));
     println!("attestation={}", hex(&attestation));
@@ -380,9 +428,9 @@ fn cmd_cet(args: &[String]) -> Result<(), String> {
     println!("cet_vsize={}", tx.vsize());
     println!("cet_step={}", payout.step);
     println!("cet_price_cents={}", payout.price_cents);
-    println!("cet_user_sats={}", payout.user_sats);
-    println!("cet_hp_sats={}", payout.hp_sats - fee_sats);
-    println!("cet_fee_sats={fee_sats}");
+    println!("cet_user_sats={cet_user_sats}");
+    println!("cet_hp_sats={cet_hp_sats}");
+    println!("cet_fee_sats={cet_fee_sats}");
     println!("cet_hex={}", serialize_hex(&tx));
     Ok(())
 }

@@ -290,6 +290,39 @@ def main():
         user_payout_addr = leg_info[0]["user_payout_address"]
         hp_payout_addr = leg_info[0]["hp_payout_address"]
 
+        # Net-split reporting at the waterfall edges, no coins needed
+        # (dummy outpoints; the builder only signs). The floor CET
+        # omits the HP output and charges the fee to the user; a dust
+        # HP remainder folds into the fee, so the effective fee
+        # exceeds the request. Printed splits must be the built
+        # transaction's outputs — re-doing hp_sats - fee beside it
+        # panicked at the floor (0 - 212) after partial output.
+        dummy = ["11" * 32, 0, "22" * 32, 0]
+        floor = cargo_example("cet", 9_000_000, 4_500_000, *dummy,
+                              CET_FEE_SATS)
+        check("floor CET net split: HP omitted, fee from user",
+              int(floor["cet_user_sats"]) == 22_222_222 - CET_FEE_SATS
+              and int(floor["cet_hp_sats"]) == 0
+              and int(floor["cet_fee_sats"]) == CET_FEE_SATS
+              and int(floor["cet_vsize"]) == 169,
+              f"user {floor['cet_user_sats']} hp {floor['cet_hp_sats']} "
+              f"fee {floor['cet_fee_sats']}")
+        dust = cargo_example("cet", 9_000_000, 4_545_000, *dummy, 219_800)
+        check("dust HP remainder folds into the effective fee",
+              int(dust["cet_user_sats"]) == 22_002_200
+              and int(dust["cet_hp_sats"]) == 0
+              and int(dust["cet_fee_sats"]) == 220_022,
+              f"user {dust['cet_user_sats']} hp {dust['cet_hp_sats']} "
+              f"fee {dust['cet_fee_sats']}")
+        typo = subprocess.run(
+            [CARGO, "run", "--quiet", "--example", "regtest_cet", "--",
+             "cet", "9000000", "11700000", "11" * 32, "0", "22" * 32,
+             "0", str(CET_FEE_SATS), "--wrong-outcom"],
+            capture_output=True, text=True, cwd=PROTOTYPE)
+        check("mistyped --wrong-outcome refuses, never builds the good CET",
+              typo.returncode != 0 and "cet_hex=" not in typo.stdout,
+              typo.stderr.strip().splitlines()[-1] if typo.stderr else "")
+
         run(
             [
                 BITCOIND,
