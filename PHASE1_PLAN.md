@@ -1664,6 +1664,23 @@ refuses duplicate keys instead of last-wins (a tx answering
 out again, so the WP5 wallets were not re-checked. WP5 itself
 still needs faucet coins.
 
+**Oversized-integer gate DONE 2026-12-14** (CLI `satd.py`):
+premise finding — the plain-text numbers were converted with
+unbounded `int()`/`Decimal`, so a 5000-digit tip height from
+the public API or `--expect-payment` floor crashed `int()`
+itself past Python's 4300-digit conversion limit, and a node
+output value of `"1e999999"` crashed with `decimal.Overflow`
+(only `InvalidOperation` was caught) while `"1e5000"`
+converted to an int that then crashed printing the status
+(all reproduced). Digit counts are now bounded before
+conversion (tip height 10 digits, payment floor the 16-digit
+money supply, leading zeros normalized), and an output value
+outside 0..money supply refuses as malformed evidence before
+any int conversion — the bound the oracle's exchange parsers
+already applied. 148 CLI tests (was 147); the pinned public
+Signet API timed out again, so the WP5 wallets were not
+re-checked. WP5 itself still needs faucet coins.
+
 ### WP6 — Gap-crash and insurance-fund draw demonstration
 
 Demonstrate the failure path that the fund exists for, on the local ledger

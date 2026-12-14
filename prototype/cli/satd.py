@@ -101,7 +101,8 @@ import urllib.request
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 
-from decimal import Decimal, InvalidOperation  # noqa: E402
+from decimal import (  # noqa: E402
+    Decimal, InvalidOperation, Overflow as DecimalOverflow)
 
 from ledger import Ledger, LedgerError, collateral_sats  # noqa: E402
 import vault_address  # noqa: E402
@@ -492,11 +493,19 @@ def _parse_public_json(text, path):
 def _public_tip_height():
     text = _public_api_get("/blocks/tip/height", "text/plain")
     stripped = text.strip()
-    if not re.fullmatch(r"[0-9]+", stripped):
+    # Bound the digit count before int(): a height is at most
+    # 10 digits (the height-locktime range ends at 500,000,000),
+    # and an unbounded digit string crashes int() itself past
+    # Python's 4300-digit conversion limit instead of refusing
+    # (premise check 2026-12-14, reproduced with 5000 digits --
+    # the same bound the oracle's exchange parsers already apply
+    # to their plain-text numbers).
+    if not re.fullmatch(r"[0-9]+", stripped) \
+            or len(stripped.lstrip("0")) > 10:
         raise LedgerError(
             f"public Signet API reported malformed tip height "
             f"{text[:100]!r}")
-    return int(stripped)
+    return int(stripped.lstrip("0") or "0")
 
 
 def _sats_text(sats):
@@ -917,8 +926,17 @@ def _parse_expect_payment(text):
     if not re.fullmatch(r"[0-9]+", parts[2]):
         raise LedgerError(
             "--expect-payment MIN_SATS must be a positive "
-            f"integer satoshi count, not {parts[2]!r}")
-    min_sats = int(parts[2])
+            f"integer satoshi count, not {parts[2][:100]!r}")
+    # Bound the digit count before int(): the money supply is
+    # 16 digits, and a longer floor crashed int() itself past
+    # Python's 4300-digit conversion limit instead of refusing
+    # (premise check 2026-12-14, reproduced).
+    if len(parts[2].lstrip("0")) > 16:
+        raise LedgerError(
+            "--expect-payment MIN_SATS must be between 1 and "
+            "the money supply, not a "
+            f"{len(parts[2].lstrip('0'))}-digit count")
+    min_sats = int(parts[2].lstrip("0") or "0")
     if min_sats <= 0 or min_sats > 21_000_000 * 100_000_000:
         raise LedgerError(
             "--expect-payment MIN_SATS must be between 1 and "
@@ -1426,23 +1444,31 @@ def _value_sats(vout, what):
     A bool, a non-numeric or non-finite value, or a sub-satoshi
     remainder refuses instead of crashing Decimal/int or --
     worse -- truncating into a split the ledger then verifies
-    against the wrong number."""
+    against the wrong number. Premise check 2026-12-14: the
+    magnitude was unbounded, so a node value of "1e999999"
+    crashed with decimal.Overflow (only InvalidOperation was
+    caught) and "1e5000" converted to an int past Python's
+    4300-digit limit that then crashed printing the status --
+    both reproduced. An output value outside 0..money supply
+    is malformed evidence, refused before any int conversion,
+    like every other public-API value read."""
     value = vout.get("value", 0) if isinstance(vout, dict) else None
     if isinstance(value, bool) or not isinstance(
             value, (int, float, str)):
         raise LedgerError(
             f"Signet node reported malformed value for {what}: "
-            f"{value!r}")
+            f"{value!r:.100}")
     try:
         sats = Decimal(str(value)) * 100_000_000
-    except InvalidOperation:
+    except (InvalidOperation, DecimalOverflow, ValueError):
         raise LedgerError(
             f"Signet node reported malformed value for {what}: "
-            f"{value!r}") from None
-    if not sats.is_finite() or sats != sats.to_integral_value():
+            f"{value!r:.100}") from None
+    if not sats.is_finite() or sats != sats.to_integral_value() \
+            or sats < 0 or sats > _MAX_MONEY_SATS:
         raise LedgerError(
             f"Signet node reported non-satoshi value for {what}: "
-            f"{value!r}")
+            f"{value!r:.100}")
     return int(sats)
 
 

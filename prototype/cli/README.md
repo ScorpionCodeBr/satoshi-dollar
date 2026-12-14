@@ -452,11 +452,25 @@ node read-back also parses strictly now: duplicate keys refuse
 instead of last-wins (a tx answering `confirmations` 0 then 6
 read as 6).
 
+## Oversized-integer gate (2026-12-14 premise check)
+
+Plain-text numbers were converted with unbounded
+`int()`/`Decimal`: a 5000-digit tip height from the public
+API or `--expect-payment` floor crashed `int()` itself past
+Python's 4300-digit conversion limit, a node output value of
+`"1e999999"` crashed with `decimal.Overflow`, and `"1e5000"`
+converted to an int that then crashed printing the status.
+Digit counts are now bounded before conversion (tip height
+10 digits, payment floor the 16-digit money supply, leading
+zeros normalized), and an output value outside 0..money
+supply refuses as malformed evidence before any int
+conversion.
+
 ## Tests
 
 ```
 cd prototype/cli
-python3 -m unittest discover -s tests -v   # 147 tests, no network
+python3 -m unittest discover -s tests -v   # 148 tests, no network
 ```
 
 Test keys in the tests are the integers 1, 2, 3 as secrets — public,

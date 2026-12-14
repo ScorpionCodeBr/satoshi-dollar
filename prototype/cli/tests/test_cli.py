@@ -4230,6 +4230,39 @@ class TestSignetTx(unittest.TestCase):
             satd_mod._public_api_get_json = saved[1]
         return restore
 
+    def test_oversized_integer_text_refuses_cleanly(self):
+        # Premise check 2026-12-14: plain-text numbers were
+        # converted with unbounded int()/Decimal, so a 5000-digit
+        # tip height or --expect-payment floor crashed int()
+        # itself (Python's 4300-digit limit) and a node output
+        # value of "1e999999" crashed with decimal.Overflow --
+        # tracebacks where every other malformed read refuses.
+        restore = self.serve(self.tx(), tip="9" * 5000)
+        try:
+            with self.assertRaises(ledger_mod.LedgerError):
+                satd_mod._signet_tx_status(self.TXID)
+        finally:
+            restore()
+        with self.assertRaises(ledger_mod.LedgerError):
+            satd_mod._parse_expect_payment(
+                "tb1q67kkpw78au6636408pckl7zyw03326t4z9xyx7:"
+                "tb1qenu33gghr3pmh604kdmq9xgmqhczpvmal5d9jr:"
+                + "9" * 5000)
+        for value in ("1e999999", "1e5000", "9" * 5000, -1,
+                      "21000000.00000001"):
+            with self.assertRaises(ledger_mod.LedgerError,
+                                   msg=str(value)[:20]):
+                satd_mod._value_sats({"value": value}, "output")
+        # In-range values still read exactly, leading zeros too.
+        self.assertEqual(
+            satd_mod._value_sats({"value": "0.11111111"}, "o"),
+            11_111_111)
+        self.assertEqual(
+            satd_mod._parse_expect_payment(
+                "tb1q67kkpw78au6636408pckl7zyw03326t4z9xyx7:"
+                "tb1qenu33gghr3pmh604kdmq9xgmqhczpvmal5d9jr:"
+                + "0" * 5000 + "1")[2], 1)
+
     def test_confirmed_mempool_and_unknown_states(self):
         restore = self.serve(self.tx())
         try:

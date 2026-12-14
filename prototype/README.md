@@ -832,6 +832,18 @@ prototype/
   public Signet API timed out again this round, so the WP5
   wallets were not re-checked; WP5 still needs faucet coins.
 
+- **Oversized-integer gate: done 2026-12-14**
+  (`cli/satd.py`, 148 CLI tests). Plain-text numbers were
+  converted with unbounded `int()`/`Decimal`: a 5000-digit
+  tip height or `--expect-payment` floor crashed `int()`
+  itself past Python's 4300-digit limit, and a node output
+  value of `"1e999999"` crashed with `decimal.Overflow`
+  (all reproduced). Digit counts are bounded before
+  conversion and an output value outside 0..money supply
+  refuses as malformed evidence. The pinned public Signet
+  API timed out again this round, so the WP5 wallets were
+  not re-checked; WP5 still needs faucet coins.
+
 ## Build and test
 
 ```bash
