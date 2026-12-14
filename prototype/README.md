@@ -696,6 +696,21 @@ prototype/
   block height vs tip. Live-checked against a real tip-block
   tx and an unknown txid (clean HTTP 404 refusal). WP5 itself
   still needs faucet coins.
+- **Broadcast gate: done 2026-12-14** (`cli/satd.py broadcast`,
+  115 CLI tests). WP5's submission step had no tool -- the
+  runbook's "broadcast both funding transactions" / "broadcast
+  the CET" was a manual paste checked only after confirmation.
+  `broadcast --raw-hex <hex> --expect-txid <txid>` parses the
+  wire format strictly (canonical varints, no trailing bytes,
+  non-coinbase, every input carrying signature material, values
+  within the money supply), computes the txid from the stripped
+  serialization, and refuses before any network call unless it
+  equals the txid the Rust gates verified; a tx the source
+  already knows is reported, never silently rebroadcast, the
+  answer must name the same txid, and a post-submission
+  transport failure is an uncertain outcome to check by txid.
+  No ledger is loaded or mutated. WP5 itself still needs
+  faucet coins; no broadcast has been made.
 
 ## Build and test
 

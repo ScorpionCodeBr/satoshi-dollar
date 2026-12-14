@@ -32,7 +32,23 @@ python3 satd.py gap-default <vault_id> --attestation att.json \
 python3 satd.py cancel <vault_id> [--refund-txid <txid>] \
     [--refund-evidence evidence.json] [--reason "..."]
 python3 satd.py status [vault_id]
+python3 satd.py --signet-source public-api broadcast \
+    --raw-hex <signed raw tx hex> --expect-txid <verified txid>
 ```
+
+`broadcast` is the one network-writing command (WP5): it submits
+an already-signed raw Signet transaction through the explicit
+`--signet-source` (`node`: `bitcoin-cli sendrawtransaction`;
+`public-api`: `POST /tx` on the pinned public Signet API), but
+only when the hex parses as a signed non-coinbase transaction
+whose computed txid equals `--expect-txid` -- the txid the Rust
+gates verified -- so a wrong or unsigned paste refuses before
+anything leaves the machine. A tx the source already knows is
+reported (`already_known: true`), never silently rebroadcast;
+the source's answer must name the same txid, and a transport
+failure after submission is an uncertain outcome to check by
+txid, not a clean failure to retry. It loads and mutates no
+ledger; `fund`/`settle` still book only from read-back evidence.
 
 States are exactly the spec section 2 machine
 (`PROPOSED -> FUNDED -> ACTIVE -> SETTLING -> SETTLED`, with

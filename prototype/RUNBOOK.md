@@ -306,7 +306,12 @@ Once coins exist, in order:
    funding outpoint the exit set was co-signed against; a
    redirected change, fee shave, RBF sequence, or weaker-sighash
    signature is refused), and broadcast both funding
-   transactions.
+   transactions with the CLI's gated broadcast (never a manual
+   paste): `python3 prototype/cli/satd.py --signet-source
+   public-api broadcast --raw-hex <hex> --expect-txid <txid
+   from verify_final_funding_tx_pair>` -- it refuses unless the
+   hex computes exactly that txid, and reports an already-known
+   tx instead of rebroadcasting it.
    Funding first would strand the lock in the 2-of-2 if co-signing
    then fails or is refused. CET fee rule (waterfall, spec §4.2): the
    miner fee comes out of the HP share first — the user is paid
@@ -334,7 +339,9 @@ Once coins exist, in order:
    here earlier is resolved (2026-12-12): the Rust builder now
    spends both C outputs in one two-input CET, matching spec §3 —
    no joint funding transaction is needed.
-4. Attest the live TWAP (§3), broadcast the CET, wait for >= 1
+4. Attest the live TWAP (§3), broadcast the CET with the same
+   gated `broadcast` command (`--expect-txid` from the completed
+   CET gate), wait for >= 1
    confirmation, then `settle` with the attestation and the CET txid
    (`--cet-txid`, required for a Signet-funded vault, same
    `--signet-source` as step 3): the CLI reads

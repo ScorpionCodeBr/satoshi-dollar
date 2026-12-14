@@ -2,7 +2,16 @@
 """SATD Phase 1 CLI lifecycle driver (PHASE1_PLAN.md WP4).
 
 Commands: propose, fund, activate, accrue-stability-fee, settle,
-roll, redeem, seed-fund, gap-default, cancel, status.
+roll, redeem, seed-fund, gap-default, cancel, status, broadcast.
+broadcast is the one command that touches the network as a writer
+(WP5): it submits an already-signed raw Signet transaction through
+the operator's explicit --signet-source, only when the raw hex
+parses as a signed non-coinbase transaction whose computed txid
+equals the operator's --expect-txid (the txid the Rust gates
+verified), and only when that txid is not already known to the
+source -- a known tx is reported, never silently rebroadcast
+(RUNBOOK section 8). It moves no ledger state; fund/settle still
+book only from read-back evidence.
 gap-default is the WP6 failure
 path: a `default` attestation below the DLC floor defaults the
 vault, the BTC insurance fund pays the shortfall first, and the
@@ -58,6 +67,7 @@ Signet evidence has two sources, chosen explicitly by the operator
 Signet only. No mainnet, no token, no real funds.
 """
 import argparse
+import hashlib
 import json
 import os
 import re
@@ -253,11 +263,29 @@ def _open_public_api(req, timeout):
     return opener.open(req, timeout=timeout)
 
 
-def _public_api_get(path, content_type):
-    """One pinned public-API answer as text, or a clean refusal."""
+class _PublicApiHttpError(LedgerError):
+    """The API answered with an HTTP error status: a definite
+    refusal (for a broadcast POST, the tx was not accepted),
+    as opposed to a transport failure where the outcome of a
+    POST is unknown and must be checked by txid, not retried."""
+
+    def __init__(self, message, code):
+        super().__init__(message)
+        self.code = code
+
+
+def _public_api_request(path, content_type, data=None,
+                        allow_not_found=False):
+    """One pinned public-API answer as text, or a clean refusal.
+
+    With allow_not_found, an HTTP 404 returns None instead of
+    refusing -- the broadcast pre-check's "tx not known yet".
+    Every other error still refuses."""
     url = _PUBLIC_API_BASE + path
-    req = urllib.request.Request(
-        url, headers={"User-Agent": "satd-cli/0.1"})
+    headers = {"User-Agent": "satd-cli/0.1"}
+    if data is not None:
+        headers["Content-Type"] = "text/plain"
+    req = urllib.request.Request(url, data=data, headers=headers)
     deadline = time.monotonic() + _HTTP_TIMEOUT_SECONDS
     try:
         with _open_public_api(req, _HTTP_TIMEOUT_SECONDS) as resp:
@@ -303,9 +331,22 @@ def _public_api_get(path, content_type):
     except LedgerError:
         raise
     except urllib.error.HTTPError as exc:
-        raise LedgerError(
+        if allow_not_found and exc.code == 404:
+            return None
+        # The error body carries the node's own rejection reason
+        # for a broadcast POST (Esplora answers 400 with it as
+        # text); keep a bounded, single-line excerpt so the
+        # operator sees why, never an unbounded echo.
+        detail = ""
+        try:
+            detail = " ".join(
+                exc.read(1000).decode("utf-8", "replace").split())
+        except (OSError, AttributeError):
+            pass
+        raise _PublicApiHttpError(
             f"public Signet API cannot report {url}: "
-            f"HTTP {exc.code}") from None
+            f"HTTP {exc.code}" + (f": {detail}" if detail else ""),
+            exc.code) from None
     except (OSError, urllib.error.URLError) as exc:
         raise LedgerError(
             f"public Signet API unreachable for {url}: {exc}"
@@ -318,8 +359,16 @@ def _public_api_get(path, content_type):
             f"UTF-8") from None
 
 
-def _public_api_get_json(path):
-    text = _public_api_get(path, "application/json")
+def _public_api_get(path, content_type):
+    return _public_api_request(path, content_type)
+
+
+def _public_api_get_json(path, allow_not_found=False):
+    text = _public_api_request(
+        path, "application/json",
+        allow_not_found=allow_not_found)
+    if text is None:
+        return None
     try:
         data = json.loads(
             text,
@@ -496,6 +545,209 @@ def _signet_tx_out(txid, vout, source="node"):
     if not proc.stdout.strip():
         return None
     return _node_json(proc, f"output {txid}:{vout}")
+
+
+# A WP5 funding/CET/refund tx is ~212 vB signed; the cap is three
+# orders of magnitude above that, so no honest Phase 1 tx is
+# refused and a pasted blob cannot make the parser chew memory.
+_MAX_RAW_TX_BYTES = 100_000
+_MAX_MONEY_SATS = 21_000_000 * 100_000_000
+
+
+def _raw_tx_txid(raw_hex):
+    """The txid of a signed raw transaction, or a clean refusal.
+
+    Premise check 2026-12-14: WP5's broadcast step had no tool --
+    the runbook said "broadcast both funding transactions" and
+    "broadcast the CET" with read-back gates for afterwards, but
+    the submission itself was a manual curl/bitcoin-cli paste
+    with nothing checking that the pasted hex is the transaction
+    the Rust gates verified. A wrong paste (the other side's
+    funding tx, a stale CET, an unsigned draft) would broadcast
+    first and be discovered by the evidence gates only after it
+    confirmed. This parser is the pre-broadcast half: strict
+    wire-format parse (canonical varints, no trailing bytes,
+    bounded counts), non-coinbase, every input carrying
+    authorization material (scriptSig or witness -- an unsigned
+    draft refuses here, not at the network), output values
+    within the money supply, and the txid computed from the
+    stripped serialization exactly as the network computes it.
+    It does not verify signatures or scripts: that is the Rust
+    gates' job, and --expect-txid binds this hex to the txid
+    those gates returned."""
+    if not isinstance(raw_hex, str) or not re.fullmatch(
+            r"[0-9a-fA-F]+", raw_hex) or len(raw_hex) % 2:
+        raise LedgerError("raw transaction must be even-length hex")
+    raw = bytes.fromhex(raw_hex)
+    if len(raw) > _MAX_RAW_TX_BYTES:
+        raise LedgerError(
+            f"raw transaction is {len(raw)} bytes, over the "
+            f"{_MAX_RAW_TX_BYTES}-byte Phase 1 cap")
+    pos = 0
+
+    def take(n, what):
+        nonlocal pos
+        if pos + n > len(raw):
+            raise LedgerError(
+                f"raw transaction ends inside {what}")
+        chunk = raw[pos:pos + n]
+        pos += n
+        return chunk
+
+    def varint(what):
+        first = take(1, what)[0]
+        if first < 0xFD:
+            return first
+        size = {0xFD: 2, 0xFE: 4, 0xFF: 8}[first]
+        value = int.from_bytes(take(size, what), "little")
+        floor = {2: 0xFD, 4: 0x1_0000, 8: 0x1_0000_0000}[size]
+        if value < floor:
+            raise LedgerError(
+                f"raw transaction has a non-canonical varint "
+                f"for {what}")
+        return value
+
+    def varbytes(what):
+        return take(varint(what), what)
+
+    version = take(4, "version")
+    segwit = False
+    if raw[pos:pos + 1] == b"\x00":
+        # SegWit marker; the flag must be exactly 0x01. A legacy
+        # tx cannot start its input count with 0x00 either (zero
+        # inputs), so this branch is unambiguous.
+        take(1, "segwit marker")
+        if take(1, "segwit flag") != b"\x01":
+            raise LedgerError(
+                "raw transaction has an unknown segwit flag")
+        segwit = True
+    body_start = pos
+    n_in = varint("input count")
+    if n_in == 0 or n_in > (len(raw) - pos) // 41 + 1:
+        raise LedgerError(
+            f"raw transaction input count {n_in} is impossible "
+            f"for {len(raw)} bytes")
+    script_sigs = []
+    for i in range(n_in):
+        prev_txid = take(32, f"input {i} prev txid")
+        prev_vout = int.from_bytes(
+            take(4, f"input {i} prev vout"), "little")
+        if prev_txid == b"\x00" * 32 or prev_vout == 0xFFFF_FFFF:
+            raise LedgerError(
+                "raw transaction is a coinbase; Phase 1 "
+                "broadcasts funding/CET/refund txs only")
+        script_sigs.append(varbytes(f"input {i} scriptSig"))
+        take(4, f"input {i} sequence")
+    n_out = varint("output count")
+    if n_out == 0 or n_out > (len(raw) - pos) // 9 + 1:
+        raise LedgerError(
+            f"raw transaction output count {n_out} is "
+            f"impossible for {len(raw)} bytes")
+    total_out = 0
+    for i in range(n_out):
+        value = int.from_bytes(
+            take(8, f"output {i} value"), "little")
+        if value > _MAX_MONEY_SATS:
+            raise LedgerError(
+                f"raw transaction output {i} pays {value} sats, "
+                f"over the money supply")
+        total_out += value
+        varbytes(f"output {i} script")
+    if total_out > _MAX_MONEY_SATS:
+        raise LedgerError(
+            "raw transaction outputs exceed the money supply")
+    body_end = pos
+    witnesses = [b""] * n_in
+    if segwit:
+        witnesses = []
+        for i in range(n_in):
+            items = [varbytes(f"input {i} witness item")
+                     for _ in range(varint(f"input {i} witness"))]
+            witnesses.append(b"".join(items))
+    locktime = take(4, "locktime")
+    if pos != len(raw):
+        raise LedgerError(
+            f"raw transaction has {len(raw) - pos} trailing "
+            f"bytes after the locktime")
+    for i in range(n_in):
+        if not script_sigs[i] and not witnesses[i]:
+            raise LedgerError(
+                f"raw transaction input {i} carries no "
+                f"signature material; refusing to broadcast an "
+                f"unsigned draft")
+    stripped = version + raw[body_start:body_end] + locktime
+    digest = hashlib.sha256(
+        hashlib.sha256(stripped).digest()).digest()
+    return digest[::-1].hex()
+
+
+def _broadcast(raw_hex, expect_txid, source="node"):
+    """Broadcast one signed raw Signet tx, gated, or refuse.
+
+    The computed txid must equal --expect-txid before anything
+    leaves the machine. A tx the source already knows is
+    reported as already known and NOT rebroadcast (RUNBOOK
+    section 8: never silently rebroadcast). The source's answer
+    must name the same txid; a transport failure or a mismatched
+    answer after submission is reported as an uncertain outcome
+    to check by txid, never as a clean failure to retry."""
+    _require_txid(expect_txid)
+    txid = _raw_tx_txid(raw_hex)
+    if txid != expect_txid:
+        raise LedgerError(
+            f"raw transaction computes txid {txid}, not the "
+            f"expected {expect_txid}; refusing to broadcast a "
+            f"transaction the gates did not verify")
+    if source == "public-api":
+        known = _public_api_get_json(
+            f"/tx/{txid}", allow_not_found=True)
+        if known is not None:
+            if known.get("txid") != txid:
+                raise LedgerError(
+                    f"public Signet API answered tx "
+                    f"{known.get('txid')!r} for requested tx "
+                    f"{txid}; refusing to broadcast on "
+                    f"inconsistent evidence")
+            return {"txid": txid, "broadcast": False,
+                    "already_known": True, "source": source}
+        try:
+            answer = _public_api_request(
+                "/tx", "text/plain",
+                data=raw_hex.lower().encode("ascii"))
+        except _PublicApiHttpError:
+            raise  # definite refusal; the reason is in the text
+        except LedgerError as exc:
+            raise LedgerError(
+                f"broadcast outcome for tx {txid} is uncertain "
+                f"({exc}); check the txid on the public API "
+                f"before retrying -- do not rebroadcast blindly"
+            ) from None
+        if answer.strip() != txid:
+            raise LedgerError(
+                f"public Signet API answered {answer.strip()!r} "
+                f"for broadcast of tx {txid}; outcome uncertain, "
+                f"check the txid before retrying -- do not "
+                f"rebroadcast blindly")
+        return {"txid": txid, "broadcast": True,
+                "already_known": False, "source": source}
+    known = _bitcoin_cli("getrawtransaction", txid, "true")
+    if known.returncode == 0 and \
+            _node_json(known, f"tx {txid}").get("txid") == txid:
+        return {"txid": txid, "broadcast": False,
+                "already_known": True, "source": source}
+    proc = _bitcoin_cli("sendrawtransaction", raw_hex.lower())
+    if proc.returncode != 0:
+        raise LedgerError(
+            f"Signet node refused broadcast of tx {txid}: "
+            f"{proc.stderr.strip() or proc.stdout.strip()}")
+    if proc.stdout.strip() != txid:
+        raise LedgerError(
+            f"Signet node answered {proc.stdout.strip()!r} for "
+            f"broadcast of tx {txid}; outcome uncertain, check "
+            f"the txid before retrying -- do not rebroadcast "
+            f"blindly")
+    return {"txid": txid, "broadcast": True,
+            "already_known": False, "source": source}
 
 
 def _confirmations(tx, what):
@@ -743,7 +995,8 @@ def main(argv=None):
     parser.add_argument(
         "--signet-source", choices=("node", "public-api"),
         default="node",
-        help="where Signet evidence is read back from: the local "
+        help="where Signet evidence is read back from (and, for "
+             "broadcast, submitted to): the local "
              "node (default) or the pinned public Signet API "
              "(https://mempool.space/signet/api) for a machine "
              "whose node cannot sync; the same evidence gates "
@@ -862,8 +1115,25 @@ def main(argv=None):
     p = sub.add_parser("status")
     p.add_argument("vault_id", nargs="?")
 
+    p = sub.add_parser("broadcast")
+    p.add_argument("--raw-hex", required=True,
+                   help="signed raw Signet transaction hex "
+                        "(funding, CET, or refund)")
+    p.add_argument("--expect-txid", required=True,
+                   help="the txid the Rust gates verified for "
+                        "this hex; broadcast refuses unless the "
+                        "hex computes exactly this txid")
+
     args = parser.parse_args(argv)
     try:
+        if args.cmd == "broadcast":
+            # No ledger is loaded or touched: broadcast is an
+            # operator network action, and a corrupt ledger file
+            # must neither block it nor be mutated by it. Booking
+            # still happens only via fund/settle read-back.
+            _print(_broadcast(args.raw_hex, args.expect_txid,
+                              args.signet_source))
+            return 0
         # Inside the try: a refused ledger file is a clean
         # "rejected:" exit, not a traceback.
         ledger = Ledger(args.ledger)

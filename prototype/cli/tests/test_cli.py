@@ -3164,5 +3164,200 @@ class TestPublicApiSignetSource(unittest.TestCase):
                  satd_mod._public_api_get) = saved
 
 
+class TestBroadcastGate(unittest.TestCase):
+    """Premise check 2026-12-14: WP5's broadcast step had no
+    tool -- the runbook's "broadcast both funding transactions"
+    / "broadcast the CET" was a manual paste, checked by the
+    evidence gates only after confirmation. broadcast now
+    refuses unless the hex parses as a signed non-coinbase tx
+    computing exactly --expect-txid, reports an already-known
+    tx instead of rebroadcasting it, and holds the source's
+    answer to the same txid. No network: the public API and
+    bitcoin-cli are faked."""
+
+    def segwit_tx(self, witness=b"\x40" + bytes.fromhex("33" * 64),
+                  value=11_111_111):
+        vin = (bytes.fromhex("11" * 32)
+               + (0).to_bytes(4, "little") + b"\x00"
+               + (0xFFFFFFFD).to_bytes(4, "little"))
+        vout = (value.to_bytes(8, "little")
+                + b"\x22\x51\x20" + bytes.fromhex("22" * 32))
+        raw = ((2).to_bytes(4, "little") + b"\x00\x01" + b"\x01"
+               + vin + b"\x01" + vout
+               + bytes([1 if witness else 0]) + witness
+               + (0).to_bytes(4, "little"))
+        stripped = ((2).to_bytes(4, "little") + b"\x01" + vin
+                    + b"\x01" + vout + (0).to_bytes(4, "little"))
+        import hashlib
+        txid = hashlib.sha256(
+            hashlib.sha256(stripped).digest()).digest()[::-1].hex()
+        return raw.hex(), txid
+
+    def test_txid_computed_from_stripped_serialization(self):
+        raw_hex, txid = self.segwit_tx()
+        self.assertEqual(satd_mod._raw_tx_txid(raw_hex), txid)
+        # Legacy form: scriptSig carries the authorization.
+        vin = (bytes.fromhex("11" * 32)
+               + (1).to_bytes(4, "little") + b"\x02\x30\x44"
+               + (0xFFFFFFFF).to_bytes(4, "little"))
+        vout = ((5000).to_bytes(8, "little")
+                + b"\x19\x76\xa9\x14" + bytes.fromhex("44" * 20)
+                + b"\x88\xac")
+        raw = ((1).to_bytes(4, "little") + b"\x01" + vin
+               + b"\x01" + vout + (0).to_bytes(4, "little"))
+        import hashlib
+        txid = hashlib.sha256(
+            hashlib.sha256(raw).digest()).digest()[::-1].hex()
+        self.assertEqual(satd_mod._raw_tx_txid(raw.hex()), txid)
+
+    def test_malformed_or_unsigned_hex_refuses_before_network(self):
+        raw_hex, txid = self.segwit_tx()
+        unsigned, _ = self.segwit_tx(witness=b"")
+        coinbase_vin = (b"\x00" * 32
+                        + (0xFFFFFFFF).to_bytes(4, "little")
+                        + b"\x01\x00"
+                        + (0xFFFFFFFF).to_bytes(4, "little"))
+        coinbase = ((1).to_bytes(4, "little") + b"\x01"
+                    + coinbase_vin + b"\x01"
+                    + (50 * 100_000_000).to_bytes(8, "little")
+                    + b"\x01\x51" + (0).to_bytes(4, "little")).hex()
+        cases = [
+            "", "zz", raw_hex[:-1],          # not even hex
+            raw_hex + "00",                  # trailing byte
+            raw_hex[:-2],                    # truncated locktime
+            unsigned,                        # no signature material
+            coinbase,                        # coinbase
+            self.segwit_tx(value=21_000_001 * 100_000_000)[0],
+            # Non-canonical input-count varint (0xfd 0x01 0x00).
+            raw_hex[:12] + "fd0100" + raw_hex[14:],
+        ]
+        calls = []
+        saved = satd_mod._public_api_get_json
+        satd_mod._public_api_get_json = (
+            lambda *a, **k: calls.append(a))
+        try:
+            for bad in cases:
+                with self.assertRaises(
+                        ledger_mod.LedgerError, msg=bad[:40]):
+                    satd_mod._broadcast(bad, txid, "public-api")
+            # Wrong expected txid: refused before any fetch.
+            with self.assertRaises(ledger_mod.LedgerError):
+                satd_mod._broadcast(raw_hex, "ab" * 32, "public-api")
+            self.assertEqual(calls, [])
+        finally:
+            satd_mod._public_api_get_json = saved
+
+    def serve_api(self, known, post_answer=None, post_error=None):
+        """Fake public API; returns (restore, posted list)."""
+        saved = (satd_mod._public_api_get_json,
+                 satd_mod._public_api_request)
+        posted = []
+
+        def get_json(path, allow_not_found=False):
+            self.assertTrue(allow_not_found)
+            return known
+
+        def request(path, content_type, data=None,
+                    allow_not_found=False):
+            posted.append((path, data))
+            if post_error is not None:
+                raise post_error
+            return post_answer
+
+        satd_mod._public_api_get_json = get_json
+        satd_mod._public_api_request = request
+        return (lambda: setattr(
+            satd_mod, "_public_api_get_json", saved[0]) or setattr(
+                satd_mod, "_public_api_request", saved[1])), posted
+
+    def test_public_api_broadcast_and_already_known(self):
+        raw_hex, txid = self.segwit_tx()
+        restore, posted = self.serve_api(None, post_answer=txid)
+        try:
+            result = satd_mod._broadcast(
+                raw_hex, txid, "public-api")
+            self.assertEqual(result, {
+                "txid": txid, "broadcast": True,
+                "already_known": False, "source": "public-api"})
+            self.assertEqual(
+                posted, [("/tx", raw_hex.encode("ascii"))])
+        finally:
+            restore()
+        # Already known: reported, never rebroadcast.
+        restore, posted = self.serve_api({"txid": txid})
+        try:
+            result = satd_mod._broadcast(
+                raw_hex, txid, "public-api")
+            self.assertFalse(result["broadcast"])
+            self.assertTrue(result["already_known"])
+            self.assertEqual(posted, [])
+        finally:
+            restore()
+        # A mismatched answer is an uncertain outcome, and a
+        # transport failure after submission is too; an HTTP
+        # refusal is definite and carries the node's reason.
+        restore, _ = self.serve_api(None, post_answer="cd" * 32)
+        try:
+            with self.assertRaisesRegex(
+                    ledger_mod.LedgerError, "uncertain"):
+                satd_mod._broadcast(raw_hex, txid, "public-api")
+        finally:
+            restore()
+        restore, _ = self.serve_api(
+            None, post_error=ledger_mod.LedgerError("timed out"))
+        try:
+            with self.assertRaisesRegex(
+                    ledger_mod.LedgerError, "uncertain"):
+                satd_mod._broadcast(raw_hex, txid, "public-api")
+        finally:
+            restore()
+        restore, _ = self.serve_api(
+            None, post_error=satd_mod._PublicApiHttpError(
+                "HTTP 400: bad-txns-inputs-missingorspent", 400))
+        try:
+            with self.assertRaisesRegex(
+                    ledger_mod.LedgerError, "missingorspent"):
+                satd_mod._broadcast(raw_hex, txid, "public-api")
+        finally:
+            restore()
+
+    def test_node_broadcast_and_cli(self):
+        raw_hex, txid = self.segwit_tx()
+        saved = satd_mod._bitcoin_cli
+        calls = []
+
+        class Proc:
+            def __init__(self, rc, out="", err=""):
+                self.returncode, self.stdout, self.stderr = rc, out, err
+
+        def fake_cli(*args):
+            calls.append(args)
+            if args[0] == "getrawtransaction":
+                return Proc(1, err="No such mempool transaction")
+            return Proc(0, out=txid + "\n")
+
+        satd_mod._bitcoin_cli = fake_cli
+        try:
+            result = satd_mod._broadcast(raw_hex, txid, "node")
+            self.assertTrue(result["broadcast"])
+            self.assertEqual(calls[-1][0], "sendrawtransaction")
+            # CLI: broadcast loads no ledger (path need not exist
+            # and is not created).
+            with tempfile.TemporaryDirectory() as d:
+                path = os.path.join(d, "ledger.json")
+                out = io.StringIO()
+                with contextlib.redirect_stdout(out):
+                    rc = satd_mod.main(
+                        ["--ledger", path, "broadcast",
+                         "--raw-hex", raw_hex,
+                         "--expect-txid", txid])
+                self.assertEqual(rc, 0)
+                self.assertEqual(
+                    json.loads(out.getvalue())["txid"], txid)
+                self.assertFalse(os.path.exists(path))
+        finally:
+            satd_mod._bitcoin_cli = saved
+
+
 if __name__ == "__main__":
     unittest.main()
