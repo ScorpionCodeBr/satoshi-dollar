@@ -888,6 +888,26 @@ prototype/
   field is flagged and overwritten, never trusted. WP5
   still needs faucet coins.
 
+- **Key-separation + reorg-confirmation + breaker-window
+  gates: done 2026-12-14** (`cli/ledger.py`,
+  `cli/vault_address.py`, `cli/satd.py`, `satd-vault`
+  `terms.rs`, `satd-oracle/attest.py`/`oracle.py`; 154 CLI
+  tests, 60 oracle tests, 72 Rust tests). A negation pair
+  (same x, opposite parity) proposed as a clean 2-of-2
+  although one secret controls both halves and both payout
+  addresses coincide, and an oracle key equal to a party's
+  x let that party attest its own price; separation is now
+  by x-coordinate in Python and Rust. `activate` re-proved
+  locks unspent but not confirmed, so a reorged-out funding
+  tx (0 confirmations, still unspent in mempool reads)
+  minted against an unconfirmed lock on both evidence
+  sources; `_require_unspent` now refuses below 1
+  confirmation. The breaker reading (a) was fed the oldest
+  sample's price instead of the window-start price (-25%
+  firing logged as -3.57% silent); it now uses the
+  interpolated `oracle.price_at`. WP5 still needs faucet
+  coins.
+
 ## Build and test
 
 ```bash

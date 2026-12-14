@@ -878,6 +878,72 @@ class TestBreaker(unittest.TestCase):
     def test_flat_market_silent(self):
         self.assertFalse(oracle.breaker_reading(90000, 90000, 90000)["fires"])
 
+    def test_cmd_attest_breaker_reading_a_uses_window_start_price(self):
+        # Premise check 2026-12-14: cmd_attest fed reading (a) the
+        # OLDEST sample's price, which the breaker branch's own
+        # condition places at least one full window before this
+        # window's start -- so the logged within-window move was
+        # measured against a price from two or more windows back.
+        # Two hours: $70,000 -> $90,000, then $90,000 -> $45,000.
+        # This hour's TWAP is $67,500; reading (a) against the
+        # $90,000 window start is -25% and fires, while against
+        # the oldest $70,000 sample it read -3.57% and stayed
+        # silent. A pure-function test cannot catch the call site,
+        # so this runs cmd_attest end to end on tmp state.
+        import contextlib
+        import io
+        import tempfile
+        import time
+        import types
+        import attest
+        end = int(time.time()) // 60 * 60
+        start = end - 3600
+        rows = []
+        for i in range(121):
+            ts = start - 3600 + i * 60
+            if i <= 60:
+                price = 70000 + 20000 * i / 60
+            else:
+                price = 90000 - 45000 * (i - 60) / 60
+            rows.append({"ts": ts, "median_usd": price,
+                         "sources": ["coinbase", "kraken",
+                                     "bitstamp"]})
+        saved = (attest.SAMPLES_FILE, attest.KEY_FILE,
+                 attest.RUNS_DIR)
+        try:
+            with tempfile.TemporaryDirectory() as tmp:
+                attest.SAMPLES_FILE = os.path.join(tmp, "samples.jsonl")
+                attest.KEY_FILE = os.path.join(tmp, "oracle_key.json")
+                attest.RUNS_DIR = os.path.join(tmp, "runs")
+                with open(attest.SAMPLES_FILE, "w") as f:
+                    for row in rows:
+                        f.write(json.dumps(row) + "\n")
+                fd = os.open(attest.KEY_FILE,
+                             os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+                with os.fdopen(fd, "w") as f:
+                    json.dump({"secret_hex": SECRET_3.hex()}, f)
+                args = types.SimpleNamespace(
+                    vault_id="ab" * 32, p0_cents=9_000_000,
+                    type="settlement")
+                with contextlib.redirect_stdout(io.StringIO()):
+                    attest.cmd_attest(args)
+                names = os.listdir(attest.RUNS_DIR)
+                self.assertEqual(len(names), 1)
+                with open(os.path.join(attest.RUNS_DIR,
+                                       names[0])) as f:
+                    evidence = json.load(f)
+        finally:
+            (attest.SAMPLES_FILE, attest.KEY_FILE,
+             attest.RUNS_DIR) = saved
+        breaker = evidence["breaker"]
+        self.assertAlmostEqual(evidence["twap_1h_usd"], 67500.0)
+        self.assertAlmostEqual(
+            breaker["within_window_move_frac"], -0.25)
+        self.assertTrue(breaker["within_window_fires"])
+        self.assertAlmostEqual(
+            breaker["hour_over_hour_move_frac"], -0.15625)
+        self.assertFalse(breaker["fires"])
+
 
 SECRET_4 = bytes.fromhex("00" * 31 + "04")
 

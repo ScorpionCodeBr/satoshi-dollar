@@ -1760,6 +1760,38 @@ hand-planted `audit` field is flagged as unaudited content
 and overwritten, never trusted. 153 CLI tests (was 151).
 WP5 itself still needs faucet coins.
 
+**Key-separation + reorg-confirmation + breaker-window gates DONE
+2026-12-14** (CLI `ledger.py`/`vault_address.py`/`satd.py`, Rust
+`terms.rs`, oracle `attest.py`/`oracle.py`): three premise
+findings. (1) Distinct party keys were judged by byte equality,
+so a negation pair (same x, opposite parity; secrets d and n-d)
+proposed as a clean 2-of-2 -- one holder controls both MuSig2
+halves and both payout addresses coincide, since payout
+derivation drops the prefix (reproduced) -- and an oracle key
+equal to a party's x let that party attest its own settlement
+price. Separation is now by x-coordinate at propose, in the
+terms re-derivation, and in Rust `VaultTerms::new`/`validate`.
+(2) `activate` re-proved the funding locks unspent but never
+re-checked confirmations: a reorg dropping a funding tx back
+to the mempool still reads unspent at 0 confirmations from
+`gettxout` (mempool included) and `spent=false` from the
+public-API outspend, which also discarded the tx-level
+confirmations -- the mint booked against an unconfirmed,
+double-spendable lock (both sources reproduced).
+`_require_unspent` now refuses below 1 confirmation (missing
+or malformed field included) and the public-API output read
+carries confirmations in the node shape. (3) The circuit
+breaker's within-window reading (a) was fed the oldest
+sample's price, which the breaker branch's own condition
+places at least one full window before this window's start,
+so the logged move was measured against a price from two or
+more windows back (reproduced: -25% firing read as -3.57%
+silent). Reading (a) now uses the interpolated price at the
+window start (`oracle.price_at`, shared with `twap`). 154 CLI
+tests (was 153), 60 oracle tests (was 59), 72 Rust tests. The
+pinned public Signet API timed out again, so the WP5 wallets
+were not re-checked. WP5 itself still needs faucet coins.
+
 ### WP6 — Gap-crash and insurance-fund draw demonstration
 
 Demonstrate the failure path that the fund exists for, on the local ledger

@@ -106,7 +106,9 @@ fn derive_vault_id(
 impl VaultTerms {
     /// Build terms from the two parties' compressed pubkeys, entry
     /// price, notional, and creation time. Returns an error on a
-    /// zero price or notional, identical party keys, collateral at
+    /// zero price or notional, party keys sharing an x-coordinate
+    /// (identical or a negation pair -- one secret controls both
+    /// halves of the 2-of-2, premise check 2026-12-14), collateral at
     /// or below the P2TR dust limit (its funding output could never
     /// relay), or collateral beyond the money supply.
     pub fn new(
@@ -122,8 +124,8 @@ impl VaultTerms {
         if mint_cents == 0 {
             return Err("notional must be non-zero");
         }
-        if user_pubkey == hp_pubkey {
-            return Err("user and HP keys are the same key; the vault is a 2-of-2 of two parties");
+        if user_pubkey[1..] == hp_pubkey[1..] {
+            return Err("user and HP keys share an x-coordinate (identical or negation pair); one secret controls both halves of the 2-of-2");
         }
         let collateral = collateral_for(mint_cents, p0_cents);
         if collateral <= P2TR_DUST_SATS as u128 {
@@ -165,8 +167,8 @@ impl VaultTerms {
         if self.mint_cents == 0 {
             return Err("notional must be non-zero");
         }
-        if self.user_pubkey == self.hp_pubkey {
-            return Err("user and HP keys are the same key; the vault is a 2-of-2 of two parties");
+        if self.user_pubkey[1..] == self.hp_pubkey[1..] {
+            return Err("user and HP keys share an x-coordinate (identical or negation pair); one secret controls both halves of the 2-of-2");
         }
         let collateral = collateral_for(self.mint_cents, self.p0_cents);
         if collateral <= P2TR_DUST_SATS as u128 {
@@ -382,6 +384,20 @@ pub(crate) mod tests {
         let mut edited = t.clone();
         edited.hp_pubkey = edited.user_pubkey;
         assert!(edited.validate().is_err(), "identical keys");
+        // Negation pair: same x, opposite parity prefix. The
+        // secrets are d and n-d, so one holder controls both
+        // halves of the 2-of-2 and both payout addresses (which
+        // drop the prefix) coincide; byte equality judged the
+        // pair distinct (premise check 2026-12-14).
+        let mut edited = t.clone();
+        edited.hp_pubkey = edited.user_pubkey;
+        edited.hp_pubkey[0] ^= 1;
+        assert!(edited.validate().is_err(), "negation pair");
+        assert!(
+            VaultTerms::new(edited.user_pubkey, edited.hp_pubkey, 9_000_000, 1_000_000, 1_700_000_000)
+                .is_err(),
+            "negation pair at construction"
+        );
     }
 
     #[test]

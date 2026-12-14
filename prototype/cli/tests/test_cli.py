@@ -278,6 +278,48 @@ class TestFundingBinding(unittest.TestCase):
                         p0_cents=P0_CENTS, created_at=CREATED)
         self.assertEqual(led.status()["vaults"], [])
 
+    def test_key_separation_is_by_x_coordinate(self):
+        # Key-separation gate (premise check 2026-12-14): distinct
+        # was judged by byte equality, so a negation pair (same x,
+        # opposite parity prefix; secrets d and n-d) proposed as a
+        # clean 2-of-2 -- one holder controls both MuSig2 halves
+        # and both payout addresses coincide, since payout
+        # derivation drops the prefix. An oracle key equal to a
+        # party's x likewise let that party attest its own
+        # settlement price. All three refuse at propose, and a
+        # hand-edited record carrying either is flagged, not clean.
+        led = ledger_mod.Ledger()
+        negation = bytes([USER_PK[0] ^ 1]) + USER_PK[1:]
+        self.assertEqual(vault_address.payout_address(negation),
+                         vault_address.payout_address(USER_PK))
+        with self.assertRaises(ledger_mod.LedgerError):  # negation
+            led.propose(user_pubkey33=USER_PK, hp_pubkey33=negation,
+                        oracle_pubkey32=ORACLE_PK,
+                        mint_cents=MINT_CENTS, p0_cents=P0_CENTS,
+                        created_at=CREATED)
+        for party_pk in (USER_PK, HP_PK):  # oracle == party x
+            with self.assertRaises(ledger_mod.LedgerError):
+                led.propose(user_pubkey33=USER_PK, hp_pubkey33=HP_PK,
+                            oracle_pubkey32=party_pk[1:],
+                            mint_cents=MINT_CENTS, p0_cents=P0_CENTS,
+                            created_at=CREATED)
+        self.assertEqual(led.status()["vaults"], [])
+        vault = self.propose(led)
+        record = led.data["vaults"][vault["vault_id"]]
+        record["hp_pubkey"] = negation.hex()
+        audit = led.status(vault["vault_id"])["audit"]
+        self.assertFalse(audit["clean"])
+        self.assertIn("terms_mismatch", audit["flags"])
+        self.assertIn("party_pubkeys", led._terms_mismatches(record))
+        record["hp_pubkey"] = HP_PK.hex()
+        record["oracle_pubkey"] = USER_PK[1:].hex()
+        record["oracle_set_id"] = oracle.oracle_set_id(
+            USER_PK[1:]).hex()
+        audit = led.status(vault["vault_id"])["audit"]
+        self.assertFalse(audit["clean"])
+        self.assertIn("terms_mismatch", audit["flags"])
+        self.assertIn("oracle_pubkey", led._terms_mismatches(record))
+
     def test_funding_txid_uniqueness(self):
         led = ledger_mod.Ledger()
         v1 = self.propose(led)
@@ -423,6 +465,29 @@ class TestFundingBinding(unittest.TestCase):
             with self.assertRaises(ledger_mod.LedgerError):
                 satd_mod._signet_funding_evidence(
                     "ab" * 32, self.GOLDEN_ADDRESS, 11_111_111)
+            # Reorg gate (premise check 2026-12-14): gettxout with
+            # mempool inclusion still returns a reorged-out
+            # funding output unspent, at 0 confirmations -- the
+            # shape activate() re-reads before minting. It (and a
+            # missing/bool confirmations field) must refuse, or
+            # the mint books against a mempool lock.
+            for conf in (0, True, None):
+                out = dict(unspent)
+                if conf is None:
+                    del out["confirmations"]
+                else:
+                    out["confirmations"] = conf
+                satd_mod._signet_tx_out = (
+                    lambda txid, vout, source="node", _o=out: _o)
+                with self.assertRaises(ledger_mod.LedgerError,
+                                       msg=repr(conf)):
+                    satd_mod._require_unspent(
+                        "ab" * 32, 0, self.GOLDEN_ADDRESS, 11_111_111)
+            satd_mod._signet_tx_out = (
+                lambda txid, vout, source="node":
+                dict(unspent, confirmations=1))
+            satd_mod._require_unspent(
+                "ab" * 32, 0, self.GOLDEN_ADDRESS, 11_111_111)
         finally:
             satd_mod._signet_tx, satd_mod._signet_tx_out = saved
 
@@ -3426,7 +3491,7 @@ class TestCliBoundaryGate(unittest.TestCase):
         saved = (satd_mod._signet_tx, satd_mod._signet_tx_out)
         try:
             satd_mod._signet_tx_out = lambda txid, vout, source="node": {
-                "value": 0.11111111,
+                "value": 0.11111111, "confirmations": 1,
                 "scriptPubKey": {"address": address}}
             for tx in malformed:
                 satd_mod._signet_tx = lambda txid, source="node", _tx=tx: _tx
@@ -3530,6 +3595,26 @@ class TestPublicApiSignetSource(unittest.TestCase):
         # A spent lock refuses, exactly as gettxout does.
         restore = self.serve(self.public_tx(), spent=True)
         try:
+            with self.assertRaises(ledger_mod.LedgerError):
+                satd_mod._signet_funding_evidence(
+                    self.TXID, self.ADDRESS, 11_111_111,
+                    source="public-api")
+        finally:
+            restore()
+        # A reorged-out lock refuses too (premise check
+        # 2026-12-14): outspend still reads spent=false, but the
+        # tx is back in the mempool at 0 confirmations, and the
+        # output read must carry that fact into _require_unspent
+        # instead of discarding it.
+        restore = self.serve(self.public_tx(
+            status={"confirmed": False}))
+        try:
+            out = satd_mod._signet_tx_out(self.TXID, 0, "public-api")
+            self.assertEqual(out["confirmations"], 0)
+            with self.assertRaises(ledger_mod.LedgerError):
+                satd_mod._require_unspent(
+                    self.TXID, 0, self.ADDRESS, 11_111_111,
+                    source="public-api")
             with self.assertRaises(ledger_mod.LedgerError):
                 satd_mod._signet_funding_evidence(
                     self.TXID, self.ADDRESS, 11_111_111,

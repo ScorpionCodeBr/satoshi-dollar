@@ -755,13 +755,24 @@ class Ledger:
             hp_pk = bytes.fromhex(vault.get("hp_pubkey") or "")
             if not (_is_point(user_pk) and _is_point(hp_pk)):
                 raise vault_address.VaultAddressError("not a point")
-            if user_pk == hp_pk:
-                raise vault_address.VaultAddressError("identical keys")
+            if user_pk[1:] == hp_pk[1:]:
+                # Identical or negation pair (same x, opposite
+                # parity): one secret controls both halves of the
+                # 2-of-2 and both payout addresses coincide
+                # (key-separation gate, 2026-12-14).
+                raise vault_address.VaultAddressError(
+                    "party keys share an x-coordinate")
         except (TypeError, ValueError,
                 vault_address.VaultAddressError):
             mismatches.append("party_pubkeys")
             user_pk = hp_pk = None
-        if self._pinned_oracle_pubkey(vault) is None:
+        pinned_oracle = self._pinned_oracle_pubkey(vault)
+        if pinned_oracle is None or (
+                user_pk is not None
+                and pinned_oracle in (user_pk[1:], hp_pk[1:])):
+            # An oracle key equal to a party's x-coordinate is that
+            # party wearing the oracle hat: it can attest any price
+            # and sign any CET outcome for its own vault.
             mismatches.append("oracle_pubkey")
         if mismatches:
             return mismatches
@@ -2445,10 +2456,21 @@ class Ledger:
         # differ: a 2-of-2 whose keys are one key is a 1-of-1, and a
         # non-point key can never sign its half of a CET. Length
         # checks alone accepted both (premise check 2026-12-12).
+        # Differ means distinct x-coordinates, not distinct bytes:
+        # a negation pair (same x, opposite parity) is one secret
+        # controlling both halves, and an oracle key equal to a
+        # party's x lets that party attest its own settlement price
+        # (key-separation gate, 2026-12-14; both proposed clean).
         try:
             vault_address.parse_compressed_pubkey(user_pubkey33)
             vault_address.parse_compressed_pubkey(hp_pubkey33)
             vault_address.validate_xonly_pubkey(oracle_pubkey32)
+            if bytes(oracle_pubkey32) in (bytes(user_pubkey33[1:]),
+                                          bytes(hp_pubkey33[1:])):
+                raise vault_address.VaultAddressError(
+                    "oracle pubkey equals a party key's "
+                    "x-coordinate: that party could attest its own "
+                    "settlement price")
             funding = vault_address.funding_address(
                 user_pubkey33, hp_pubkey33)
         except vault_address.VaultAddressError as exc:

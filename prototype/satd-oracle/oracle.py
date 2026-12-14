@@ -432,6 +432,32 @@ def attested_median(prices, tol=DISCARD_TOL):
     return statistics.median(kept.values()), sorted(kept), discarded, False
 
 
+def price_at(samples, ts):
+    """Linearly interpolated price at `ts` over sorted samples.
+
+    Clamps to the end samples outside the series. Shared by twap()
+    and by the circuit-breaker reading (a), whose window-start
+    price must be the price at the window start -- cmd_attest
+    passed the oldest sample's price instead, which the breaker
+    branch's own condition places at least one full window before
+    the start, so reading (a) compared this hour's TWAP against a
+    price from two or more windows back and could log a firing
+    that never happened, or silence where one did (premise check
+    2026-12-14). Interpolation, not a dict lookup: density allows
+    a 120s gap, so no sample need sit exactly at the start.
+    """
+    if ts <= samples[0][0]:
+        return samples[0][1]
+    if ts >= samples[-1][0]:
+        return samples[-1][1]
+    for (t0, p0), (t1, p1) in zip(samples, samples[1:]):
+        if t0 <= ts <= t1:
+            if t1 == t0:
+                return p1
+            return p0 + (p1 - p0) * (ts - t0) / (t1 - t0)
+    return samples[-1][1]
+
+
 def twap(samples, start, end):
     """Time-weighted average price over [start, end] (spec section 5.2).
 
@@ -446,21 +472,9 @@ def twap(samples, start, end):
     if not samples or samples[0][0] > start or samples[-1][0] < end:
         raise ValueError("sample series does not cover the TWAP window")
 
-    def price_at(ts):
-        if ts <= samples[0][0]:
-            return samples[0][1]
-        if ts >= samples[-1][0]:
-            return samples[-1][1]
-        for (t0, p0), (t1, p1) in zip(samples, samples[1:]):
-            if t0 <= ts <= t1:
-                if t1 == t0:
-                    return p1
-                return p0 + (p1 - p0) * (ts - t0) / (t1 - t0)
-        return samples[-1][1]
-
-    points = [(start, price_at(start))]
+    points = [(start, price_at(samples, start))]
     points += [(ts, p) for ts, p in samples if start < ts < end]
-    points.append((end, price_at(end)))
+    points.append((end, price_at(samples, end)))
     area = sum(
         (t1 - t0) * (p0 + p1) / 2
         for (t0, p0), (t1, p1) in zip(points, points[1:])

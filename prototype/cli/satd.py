@@ -615,10 +615,15 @@ def _public_tx_out(txid, vout):
             f"for {txid}:{vout}: {spent!r}")
     if spent:
         return None
-    outputs = _public_tx(txid)["vout"]
+    tx = _public_tx(txid)
+    outputs = tx["vout"]
     if vout >= len(outputs):
         return None
-    return outputs[vout]
+    # Carry the tx-level confirmations in the gettxout shape the
+    # node source returns: discarding them let an unconfirmed (or
+    # reorged-out) funding output read as a live confirmed lock
+    # (premise check 2026-12-14).
+    return {**outputs[vout], "confirmations": tx["confirmations"]}
 
 
 _BECH32_CHARSET = "qpzry9x8gf2tvdw0s3jn54khce6mua7l"
@@ -1491,8 +1496,19 @@ def _tx_list(tx, field, txid):
 
 
 def _require_unspent(txid, vout, address, sats, source="node"):
-    """Refuse unless txid:vout is still unspent, paying exactly
-    `sats` to `address` -- the live lock, not its history."""
+    """Refuse unless txid:vout is still unspent AND confirmed,
+    paying exactly `sats` to `address` -- the live lock, not its
+    history.
+
+    Confirmed is judged here, at every read, not only at fund
+    time (premise check 2026-12-14): a reorg can drop a funding
+    tx back to the mempool between fund and activate, where
+    gettxout (mempool included) still returns its output unspent
+    at 0 confirmations and the public-API outspend still reads
+    spent=false -- so activate minted against a lock that was no
+    longer confirmed, RBF/double-spendable. A missing or malformed
+    confirmations field refuses too (_confirmations defaults a
+    missing field to 0)."""
     out = _signet_tx_out(txid, vout, source)
     if out is None:
         raise LedgerError(
@@ -1506,6 +1522,12 @@ def _require_unspent(txid, vout, address, sats, source="node"):
             f"unspent output {txid}:{vout} pays {value_sats} sats "
             f"to {out_address}, not {sats} sats to the vault "
             f"funding address {address}")
+    if _confirmations(out, f"output {txid}:{vout}") < 1:
+        raise LedgerError(
+            f"funding output {txid}:{vout} has 0 confirmations; "
+            "a mempool or reorged-out lock backs no funding or "
+            "mint -- wait for a confirmation, and treat a lock "
+            "that lost one as an incident, not a retry")
 
 
 def _signet_funding_evidence(txid, address, sats, source="node"):

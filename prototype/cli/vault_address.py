@@ -126,14 +126,23 @@ def aggregate_pubkey(user_pubkey33, hp_pubkey33):
     """BIP 327 KeyAgg of the two party keys, sorted first.
 
     Returns (aggregate_point, aggregate_compressed_bytes). Mirrors
-    keys.rs::aggregate_keys, including its sort. Identical keys are
-    rejected here, unlike the Rust wrapper: a 2-of-2 whose two keys
-    are one key is a 1-of-1, and the ledger must never mint against
-    it (the second-key rule would also degenerate).
+    keys.rs::aggregate_keys, including its sort. Keys sharing an
+    x-coordinate are rejected here, unlike the Rust wrapper: a
+    2-of-2 whose two keys are one key is a 1-of-1, and the ledger
+    must never mint against it (the second-key rule would also
+    degenerate). The same holds for a negation pair -- same x,
+    opposite parity prefix (premise check 2026-12-14): the secrets
+    are d and n-d, so whoever holds one holds both, the MuSig2
+    aggregate secret is theirs alone, and both CET payout
+    addresses coincide because payout derivation drops the prefix.
+    Byte equality judged the pair distinct and status() audited
+    the vault clean.
     """
-    if user_pubkey33 == hp_pubkey33:
+    if bytes(user_pubkey33[1:]) == bytes(hp_pubkey33[1:]):
         raise VaultAddressError(
-            "user and HP pubkeys are identical: not a 2-of-2 vault")
+            "user and HP pubkeys share an x-coordinate (identical "
+            "or negation pair): one secret controls both, not a "
+            "2-of-2 vault")
     keys = sorted([bytes(user_pubkey33), bytes(hp_pubkey33)])
     points = [parse_compressed_pubkey(k) for k in keys]
     key_list_hash = _tagged_hash("KeyAgg list", b"".join(keys))

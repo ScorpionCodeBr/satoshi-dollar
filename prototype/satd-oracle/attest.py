@@ -684,7 +684,12 @@ def cmd_attest(args):
     breaker = None
     if samples[0][0] <= prev_start:
         prev_twap = oracle.twap(samples, prev_start, start)
-        breaker = oracle.breaker_reading(prev_twap, twap_1h, samples[0][1])
+        # Reading (a) is against the price at THIS window's start,
+        # interpolated -- not samples[0], the oldest sample, which
+        # this branch's condition places at least one full window
+        # before the start (premise check 2026-12-14).
+        breaker = oracle.breaker_reading(
+            prev_twap, twap_1h, oracle.price_at(samples, start))
     stamp = time.strftime("%Y-%m-%dT%H%M%SZ", time.gmtime(end))
     evidence = {
         "attestation": attestation,
