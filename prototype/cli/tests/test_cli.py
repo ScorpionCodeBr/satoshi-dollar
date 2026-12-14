@@ -4386,6 +4386,14 @@ class TestUnhashableRecordGate(unittest.TestCase):
                 user_txid=["x"]),
             lambda led, vid: led.data["haircuts"].append(
                 {"vault_id": ["x"], "fund_paid_sats": 1}),
+            # Fee kind is a dict key in the share table: an
+            # array/object kind crashed the activation checker
+            # (and every operation gating on it) with TypeError
+            # instead of flagging / refusing (2026-12-14).
+            lambda led, vid: led.data["vaults"][vid]["fees"][0].update(
+                kind=["mint"]),
+            lambda led, vid: led.data["vaults"][vid]["fees"][0].update(
+                kind={"kind": "mint"}),
         ]
         for tamper in tampers:
             led = ledger_mod.Ledger()
@@ -4396,9 +4404,22 @@ class TestUnhashableRecordGate(unittest.TestCase):
                 status["unaudited_events"]
                 or status["terms_mismatch_vaults"]
                 or status["funding_mismatch_vaults"]
+                or status["activation_mismatch_vaults"]
                 or status["settlement_mismatch_vaults"]
                 or status["insurance_fund_sats_mismatch"])
             self.assertTrue(flagged, status)
+        # The fee-kind edit also refuses at the writer boundary
+        # with LedgerError, state unchanged -- not a TypeError
+        # traceback out of the activation gate.
+        led = ledger_mod.Ledger()
+        vid = active_vault(led)["vault_id"]
+        led.data["vaults"][vid]["fees"][0]["kind"] = ["mint"]
+        self.assertEqual(
+            led.status()["activation_mismatch_vaults"], [vid])
+        with self.assertRaises(ledger_mod.LedgerError):
+            led.accrue_stability_fee(vid, 1, now=CREATED + 86_400)
+        self.assertEqual(led.status(vid)["state"], "ACTIVE")
+        self.assertEqual(len(led.data["vaults"][vid]["fees"]), 1)
 
     def test_writer_boundary_refuses_unhashable(self):
         led = ledger_mod.Ledger()

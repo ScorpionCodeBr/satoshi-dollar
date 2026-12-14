@@ -1611,6 +1611,23 @@ evidence) cleanly. 143 CLI tests (was 141); both WP5 wallets
 re-checked 0/0, tip height 335143. WP5 itself still needs
 faucet coins.
 
+**Fee-kind unhashable gate DONE 2026-12-14** (CLI `ledger.py`
+activation checker): premise finding — the unhashable-record
+gate above missed one dict-key lookup: a fee entry whose
+`kind` is a JSON array/object (valid JSON, so the strict
+loader accepts the file) crashed `status()` with `TypeError`
+at `kind not in shares`, and every operation gating on the
+activation checker (accrue/settle/roll/gap-default) died with
+the same traceback instead of refusing (reproduced for both
+shapes, on settled, redeemed, and gap-defaulted records by
+mutating every leaf of each ledger to an array/object — the
+fee kind was the only crash left). A non-string kind now
+flags as an activation mismatch in `status()` and refuses
+with `LedgerError`, state unchanged. 143 CLI tests (count
+unchanged; the unhashable-record test now covers fee kind);
+both WP5 wallets re-checked 0/0, tip height 335146. WP5
+itself still needs faucet coins.
+
 ### WP6 — Gap-crash and insurance-fund draw demonstration
 
 Demonstrate the failure path that the fund exists for, on the local ledger

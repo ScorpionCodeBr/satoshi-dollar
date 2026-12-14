@@ -526,7 +526,9 @@ class Ledger:
         crashed status() with TypeError instead of being flagged
         (premise check 2026-12-14, unhashable-record gate; the
         same guard now covers state, rolled_from, txids, haircut
-        vault ids, and non-string pubkeys in every checker)."""
+        vault ids, non-string pubkeys, and fee-entry kind -- a
+        dict key in the activation share table -- in every
+        checker)."""
         vaults = self.data.get("vaults", {})
         count = 0
         for event in self.data.get("events", []):
@@ -913,6 +915,7 @@ class Ledger:
                                   "accrued_through"}
             if not isinstance(entry, dict) \
                     or set(entry) != expected_keys \
+                    or not isinstance(kind, str) \
                     or kind not in shares \
                     or not is_int(entry.get("fee_cents")) \
                     or entry["fee_cents"] < 0 \
