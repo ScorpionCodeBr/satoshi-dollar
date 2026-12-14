@@ -528,6 +528,17 @@ prototype/
   distinct vault, under a nonce point no held setup uses,
   spending funding outpoints no held setup spends, with every
   held set re-verified. WP5 itself still needs faucet coins.
+- **Completed-exit gates: done 2026-12-13**
+  (`satd-vault/src/tx.rs` `verify_completed_cet` /
+  `verify_completed_refund` / `verify_completed_partial_refund`,
+  71 Rust tests). The broadcast-ready CET/refund itself had no
+  receiving gate — one completed by a keeper or reloaded after
+  a restart went to broadcast on trust. Each completed exit now
+  re-derives exactly from the agreed terms, outpoints, prevouts,
+  step/locktime and nonzero fees, witness-stripped, with every
+  witness one 64-byte `SIGHASH_DEFAULT` signature verifying
+  under the tweaked aggregate key. WP5 itself still needs
+  faucet coins.
 
 ## Build and test
 

@@ -2473,6 +2473,213 @@ pub fn complete_presigned_cet(
     Ok(tx)
 }
 
+/// Shared core of the completed-exit gates below: a broadcast-ready
+/// exit transaction received from a keeper, the counterparty, or
+/// local storage after a restart must be exactly the agreed exit
+/// with valid witnesses — nothing else reaches broadcast or the
+/// ledger. The witness-stripped transaction must equal the rebuilt
+/// exit (outpoints in order, locktime, sequences, scriptSigs,
+/// outputs), and every witness must be exactly one 64-byte key-path
+/// signature (`SIGHASH_DEFAULT`; a 65th sighash byte, e.g. a weaker
+/// sighash type, is refused) verifying over its input sighash under
+/// the Taproot-tweaked aggregate key. No secrets are needed.
+fn verify_completed_exit(
+    tx: &Transaction,
+    rebuilt: &Transaction,
+    user_pk: &PublicKey,
+    hp_pk: &PublicKey,
+    funding_txouts: &[&TxOut],
+    label: &str,
+) -> Result<(), TxError> {
+    let mut stripped = tx.clone();
+    for input in stripped.input.iter_mut() {
+        input.witness = bitcoin::Witness::new();
+    }
+    if stripped != *rebuilt {
+        return Err(TxError::InvalidTransaction(format!(
+            "completed {label} does not match the rebuilt {label} (outpoints, locktime, sequences, scriptSigs or outputs differ)"
+        )));
+    }
+    let tweaked_pk = PublicKey::from_slice(&tweaked_aggregate_pubkey(user_pk, hp_pk)?)
+        .map_err(|e| TxError::InvalidKeys(format!("bad tweaked aggregate key: {e}")))?;
+    for (input_index, input) in tx.input.iter().enumerate() {
+        if input.witness.len() != 1 || input.witness[0].len() != 64 {
+            return Err(TxError::InvalidTransaction(format!(
+                "completed {label} input {input_index} witness is not one 64-byte key-path signature"
+            )));
+        }
+        let sig = LiftedSignature::from_bytes(&input.witness[0]).map_err(|e| {
+            TxError::SigningFailed(format!(
+                "completed {label} input {input_index} witness is not a signature: {e:?}"
+            ))
+        })?;
+        let sighash = cet_sighash_input(tx, funding_txouts, input_index)?;
+        verify_cet_signature(&tweaked_pk, &sig, &sighash).map_err(|e| {
+            TxError::SigningFailed(format!(
+                "completed {label} input {input_index} signature does not verify: {e}"
+            ))
+        })?;
+    }
+    Ok(())
+}
+
+/// Verify a completed (broadcast-ready) CET received from whoever
+/// completed it, before broadcasting it or recording the settlement:
+/// the payout must be exactly a grid step of these terms, the
+/// effective waterfall fee must be nonzero and match the agreed
+/// requested fee, and the transaction must pass
+/// `verify_completed_exit` against the CET rebuilt from the terms,
+/// the two agreed funding outpoints (in order), prevouts and fee.
+/// A neighbouring step, a one-satoshi payout move, a redirected or
+/// dust output, swapped inputs, an unsigned or half-signed copy, a
+/// corrupted witness, or a 65-byte witness carrying a weaker sighash
+/// byte all refuse. This proves the transaction is the agreed CET
+/// for the expected step with valid witnesses; that the oracle
+/// attested that step is the attestation check's job, not this
+/// gate's.
+#[allow(clippy::too_many_arguments)]
+pub fn verify_completed_cet(
+    tx: &Transaction,
+    terms: &VaultTerms,
+    user_pk: &PublicKey,
+    hp_pk: &PublicKey,
+    expected_payout: &CetPayout,
+    user_funding_outpoint: OutPoint,
+    hp_funding_outpoint: OutPoint,
+    funding_txouts: [&TxOut; 2],
+    fee_sats: u64,
+) -> Result<(), TxError> {
+    check_party_keys(terms, user_pk, hp_pk, &funding_txouts)?;
+    let expected = all_cets(terms)
+        .into_iter()
+        .find(|p| p.step == expected_payout.step)
+        .filter(|p| p == expected_payout)
+        .ok_or_else(|| {
+            TxError::InvalidTransaction(format!(
+                "step {} payout is not a grid step of these terms",
+                expected_payout.step
+            ))
+        })?;
+    if cet_fee_sats(&expected, fee_sats) == 0 {
+        return Err(TxError::InvalidTransaction(format!(
+            "step {} CET carries no fee and will not relay",
+            expected.step
+        )));
+    }
+    let rebuilt = cet_tx_two_inputs(
+        user_funding_outpoint,
+        hp_funding_outpoint,
+        funding_txouts,
+        &expected,
+        &terms.user_pubkey,
+        &terms.hp_pubkey,
+        fee_sats,
+    )?;
+    verify_completed_exit(
+        tx,
+        &rebuilt,
+        user_pk,
+        hp_pk,
+        &[funding_txouts[0], funding_txouts[1]],
+        "CET",
+    )
+}
+
+/// Verify a completed (broadcast-ready) joint refund received from
+/// whoever completed it, before broadcasting it: the agreed total
+/// fee must be nonzero, and the transaction must pass
+/// `verify_completed_exit` against the refund rebuilt from the
+/// terms, the two agreed funding outpoints (in order), prevouts,
+/// locktime and per-side fee shares. An earlier locktime, a final
+/// sequence disabling `nLockTime`, a one-satoshi shave or redirect,
+/// an unsigned or corrupted witness, or a 65-byte witness all
+/// refuse. No locktime-window check runs here: completion happens
+/// at or after the locktime, and the window was enforced at signing
+/// and pre-funding verification; broadcasting only at or after the
+/// locktime height remains the caller's step.
+#[allow(clippy::too_many_arguments)]
+pub fn verify_completed_refund(
+    tx: &Transaction,
+    terms: &VaultTerms,
+    user_pk: &PublicKey,
+    hp_pk: &PublicKey,
+    user_funding_outpoint: OutPoint,
+    hp_funding_outpoint: OutPoint,
+    funding_txouts: [&TxOut; 2],
+    expected_locktime: u32,
+    expected_user_fee_sats: u64,
+    expected_hp_fee_sats: u64,
+) -> Result<(), TxError> {
+    check_party_keys(terms, user_pk, hp_pk, &funding_txouts)?;
+    if expected_user_fee_sats + expected_hp_fee_sats == 0 {
+        return Err(TxError::InvalidTransaction(
+            "refund carries no fee and will not relay".into(),
+        ));
+    }
+    let rebuilt = refund_tx_two_inputs(
+        terms,
+        user_funding_outpoint,
+        hp_funding_outpoint,
+        funding_txouts,
+        expected_locktime,
+        expected_user_fee_sats,
+        expected_hp_fee_sats,
+    )?;
+    verify_completed_exit(
+        tx,
+        &rebuilt,
+        user_pk,
+        hp_pk,
+        &[funding_txouts[0], funding_txouts[1]],
+        "refund",
+    )
+}
+
+/// Verify a completed (broadcast-ready) partial-funding refund
+/// received from whoever completed it, before broadcasting it: the
+/// agreed fee must be nonzero, and the transaction must pass
+/// `verify_completed_exit` against the partial refund rebuilt from
+/// the terms, the expected side, the agreed funding outpoint,
+/// prevout, locktime and fee. The other side's refund, an earlier
+/// locktime, a final sequence, a shave or redirect, an unsigned or
+/// corrupted witness, or a 65-byte witness all refuse. As with the
+/// joint refund, no locktime-window check runs at completion.
+#[allow(clippy::too_many_arguments)]
+pub fn verify_completed_partial_refund(
+    tx: &Transaction,
+    terms: &VaultTerms,
+    user_pk: &PublicKey,
+    hp_pk: &PublicKey,
+    expected_side: VaultSide,
+    funding_outpoint: OutPoint,
+    funding_txout: &TxOut,
+    expected_locktime: u32,
+    expected_fee_sats: u64,
+) -> Result<(), TxError> {
+    check_party_keys(terms, user_pk, hp_pk, &[funding_txout])?;
+    if expected_fee_sats == 0 {
+        return Err(TxError::InvalidTransaction(
+            "partial refund carries no fee and will not relay".into(),
+        ));
+    }
+    let rebuilt = partial_refund_tx(
+        terms,
+        expected_side,
+        funding_outpoint,
+        funding_txout,
+        expected_locktime,
+        expected_fee_sats,
+    )?;
+    verify_completed_exit(
+        tx,
+        &rebuilt,
+        user_pk,
+        hp_pk,
+        &[funding_txout],
+        "partial refund",
+    )
+}
+
 /// Signings in one vault-setup exchange, per party: both inputs of
 /// all 301 CETs, both inputs of the joint refund, and the two
 /// partial-funding refunds (user side, then HP side).
@@ -6871,6 +7078,182 @@ mod tests {
             501,
         )
         .is_err());
+    }
+
+    #[test]
+    fn completed_exits_verify_with_no_secrets_and_tampering_fails() {
+        let terms = canonical_terms();
+        let (user_funding, hp_funding) = side_fundings();
+        let user_pk = pubkey_of(&secret(1));
+        let hp_pk = pubkey_of(&secret(2));
+
+        // CET: the +10% step completed from the attestation verifies
+        // as the expected step at the agreed fee, and only there.
+        let announcement = crate::oracle::announce(&secret(3), &secret(5));
+        let presigned = presign_canonical_grid(200);
+        let cet = &presigned[120];
+        let s = attestation_secret(&terms, &cet.payout);
+        let completed_cet = complete_presigned_cet(
+            cet,
+            &announcement,
+            &terms,
+            &user_pk,
+            &hp_pk,
+            funding_outpoint(),
+            hp_funding_outpoint(),
+            [&user_funding, &hp_funding],
+            &s,
+        )
+        .expect("attested CET completes");
+        let verify_cet = |tx: &Transaction, payout: &CetPayout, fee: u64| {
+            verify_completed_cet(
+                tx,
+                &terms,
+                &user_pk,
+                &hp_pk,
+                payout,
+                funding_outpoint(),
+                hp_funding_outpoint(),
+                [&user_funding, &hp_funding],
+                fee,
+            )
+        };
+        verify_cet(&completed_cet, &cet.payout, 200).expect("completed CET verifies");
+        // Neighbouring step, wrong fee, and zero fee all refuse.
+        assert!(verify_cet(&completed_cet, &presigned[121].payout, 200).is_err());
+        assert!(verify_cet(&completed_cet, &cet.payout, 201).is_err());
+        assert!(verify_cet(&completed_cet, &cet.payout, 0).is_err());
+        // One satoshi moved between outputs.
+        let mut moved = completed_cet.clone();
+        moved.output[0].value = Amount::from_sat(moved.output[0].value.to_sat() + 1);
+        moved.output[1].value = Amount::from_sat(moved.output[1].value.to_sat() - 1);
+        assert!(verify_cet(&moved, &cet.payout, 200).is_err());
+        // Unsigned, half-signed, corrupted, swapped and 65-byte
+        // (weaker-sighash) witnesses all refuse.
+        let mut unsigned = completed_cet.clone();
+        unsigned.input[0].witness = bitcoin::Witness::new();
+        unsigned.input[1].witness = bitcoin::Witness::new();
+        assert!(verify_cet(&unsigned, &cet.payout, 200).is_err());
+        let mut half = completed_cet.clone();
+        half.input[1].witness = bitcoin::Witness::new();
+        assert!(verify_cet(&half, &cet.payout, 200).is_err());
+        let mut corrupted = completed_cet.clone();
+        let mut bad = corrupted.input[0].witness[0].to_vec();
+        bad[40] ^= 1;
+        corrupted.input[0].witness = bitcoin::Witness::from_slice(&[bad]);
+        assert!(verify_cet(&corrupted, &cet.payout, 200).is_err());
+        let mut swapped = completed_cet.clone();
+        swapped.input.swap(0, 1);
+        assert!(verify_cet(&swapped, &cet.payout, 200).is_err());
+        let mut sighash_byte = completed_cet.clone();
+        let mut long = sighash_byte.input[0].witness[0].to_vec();
+        long.push(0x03); // SIGHASH_SINGLE
+        sighash_byte.input[0].witness = bitcoin::Witness::from_slice(&[long]);
+        assert!(verify_cet(&sighash_byte, &cet.payout, 200).is_err());
+
+        // Joint refund: verifies at the agreed locktime and fees.
+        let refund = signed_canonical_refund(400_000, 106);
+        let completed_refund = complete_signed_refund(
+            &refund,
+            &terms,
+            &user_pk,
+            &hp_pk,
+            funding_outpoint(),
+            hp_funding_outpoint(),
+            [&user_funding, &hp_funding],
+            400_000,
+            106,
+            106,
+        )
+        .expect("refund completes");
+        let verify_refund = |tx: &Transaction, locktime: u32, u_fee: u64, h_fee: u64| {
+            verify_completed_refund(
+                tx,
+                &terms,
+                &user_pk,
+                &hp_pk,
+                funding_outpoint(),
+                hp_funding_outpoint(),
+                [&user_funding, &hp_funding],
+                locktime,
+                u_fee,
+                h_fee,
+            )
+        };
+        verify_refund(&completed_refund, 400_000, 106, 106).expect("completed refund verifies");
+        assert!(verify_refund(&completed_refund, 399_999, 106, 106).is_err());
+        assert!(verify_refund(&completed_refund, 400_000, 105, 106).is_err());
+        assert!(verify_refund(&completed_refund, 400_000, 0, 0).is_err());
+        // Earlier locktime and a final sequence disabling it.
+        let mut early = completed_refund.clone();
+        early.lock_time = LockTime::from_height(399_999).unwrap();
+        assert!(verify_refund(&early, 400_000, 106, 106).is_err());
+        let mut final_seq = completed_refund.clone();
+        final_seq.input[0].sequence = Sequence::MAX;
+        assert!(verify_refund(&final_seq, 400_000, 106, 106).is_err());
+        let mut shaved = completed_refund.clone();
+        shaved.output[0].value = Amount::from_sat(shaved.output[0].value.to_sat() - 1);
+        assert!(verify_refund(&shaved, 400_000, 106, 106).is_err());
+        let mut unsigned_refund = completed_refund.clone();
+        unsigned_refund.input[1].witness = bitcoin::Witness::new();
+        assert!(verify_refund(&unsigned_refund, 400_000, 106, 106).is_err());
+
+        // Partial refund: the user side verifies only as the user
+        // side, at the agreed locktime and fee.
+        let partial = sign_partial_refund_tx(
+            &secret(1),
+            &secret(2),
+            &terms,
+            VaultSide::User,
+            funding_outpoint(),
+            &user_funding,
+            400_000,
+            106,
+            SETUP_HEIGHT,
+            SETUP_NOW,
+            [0x61; 32],
+            [0x71; 32],
+        )
+        .expect("partial refund signs");
+        let completed_partial = complete_signed_partial_refund(
+            &partial,
+            &terms,
+            &user_pk,
+            &hp_pk,
+            VaultSide::User,
+            funding_outpoint(),
+            &user_funding,
+            400_000,
+            106,
+        )
+        .expect("partial refund completes");
+        let verify_partial = |tx: &Transaction, side: VaultSide, locktime: u32, fee: u64| {
+            verify_completed_partial_refund(
+                tx,
+                &terms,
+                &user_pk,
+                &hp_pk,
+                side,
+                funding_outpoint(),
+                &user_funding,
+                locktime,
+                fee,
+            )
+        };
+        verify_partial(&completed_partial, VaultSide::User, 400_000, 106)
+            .expect("completed partial refund verifies");
+        assert!(verify_partial(&completed_partial, VaultSide::Hp, 400_000, 106).is_err());
+        assert!(verify_partial(&completed_partial, VaultSide::User, 399_999, 106).is_err());
+        assert!(verify_partial(&completed_partial, VaultSide::User, 400_000, 0).is_err());
+        let mut redirected = completed_partial.clone();
+        redirected.output[0].script_pubkey =
+            payout_script_pubkey(&terms.hp_pubkey).expect("payout script");
+        assert!(verify_partial(&redirected, VaultSide::User, 400_000, 106).is_err());
+        let mut corrupted_partial = completed_partial.clone();
+        let mut bad = corrupted_partial.input[0].witness[0].to_vec();
+        bad[40] ^= 1;
+        corrupted_partial.input[0].witness = bitcoin::Witness::from_slice(&[bad]);
+        assert!(verify_partial(&corrupted_partial, VaultSide::User, 400_000, 106).is_err());
     }
 
     #[test]

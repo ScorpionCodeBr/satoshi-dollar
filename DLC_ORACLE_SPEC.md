@@ -333,6 +333,24 @@ refunds (§3) unlock at the same height and reclaim each side's own `C`
 independently, so a side can exit even if the other funding output is
 already spent or never existed.
 
+**Completed-exit gate.** Whoever broadcasts an exit — a party, a
+keeper, or an operator reloading a stored finalized transaction
+after a restart — first verifies the broadcast-ready transaction
+itself, with no secrets (`verify_completed_cet`,
+`verify_completed_refund`, `verify_completed_partial_refund` in
+the Phase 1 prototype): the witness-stripped transaction must
+equal the exit rebuilt from the agreed terms, funding outpoints
+(in order), prevouts, step/locktime and fees, the fee must be
+nonzero, and every witness must be exactly one 64-byte key-path
+signature (`SIGHASH_DEFAULT`; a 65th sighash byte refuses)
+verifying over its input sighash under the tweaked aggregate key.
+A neighbouring step, a one-satoshi move, an earlier locktime, a
+final sequence disabling `nLockTime`, or an unsigned, half-signed
+or corrupted copy refuses before broadcast or ledger recording.
+The gate proves the transaction is the agreed exit with valid
+witnesses; that the oracle attested the CET's step remains the
+§5.3/outcome verification's job.
+
 ---
 
 ## 5. Oracle interface

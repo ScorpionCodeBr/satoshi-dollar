@@ -1116,6 +1116,29 @@ re-verified, so a setup hand-edited after decode refuses here.
 (environment check green 2026-12-13; node Signet block 0,
 `satd-user` / `satd-hp` re-checked: 0 sats both sides).
 
+**Completed-exit gates DONE 2026-12-13**
+(`prototype/satd-vault/src/tx.rs` `verify_completed_cet` /
+`verify_completed_refund` / `verify_completed_partial_refund`):
+premise finding — every exit was verified while being built or
+completed locally, but the broadcast-ready transaction itself
+had no receiving gate, unlike the finalized funding transaction:
+a CET or refund completed by a keeper or the counterparty, or
+reloaded from storage after a restart, went to broadcast (and
+the ledger) on trust, so a neighbouring step, a one-satoshi
+shave, an earlier locktime, a final sequence disabling
+`nLockTime`, or a half-signed copy was only caught by consensus
+rejecting it — or, for the ledger, not caught at all. Each
+completed exit must now re-derive exactly from the agreed
+terms, funding outpoints in order, prevouts, step/locktime and
+fees (nonzero), witness-stripped, with every witness exactly
+one 64-byte `SIGHASH_DEFAULT` key-path signature verifying
+under the tweaked aggregate key; a 65-byte witness carrying a
+weaker sighash byte refuses. The gate proves the agreed exit
+with valid witnesses, not that the oracle attested the step —
+that stays the attestation check's job. 71 Rust tests (was 70).
+WP5 itself still needs faucet coins (environment check green
+2026-12-13).
+
 ### WP6 — Gap-crash and insurance-fund draw demonstration
 
 Demonstrate the failure path that the fund exists for, on the local ledger
