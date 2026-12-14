@@ -3213,7 +3213,10 @@ class TestLedgerSaveGate(unittest.TestCase):
             self.assertEqual(
                 ledger_mod.Ledger(path).data["insurance_fund_cents"],
                 123)
-            self.assertEqual(sorted(os.listdir(d)), ["ledger.json"])
+            # The empty lost-update lock beside the ledger is
+            # expected (never unlinked); no temp file remains.
+            self.assertEqual(sorted(os.listdir(d)),
+                             ["ledger.json", "ledger.json.lock"])
 
     def test_nan_refuses_and_keeps_previous_ledger(self):
         with tempfile.TemporaryDirectory() as d:
@@ -3221,12 +3224,70 @@ class TestLedgerSaveGate(unittest.TestCase):
             led = ledger_mod.Ledger(path)
             led.save()
             led.data["insurance_fund_cents"] = float("nan")
-            with self.assertRaises(ValueError):
+            with self.assertRaises(ledger_mod.LedgerError):
                 led.save()
             self.assertEqual(
                 ledger_mod.Ledger(path).data["insurance_fund_cents"],
                 0)
-            self.assertEqual(sorted(os.listdir(d)), ["ledger.json"])
+            self.assertEqual(sorted(os.listdir(d)),
+                             ["ledger.json", "ledger.json.lock"])
+
+    def test_stale_writer_refuses_instead_of_erasing_booking(self):
+        # Lost-update gate: two writers load the same state (two
+        # CLI commands started together); the first books, the
+        # second must refuse rather than silently erase the
+        # first booking -- before this, seeds of 500 and 700
+        # sats on a 1,000-sat fund both reported success and
+        # left 1,700, not 2,200.
+        with tempfile.TemporaryDirectory() as d:
+            path = os.path.join(d, "ledger.json")
+            ledger_mod.Ledger(path).seed_insurance_fund_sats(
+                1_000, note="init")
+            first = ledger_mod.Ledger(path)
+            stale = ledger_mod.Ledger(path)
+            self.assertEqual(
+                first.seed_insurance_fund_sats(500, note="first"),
+                1_500)
+            with self.assertRaises(ledger_mod.LedgerError):
+                stale.seed_insurance_fund_sats(700, note="stale")
+            reloaded = ledger_mod.Ledger(path)
+            self.assertEqual(
+                reloaded.data["insurance_fund_sats"], 1_500)
+            # After reloading, the same booking goes through.
+            self.assertEqual(
+                reloaded.seed_insurance_fund_sats(700, note="retry"),
+                2_200)
+            # Sequential saves from one object keep working, and
+            # the lock file is private.
+            self.assertEqual(
+                reloaded.seed_insurance_fund_sats(1, note="again"),
+                2_201)
+            self.assertEqual(
+                os.stat(path + ".lock").st_mode & 0o777, 0o600)
+            # A ledger created by another writer after this one
+            # loaded "no file" is likewise never overwritten.
+            fresh_path = os.path.join(d, "fresh.json")
+            early = ledger_mod.Ledger(fresh_path)
+            ledger_mod.Ledger(fresh_path).seed_insurance_fund_sats(
+                10, note="creator")
+            with self.assertRaises(ledger_mod.LedgerError):
+                early.seed_insurance_fund_sats(20, note="early")
+            self.assertEqual(
+                ledger_mod.Ledger(fresh_path)
+                .data["insurance_fund_sats"], 10)
+            # A planted symlink at the lock path refuses the save
+            # and is never followed.
+            victim = os.path.join(d, "victim.txt")
+            with open(victim, "w") as f:
+                f.write("ORIGINAL")
+            linked_path = os.path.join(d, "linked.json")
+            os.symlink(victim, linked_path + ".lock")
+            with self.assertRaises(ledger_mod.LedgerError):
+                ledger_mod.Ledger(linked_path) \
+                    .seed_insurance_fund_sats(1, note="linked")
+            with open(victim) as f:
+                self.assertEqual(f.read(), "ORIGINAL")
+            self.assertFalse(os.path.exists(linked_path))
 
 
 

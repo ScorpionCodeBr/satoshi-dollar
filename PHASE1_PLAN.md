@@ -1720,6 +1720,29 @@ without `fcntl` (non-POSIX) signing refuses rather than
 running unlocked. 59 oracle tests (was 58). WP5 itself still
 needs faucet coins.
 
+**Ledger lost-update gate DONE 2026-12-14** (CLI `ledger.py`):
+premise finding — the oracle outcome lock closed concurrent
+signing, but every CLI command still loaded the ledger,
+mutated it, and saved with no exclusion between processes:
+two commands started together (a double-run, cron plus
+manual, settle racing cancel) both loaded the same state,
+both reported success, and the second save silently erased
+the first booking (reproduced: fund seeds of 500 and 700 sats
+on a 1,000-sat fund both succeeded and left 1,700, not
+2,200). `save()` now holds an advisory `flock` on
+`<ledger>.lock` (created 0600, never followed through a
+symlink, never unlinked) across check-and-replace and
+refuses when the file's digest no longer matches the bytes
+the state was loaded from — including a ledger another
+writer created after this one loaded "no file" — so the
+stale command reloads and retries instead of overwriting;
+the lock is held only for the save, never across node/API
+reads, and without `fcntl` saving refuses rather than
+writing unlocked. A planted symlink at the lock path refuses
+before any write. 151 CLI tests (was 150); the pinned public
+Signet API timed out again, so the WP5 wallets were not
+re-checked. WP5 itself still needs faucet coins.
+
 ### WP6 — Gap-crash and insurance-fund draw demonstration
 
 Demonstrate the failure path that the fund exists for, on the local ledger

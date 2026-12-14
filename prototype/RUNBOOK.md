@@ -65,8 +65,8 @@ section 4 is pinned by the CLI suite).
 python3 simulate.py            # exit 0; last line: "All rows match
                                # WHITEPAPER.md sections 4.3, ... 8, 8.1."
 python3 -m unittest discover -s tests            # 119 tests, OK
-cd prototype/cli        && python3 -m unittest discover -s tests   # 150 tests, OK
-cd ../satd-oracle       && python3 -m unittest discover -s tests   # 58 tests, OK
+cd prototype/cli        && python3 -m unittest discover -s tests   # 151 tests, OK
+cd ../satd-oracle       && python3 -m unittest discover -s tests   # 59 tests, OK
 cd ..                   && cargo test --offline  # 72 tests passed
 ```
 
@@ -539,6 +539,11 @@ What changes, and exactly which files it touches:
 - A rejected CLI transition or attestation is information, not an
   obstacle to route around: record the error, check state with
   `status`, and never hand-edit ledger JSON to force a transition.
+- A command refused because the ledger "changed since it was
+  loaded" means another writer booked first (or the file was
+  edited): check state with `status`, then rerun the command so
+  it judges the current state. The empty `<ledger>.lock` file
+  beside the ledger is the save lock; leave it in place.
 - If a funding confirmation is undone by a reorg, log it here with
   both txids and depths; do not silently rebroadcast.
 - If an exchange source is down, the attestation logs it missing

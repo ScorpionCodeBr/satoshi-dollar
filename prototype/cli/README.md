@@ -483,11 +483,23 @@ plain exit preserved); malformed Signet outpoints and
 expected funding refuse with `LedgerError` before any node
 read.
 
+Every command loads the ledger, mutates it, and saves, so two
+commands started together (a double-run, cron plus manual,
+settle racing cancel) used to both load the same state, both
+report success, and the second save silently erased the first
+booking. `save()` now holds an advisory `flock` on
+`<ledger>.lock` (created 0600, never followed through a
+symlink, never unlinked — an empty `.lock` file beside the
+ledger is expected) across check-and-replace and refuses when
+the file changed since it was loaded; the stale command
+reloads and retries instead of overwriting. Without `fcntl`
+(non-POSIX) saving refuses rather than writing unlocked.
+
 ## Tests
 
 ```
 cd prototype/cli
-python3 -m unittest discover -s tests -v   # 150 tests, no network
+python3 -m unittest discover -s tests -v   # 151 tests, no network
 ```
 
 Test keys in the tests are the integers 1, 2, 3 as secrets — public,

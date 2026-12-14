@@ -17,7 +17,9 @@
 #
 # Signet only. No mainnet, no token, no real funds.
 
+import contextlib
 import copy
+import hashlib
 import json
 import math
 import os
@@ -25,6 +27,11 @@ import stat
 import sys
 import tempfile
 import time
+
+try:
+    import fcntl
+except ImportError:  # non-POSIX: save() refuses rather than
+    fcntl = None     # writing without the lost-update lock
 
 sys.path.insert(
     0,
@@ -270,17 +277,24 @@ _EVENT_FIELDS = {"ts", "vault_id", "from", "to", "attestation",
 def _load_ledger_file(path):
     """Read a ledger file strictly, or refuse it as LedgerError.
 
+    Returns (data, digest): the sha256 of the exact bytes read,
+    which save() re-checks under the ledger lock so a writer
+    operating on a stale load refuses instead of silently
+    overwriting another writer's booking (lost-update gate).
+
     Before this, a non-object file crashed with AttributeError, a
     file missing "vaults" loaded and crashed status() with
     KeyError, and version 999 (or true, which equals 1) loaded
     and operated as version 1 -- every one a traceback or a silent
     misread instead of a refusal the CLI can report."""
     try:
-        with open(path) as f:
-            data = json.load(
-                f, object_pairs_hook=_strict_json_object,
-                parse_constant=_reject_json_constant,
-                parse_float=_finite_json_float)
+        with open(path, "rb") as f:
+            raw = f.read()
+        data = json.loads(
+            raw.decode("utf-8"),
+            object_pairs_hook=_strict_json_object,
+            parse_constant=_reject_json_constant,
+            parse_float=_finite_json_float)
     except LedgerError:
         raise
     except (OSError, ValueError, RecursionError) as exc:
@@ -314,7 +328,7 @@ def _load_ledger_file(path):
     for field in ("insurance_fund_seeds", "haircuts"):
         if field in data and not isinstance(data[field], list):
             raise LedgerError(f"ledger {field} is not a JSON array")
-    return data
+    return data, hashlib.sha256(raw).hexdigest()
 
 
 def collateral_sats(mint_cents, p0_cents):
@@ -390,8 +404,12 @@ class Ledger:
 
     def __init__(self, path=None):
         self.path = path
+        # Digest of the file bytes this state was loaded from
+        # (None: no file existed at load). save() refuses when
+        # the file no longer matches it (lost-update gate).
+        self._loaded_digest = None
         if path and os.path.exists(path):
-            self.data = _load_ledger_file(path)
+            self.data, self._loaded_digest = _load_ledger_file(path)
             # WP6 fields, absent in pre-WP6 ledger files.
             self.data.setdefault("insurance_fund_sats", 0)
             self.data.setdefault("insurance_fund_seeds", [])
@@ -414,8 +432,44 @@ class Ledger:
                 "haircuts": [],
             }
 
+    @contextlib.contextmanager
+    def _ledger_lock(self):
+        """Exclusive advisory lock beside the ledger file.
+
+        Mirrors the oracle outcome lock: created 0600, never
+        followed through a symlink, never unlinked (unlinking
+        would let a waiter and a newcomer hold locks on different
+        inodes); an empty ``<ledger>.lock`` file beside the ledger
+        is expected. Without ``fcntl`` (non-POSIX) saving refuses
+        rather than writing unlocked.
+        """
+        if fcntl is None:
+            raise LedgerError(
+                "no fcntl on this platform, so the ledger "
+                "lost-update lock cannot be held; refusing to "
+                "save unlocked -- run the CLI on a POSIX machine")
+        lock_path = self.path + ".lock"
+        try:
+            fd = os.open(lock_path,
+                         os.O_RDWR | os.O_CREAT
+                         | getattr(os, "O_NOFOLLOW", 0),
+                         0o600)
+        except OSError as exc:
+            raise LedgerError(
+                f"cannot open ledger lock {lock_path}: {exc}") \
+                from None
+        try:
+            if not stat.S_ISREG(os.fstat(fd).st_mode):
+                raise LedgerError(
+                    f"ledger lock {lock_path} is not a regular file")
+            fcntl.flock(fd, fcntl.LOCK_EX)
+            yield
+        finally:
+            os.close(fd)  # closing releases the flock
+
     def save(self):
-        """Write the ledger durably, never through a planted path.
+        """Write the ledger durably, never through a planted path,
+        and never over another writer's booking.
 
         Premise check 2026-12-14: the old save wrote to the
         predictable ``<path>.tmp`` with a plain open(), so a symlink
@@ -431,38 +485,81 @@ class Ledger:
         before it takes the ledger's name, directory fsynced after.
         NaN/Infinity refuse instead of writing a file the strict
         loader would reject.
+
+        Premise check 2026-12-14 (lost-update gate): every CLI
+        command loads the ledger, mutates it, and saves, with no
+        exclusion between processes -- two commands started
+        together (a double-run, cron plus manual, settle racing
+        cancel) both loaded the same state, both reported success,
+        and the second save silently erased the first booking
+        (reproduced: two concurrent fund seeds of 500 and 700
+        sats on a 1,000-sat fund left 1,700, not 2,200). The
+        oracle outcome lock closed the same shape for signing;
+        the ledger now holds an advisory flock on
+        ``<ledger>.lock`` across check-and-replace and refuses
+        when the file's digest no longer matches the bytes this
+        state was loaded from, so the stale writer reloads and
+        retries instead of overwriting. The lock is held only
+        for the save itself, never across node/API reads.
         """
         if not self.path:
             return
+        try:
+            payload = (json.dumps(self.data, indent=2,
+                                  sort_keys=True,
+                                  allow_nan=False)
+                       + "\n").encode("utf-8")
+        except ValueError as exc:
+            raise LedgerError(
+                f"ledger state is not writable JSON: {exc}") \
+                from None
         directory = os.path.dirname(os.path.abspath(self.path))
-        try:
-            mode = stat.S_IMODE(os.stat(self.path).st_mode)
-        except OSError:
-            mode = 0o600
-        fd, tmp = tempfile.mkstemp(
-            dir=directory,
-            prefix=os.path.basename(self.path) + ".",
-            suffix=".tmp")
-        try:
-            os.fchmod(fd, mode)
-            with os.fdopen(fd, "w") as f:
-                json.dump(self.data, f, indent=2, sort_keys=True,
-                          allow_nan=False)
-                f.write("\n")
-                f.flush()
-                os.fsync(f.fileno())
-            os.replace(tmp, self.path)
-        except BaseException:
+        with self._ledger_lock():
             try:
-                os.unlink(tmp)
+                with open(self.path, "rb") as f:
+                    current = hashlib.sha256(f.read()).hexdigest()
+            except FileNotFoundError:
+                current = None
+            except OSError as exc:
+                raise LedgerError(
+                    f"cannot re-read ledger file {self.path} "
+                    f"before saving: {exc}") from None
+            if current != self._loaded_digest:
+                raise LedgerError(
+                    "ledger file changed since it was loaded "
+                    "(another writer booked first, or the file "
+                    "was edited or removed); refusing to "
+                    "overwrite it from stale state -- reload "
+                    "and retry the operation")
+            try:
+                mode = stat.S_IMODE(os.stat(self.path).st_mode)
             except OSError:
-                pass
-            raise
-        dir_fd = os.open(directory, os.O_RDONLY)
-        try:
-            os.fsync(dir_fd)
-        finally:
-            os.close(dir_fd)
+                mode = 0o600
+            fd, tmp = tempfile.mkstemp(
+                dir=directory,
+                prefix=os.path.basename(self.path) + ".",
+                suffix=".tmp")
+            try:
+                os.fchmod(fd, mode)
+                with os.fdopen(fd, "wb") as f:
+                    f.write(payload)
+                    f.flush()
+                    os.fsync(f.fileno())
+                os.replace(tmp, self.path)
+            except BaseException:
+                try:
+                    os.unlink(tmp)
+                except OSError:
+                    pass
+                raise
+            # The file now holds exactly these bytes, even if
+            # the directory fsync below fails.
+            self._loaded_digest = hashlib.sha256(payload).hexdigest()
+            dir_fd = os.open(directory, os.O_RDONLY)
+            try:
+                os.fsync(dir_fd)
+            finally:
+                os.close(dir_fd)
 
     # -- internals -----------------------------------------------------
 
