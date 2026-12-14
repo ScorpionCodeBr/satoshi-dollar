@@ -1580,6 +1580,114 @@ class TestVerificationClock(unittest.TestCase):
         self.assertEqual(settled["settlement"]["verification_clock"],
                          "wall")
 
+    def _cet_evidence(self, user_paid, hp_paid):
+        outputs = [{"address": vault_address.payout_address(USER_PK),
+                    "sats": user_paid}]
+        if hp_paid is not None:
+            outputs.append(
+                {"address": vault_address.payout_address(HP_PK),
+                 "sats": hp_paid})
+        return {"confirmations": 1,
+                "inputs": [{"txid": "ab" * 32, "vout": 0},
+                           {"txid": "cd" * 32, "vout": 1}],
+                "outputs": outputs}
+
+    def test_confirmed_cet_books_after_freshness_bound(self):
+        # Premise check 2026-12-14: WP5 step 4 attests, broadcasts
+        # the CET, waits >= 1 confirmation, then settles -- but
+        # freshness was judged at booking, and the confirmation
+        # wait alone averages one 600-second block interval, so a
+        # CET confirmed 30 minutes after twap_end could never be
+        # booked. Freshness is the pre-broadcast check (spec
+        # section 5.3); a confirmed CET books with every other
+        # check intact, labelled "confirmed-cet", status clean.
+        wall = int(time.time())
+        led = ledger_mod.Ledger()
+        vid = self.signet_active(led, wall - 7200)
+        att = attestation(vid, 9_900_000, end=wall - 1800)
+        settled, _ = led.settle(
+            vid, att, ORACLE_PK, now=wall, manual=True,
+            cet_txid="ef" * 32,
+            cet_evidence=self._cet_evidence(10_101_010,
+                                            12_121_212 - 212))
+        self.assertEqual(settled["settlement"]["verification_clock"],
+                         "confirmed-cet")
+        self.assertEqual(
+            led.status()["settlement_mismatch_vaults"], [])
+
+    def test_stale_attestation_without_cet_evidence_refused(self):
+        # The waiver is the confirmed CET, not the stale
+        # attestation: no evidence, no booking, state unchanged.
+        wall = int(time.time())
+        led = ledger_mod.Ledger()
+        vid = self.signet_active(led, wall - 7200)
+        att = attestation(vid, 9_900_000, end=wall - 1800)
+        with self.assertRaises(ledger_mod.LedgerError):
+            led.settle(vid, att, ORACLE_PK, now=wall, manual=True)
+        self.assertEqual(led.status(vid)["state"], "ACTIVE")
+
+    def test_stale_attestation_with_bad_cet_evidence_refused(self):
+        # Evidence that does not verify (wrong split) books
+        # nothing: the waiver never stands alone.
+        wall = int(time.time())
+        led = ledger_mod.Ledger()
+        vid = self.signet_active(led, wall - 7200)
+        att = attestation(vid, 9_900_000, end=wall - 1800)
+        with self.assertRaises(ledger_mod.LedgerError):
+            led.settle(
+                vid, att, ORACLE_PK, now=wall, manual=True,
+                cet_txid="ef" * 32,
+                cet_evidence=self._cet_evidence(10_101_010, 1_000_000))
+        self.assertEqual(led.status(vid)["state"], "ACTIVE")
+
+    def test_confirmed_cet_gap_default_books_stale(self):
+        wall = int(time.time())
+        led = ledger_mod.Ledger()
+        led.seed_insurance_fund_sats(2_000_000, now=wall)
+        vid = self.signet_active(led, wall - 7200)
+        default = attestation(vid, 4_000_000, end=wall - 1800,
+                              attestation_type="default")
+        vault, detail = led.gap_default(
+            vid, default, ORACLE_PK, now=wall, cet_txid="ef" * 32,
+            cet_evidence=self._cet_evidence(22_222_222 - 212, None))
+        self.assertEqual(detail["verification_clock"],
+                         "confirmed-cet")
+        self.assertEqual(vault["state"], "DEFAULTED")
+        self.assertEqual(
+            led.status()["settlement_mismatch_vaults"], [])
+
+    def test_confirmed_cet_roll_books_stale(self):
+        wall = int(time.time())
+        led = ledger_mod.Ledger()
+        vid = self.signet_active(led, wall - 7200)
+        att = attestation(vid, 11_700_000, end=wall - 1800,
+                          attestation_type="roll_check")
+        old, new, _detail = led.roll(
+            vid, att, ORACLE_PK, now=wall, cet_txid="ef" * 32,
+            cet_evidence=self._cet_evidence(8_547_009,
+                                            13_675_213 - 212))
+        self.assertEqual(old["settlement"]["verification_clock"],
+                         "confirmed-cet")
+        self.assertEqual(new["state"], "PROPOSED")
+        self.assertEqual(
+            led.status()["settlement_mismatch_vaults"], [])
+
+    def test_confirmed_cet_label_on_fresh_booking_flagged(self):
+        # The writer labels a fresh booking "wall"; relabelling it
+        # "confirmed-cet" is a hand-edit status() must flag.
+        wall = int(time.time())
+        led = ledger_mod.Ledger()
+        vid = self.signet_active(led, wall - 3600)
+        led.settle(vid, attestation(vid, 9_900_000, end=wall),
+                   ORACLE_PK, now=wall, manual=True,
+                   cet_txid="ef" * 32,
+                   cet_evidence=self._cet_evidence(
+                       10_101_010, 12_121_212 - 212))
+        led.data["vaults"][vid]["settlement"][
+            "verification_clock"] = "confirmed-cet"
+        self.assertIn(vid,
+                      led.status()["settlement_mismatch_vaults"])
+
 
 class TestTermsRederivation(unittest.TestCase):
     """Premise check 2026-12-13: derived terms were trusted as

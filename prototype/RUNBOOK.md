@@ -407,6 +407,12 @@ Once coins exist, in order:
    spends exactly the two funding outpoints and pays exactly the
    fee-waterfall split of the CET shares at the payout addresses
    printed by `propose` (implied fee must reproduce the outputs).
+   Broadcast only on a fresh attestation (the 10-minute bound is
+   the pre-broadcast check), but do not re-attest if confirmation
+   carries booking past that bound: the confirmed CET books
+   against the attestation it was broadcast under, labelled
+   `confirmed-cet` -- a fresh attestation at a moved price would
+   mismatch the confirmed split and strand the ledger.
    Verify the on-chain split against
    `simulate.py` within 1 satoshi.
 5. Execute a roll (manual roll at a smaller move for the first run,

@@ -1282,25 +1282,47 @@ class Ledger:
                 or not is_int(price) or price <= 0:
             mismatches.append("attested_price_cents")
             price = price if is_int(price) and price > 0 else p0
+        clock = settlement.get("verification_clock")
+        funding_mode = (vault.get("funding") or {}).get("mode") \
+            if isinstance(vault.get("funding"), dict) else None
+        # A "confirmed-cet" booking verified every attestation
+        # check except freshness at booking time, because the CET
+        # had already confirmed (see _verify_attestation); the
+        # audit re-derives it the same way, judged at twap_end,
+        # and only for a Signet vault carrying CET evidence whose
+        # attestation really was stale at the event time -- the
+        # writer labels a fresh booking "wall", so a confirmed-cet
+        # label on a fresh attestation is a hand-edit.
+        twap_end = attestation.get("twap_end")
+        confirmed_cet = clock == "confirmed-cet"
+        verify_now = twap_end if confirmed_cet \
+            and is_int(twap_end) else first.get("ts")
         pinned = self._pinned_oracle_pubkey(vault)
         if pinned is None \
                 or attestation.get("vault_id") != vault.get("vault_id") \
                 or attestation.get("oracle_set_id") \
                 != vault.get("oracle_set_id") \
                 or not is_int(first.get("ts")) \
+                or not is_int(verify_now) \
                 or not _attestation_verifies(
-                    attestation, pinned, p0, first["ts"]):
+                    attestation, pinned, p0, verify_now):
             mismatches.append("settlement_attestation")
         cet_txid = settlement.get("cet_txid")
         if first.get("txids") != (
                 {"cet": cet_txid} if cet_txid else {}):
             mismatches.append("cet_txid")
-        clock = settlement.get("verification_clock")
-        funding_mode = (vault.get("funding") or {}).get("mode") \
-            if isinstance(vault.get("funding"), dict) else None
-        if clock not in ("wall", "rehearsal-fixture") \
+        if clock not in ("wall", "rehearsal-fixture",
+                         "confirmed-cet") \
                 or (clock == "rehearsal-fixture"
-                    and funding_mode != "offline-fixture"):
+                    and funding_mode != "offline-fixture") \
+                or (confirmed_cet and (
+                    funding_mode != "signet"
+                    or not isinstance(
+                        settlement.get("cet_evidence"), dict)
+                    or not is_int(twap_end)
+                    or not is_int(first.get("ts"))
+                    or first["ts"] - twap_end
+                    <= oracle.FRESHNESS_SECONDS)):
             mismatches.append("verification_clock")
         event_ts = max(
             (e["ts"] for e in (first, second) if is_int(e.get("ts"))),
@@ -1717,7 +1739,7 @@ class Ledger:
         return "rehearsal-fixture"
 
     def _verify_attestation(self, vault, attestation, oracle_pubkey32, now,
-                            allowed_types):
+                            allowed_types, confirmed_cet=False):
         # The attestation type is part of the authorization, not a
         # label: a routine hourly `roll_check` must never settle a
         # vault, and a `default` attestation authorizes only the
@@ -1750,6 +1772,42 @@ class Ledger:
             raise LedgerError(
                 "oracle pubkey does not match the key pinned at propose")
         clock = self._require_clock(vault, now)
+        # Freshness is a pre-broadcast check (spec section 5.3: all
+        # four checks pass before a CET is broadcast), not a
+        # booking check. Premise check 2026-12-14: WP5 step 4 is
+        # attest -> broadcast CET -> wait >= 1 confirmation ->
+        # settle, but the 10-minute freshness bound was judged at
+        # booking time, and the confirmation wait alone averages
+        # one 600-second block interval -- a CET broadcast on a
+        # fresh attestation and confirmed half an hour after
+        # twap_end could never be booked, stranding the ledger
+        # ACTIVE while the lock had already paid out, and a fresh
+        # attestation at a moved price mismatches the confirmed
+        # split. When the caller carries CET evidence for a
+        # Signet-funded vault, every check except freshness still
+        # applies (signature, type, vault binding, window shape,
+        # sources, price domain, twap_end not in the future), the
+        # rehearsal-clock refusal above still applies, and the
+        # caller must still verify that evidence -- exact funding
+        # outpoints, exact split, agreed fee, >= 1 confirmation --
+        # before any transition, so the waiver alone books
+        # nothing. The record is labelled "confirmed-cet" so the
+        # audit can tell a post-confirmation booking from a fresh
+        # one. Fixture vaults never waive: no chain executed
+        # anything, and the rehearsal clock covers them.
+        mode = (vault.get("funding") or {}).get("mode")
+        twap_end = attestation.get("twap_end")
+        booking_now = self._effective_now(now)
+        if confirmed_cet and mode == "signet" \
+                and isinstance(twap_end, int) \
+                and not isinstance(twap_end, bool) \
+                and booking_now - twap_end > oracle.FRESHNESS_SECONDS:
+            failures = oracle.verify_attestation(
+                attestation, pinned, vault["p0_cents"], now=twap_end)
+            if failures:
+                raise LedgerError(
+                    "attestation rejected: " + "; ".join(failures))
+            return "confirmed-cet"
         failures = oracle.verify_attestation(
             attestation, pinned, vault["p0_cents"], now=now)
         if failures:
@@ -2062,7 +2120,8 @@ class Ledger:
         allowed = ({"settlement"} if action == "redeem"
                    else {"maturity", "settlement"})
         clock = self._verify_attestation(
-            vault, attestation, oracle_pubkey32, now, allowed)
+            vault, attestation, oracle_pubkey32, now, allowed,
+            confirmed_cet=cet_evidence is not None)
         trigger = self._require_trigger(vault, attestation, now,
                                         action=action, manual=manual)
         p1_cents = attestation["price_usd_cents"]
@@ -2712,7 +2771,8 @@ class Ledger:
                 "gap_default needs a 'default' attestation, not "
                 f"{attestation.get('attestation_type')!r}")
         clock = self._verify_attestation(
-            vault, attestation, oracle_pubkey32, now, {"default"})
+            vault, attestation, oracle_pubkey32, now, {"default"},
+            confirmed_cet=cet_evidence is not None)
         # The floor CET pays the user the whole vault total, HP 0;
         # the fund draw below is accounting on top of it and must
         # not happen against an unproven CET (see
@@ -2806,7 +2866,8 @@ class Ledger:
         self._require_refund(vault)
         clock = self._verify_attestation(
             vault, attestation, oracle_pubkey32, now,
-            {"roll_check", "settlement", "maturity"})
+            {"roll_check", "settlement", "maturity"},
+            confirmed_cet=cet_evidence is not None)
         trigger = self._require_trigger(vault, attestation, now,
                                         action="roll", manual=manual)
         p1_cents = attestation["price_usd_cents"]

@@ -1501,6 +1501,29 @@ value, before any request. 128 CLI tests (was 126); both
 WP5 wallets re-checked 0/0, tip height 335125. WP5 itself
 still needs faucet coins.
 
+**Confirmed-CET booking gate DONE 2026-12-14**
+(`prototype/cli/ledger.py` `_verify_attestation`): premise
+finding — WP5 step 4 is attest → broadcast CET → wait ≥ 1
+confirmation → settle, but the 10-minute attestation freshness
+bound (spec §5.3) was judged at booking time, and the
+confirmation wait alone averages one 600-second block interval,
+so a CET broadcast on a fresh attestation and confirmed 30
+minutes after `twap_end` could never be booked (reproduced):
+the ledger stayed ACTIVE while the lock had already paid out,
+and re-attesting at a moved price mismatches the confirmed
+split. Freshness is the pre-broadcast check; a Signet vault
+carrying CET evidence now books past the bound with every other
+check intact (signature, type, vault binding, window shape,
+sources, price domain, not-future, rehearsal-clock refusal),
+the evidence still verified exactly before any transition, and
+the record labelled `confirmed-cet` — `status()` re-derives it
+the same way and flags the label on a fresh booking, a fixture
+vault, or a record without evidence. Settle/redeem, gap-default
+and roll all take the same path; no evidence or bad evidence
+still refuses. 134 CLI tests (was 128); both WP5 wallets
+re-checked 0/0, tip height 335130. WP5 itself still needs
+faucet coins.
+
 ### WP6 — Gap-crash and insurance-fund draw demonstration
 
 Demonstrate the failure path that the fund exists for, on the local ledger

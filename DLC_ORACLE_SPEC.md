@@ -506,6 +506,16 @@ on a 3-day-old attestation replayed with `now=twap_end`, and another
 settled fee-free a week before maturity with `now=maturity_at`; the Phase 1
 ledger now accepts a rehearsal clock far from wall time only for
 offline-fixture vaults and records which clock verified each settlement).
+Freshness gates the broadcast, not the booking: once the CET has
+confirmed on Signet, the ledger books it against the attestation it was
+broadcast under even if the confirmation wait carried booking past the
+10-minute bound (premise check 2026-12-14: judging freshness at booking
+made the attest → broadcast → wait-for-confirmation → settle sequence
+unbookable whenever confirmation took over ~10 minutes, stranding the
+ledger while the lock had already paid out). Every other check still
+applies, the CET evidence must verify exactly (funding outpoints, split,
+agreed fee, ≥ 1 confirmation), and the record is labelled
+`confirmed-cet` so the audit distinguishes it from a fresh booking.
 
 **Price attestation vs outcome attestation.** The §5.3 message above is
 price *evidence*; by itself it unlocks no CET. What unlocks a CET is the
