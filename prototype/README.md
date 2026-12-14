@@ -650,6 +650,21 @@ prototype/
   bounded binary lines decoded strictly. WP5 itself still
   needs faucet coins.
 
+- **Network gate: done 2026-12-14**
+  (`satd-vault/src/tx.rs` `hrp_for`, `cli/vault_address.py`
+  `bech32m_segwit_address`, 105 CLI / 71 Rust tests). Phase 1
+  is Signet only and the example CLI refused other networks,
+  but the libraries did not: Rust `funding_address` returned
+  the vault's `bc1p...` mainnet address (a test pinned it)
+  and accepted testnet/testnet4, and the Python bech32m
+  helper minted any hrp, version-0 programs under bech32m
+  encoding, and empty/short programs (all reproduced). The
+  scriptPubKey is network-independent, so the mainnet form
+  is one hrp swap from the Signet form. Rust now addresses
+  Signet and regtest only; Python accepts exactly `tb`,
+  witness version 1, and a 32-byte program. WP5 itself still
+  needs faucet coins.
+
 ## Build and test
 
 ```bash

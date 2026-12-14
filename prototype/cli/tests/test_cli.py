@@ -233,6 +233,29 @@ class TestFundingBinding(unittest.TestCase):
         self.assertEqual(led.status()["unbound_vaults"], [])
         self.assertEqual(led.status()["duplicate_txids"], [])
 
+    def test_address_encoder_refuses_non_signet_shapes(self):
+        # Network gate: the bech32m helper is the one place the
+        # Python side turns a witness program into an address
+        # string. It previously minted a mainnet "bc1p..." form
+        # of a vault address, a version-0 program under bech32m
+        # encoding (version 0 is bech32), and empty/short
+        # programs -- all plausible-looking strings. Phase 1 is
+        # Signet P2TR only.
+        program = bytes(32)
+        golden = vault_address.bech32m_segwit_address("tb", 1, program)
+        self.assertTrue(golden.startswith("tb1p"))
+        for hrp, version, prog in (
+                ("bc", 1, program),      # mainnet
+                ("bcrt", 1, program),    # regtest is Rust-side only
+                ("tb", 0, bytes(20)),    # v0 is bech32, not bech32m
+                ("tb", True, program),   # bool is not version 1
+                ("tb", 1, b""),          # empty program
+                ("tb", 1, bytes(31)),    # short program
+                ("tb", 1, bytes(33)),    # long program
+                ("tb", 1, "00" * 32)):   # hex text, not bytes
+            with self.assertRaises(vault_address.VaultAddressError):
+                vault_address.bech32m_segwit_address(hrp, version, prog)
+
     def test_propose_rejects_identical_and_non_point_keys(self):
         led = ledger_mod.Ledger()
         with self.assertRaises(ledger_mod.LedgerError):  # user == HP

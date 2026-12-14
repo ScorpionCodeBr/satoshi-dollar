@@ -201,8 +201,30 @@ def _convertbits(data, frombits, tobits):
 
 
 def bech32m_segwit_address(hrp, witness_version, program):
-    """BIP 350 bech32m address for a witness program."""
-    data = [witness_version] + _convertbits(program, 8, 5)
+    """BIP 350 bech32m address for a Signet P2TR witness program.
+
+    Phase 1 is Signet only (PHASE1_PLAN.md section 2), and this
+    helper is the one place the Python side turns a witness
+    program into an address string, so it refuses every other
+    shape instead of minting it: a mainnet hrp ("bc") would hand
+    the operator a real-money address for the unaudited 2-of-2
+    vault, witness version 0 is bech32 (not bech32m) encoding,
+    and a P2TR program is exactly 32 bytes. All three were
+    previously accepted and produced plausible-looking strings.
+    """
+    if hrp != "tb":
+        raise VaultAddressError(
+            f"hrp {hrp!r} refused: Phase 1 addresses Signet "
+            "('tb') only, never mainnet")
+    if type(witness_version) is not int or witness_version != 1:
+        raise VaultAddressError(
+            "witness version must be 1 (P2TR); version 0 is "
+            "bech32, not bech32m")
+    if not isinstance(program, (bytes, bytearray)) \
+            or len(program) != 32:
+        raise VaultAddressError(
+            "P2TR witness program must be exactly 32 bytes")
+    data = [witness_version] + _convertbits(bytes(program), 8, 5)
     hrp_expanded = [ord(c) >> 5 for c in hrp] + [0] + \
         [ord(c) & 31 for c in hrp]
     polymod = _bech32_polymod(hrp_expanded + data + [0] * 6) ^ \

@@ -324,7 +324,7 @@ now flags `refund_mismatch_vaults`.
 
 ```
 cd prototype/cli
-python3 -m unittest discover -s tests -v   # 97 tests, no network
+python3 -m unittest discover -s tests -v   # 105 tests, no network
 ```
 
 Test keys in the tests are the integers 1, 2, 3 as secrets — public,

@@ -1370,6 +1370,32 @@ itself still needs faucet coins (environment check green
 2026-12-14; node at Signet block 0, `satd-user` / `satd-hp`
 loaded, balances 0 sats both sides).
 
+**Network gate DONE 2026-12-14**
+(`prototype/satd-vault/src/tx.rs` `hrp_for` /
+`prototype/cli/vault_address.py` `bech32m_segwit_address`):
+premise finding — Phase 1 is Signet only (section 2: no real
+BTC, no mainnet transaction), and the example CLI refused
+every network but regtest/signet, but the libraries under it
+did not: Rust `funding_address(internal, Network::Bitcoin)`
+returned the vault's `bc1p...` mainnet address (a test even
+pinned it), testnet/testnet4 were accepted too, and the
+Python bech32m helper minted any hrp, a version-0 program
+under bech32m encoding (version 0 is bech32), and
+empty/short programs — all plausible-looking strings
+(reproduced). The scriptPubKey is network-independent, so
+the mainnet form is one hrp swap from the Signet form;
+handing an operator that string invites locking real BTC
+behind the unaudited 2-of-2. Rust now addresses Signet and
+regtest (the local rehearsal) only and refuses
+Bitcoin/Testnet/Testnet4 at `funding_address` /
+`vault_funding_address`; the BIP 341 vector is pinned by
+its scriptPubKey instead of its mainnet address. Python
+accepts exactly hrp `tb`, witness version 1 (not `True`),
+and a 32-byte program. 105 CLI tests (was 104), 71 Rust
+tests. WP5 itself still needs faucet coins (environment
+check green 2026-12-14; node at Signet block 0,
+`satd-user` / `satd-hp` loaded, balances 0 sats both sides).
+
 ### WP6 — Gap-crash and insurance-fund draw demonstration
 
 Demonstrate the failure path that the fund exists for, on the local ledger

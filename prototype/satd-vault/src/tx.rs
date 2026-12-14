@@ -191,21 +191,33 @@ pub fn aggregate_internal_key(
         .map_err(|e| TxError::InvalidKeys(format!("aggregate key is not x-only: {e}")))
 }
 
-/// Human-readable part for a network: Signet and testnet share "tb".
-fn hrp_for(network: Network) -> KnownHrp {
+/// Human-readable part for a Phase 1 network. Signet is the only
+/// public network this prototype may address; regtest exists for
+/// the local WP5 rehearsal. Mainnet and the testnets are refused
+/// here, at the library boundary, not only in the example CLI:
+/// the scriptPubKey is network-independent, so a `bc1p...` form of
+/// a vault address is one hrp swap away, and handing an operator
+/// a mainnet address for an unaudited 2-of-2 prototype invites
+/// locking real BTC behind it (Phase 1: Signet only, no real
+/// funds — PHASE1_PLAN.md section 2).
+fn hrp_for(network: Network) -> Result<KnownHrp, TxError> {
     match network {
-        Network::Bitcoin => KnownHrp::Mainnet,
-        Network::Testnet | Network::Testnet4 | Network::Signet => KnownHrp::Testnets,
-        Network::Regtest => KnownHrp::Regtest,
+        Network::Signet => Ok(KnownHrp::Testnets),
+        Network::Regtest => Ok(KnownHrp::Regtest),
+        other => Err(TxError::InvalidTransaction(format!(
+            "network {other:?} refused: Phase 1 addresses Signet \
+             (regtest rehearsal only), never mainnet or testnet"
+        ))),
     }
 }
 
-/// Bech32m P2TR funding address for a vault internal key on the
-/// given network (Signet for Phase 1).
+/// Bech32m P2TR funding address for a vault internal key.
+/// `network` must be Signet (Phase 1) or regtest (local
+/// rehearsal); every other network is refused (see `hrp_for`).
 pub fn funding_address(internal: &XOnlyPublicKey, network: Network) -> Result<Address, TxError> {
     let secp = bitcoin::secp256k1::Secp256k1::new();
     let untweaked = to_untweaked(internal)?;
-    Ok(Address::p2tr(&secp, untweaked, None, hrp_for(network)))
+    Ok(Address::p2tr(&secp, untweaked, None, hrp_for(network)?))
 }
 
 /// P2TR scriptPubKey for a key-path-only output keyed to `internal`.
@@ -4077,8 +4089,6 @@ mod tests {
     const VECTOR_TWEAKED: &str = "53a1f6e454df1aa2776a2814a721372d6258050de330b3c6d10ee8f4e0dda343";
     const VECTOR_SCRIPT_PUBKEY: &str =
         "512053a1f6e454df1aa2776a2814a721372d6258050de330b3c6d10ee8f4e0dda343";
-    const VECTOR_MAINNET_ADDRESS: &str =
-        "bc1p2wsldez5mud2yam29q22wgfh9439spgduvct83k3pm50fcxa5dps59h4z5";
 
     /// Canonical funding outpoint for the tests: a fixed fake txid
     /// (the CETs here are built offline and never broadcast).
@@ -4183,13 +4193,19 @@ mod tests {
             "bitcoin-crate tweak must match the BIP 341 vector"
         );
 
-        // The mainnet address and scriptPubKey reproduce the vector.
-        let address = funding_address(&internal, Network::Bitcoin).expect("address works");
-        assert_eq!(address.to_string(), VECTOR_MAINNET_ADDRESS);
+        // The scriptPubKey reproduces the vector. The vector's
+        // address is mainnet form; Phase 1 refuses to derive it
+        // (network gate), and the scriptPubKey — the part that
+        // commits to the output key — is network-independent.
+        let script = p2tr_script_pubkey(&internal).expect("script works");
         assert_eq!(
-            hex::encode(address.script_pubkey().as_bytes()),
+            hex::encode(script.as_bytes()),
             VECTOR_SCRIPT_PUBKEY,
             "scriptPubKey is OP_1 <32-byte output key>"
+        );
+        assert!(
+            funding_address(&internal, Network::Bitcoin).is_err(),
+            "mainnet address derivation is refused in Phase 1"
         );
     }
 
@@ -4243,12 +4259,26 @@ mod tests {
             "funding address golden (Python vault_address.py)"
         );
 
-        // The same vault on mainnet differs only in the human-readable part.
-        let mainnet = funding_address(&internal, Network::Bitcoin).expect("address works");
-        assert!(mainnet.to_string().starts_with("bc1p"));
+        // Network gate: the scriptPubKey is network-independent,
+        // so the mainnet/testnet forms differ only in the hrp —
+        // which is exactly why the library refuses to derive
+        // them. Signet and the regtest rehearsal are the only
+        // networks Phase 1 addresses.
+        for refused in [Network::Bitcoin, Network::Testnet, Network::Testnet4] {
+            assert!(
+                funding_address(&internal, refused).is_err(),
+                "{refused:?} address derivation is refused"
+            );
+            assert!(
+                vault_funding_address(&canonical_terms(), refused).is_err(),
+                "{refused:?} vault address derivation is refused"
+            );
+        }
+        let regtest = funding_address(&internal, Network::Regtest).expect("regtest works");
+        assert!(regtest.to_string().starts_with("bcrt1p"));
         assert_eq!(
             signet.script_pubkey().as_bytes(),
-            mainnet.script_pubkey().as_bytes(),
+            regtest.script_pubkey().as_bytes(),
             "the witness program is network-independent; only the hrp changes"
         );
 
