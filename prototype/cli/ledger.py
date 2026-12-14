@@ -3539,13 +3539,94 @@ class Ledger:
         self.save()
         return vault
 
+    def _vault_audit(self, key, v, booked=None):
+        """Audit flags for one vault record, in the same categories
+        the aggregate status() lists vaults under, plus the
+        duplicate txids this vault is a holder of. Never raises on
+        a hand-edited record: the checkers flag, they do not crash.
+        """
+        if booked is None:
+            booked = self._booked_txids()
+        duplicate_txids = sorted(
+            txid for txid, holders in booked.items()
+            if len(holders) > 1
+            and any(holder == key or holder == v.get("vault_id")
+                    for holder, _role in holders))
+        flags = []
+        if key in self._unaudited_vaults():
+            flags.append("unaudited_fields")
+        if duplicate_txids:
+            flags.append("duplicate_txids")
+        if not v.get("funding_address"):
+            flags.append("unbound")
+        if self._pinned_oracle_pubkey(v) is None:
+            flags.append("oracle_unpinned")
+        if self._terms_mismatches(v):
+            flags.append("terms_mismatch")
+        # Signet-funded vault settled/defaulted with no CET
+        # evidence: the ledger says settled, nothing proves the
+        # lock was spent on the recorded split.
+        if v.get("state") in ("SETTLED", "DEFAULTED") \
+                and isinstance(v.get("funding"), dict) \
+                and v["funding"].get("mode") == "signet" \
+                and not (isinstance(v.get("settlement"), dict)
+                         and v["settlement"].get("cet_evidence")):
+            flags.append("settled_without_cet_evidence")
+        if self._funding_mismatches(v):
+            flags.append("funding_mismatch")
+        if self._activation_mismatches(v):
+            flags.append("activation_mismatch")
+        if self._settlement_mismatches(v):
+            flags.append("settlement_mismatch")
+        if self._refund_mismatches(v):
+            flags.append("refund_mismatch")
+        return flags, duplicate_txids
+
     def status(self, vault_id_hex=None):
         if vault_id_hex:
-            return self._vault(vault_id_hex)
+            # Premise check 2026-12-14 (single-vault status gate):
+            # this returned the raw record -- a live reference, with
+            # none of the aggregate audit flags -- so `status <id>`
+            # printed a hand-edited settlement split (user_sats
+            # edited to the whole vault total) as clean evidence
+            # while the aggregate status flagged the same vault,
+            # and mutating the returned dict edited the ledger
+            # itself. The operator checking one WP5 vault is
+            # exactly who must see the flags: return a copy of the
+            # record carrying an "audit" verdict re-derived by the
+            # same checkers the aggregate lists use. A hand-added
+            # "audit" field in the record is unaudited content; it
+            # is flagged and overwritten in the copy, never trusted.
+            vault = self._vault(vault_id_hex)
+            flags, duplicate_txids = self._vault_audit(
+                vault_id_hex, vault)
+            ledger_flags = []
+            if self._unaudited_event_count():
+                ledger_flags.append("unaudited_events")
+            if self._insurance_fund_cents_mismatch():
+                ledger_flags.append("insurance_fund_cents_mismatch")
+            if self._insurance_fund_sats_mismatch():
+                ledger_flags.append("insurance_fund_sats_mismatch")
+            record = copy.deepcopy(vault)
+            record["audit"] = {
+                "clean": not flags and not ledger_flags,
+                "flags": flags,
+                "duplicate_txids": duplicate_txids,
+                "ledger_flags": ledger_flags,
+            }
+            return record
         # A non-object or field-missing record is flagged below,
         # never a crash: read it as {} under its dict key.
         records = [(key, v if isinstance(v, dict) else {})
                    for key, v in self.data["vaults"].items()]
+        booked = self._booked_txids()
+        audits = {key: self._vault_audit(key, v, booked)[0]
+                  for key, v in records}
+
+        def listed(flag):
+            return sorted(key for key, _v in records
+                          if flag in audits[key])
+
         return {
             "vaults": [
                 {"vault_id": v.get("vault_id", key),
@@ -3562,60 +3643,39 @@ class Ledger:
             # vault): operations refuse, cancel stays the safe
             # exit, and the flag never clears on its own
             # (premise check 2026-12-13).
-            "unaudited_field_vaults": self._unaudited_vaults(),
+            "unaudited_field_vaults": listed("unaudited_fields"),
             "unaudited_events": self._unaudited_event_count(),
             # Pre-guard or hand-edited state can still hold a txid
             # booked twice, or a vault with no bound funding address;
             # surface both instead of letting status look clean.
             "duplicate_txids": sorted(
-                txid for txid, holders in self._booked_txids().items()
+                txid for txid, holders in booked.items()
                 if len(holders) > 1),
-            "unbound_vaults": sorted(
-                key for key, v in records
-                if not v.get("funding_address")),
-            "oracle_unpinned_vaults": sorted(
-                key for key, v in records
-                if self._pinned_oracle_pubkey(v) is None),
+            "unbound_vaults": listed("unbound"),
+            "oracle_unpinned_vaults": listed("oracle_unpinned"),
             # Recorded terms that do not re-derive from the
             # primitive fields (hand-edited collateral/mint/price/
             # maturity/addresses): fund/activate/settle/roll/
             # gap-default refuse these vaults (premise check
             # 2026-12-13).
-            "terms_mismatch_vaults": sorted(
-                key for key, v in records
-                if self._terms_mismatches(v)),
-            # Signet-funded vaults settled/defaulted before CET
-            # evidence was required (or hand-edited that way): the
-            # ledger says settled, nothing proves the lock was
-            # spent on the recorded split.
-            "settled_without_cet_evidence_vaults": sorted(
-                key for key, v in records
-                if v.get("state") in ("SETTLED", "DEFAULTED")
-                and isinstance(v.get("funding"), dict)
-                and v["funding"].get("mode") == "signet"
-                and not (isinstance(v.get("settlement"), dict)
-                         and v["settlement"].get("cet_evidence"))),
+            "terms_mismatch_vaults": listed("terms_mismatch"),
+            "settled_without_cet_evidence_vaults":
+                listed("settled_without_cet_evidence"),
             # Funding records that do not re-derive from the state,
             # terms, and transition log (state edited to FUNDED with
             # no lock, signet mode downgraded to offline-fixture,
             # txids/outputs edited): activate/settle/roll/
             # gap-default refuse these vaults (premise check
             # 2026-12-13).
-            "funding_mismatch_vaults": sorted(
-                key for key, v in records
-                if self._funding_mismatches(v)),
+            "funding_mismatch_vaults": listed("funding_mismatch"),
             # Mint/fee accounting that does not re-derive from the
             # state, mint, and transition log (state edited to
             # ACTIVE with nothing minted, minted amount or fee
             # entries edited): fund/activate/accrue/settle/roll/
             # gap-default refuse these vaults (premise check
             # 2026-12-13).
-            "activation_mismatch_vaults": sorted(
-                key for key, v in records
-                if self._activation_mismatches(v)),
-            # Fee-income fund balance that is not the sum of the
-            # booked fee shares: fee-charging operations refuse
-            # until it re-derives.
+            "activation_mismatch_vaults":
+                listed("activation_mismatch"),
             # Settlement records that do not re-derive from the
             # state, terms, transition log, pinned attestation,
             # CET evidence, roll successor, and haircut record
@@ -3623,17 +3683,17 @@ class Ledger:
             # roll lineage): fund/activate/accrue/settle/roll/
             # gap-default refuse these vaults (premise check
             # 2026-12-13).
-            "settlement_mismatch_vaults": sorted(
-                key for key, v in records
-                if self._settlement_mismatches(v)),
+            "settlement_mismatch_vaults":
+                listed("settlement_mismatch"),
             # Cancellation/refund records that do not re-derive
             # (FUNDED cancelled with no refund evidence or before
             # the maturity + 7 day unlock, refund split edited):
             # operations refuse these vaults (premise check
             # 2026-12-13).
-            "refund_mismatch_vaults": sorted(
-                key for key, v in records
-                if self._refund_mismatches(v)),
+            "refund_mismatch_vaults": listed("refund_mismatch"),
+            # Fee-income fund balance that is not the sum of the
+            # booked fee shares: fee-charging operations refuse
+            # until it re-derives.
             "insurance_fund_cents_mismatch":
                 self._insurance_fund_cents_mismatch(),
             # BTC fund balance that is not recorded seeds minus

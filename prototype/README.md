@@ -875,6 +875,19 @@ prototype/
   refuses. Without `fcntl` signing refuses rather than
   running unlocked. WP5 still needs faucet coins.
 
+- **Single-vault status gate: done 2026-12-14**
+  (`cli/ledger.py`, 153 CLI tests). Aggregate `status`
+  re-derives every audit flag, but `status <vault_id>`
+  returned the raw record -- a live reference, no flags --
+  so a hand-edited settlement split (user_sats edited to
+  the whole vault total) printed as clean evidence for the
+  one vault the operator checked, while the aggregate
+  flagged it (reproduced). Single-vault status now returns
+  a copy carrying an `audit` verdict from the same
+  checkers the aggregate lists use; a planted `audit`
+  field is flagged and overwritten, never trusted. WP5
+  still needs faucet coins.
+
 ## Build and test
 
 ```bash

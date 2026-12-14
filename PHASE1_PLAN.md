@@ -1743,6 +1743,23 @@ before any write. 151 CLI tests (was 150); the pinned public
 Signet API timed out again, so the WP5 wallets were not
 re-checked. WP5 itself still needs faucet coins.
 
+**Single-vault status gate DONE 2026-12-14** (CLI `ledger.py`):
+the aggregate `status` re-derives every audit flag, but
+`status <vault_id>` returned the raw record -- a live
+reference with no flags at all -- so the operator checking
+one WP5 vault saw a hand-edited settlement split (user_sats
+edited to the whole 22,222,222-sat total) printed as clean
+evidence while the aggregate flagged the same vault
+(reproduced), and mutating the returned dict edited the
+ledger itself. Single-vault status now returns a copy of
+the record carrying an `audit` verdict (`clean`, `flags`,
+`duplicate_txids`, `ledger_flags`) re-derived by the same
+checkers the aggregate lists use -- one `_vault_audit`
+helper feeds both, so the verdicts cannot drift -- and a
+hand-planted `audit` field is flagged as unaudited content
+and overwritten, never trusted. 153 CLI tests (was 151).
+WP5 itself still needs faucet coins.
+
 ### WP6 — Gap-crash and insurance-fund draw demonstration
 
 Demonstrate the failure path that the fund exists for, on the local ledger

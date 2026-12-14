@@ -1874,7 +1874,9 @@ class TestTermsRederivation(unittest.TestCase):
         self.assertEqual(led.status()["terms_mismatch_vaults"], [vid])
         # Cancel stays available: the safe exit for a bad record.
         led.cancel(vid, now=CREATED)
-        self.assertEqual(record["state"], "CANCELLED")
+        # status(vid) is a copy (single-vault status gate), so
+        # re-read it rather than watching the earlier dict change.
+        self.assertEqual(led.status(vid)["state"], "CANCELLED")
 
     def test_edited_mint_refused_at_settle_and_gap_default(self):
         led = ledger_mod.Ledger()
@@ -1960,7 +1962,9 @@ class TestFundingRecordRederivation(unittest.TestCase):
         self.assertEqual(led.data["insurance_fund_cents"], 0)
         # Cancel stays available: the safe exit for a bad record.
         led.cancel(vid, now=CREATED)
-        self.assertEqual(record["state"], "CANCELLED")
+        # status(vid) is a copy (single-vault status gate), so
+        # re-read it rather than watching the earlier dict change.
+        self.assertEqual(led.status(vid)["state"], "CANCELLED")
 
     def test_signet_mode_downgrade_cannot_redeem(self):
         led = ledger_mod.Ledger()
@@ -4832,6 +4836,50 @@ class TestCliRecordShapeGate(unittest.TestCase):
         address, sats = satd_mod._expected_funding(led, vid)
         self.assertEqual(sats, 11_111_111)
         self.assertTrue(address.startswith("tb1p"))
+
+
+class TestSingleVaultStatusGate(unittest.TestCase):
+    """Premise check 2026-12-14: status(vault_id) returned the raw
+    record -- a live reference with none of the aggregate audit
+    flags -- so `status <id>` printed a hand-edited settlement
+    split as clean evidence while aggregate status flagged the
+    same vault. Single-vault status now carries the same
+    re-derived audit verdict, on a copy."""
+
+    def test_edited_settlement_flagged_in_single_vault_status(self):
+        led = ledger_mod.Ledger()
+        vault = active_vault(led)
+        vid = vault["vault_id"]
+        # A clean vault audits clean, with no flags.
+        self.assertEqual(led.status(vid)["audit"],
+                         {"clean": True, "flags": [],
+                          "duplicate_txids": [], "ledger_flags": []})
+        led.settle(vid, attestation=attestation(vid, 9_900_000),
+                   oracle_pubkey32=ORACLE_PK, now=CREATED + 3600,
+                   manual=True)
+        # Hand-edit the booked split: the user gets everything.
+        cet = led.data["vaults"][vid]["settlement"]["cet"]
+        cet["user_sats"] = 22_222_222
+        cet["hp_sats"] = 0
+        single = led.status(vid)
+        self.assertFalse(single["audit"]["clean"])
+        self.assertIn("settlement_mismatch", single["audit"]["flags"])
+        # The aggregate and single-vault verdicts agree.
+        self.assertEqual(led.status()["settlement_mismatch_vaults"],
+                         [vid])
+        # The returned record is a copy: mutating it does not edit
+        # the ledger.
+        single["state"] = "ACTIVE"
+        self.assertEqual(led.data["vaults"][vid]["state"], "SETTLED")
+
+    def test_planted_audit_field_is_flagged_not_trusted(self):
+        led = ledger_mod.Ledger()
+        vault = active_vault(led)
+        vid = vault["vault_id"]
+        led.data["vaults"][vid]["audit"] = {"clean": True, "flags": []}
+        audit = led.status(vid)["audit"]
+        self.assertFalse(audit["clean"])
+        self.assertIn("unaudited_fields", audit["flags"])
 
 
 class TestRunbookWalkthrough(unittest.TestCase):
