@@ -120,6 +120,25 @@ def _strict_json_object(pairs):
     return obj
 
 
+def _load_json_file(path, what):
+    """A public attestation/announcement file, strictly.
+
+    Premise check 2026-12-13: `verify` and `verify-outcome` used a
+    plain json.load, so a file carrying the attested price (or the
+    announcement nonce) twice verified at whichever value came
+    last -- the file a reader inspected was not necessarily the
+    file that verified -- and a malformed file crashed with a
+    traceback instead of an INVALID verdict."""
+    try:
+        with open(path) as f:
+            return json.load(
+                f, object_pairs_hook=_strict_json_object,
+                parse_constant=_reject_json_constant)
+    except (OSError, ValueError) as exc:
+        print(f"INVALID: cannot read {what} file {path}: {exc}")
+        sys.exit(1)
+
+
 def _load_samples():
     """Samples from samples.jsonl, exactly as written or refused.
 
@@ -247,7 +266,7 @@ def cmd_sample(_args):
         "fallback": fallback,
     }
     with open(SAMPLES_FILE, "a") as f:
-        f.write(json.dumps(row) + "\n")
+        f.write(json.dumps(row, allow_nan=False) + "\n")
     print(f"sample ts={now} median=${price:,.2f} kept={kept} "
           f"discarded={discarded} fallback={fallback}")
 
@@ -265,7 +284,7 @@ def cmd_bootstrap(args):
     with open(SAMPLES_FILE, "w") as f:
         for ts, price in window:
             row = {"ts": ts, "median_usd": price, "source": "candle-bootstrap"}
-            f.write(json.dumps(row) + "\n")
+            f.write(json.dumps(row, allow_nan=False) + "\n")
     skipped = [e for e in evidence if e.get("skipped")]
     print(f"bootstrapped {len(window)} per-minute medians "
           f"({start}..{end}), {len(skipped)} minutes skipped in the fetch")
@@ -341,7 +360,7 @@ def cmd_attest(args):
     }
     path = os.path.join(RUNS_DIR, f"attestation-{stamp}.json")
     with open(path, "w") as f:
-        json.dump(evidence, f, indent=2, sort_keys=True)
+        json.dump(evidence, f, indent=2, sort_keys=True, allow_nan=False)
     print(f"attested TWAP (1h):  ${twap_1h:,.2f}")
     print(f"attested TWAP (15m): ${twap_15m:,.2f} (logged only, not for settlement)")
     print(f"price: ${price_cents / 100:,.2f}  vault P0: ${p0_cents / 100:,.2f}")
@@ -351,10 +370,14 @@ def cmd_attest(args):
 
 
 def cmd_verify(args):
-    with open(args.file) as f:
-        data = json.load(f)
-    attestation = data.get("attestation", data)
-    pub = bytes.fromhex(args.oracle_pubkey)
+    data = _load_json_file(args.file, "attestation")
+    attestation = data.get("attestation", data) \
+        if isinstance(data, dict) else data
+    try:
+        pub = bytes.fromhex(args.oracle_pubkey)
+    except ValueError:
+        print("INVALID: --oracle-pubkey is not hex")
+        sys.exit(1)
     failures = oracle.verify_attestation(attestation, pub, args.p0_cents)
     if failures:
         print("INVALID:")
@@ -625,7 +648,7 @@ def cmd_attest_outcome(args):
     out = os.path.join(
         RUNS_DIR, f"outcome-{args.vault_id.lower()[:16]}-{stamp}.json")
     with open(out, "w") as f:
-        json.dump(evidence, f, indent=2, sort_keys=True)
+        json.dump(evidence, f, indent=2, sort_keys=True, allow_nan=False)
     print(f"attested price: ${price_cents / 100:,.2f} ({price_source})")
     print(f"CET step {outcome['cet_step']} "
           f"({outcome['price_bps']} bps, grid "
@@ -636,12 +659,10 @@ def cmd_attest_outcome(args):
 
 
 def cmd_verify_outcome(args):
-    with open(args.file) as f:
-        data = json.load(f)
+    data = _load_json_file(args.file, "outcome attestation")
     outcome = data.get("outcome_attestation", data) \
         if isinstance(data, dict) else data
-    with open(args.announcement) as f:
-        announcement = json.load(f)
+    announcement = _load_json_file(args.announcement, "announcement")
     announcement = announcement.get("announcement", announcement) \
         if isinstance(announcement, dict) else announcement
     failures = oracle.verify_outcome_attestation(

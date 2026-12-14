@@ -498,6 +498,23 @@ prototype/
   creates the state exclusively and every event write is
   fsynced at mode 0600 before it takes the event's name.
   WP5 itself still needs faucet coins.
+- **Exchange-feed strictness: done 2026-12-13**
+  (`satd-oracle/oracle.py` `_http_get_json` / `fetch_spot` /
+  `fetch_candles` / `attested_median`, `satd-oracle/attest.py`
+  `_load_json_file`, 52 oracle tests). The exchange payloads
+  feeding the median were plain `json.loads` plus
+  `float()`/`int()` coercion: duplicated keys kept the last
+  value, NaN/Infinity parsed, `true` became a $1.00 source,
+  `"nan"` became NaN and poisoned the median into attesting
+  NaN through the discard fallback, float candle timestamps
+  truncated, and a repeated candle timestamp kept whichever
+  close came last (all reproduced). Payloads now parse
+  strictly, each source must answer in its own BTC/USD shape
+  with a finite positive price and integer timestamps, one
+  close per timestamp; a malformed source is a missing source
+  under the 3-of-4 rule, never a coerced price. `verify` /
+  `verify-outcome` load their public files strictly too.
+  WP5 itself still needs faucet coins.
 
 ## Build and test
 

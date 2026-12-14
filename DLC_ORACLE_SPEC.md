@@ -363,7 +363,19 @@ already spent or never existed.
    CET step; the sample loader also coerced bool/float timestamps,
    string prices, NaN, and duplicated JSON keys). A repeated
    timestamp, a non-integer timestamp, or a non-finite/non-positive
-   price in the signing input is refused, never coerced.
+   price in the signing input is refused, never coerced. The
+   exchange payloads themselves are parsed the same way (premise
+   check 2026-12-13: plain `json.loads` kept the last of duplicated
+   keys and accepted NaN/Infinity, `float()` turned `true` into a
+   $1.00 source and `"nan"` into NaN, `int()` truncated float candle
+   timestamps, and a repeated candle timestamp kept whichever close
+   came last; a NaN source also poisoned the median into attesting
+   NaN through the discard fallback). Each source must answer in
+   its own BTC/USD shape with a finite positive price and integer
+   timestamps, one close per timestamp; anything else is a missing
+   source under the 3-of-4 rule, never a coerced price. The public
+   attestation/announcement files verify under the same strict
+   parsing, so the file a reader inspects is the file that verifies.
 4. Round to the nearest USD cent. That is the attested price.
 
 Each oracle publishes its four source prices and its TWAP inputs alongside

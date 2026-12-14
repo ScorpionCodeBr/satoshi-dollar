@@ -175,6 +175,188 @@ class TestMedian(unittest.TestCase):
         with self.assertRaises(ValueError):
             oracle.attested_median({})
 
+    def test_median_refuses_non_finite_or_coerced_prices(self):
+        # Premise check 2026-12-13: a NaN source poisoned the
+        # median silently (discard kept nothing, fallback attested
+        # NaN) and a bool counted as $1.00.
+        for bad in (float("nan"), float("inf"), True, 0, -90000,
+                    "90000"):
+            with self.assertRaises(ValueError, msg=repr(bad)):
+                oracle.attested_median(
+                    {"coinbase": 90000, "kraken": 90000,
+                     "bitstamp": bad})
+
+
+class TestExchangeFeedStrictness(unittest.TestCase):
+    """Exchange payloads are signing inputs (spec section 5.2).
+
+    Premise check 2026-12-13: plain json.loads kept the last of
+    duplicated keys and accepted NaN/Infinity, and float()/int()
+    coerced the rest -- True attested as a $1.00 source, "nan" as
+    NaN, a float candle timestamp truncated, and a repeated candle
+    timestamp kept whichever close came last in dict()."""
+
+    def _with_payload(self, payload, fn):
+        original = oracle._http_get_json
+        oracle._http_get_json = lambda url, timeout=15: payload
+        try:
+            return fn()
+        finally:
+            oracle._http_get_json = original
+
+    def test_http_json_refuses_duplicates_constants_and_oversize(self):
+        class FakeResponse:
+            def __init__(self, body):
+                self.body = body
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *exc):
+                return False
+
+            def read(self, limit=-1):
+                return self.body[:limit] if limit >= 0 else self.body
+
+        original = oracle.urllib.request.urlopen
+        try:
+            for body in (b'{"last": "90000", "last": "1"}',
+                         b'{"last": NaN}',
+                         b'{"last": Infinity}',
+                         b'{"last": 1e999}',
+                         b'{"last": "90000"}' + b" " * 5_000_001):
+                oracle.urllib.request.urlopen = (
+                    lambda req, timeout=15, body=body: FakeResponse(body))
+                with self.assertRaises(ValueError, msg=body[:40]):
+                    oracle._http_get_json("https://example.invalid/")
+            oracle.urllib.request.urlopen = (
+                lambda req, timeout=15: FakeResponse(b'{"last": "90000"}'))
+            self.assertEqual(
+                oracle._http_get_json("https://example.invalid/"),
+                {"last": "90000"})
+        finally:
+            oracle.urllib.request.urlopen = original
+
+    def test_spot_accepts_each_sources_real_shape(self):
+        cases = [
+            ("binance", {"symbol": "BTCUSDT", "price": "90000.50"},
+             90000.50),
+            ("coinbase",
+             {"data": {"amount": "90000.50", "base": "BTC",
+                       "currency": "USD"}},
+             90000.50),
+            ("kraken",
+             {"error": [], "result": {"XXBTZUSD": {"c": ["90000.5", "1"]}}},
+             90000.50),
+            ("bitstamp", {"last": "90000.50"}, 90000.50),
+        ]
+        for source, payload, expected in cases:
+            price = self._with_payload(
+                payload, lambda source=source: oracle.fetch_spot(source))
+            self.assertEqual(price, expected, source)
+
+    def test_spot_refuses_coerced_or_wrong_pair_payloads(self):
+        cases = [
+            ("bitstamp", {"last": True}),
+            ("bitstamp", {"last": "nan"}),
+            ("bitstamp", {"last": "inf"}),
+            ("bitstamp", {"last": "-5"}),
+            ("bitstamp", {"last": " 90000"}),
+            ("bitstamp", {"last": "90_000"}),
+            ("bitstamp", {"last": 0}),
+            ("bitstamp", ["90000"]),
+            ("binance", {"symbol": "ETHUSDT", "price": "3000"}),
+            ("coinbase", {"data": {"amount": "3000", "base": "ETH",
+                                   "currency": "USD"}}),
+            ("kraken", {"error": ["EQuery:Unknown asset pair"],
+                        "result": {"XXBTZUSD": {"c": ["90000", "1"]}}}),
+            ("kraken", {"error": [], "result": {"XXBTZUSD": {"c": []}}}),
+        ]
+        for source, payload in cases:
+            with self.assertRaises(ValueError, msg=repr(payload)):
+                self._with_payload(
+                    payload,
+                    lambda source=source: oracle.fetch_spot(source))
+
+    def test_candles_accept_real_shapes_and_refuse_coercion(self):
+        good = [
+            ("kraken",
+             {"error": [], "result": {"XXBTZUSD": [
+                 [1796000000, "1", "1", "1", "90000.5", "1", "1", 1],
+                 [1796000060, "1", "1", "1", "90100.5", "1", "1", 1]]}},
+             [(1796000000, 90000.5), (1796000060, 90100.5)]),
+            ("coinbase",
+             [[1796000060, 1, 1, 1, 90100.5, 1],
+              [1796000000, 1, 1, 1, 90000.5, 1]],
+             [(1796000000, 90000.5), (1796000060, 90100.5)]),
+            ("bitstamp",
+             {"data": {"pair": "BTC/USD", "ohlc": [
+                 {"timestamp": "1796000000", "close": "90000.50"},
+                 {"timestamp": "1796000060", "close": "90100.50"}]}},
+             [(1796000000, 90000.5), (1796000060, 90100.5)]),
+        ]
+        for source, payload, expected in good:
+            rows = self._with_payload(
+                payload,
+                lambda source=source: oracle.fetch_candles(source, 10))
+            self.assertEqual(rows, expected, source)
+        bad = [
+            # Repeated timestamp: dict() used to keep the last close.
+            ("bitstamp", {"data": {"ohlc": [
+                {"timestamp": "1796000000", "close": "90000"},
+                {"timestamp": "1796000000", "close": "1"}]}}),
+            ("bitstamp", {"data": {"ohlc": [
+                {"timestamp": True, "close": "90000"}]}}),
+            ("bitstamp", {"data": {"ohlc": [
+                {"timestamp": 1796000000.9, "close": "90000"}]}}),
+            ("bitstamp", {"data": {"ohlc": [
+                {"timestamp": "1796000000", "close": "nan"}]}}),
+            ("coinbase", [[1796000000, 1, 1, 1, float("nan"), 1]]),
+            ("kraken", {"error": [], "result": {"XXBTZUSD": [
+                [1796000000, "1", "1", "1"]]}}),
+        ]
+        for source, payload in bad:
+            with self.assertRaises(ValueError, msg=repr(payload)):
+                self._with_payload(
+                    payload,
+                    lambda source=source: oracle.fetch_candles(source, 10))
+
+    def test_verify_files_refuse_duplicate_keys(self):
+        # verify / verify-outcome used plain json.load: a file
+        # carrying the price twice verified at the last value.
+        import tempfile
+        from types import SimpleNamespace
+
+        import attest
+        att, pub, p0, _ = _demo_attestation()
+        raw = json.dumps(att)
+        duplicated = raw.replace(
+            '"price_usd_cents": 7650000',
+            '"price_usd_cents": 1, "price_usd_cents": 7650000')
+        self.assertNotEqual(duplicated, raw)
+        with tempfile.TemporaryDirectory() as tmp:
+            path = os.path.join(tmp, "attestation.json")
+            with open(path, "w") as f:
+                f.write(duplicated)
+            with self.assertRaises(SystemExit):
+                attest.cmd_verify(SimpleNamespace(
+                    file=path, oracle_pubkey=pub.hex(), p0_cents=p0))
+            with open(path, "w") as f:
+                f.write("[1, 2]")
+            with self.assertRaises(SystemExit):
+                attest.cmd_verify(SimpleNamespace(
+                    file=path, oracle_pubkey=pub.hex(), p0_cents=p0))
+            outcome_path = os.path.join(tmp, "outcome.json")
+            announcement_path = os.path.join(tmp, "announcement.json")
+            with open(outcome_path, "w") as f:
+                f.write("{}")
+            with open(announcement_path, "w") as f:
+                f.write('{"nonce_point": "00", "nonce_point": "11"}')
+            with self.assertRaises(SystemExit):
+                attest.cmd_verify_outcome(SimpleNamespace(
+                    file=outcome_path, announcement=announcement_path,
+                    p0_cents=p0))
+
 
 class TestTwap(unittest.TestCase):
     """TWAP, spec sections 5.2 / 8, vs simulate.py."""

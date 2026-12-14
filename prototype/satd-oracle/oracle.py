@@ -15,10 +15,12 @@
 import hashlib
 import json
 import math
+import re
 import statistics
 import time
 import urllib.error
 import urllib.request
+from decimal import Decimal, InvalidOperation
 
 from bip340 import (
     adaptor_point,
@@ -58,26 +60,154 @@ _CANDLE_URLS = {
 }
 
 
+# Exchange payloads are signing inputs, so they are parsed as
+# strictly as the sample file (premise check 2026-12-13): plain
+# json.loads kept the last of duplicated keys -- a payload showing
+# one price and settling at another -- accepted NaN/Infinity, and
+# float()/int() coerced whatever followed (True -> $1.00, "nan" ->
+# NaN, a float candle timestamp truncated, a repeated candle
+# timestamp silently overwritten by dict() in fetch_minute_medians).
+# A malformed source is a missing source (logged, 3-of-4 rule),
+# never a coerced price.
+_MAX_HTTP_BYTES = 5_000_000
+_PRICE_TEXT = re.compile(
+    r"(?:[0-9]+(?:\.[0-9]*)?|\.[0-9]+)(?:[eE][+-]?[0-9]+)?\Z")
+_TIMESTAMP_TEXT = re.compile(r"[0-9]+\Z")
+
+
+def _strict_json_object(pairs):
+    obj = {}
+    for key, value in pairs:
+        if key in obj:
+            raise ValueError(f"duplicate JSON key {key!r} in exchange payload")
+        obj[key] = value
+    return obj
+
+
+def _reject_json_constant(name):
+    raise ValueError(f"non-finite JSON constant {name} in exchange payload")
+
+
+def _finite_json_float(text):
+    value = float(text)
+    if not math.isfinite(value):
+        raise ValueError(f"non-finite JSON number {text} in exchange payload")
+    return value
+
+
+def _strict_json_loads(text):
+    return json.loads(
+        text,
+        object_pairs_hook=_strict_json_object,
+        parse_constant=_reject_json_constant,
+        parse_float=_finite_json_float)
+
+
 def _http_get_json(url, timeout=15):
     req = urllib.request.Request(url, headers={"User-Agent": "satd-oracle/0.1"})
     with urllib.request.urlopen(req, timeout=timeout) as resp:
-        return json.loads(resp.read().decode("utf-8"))
+        body = resp.read(_MAX_HTTP_BYTES + 1)
+    if len(body) > _MAX_HTTP_BYTES:
+        raise ValueError(
+            f"exchange payload exceeds {_MAX_HTTP_BYTES} bytes")
+    return _strict_json_loads(body.decode("utf-8"))
+
+
+def _require_dict(value, what):
+    if not isinstance(value, dict):
+        raise ValueError(f"{what} is not a JSON object")
+    return value
+
+
+def _require_list(value, what):
+    if not isinstance(value, list):
+        raise ValueError(f"{what} is not a JSON array")
+    return value
+
+
+def _exchange_price(value, what):
+    """A finite positive USD price, in the shapes exchanges send:
+    a JSON number or a plain decimal string. Bool, NaN/Infinity
+    spellings, signs, whitespace, underscores, hex, and non-positive
+    values refuse -- float() accepted all of them."""
+    if isinstance(value, bool):
+        raise ValueError(f"{what} {value!r} is not a USD price")
+    if isinstance(value, (int, float)):
+        price = float(value)
+    elif isinstance(value, str) and len(value) <= 64 \
+            and _PRICE_TEXT.fullmatch(value):
+        try:
+            price = float(Decimal(value))
+        except (InvalidOperation, OverflowError):
+            raise ValueError(
+                f"{what} {value!r} is not a USD price") from None
+    else:
+        raise ValueError(f"{what} {value!r} is not a USD price")
+    if not math.isfinite(price) or price <= 0:
+        raise ValueError(f"{what} {value!r} is not a finite positive USD price")
+    return price
+
+
+def _exchange_timestamp(value, what):
+    """A positive integer unix timestamp: a JSON integer or a plain
+    decimal string (Bitstamp). Bool and float timestamps refuse --
+    int() turned True into 1 and truncated 1060.9 to 1060."""
+    if isinstance(value, bool):
+        raise ValueError(f"{what} {value!r} is not a unix timestamp")
+    if isinstance(value, int):
+        ts = value
+    elif isinstance(value, str) and len(value) <= 20 \
+            and _TIMESTAMP_TEXT.fullmatch(value):
+        ts = int(value)
+    else:
+        raise ValueError(f"{what} {value!r} is not a unix timestamp")
+    if not 0 < ts <= 253402300799:  # 9999-12-31T23:59:59Z
+        raise ValueError(f"{what} {value!r} is not a unix timestamp")
+    return ts
+
+
+def _kraken_result(data, what):
+    data = _require_dict(data, what)
+    errors = data.get("error")
+    if errors:
+        raise ValueError(f"{what} reports an error: {errors!r}")
+    return _require_dict(data.get("result"), f"{what} result")
 
 
 def fetch_spot(source):
-    """Live spot BTC/USD from one source. Raises on any failure."""
+    """Live spot BTC/USD from one source. Raises on any failure,
+    including a payload that is not exactly the shape that source
+    sends for BTC/USD -- the caller logs it as a missing source."""
     if source == "binance":
-        data = _http_get_json(_SPOT_URLS[source])
-        return float(data["price"])
+        data = _require_dict(_http_get_json(_SPOT_URLS[source]),
+                             "binance spot payload")
+        if data.get("symbol") != "BTCUSDT":
+            raise ValueError(
+                f"binance spot payload is for {data.get('symbol')!r}, "
+                "not BTCUSDT")
+        return _exchange_price(data.get("price"), "binance spot price")
     if source == "coinbase":
-        data = _http_get_json(_SPOT_URLS[source])
-        return float(data["data"]["amount"])
+        data = _require_dict(_http_get_json(_SPOT_URLS[source]),
+                             "coinbase spot payload")
+        inner = _require_dict(data.get("data"), "coinbase spot data")
+        if inner.get("base") != "BTC" or inner.get("currency") != "USD":
+            raise ValueError(
+                "coinbase spot payload is for "
+                f"{inner.get('base')!r}/{inner.get('currency')!r}, "
+                "not BTC/USD")
+        return _exchange_price(inner.get("amount"), "coinbase spot price")
     if source == "kraken":
-        data = _http_get_json(_SPOT_URLS[source])
-        return float(data["result"]["XXBTZUSD"]["c"][0])
+        result = _kraken_result(_http_get_json(_SPOT_URLS[source]),
+                                "kraken spot payload")
+        pair = _require_dict(result.get("XXBTZUSD"), "kraken XXBTZUSD ticker")
+        close = _require_list(pair.get("c"), "kraken last-trade array")
+        if not close:
+            raise ValueError("kraken last-trade array is empty")
+        return _exchange_price(close[0], "kraken spot price")
     if source == "bitstamp":
-        data = _http_get_json(_SPOT_URLS[source])
-        return float(data["last"])
+        data = _require_dict(_http_get_json(_SPOT_URLS[source]),
+                             "bitstamp spot payload")
+        return _exchange_price(data.get("last"), "bitstamp spot price")
     raise ValueError(f"unknown source: {source}")
 
 
@@ -106,19 +236,62 @@ def fetch_candles(source, minutes=60):
     exchange history until the live sampler has run for an hour.
     Binance has no candle fetcher here: it is region-blocked.
     """
+    if isinstance(minutes, bool) or not isinstance(minutes, int) \
+            or not 1 <= minutes <= 10080:
+        raise ValueError(f"minutes {minutes!r} is not an integer in 1..10080")
     if source == "kraken":
-        data = _http_get_json(_CANDLE_URLS[source])
-        rows = data["result"]["XXBTZUSD"]
-        return sorted((int(r[0]), float(r[4])) for r in rows)[-minutes:]
-    if source == "coinbase":
-        data = _http_get_json(_CANDLE_URLS[source])
+        result = _kraken_result(_http_get_json(_CANDLE_URLS[source]),
+                                "kraken candle payload")
+        rows = _require_list(result.get("XXBTZUSD"), "kraken candle rows")
+        parsed = []
+        for row in rows:
+            row = _require_list(row, "kraken candle row")
+            if len(row) < 5:
+                raise ValueError("kraken candle row has fewer than 5 fields")
+            parsed.append((
+                _exchange_timestamp(row[0], "kraken candle timestamp"),
+                _exchange_price(row[4], "kraken candle close")))
+    elif source == "coinbase":
+        rows = _require_list(_http_get_json(_CANDLE_URLS[source]),
+                             "coinbase candle payload")
         # Newest first: [ts, low, high, open, close, volume].
-        return sorted((int(r[0]), float(r[4])) for r in data)[-minutes:]
-    if source == "bitstamp":
-        data = _http_get_json(_CANDLE_URLS[source].format(limit=minutes + 10))
-        rows = data["data"]["ohlc"]
-        return sorted((int(r["timestamp"]), float(r["close"])) for r in rows)[-minutes:]
-    raise ValueError(f"no candle fetcher for source: {source}")
+        parsed = []
+        for row in rows:
+            row = _require_list(row, "coinbase candle row")
+            if len(row) < 5:
+                raise ValueError("coinbase candle row has fewer than 5 fields")
+            parsed.append((
+                _exchange_timestamp(row[0], "coinbase candle timestamp"),
+                _exchange_price(row[4], "coinbase candle close")))
+    elif source == "bitstamp":
+        data = _require_dict(
+            _http_get_json(_CANDLE_URLS[source].format(limit=minutes + 10)),
+            "bitstamp candle payload")
+        inner = _require_dict(data.get("data"), "bitstamp candle data")
+        if inner.get("pair") not in (None, "BTC/USD"):
+            raise ValueError(
+                f"bitstamp candle payload is for {inner.get('pair')!r}, "
+                "not BTC/USD")
+        rows = _require_list(inner.get("ohlc"), "bitstamp candle rows")
+        parsed = []
+        for row in rows:
+            row = _require_dict(row, "bitstamp candle row")
+            parsed.append((
+                _exchange_timestamp(row.get("timestamp"),
+                                    "bitstamp candle timestamp"),
+                _exchange_price(row.get("close"), "bitstamp candle close")))
+    else:
+        raise ValueError(f"no candle fetcher for source: {source}")
+    # One timestamp carries exactly one close per source: a repeated
+    # stamp used to reach fetch_minute_medians' dict() and keep
+    # whichever close came last, silently.
+    seen = set()
+    for ts, _ in parsed:
+        if ts in seen:
+            raise ValueError(
+                f"{source} candle payload repeats timestamp {ts}")
+        seen.add(ts)
+    return sorted(parsed)[-minutes:]
 
 
 def fetch_minute_medians(minutes=60):
@@ -161,8 +334,21 @@ def attested_median(prices, tol=DISCARD_TOL):
     unfiltered median and `fallback` is True — the caller must log
     that, not treat it as a clean round.
     """
-    if not prices:
+    if not isinstance(prices, dict) or not prices:
         raise ValueError("at least one source price is required")
+    # The median is a signing input: a NaN source used to poison it
+    # silently (every comparison false, the discard kept nothing,
+    # the fallback attested NaN) and a bool counted as $1.00.
+    if isinstance(tol, bool) or not isinstance(tol, (int, float)) \
+            or not math.isfinite(tol) or not 0 <= tol < 1:
+        raise ValueError(f"discard tolerance {tol!r} is not in [0, 1)")
+    for source, value in prices.items():
+        if isinstance(value, bool) \
+                or not isinstance(value, (int, float)) \
+                or not math.isfinite(value) or value <= 0:
+            raise ValueError(
+                f"source {source!r} price {value!r} is not a finite "
+                "positive USD price")
     values = list(prices.values())
     median = statistics.median(values)
     kept = {s: v for s, v in prices.items() if abs(v - median) / median <= tol}

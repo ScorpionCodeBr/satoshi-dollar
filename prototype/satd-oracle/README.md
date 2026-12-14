@@ -8,7 +8,7 @@ real funds.
 ## Quick start
 
 ```sh
-python3 -m unittest discover -s tests   # 45 tests
+python3 -m unittest discover -s tests   # 52 tests
 python3 attest.py keygen                 # once only (re-runs refused, never
                                          # an overwrite); test key, outside repo
 python3 attest.py bootstrap --minutes 60 # rebuild the last hour from candles
@@ -26,7 +26,10 @@ python3 attest.py verify-outcome --file runs/<outcome>.json \
 - Fetches spot BTC/USD from Binance, Coinbase, Kraken, Bitstamp; median
   of available sources; discards any source more than 1% from the
   median; if the discard empties the set it falls back to the unfiltered
-  median and flags the round (spec §5.2).
+  median and flags the round (spec §5.2). Exchange payloads parse
+  strictly (no duplicated keys, no NaN/Infinity, no coerced prices or
+  timestamps, one candle close per timestamp): a malformed source is a
+  missing source under the 3-of-4 rule, never a coerced price.
 - Computes the 1-hour TWAP from per-minute medians (trapezoid rule) and
   logs the 15-minute TWAP alongside for the Phase 2 staleness decision
   (spec §11.6 candidate (a)).

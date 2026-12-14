@@ -1068,6 +1068,32 @@ after. 46 oracle tests (was 45). WP5 itself still needs faucet
 coins (node restarted 2026-12-13, Signet block 0, `satd-user` /
 `satd-hp` re-checked: 0 sats both sides).
 
+**Exchange-feed strictness DONE 2026-12-13**
+(`prototype/satd-oracle/oracle.py` `_http_get_json` /
+`fetch_spot` / `fetch_candles` / `attested_median`,
+`prototype/satd-oracle/attest.py` `_load_json_file`): premise
+finding — every local signing input had been hardened, but the
+exchange payloads that feed the median were still plain
+`json.loads` plus `float()`/`int()` coercion: duplicated keys kept
+the last value (a payload showing one price, settling at another),
+NaN/Infinity parsed, `true` became a $1.00 source, `"nan"` became
+NaN (which then poisoned the median — discard kept nothing, the
+fallback attested NaN), float candle timestamps truncated, and a
+repeated candle timestamp kept whichever close came last in
+`dict()` (all reproduced). Payloads now parse strictly (duplicate
+keys, non-finite constants/numbers, and oversize bodies refuse),
+each source must answer in its own BTC/USD shape (wrong-pair and
+Kraken error payloads refuse) with a finite positive price in the
+number-or-decimal-string shapes exchanges send, integer candle
+timestamps, and one close per timestamp; a malformed source is a
+missing source under the 3-of-4 rule. `attested_median` refuses
+non-finite/bool/non-positive source prices itself, sample/evidence
+writers refuse NaN (`allow_nan=False`), and `verify` /
+`verify-outcome` load their public files strictly instead of
+last-wins. 52 oracle tests (was 46). WP5 itself still needs faucet
+coins (environment check green 2026-12-13; node Signet block 0,
+`satd-user` / `satd-hp` re-checked: 0 sats both sides).
+
 ### WP6 — Gap-crash and insurance-fund draw demonstration
 
 Demonstrate the failure path that the fund exists for, on the local ledger
