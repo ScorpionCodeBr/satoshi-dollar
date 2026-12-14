@@ -3086,6 +3086,96 @@ class TestExactShapeRecordGate(unittest.TestCase):
 
 
 
+class TestIdentityStateGate(unittest.TestCase):
+    """Premise check 2026-12-14: the checkers flag a record with no
+    writer state or a non-string vault_id, but operations indexed
+    vault["state"] / used vault_id as a dict key before any checker
+    ran -- an empty record, a deleted state, or a vault_id edited
+    to a JSON array crashed fund/activate/settle/cancel with
+    KeyError/TypeError instead of the LedgerError refusal the CLI
+    reports, and cancel wrote an event naming the edited id. A
+    record with no known state now refuses every write cleanly
+    (status() keeps flagging it; no exit is invented over an
+    unknown lock), the shape checker flags a non-string vault_id
+    instead of raising, and cancel stays the safe exit for an
+    identity-edited record, booking its event under the addressed
+    dict key while the record stays flagged unaudited."""
+
+    def proposed(self):
+        led = ledger_mod.Ledger()
+        vault = led.propose(user_pubkey33=USER_PK, hp_pubkey33=HP_PK,
+                            oracle_pubkey32=ORACLE_PK,
+                            mint_cents=MINT_CENTS, p0_cents=P0_CENTS,
+                            created_at=CREATED)
+        return led, vault["vault_id"]
+
+    def test_stateless_record_refuses_every_write_cleanly(self):
+        tampers = [
+            lambda led, vid: led.data["vaults"].__setitem__(vid, {}),
+            lambda led, vid: led.data["vaults"][vid].pop("state"),
+            lambda led, vid: led.data["vaults"][vid].__setitem__(
+                "state", []),
+            lambda led, vid: led.data["vaults"][vid].__setitem__(
+                "state", "BOGUS"),
+        ]
+        for tamper in tampers:
+            led, vid = self.proposed()
+            tamper(led, vid)
+            before = json.dumps(led.data, sort_keys=True)
+            writes = [
+                lambda: led.fund(
+                    vid, user_txid="fixture-u", hp_txid="fixture-h",
+                    user_confirmations=1, hp_confirmations=1,
+                    mode="offline-fixture", now=CREATED),
+                lambda: led.activate(vid, now=CREATED),
+                lambda: led.accrue_stability_fee(
+                    vid, 7, now=CREATED + 7 * 86_400),
+                lambda: led.settle(
+                    vid, attestation(vid, 9_900_000), ORACLE_PK,
+                    now=CREATED + 3600, manual=True),
+                lambda: led.cancel(vid, now=CREATED),
+            ]
+            for write in writes:
+                with self.assertRaises(ledger_mod.LedgerError):
+                    write()
+            self.assertEqual(
+                json.dumps(led.data, sort_keys=True), before)
+            status = led.status()
+            self.assertTrue(
+                vid in status["unaudited_field_vaults"]
+                or vid in status["terms_mismatch_vaults"]
+                or vid in status["funding_mismatch_vaults"])
+
+    def test_non_string_vault_id_flagged_and_cancel_books_key(self):
+        for bad_id in ([], {}, None, 7):
+            led, vid = self.proposed()
+            led.data["vaults"][vid]["vault_id"] = bad_id
+            with self.assertRaises(ledger_mod.LedgerError):
+                led.fund(vid, user_txid="fixture-u",
+                         hp_txid="fixture-h", user_confirmations=1,
+                         hp_confirmations=1, mode="offline-fixture",
+                         now=CREATED)
+            with self.assertRaises(ledger_mod.LedgerError):
+                led.accrue_stability_fee(
+                    vid, 7, now=CREATED + 7 * 86_400)
+            # Cancel is still the safe exit, and its event names the
+            # addressed key, never the edited identity.
+            led.cancel(vid, now=CREATED)
+            self.assertEqual(led.data["vaults"][vid]["state"],
+                             "CANCELLED")
+            self.assertEqual(led.data["events"][-1]["vault_id"], vid)
+            status = led.status()
+            self.assertEqual(status["unaudited_field_vaults"], [vid])
+            self.assertEqual(status["unaudited_events"], 0)
+        # A deleted vault_id takes the same safe exit.
+        led, vid = self.proposed()
+        led.data["vaults"][vid].pop("vault_id")
+        led.cancel(vid, now=CREATED)
+        self.assertEqual(led.data["events"][-1]["vault_id"], vid)
+        self.assertEqual(
+            led.status()["unaudited_field_vaults"], [vid])
+
+
 class TestLedgerSaveGate(unittest.TestCase):
     """save() must never write through a planted symlink, and a
     booked transition must survive a crash (fsync before rename,

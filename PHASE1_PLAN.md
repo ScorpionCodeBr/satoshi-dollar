@@ -1628,6 +1628,26 @@ unchanged; the unhashable-record test now covers fee kind);
 both WP5 wallets re-checked 0/0, tip height 335146. WP5
 itself still needs faucet coins.
 
+**Identity/state gate DONE 2026-12-14** (CLI `ledger.py` writer
+boundary): premise finding — the checkers flag a record with no
+writer state or a non-string `vault_id`, but operations indexed
+`vault["state"]` / used `vault_id` as a dict key before any
+checker ran, so an empty record, a deleted state, or a
+`vault_id` edited to a JSON array/object crashed
+fund/activate/settle/cancel with `KeyError`/`TypeError` instead
+of refusing (reproduced by mutating every leaf of PROPOSED,
+FUNDED, and ACTIVE ledgers through every operation — these were
+the only crashes left, and no refusal mutated state), and cancel
+wrote an event naming the edited identity. A record with no
+known state now refuses every write with `LedgerError`,
+state unchanged (`status()` keeps flagging it; no exit is
+invented over an unknown lock), the shape checker flags a
+non-string `vault_id` instead of raising, and cancel stays the
+safe exit for an identity-edited record, booking its event
+under the addressed dict key while the record stays flagged
+unaudited. 146 CLI tests (was 144); both WP5 wallets re-checked
+0/0, tip height 335153. WP5 itself still needs faucet coins.
+
 ### WP6 — Gap-crash and insurance-fund draw demonstration
 
 Demonstrate the failure path that the fund exists for, on the local ledger

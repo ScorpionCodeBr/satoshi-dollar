@@ -448,7 +448,7 @@ class Ledger:
 
     # -- internals -----------------------------------------------------
 
-    def _vault(self, vault_id_hex):
+    def _vault(self, vault_id_hex, *, write=False):
         if not isinstance(vault_id_hex, str):
             raise LedgerError(
                 f"vault id must be a string, not {vault_id_hex!r}")
@@ -459,20 +459,50 @@ class Ledger:
         if not isinstance(vault, dict):
             raise LedgerError(
                 f"vault record is not an object: {vault_id_hex}")
+        if write and not (isinstance(vault.get("state"), str)
+                          and vault["state"] in TRANSITIONS):
+            # Premise check 2026-12-14 (identity/state gate): the
+            # checkers flag a record with no writer state (empty
+            # record, state deleted or edited to a non-string), but
+            # every operation indexed vault["state"] before any
+            # checker ran, so fund/activate/settle/cancel died with
+            # KeyError/TypeError -- a traceback, not the LedgerError
+            # refusal the CLI reports -- and cancel, the safe exit
+            # for a bad record, crashed on exactly the records it
+            # exists for. A record with no known state has no
+            # transition to take (booking CANCELLED would invent an
+            # exit over an unknown lock), so writing refuses cleanly
+            # and status() keeps flagging it. The type is judged
+            # before the TRANSITIONS lookup: `in` on a dict with an
+            # unhashable state (JSON array/object) raises.
+            raise LedgerError(
+                f"vault record {vault_id_hex} carries no writer "
+                f"state (state={vault.get('state')!r}); refusing to "
+                "operate on a record status() flags as unaudited")
         return vault
 
     def _transition(self, vault, new_state, *, attestation=None,
-                    txids=None, detail=None, now=None):
-        old = vault["state"]
-        if new_state not in TRANSITIONS[old]:
+                    txids=None, detail=None, now=None,
+                    event_vault_id=None):
+        old = vault.get("state")
+        if not isinstance(old, str) or old not in TRANSITIONS \
+                or new_state not in TRANSITIONS[old]:
             raise LedgerError(
-                f"illegal transition {old} -> {new_state} "
-                f"for vault {vault['vault_id']}"
+                f"illegal transition {old!r} -> {new_state} "
+                f"for vault {vault.get('vault_id')!r}"
             )
         vault["state"] = new_state
         self.data["events"].append({
             "ts": int(time.time()) if now is None else int(now),
-            "vault_id": vault["vault_id"],
+            # Cancel passes the addressed dict key: a bad record's
+            # own vault_id may be deleted or edited to a non-string,
+            # and the writer must never append an event naming an
+            # id no reader can audit (identity/state gate). Other
+            # operations refuse an identity mismatch before any
+            # transition, so record id and key already agree there.
+            "vault_id": (vault.get("vault_id")
+                         if event_vault_id is None
+                         else event_vault_id),
             "from": old,
             "to": new_state,
             "attestation": attestation,
@@ -551,8 +581,14 @@ class Ledger:
         if not isinstance(vault, dict) \
                 or set(vault) - _VAULT_FIELDS:
             mismatches.append("vault_fields")
-        elif self.data.get("vaults", {}).get(
-                vault.get("vault_id")) is not vault:
+        elif not isinstance(vault.get("vault_id"), str) \
+                or self.data.get("vaults", {}).get(
+                    vault["vault_id"]) is not vault:
+            # A non-string vault_id (JSON array/object) crashed this
+            # checker with TypeError: unhashable -- the one dict-key
+            # lookup the unhashable-record gate missed, reached from
+            # every operation's exact-shape refusal (identity/state
+            # gate, 2026-12-14). Checkers flag, never raise.
             mismatches.append("vault_key")
         if self._unaudited_event_count():
             mismatches.append("events")
@@ -2537,7 +2573,7 @@ class Ledger:
         the confirmed-CET freshness rule); a late booking is
         labelled confirmed-funding. A fixture has no blocks, so
         its rehearsal clock still judges the window."""
-        vault = self._vault(vault_id_hex)
+        vault = self._vault(vault_id_hex, write=True)
         if vault["state"] != "PROPOSED":
             raise LedgerError(
                 f"fund needs a PROPOSED vault, not {vault['state']}")
@@ -2708,7 +2744,7 @@ class Ledger:
         collateral must actually be there. A fixture vault may
         pass the same check; if it does, it is held to it and
         recorded the same way."""
-        vault = self._vault(vault_id_hex)
+        vault = self._vault(vault_id_hex, write=True)
         if vault["state"] != "FUNDED":
             raise LedgerError(
                 f"activate needs a FUNDED vault, not {vault['state']}")
@@ -2781,7 +2817,7 @@ class Ledger:
         the verification-clock rule (wall time for a
         Signet-funded vault, rehearsal clock only for an
         offline-fixture one)."""
-        vault = self._vault(vault_id_hex)
+        vault = self._vault(vault_id_hex, write=True)
         self._require_exact_shape(vault)
         self._require_terms(vault)
         self._require_funding(vault)
@@ -2831,7 +2867,7 @@ class Ledger:
         """Maturity settlement (spec section 6.1), no redeem fee.
         Before maturity only an explicitly labelled manual settle
         (Phase 1 WP5) passes; the anytime user exit is redeem()."""
-        vault = self._vault(vault_id_hex)
+        vault = self._vault(vault_id_hex, write=True)
         if vault["state"] != "ACTIVE":
             raise LedgerError(
                 f"settle needs an ACTIVE vault, not {vault['state']}")
@@ -2847,7 +2883,7 @@ class Ledger:
         on a `settlement` attestation and charge the 0.10% redeem
         fee (50% to the fund). The fee is SATD accounting; the CET
         payout sats are unchanged."""
-        vault = self._vault(vault_id_hex)
+        vault = self._vault(vault_id_hex, write=True)
         if vault["state"] != "ACTIVE":
             raise LedgerError(
                 f"redeem needs an ACTIVE vault, not {vault['state']}")
@@ -2923,7 +2959,7 @@ class Ledger:
         rounded up so the recorded figure never understates it; the
         exact remainder in satoshis is recorded alongside).
         Returns (vault, detail)."""
-        vault = self._vault(vault_id_hex)
+        vault = self._vault(vault_id_hex, write=True)
         if vault["state"] != "ACTIVE":
             raise LedgerError(
                 f"gap_default needs an ACTIVE vault, not {vault['state']}")
@@ -3044,7 +3080,7 @@ class Ledger:
         are re-agreed and the refund re-signed, never booked
         expired. Default (None) keeps the booking-time stamp for
         a successor agreed at booking."""
-        vault = self._vault(vault_id_hex)
+        vault = self._vault(vault_id_hex, write=True)
         if vault["state"] != "ACTIVE":
             raise LedgerError(
                 f"roll needs an ACTIVE vault, not {vault['state']}")
@@ -3306,14 +3342,15 @@ class Ledger:
         vault cancelled without that booked a terminal exit
         while both collaterals sat locked and unrecorded
         (premise check 2026-12-13)."""
-        vault = self._vault(vault_id_hex)
+        vault = self._vault(vault_id_hex, write=True)
         if vault["state"] == "PROPOSED":
             if refund_txid is not None or refund_evidence is not None:
                 raise LedgerError(
                     "a PROPOSED vault locked nothing; no refund "
                     "may be claimed for its cancellation")
             self._transition(vault, "CANCELLED", now=now,
-                             detail={"reason": reason})
+                             detail={"reason": reason},
+                             event_vault_id=vault_id_hex)
             self.save()
             return vault
         if vault["state"] != "FUNDED":
@@ -3338,7 +3375,8 @@ class Ledger:
                     "claim a refund; cancel it plainly and it stays "
                     "flagged")
             self._transition(vault, "CANCELLED", now=now,
-                             detail={"reason": reason})
+                             detail={"reason": reason},
+                             event_vault_id=vault_id_hex)
             self.save()
             return vault
         clock = self._require_clock(vault, now)
@@ -3381,7 +3419,8 @@ class Ledger:
         self._transition(
             vault, "CANCELLED", now=now,
             txids={"refund": refund_txid} if refund_txid else {},
-            detail={"reason": reason, "refund_unlock_at": unlock_at})
+            detail={"reason": reason, "refund_unlock_at": unlock_at},
+            event_vault_id=vault_id_hex)
         self.save()
         return vault
 

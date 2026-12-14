@@ -423,11 +423,27 @@ attestation proves, while a refund has no attestation — the
 evidence is the exit proof. A pre-guard evidence-free refund record
 now flags `refund_mismatch_vaults`.
 
+## Identity/state gate (2026-12-14 premise check)
+
+The checkers flag a record with no writer state or a non-string
+`vault_id`, but operations indexed `vault["state"]` / used
+`vault_id` as a dict key before any checker ran: an empty record,
+a deleted state, or a `vault_id` edited to a JSON array crashed
+`fund`/`activate`/`settle`/`cancel` with `KeyError`/`TypeError`
+instead of the `LedgerError` refusal the CLI reports, and cancel
+wrote an event naming the edited identity. A record with no known
+state now refuses every write cleanly (`status()` keeps flagging
+it; no exit is invented over an unknown lock), the shape checker
+flags a non-string `vault_id` instead of raising, and cancel
+stays the safe exit for an identity-edited record, booking its
+event under the addressed dict key while the record stays flagged
+unaudited.
+
 ## Tests
 
 ```
 cd prototype/cli
-python3 -m unittest discover -s tests -v   # 144 tests, no network
+python3 -m unittest discover -s tests -v   # 146 tests, no network
 ```
 
 Test keys in the tests are the integers 1, 2, 3 as secrets — public,
