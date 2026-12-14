@@ -1855,6 +1855,26 @@ the node for ACTIVE as for FUNDED (it previously fell into the
 fixture evidence-file branch). 156 CLI tests (was 154). WP5 itself
 still needs faucet coins.
 
+**Odd-cent floor gate DONE 2026-12-14** (oracle `oracle.py`
+`vault_floor_cents`, `attest.py` signing gate, spec §5.3):
+premise finding — the attestation price domains were judged
+against `p0 // 2`, but the CET grid's step-0 price rounds half
+up, `(p0 + 1) // 2`; the two differ exactly at an odd-cent P0,
+where `p0 // 2` is strictly below 0.5 * P0 and no CET settles
+it. At P0 = 9,000,001 cents a settlement attestation at
+4,500,000 verified clean (and the signer would sign it)
+although attest-outcome and the ledger both refuse that price,
+while a `default` attestation at the same cent was refused as
+not below the floor — the cent belonged to neither domain, so
+neither settlement nor the gap-default fund draw could book.
+The floor is now the grid floor in signer and verifier alike,
+so the domains partition the integer prices (default below,
+settlement at or above); even-cent P0 is unchanged. 61 oracle
+tests (was 60), 156 CLI tests, 119 root tests, simulate.py
+exit 0, env check green; the pinned public Signet API answered
+this round and both WP5 wallets still hold 0 sats. WP5 itself
+still needs faucet coins.
+
 ### WP6 — Gap-crash and insurance-fund draw demonstration
 
 Demonstrate the failure path that the fund exists for, on the local ledger

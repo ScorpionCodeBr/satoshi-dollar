@@ -630,6 +630,27 @@ def build_attestation(*, oracle_secret, oracle_set_id_hex, vault_id_hex,
     return attestation
 
 
+def vault_floor_cents(p0_cents):
+    """The vault floor in integer cents: the CET grid's step-0 price.
+
+    The grid price rounds half up (cet_grid_price_cents(p0, 0)), so
+    the floor is (p0 + 1) // 2, not p0 // 2. The two differ exactly
+    when P0 is an odd number of cents, where 0.5 * P0 falls between
+    two integer prices: p0 // 2 is strictly below 0.5 * P0 and has
+    no CET, while (p0 + 1) // 2 is the first price a CET settles.
+    Premise check 2026-12-14: the signer and verifier both used
+    p0 // 2 as the inclusive settlement floor, so at P0 = 9,000,001
+    cents a settlement attestation at 4,500,000 verified clean
+    although no CET exists there (attest-outcome and the ledger
+    both refuse it), and a `default` attestation at the same price
+    was refused as not below the floor — that cent belonged to
+    neither domain, so neither settlement nor the gap-default fund
+    draw could book. With the grid floor the domains partition the
+    integer prices: default below it, settlement at or above it.
+    """
+    return (p0_cents + 1) // 2
+
+
 def verify_attestation(attestation, oracle_pubkey32, p0_cents, now=None):
     """Independent verifier: the four checks of spec section 5.3.
 
@@ -718,15 +739,15 @@ def verify_attestation(attestation, oracle_pubkey32, p0_cents, now=None):
     if not isinstance(price, int) or isinstance(price, bool):
         failures.append("price_usd_cents is not an integer")
     elif attestation.get("attestation_type") == "default":
-        if not (0 < price < p0_cents // 2):
+        if not (0 < price < vault_floor_cents(p0_cents)):
             failures.append(
                 f"default price {price} cents is not below the vault "
-                f"floor {p0_cents // 2} cents"
+                f"floor {vault_floor_cents(p0_cents)} cents"
             )
-    elif not (p0_cents // 2 <= price <= 2 * p0_cents):
+    elif not (vault_floor_cents(p0_cents) <= price <= 2 * p0_cents):
         failures.append(
             f"price {price} cents outside vault range "
-            f"[{p0_cents // 2}, {2 * p0_cents}]"
+            f"[{vault_floor_cents(p0_cents)}, {2 * p0_cents}]"
         )
     start, end = attestation.get("twap_start"), attestation.get("twap_end")
     window = attestation.get("twap_window_seconds")

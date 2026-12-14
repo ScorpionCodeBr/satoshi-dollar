@@ -653,18 +653,24 @@ def cmd_attest(args):
     twap_15m = oracle.twap(samples, end - 900, end)
     price_cents = oracle.round_to_cents(twap_1h)
     p0_cents = args.p0_cents
+    # The floor is the CET grid's step-0 price, (p0 + 1) // 2, not
+    # p0 // 2: at an odd-cent P0 the latter is a price no CET
+    # settles and the default domain excluded it too, so the
+    # signer produced settlement evidence nothing could book
+    # (premise check 2026-12-14; oracle.vault_floor_cents).
+    floor_cents = oracle.vault_floor_cents(p0_cents)
     if args.type == "default":
         # WP6: a default attestation must attest a gap price below the
         # floor; it authorizes the fund draw, never a CET (spec s.7).
-        if not (0 < price_cents < p0_cents // 2):
+        if not (0 < price_cents < floor_cents):
             sys.exit(
                 f"REFUSE TO SIGN: default price ${price_cents / 100:,.2f} "
-                f"is not below the vault floor ${p0_cents / 200:,.2f}"
+                f"is not below the vault floor ${floor_cents / 100:,.2f}"
             )
-    elif not (p0_cents // 2 <= price_cents <= 2 * p0_cents):
+    elif not (floor_cents <= price_cents <= 2 * p0_cents):
         sys.exit(
             f"REFUSE TO SIGN: attested price ${price_cents / 100:,.2f} is outside "
-            f"the vault range [${p0_cents / 200:,.2f}, ${p0_cents / 50:,.2f}]"
+            f"the vault range [${floor_cents / 100:,.2f}, ${p0_cents / 50:,.2f}]"
         )
     attestation = oracle.build_attestation(
         oracle_secret=secret,

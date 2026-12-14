@@ -733,6 +733,44 @@ class TestAttestation(unittest.TestCase):
             self.assertTrue(any("not below the vault floor" in f
                                 for f in failures), price)
 
+    def test_odd_cent_p0_floor_is_the_grid_floor(self):
+        # Premise check 2026-12-14: at an odd-cent P0, 0.5 * P0
+        # falls between integer prices. The signer/verifier used
+        # p0 // 2 as the inclusive settlement floor, but that cent
+        # is below the CET grid's step-0 price (round-half-up), so
+        # a settlement attestation there verified clean although
+        # no CET settles it, and `default` refused the same price
+        # as not below the floor — neither domain could book. The
+        # floor is the grid floor, (p0 + 1) // 2, and the domains
+        # partition the integer prices.
+        p0 = 9_000_001
+        self.assertEqual(oracle.vault_floor_cents(p0), 4_500_001)
+        self.assertEqual(oracle.vault_floor_cents(p0),
+                         oracle.cet_grid_price_cents(p0, 0))
+        self.assertEqual(oracle.vault_floor_cents(9_000_000), 4_500_000)
+        self.assertIsNone(oracle.nearest_cet_step(4_500_000, p0))
+        self.assertEqual(oracle.nearest_cet_step(4_500_001, p0), 0)
+        pub = bip340.pubkey_from_secret(SECRET_3)
+        for price, attestation_type, clean in (
+                (4_500_000, "settlement", False),
+                (4_500_000, "default", True),
+                (4_500_001, "settlement", True),
+                (4_500_001, "default", False)):
+            att = oracle.build_attestation(
+                oracle_secret=SECRET_3,
+                oracle_set_id_hex=oracle.oracle_set_id(pub).hex(),
+                vault_id_hex="ab" * 32,
+                attestation_type=attestation_type,
+                price_cents=price,
+                twap_start=1796000000,
+                twap_end=1796003600,
+                sources=["binance", "coinbase", "kraken", "bitstamp"],
+            )
+            failures = oracle.verify_attestation(
+                att, pub, p0, now=1796003600)
+            self.assertEqual(failures == [], clean,
+                             (price, attestation_type, failures))
+
     def test_rejects_stale_window(self):
         att, pub, p0, _ = _demo_attestation()
         failures = oracle.verify_attestation(att, pub, p0, now=1796003600 + 601)
