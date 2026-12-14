@@ -1184,7 +1184,11 @@ class Ledger:
 
         # A claimed roll successor must be the one its predecessor's
         # roll actually opened: same parties/oracle/mint, entry
-        # price the attested roll price, created at the roll.
+        # price the attested roll price, and terms created when the
+        # parties agreed them -- at/after the attestation's
+        # twap_end (the entry price exists only then) and booked
+        # within the 24 h proposal window, never after the roll
+        # event that opened it (successor-terms gate, 2026-12-14).
         rolled_from = vault.get("rolled_from")
         if rolled_from is not None:
             predecessor = self.data.get("vaults", {}).get(rolled_from)
@@ -1226,8 +1230,18 @@ class Ledger:
                         "attested_price_cents") \
                     or not is_int(vault.get("created_at")) \
                     or not is_int(pred_events[0].get("ts")) \
-                    or abs(vault["created_at"]
-                           - pred_events[0]["ts"]) > 2:
+                    or not isinstance(
+                        pred_events[0].get("attestation"), dict) \
+                    or not is_int(pred_events[0]["attestation"].get(
+                        "twap_end")) \
+                    or vault["created_at"] \
+                    < pred_events[0]["attestation"]["twap_end"] \
+                    or vault["created_at"] > pred_events[0]["ts"] \
+                    or pred_events[0]["ts"] > vault["created_at"] \
+                    + PROPOSAL_TIMEOUT_SECONDS \
+                    or pred_events[0]["detail"].get(
+                        "successor_created_at",
+                        vault["created_at"]) != vault["created_at"]:
                 mismatches.append("rolled_from")
 
         if state in ("PROPOSED", "FUNDED", "ACTIVE", "CANCELLED"):
@@ -1446,6 +1460,15 @@ class Ledger:
                     else:
                         detail["new_vault_id"] = \
                             successors[0].get("vault_id")
+                        # Records written before the successor-terms
+                        # gate carry no successor_created_at; when
+                        # present it must re-derive as the
+                        # successor's own created_at.
+                        if isinstance(first.get("detail"), dict) \
+                                and "successor_created_at" \
+                                in first["detail"]:
+                            detail["successor_created_at"] = \
+                                successors[0].get("created_at")
                     if vault.get("redeemable_immediately") is not False:
                         mismatches.append("redeemable_immediately")
                 if first.get("detail") != detail \
@@ -2835,7 +2858,8 @@ class Ledger:
 
     def roll(self, vault_id_hex, attestation, oracle_pubkey32, now=None,
              cet_txid=None, hp_available_topup_sats=None,
-             new_funding=None, cet_evidence=None, manual=False):
+             new_funding=None, cet_evidence=None, manual=False,
+             successor_created_at=None):
         """Roll per spec section 6.2: settle the old vault at P1, open
         the new vault at P0_new = P1 with each side locking M / P1.
 
@@ -2853,7 +2877,26 @@ class Ledger:
         `new_funding`, when given, is a dict with the fund() arguments
         for the new vault; the new vault is then funded and activated
         in the same flow. Without it the new vault stays PROPOSED.
-        Returns (old_vault, new_vault_or_None, detail)."""
+        Returns (old_vault, new_vault_or_None, detail).
+
+        `successor_created_at` is when the parties agreed the
+        successor's terms. Premise check 2026-12-14: the successor
+        was stamped with the booking time, but on Signet its
+        funding transactions and co-signed exit set (301 CETs,
+        joint and partial refunds, refund locktime from its
+        maturity) must all be built before either funding
+        broadcast -- and booking waits for the old CET plus both
+        new funding transactions to confirm. Terms agreed at the
+        attestation therefore never matched the ledger successor:
+        a different vault_id (created_at is bound into it) and a
+        maturity/refund unlock later than the co-signed refund by
+        the whole confirmation wait. The agreed time is now booked
+        as given, bounded: at/after the attestation's twap_end
+        (P0_new = P1 exists only then), not after booking, and
+        booking inside its 24 h proposal window -- older terms
+        are re-agreed and the refund re-signed, never booked
+        expired. Default (None) keeps the booking-time stamp for
+        a successor agreed at booking."""
         vault = self._vault(vault_id_hex)
         if vault["state"] != "ACTIVE":
             raise LedgerError(
@@ -2919,7 +2962,37 @@ class Ledger:
             or (hp_diff_sats > 0
                 and hp_available_topup_sats is not None
                 and hp_available_topup_sats < hp_diff_sats))
-        created_at = self._effective_now(now)
+        booking_now = self._effective_now(now)
+        if successor_created_at is None:
+            created_at = booking_now
+        else:
+            if not isinstance(successor_created_at, int) \
+                    or isinstance(successor_created_at, bool):
+                raise LedgerError(
+                    "successor_created_at must be an integer epoch "
+                    f"second, not {successor_created_at!r}")
+            if successor_created_at < attestation["twap_end"]:
+                raise LedgerError(
+                    f"successor terms created at "
+                    f"{successor_created_at} predate the attestation "
+                    f"twap_end {attestation['twap_end']}; P0_new = P1 "
+                    "exists only once the price is attested")
+            if successor_created_at > booking_now:
+                raise LedgerError(
+                    f"successor terms created at "
+                    f"{successor_created_at} are after the roll "
+                    f"booking time {booking_now}")
+            if booking_now > successor_created_at \
+                    + PROPOSAL_TIMEOUT_SECONDS:
+                raise LedgerError(
+                    f"successor proposal window is "
+                    f"{successor_created_at}.."
+                    f"{successor_created_at + PROPOSAL_TIMEOUT_SECONDS}"
+                    f" (24 h, spec section 2); booking at "
+                    f"{booking_now} is outside it -- re-agree the "
+                    "successor terms and re-sign its refund at a "
+                    "fresh created_at, never book expired terms")
+            created_at = successor_created_at
         if not fail_closed:
             # Dry-run the whole successor opening on a clone BEFORE
             # settling the old vault. Premise check 2026-12-13: the
@@ -3040,6 +3113,7 @@ class Ledger:
                 vault["refund_fee_per_side_sats"]),
         )
         detail["new_vault_id"] = new_vault["vault_id"]
+        detail["successor_created_at"] = created_at
         if new_funding is not None:
             self.fund(new_vault["vault_id"], now=now, **new_funding)
             self.activate(

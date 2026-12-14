@@ -1524,6 +1524,27 @@ still refuses. 134 CLI tests (was 128); both WP5 wallets
 re-checked 0/0, tip height 335130. WP5 itself still needs
 faucet coins.
 
+**Successor-terms gate DONE 2026-12-14**
+(`prototype/cli/ledger.py` `roll`, CLI `--successor-created-at`):
+premise finding — the roll successor was stamped with the
+booking time, but its funding transactions and co-signed exit
+set (301 CETs, joint/partial refunds, refund locktime from its
+maturity) must be built before either funding broadcast, and
+booking waits for the old CET plus both new funding
+transactions to confirm, so terms agreed at the attestation
+never matched the ledger successor (reproduced at a 300-second
+wait): a different `vault_id` (`created_at` is bound into it)
+and a maturity/refund unlock later than the co-signed refund
+by the whole confirmation wait. The agreed `created_at` is now
+booked as given, bounded to `[twap_end, booking]` inside the
+24 h proposal window — older terms refuse untouched (the roll
+retries with re-agreed terms and a re-signed refund, the
+confirmed-CET path included), and `status()` re-derives the
+same bounds plus the recorded `successor_created_at` instead
+of the old ±2-second lineage check. 138 CLI tests (was 134);
+both WP5 wallets re-checked 0/0, tip height 335134. WP5 itself
+still needs faucet coins.
+
 ### WP6 — Gap-crash and insurance-fund draw demonstration
 
 Demonstrate the failure path that the fund exists for, on the local ledger

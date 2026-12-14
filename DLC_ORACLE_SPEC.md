@@ -349,7 +349,18 @@ Phase 2+ generalization of the same equations).
 3. Either party (or the rollup's keeper) broadcasts the CET. The vault pays
    out exactly as §4.2 specifies. State: `SETTLED`.
 4. On a roll, the new vault is funded from the settlement outputs in the same
-   flow (§6), and the HP withdraws or tops up the difference.
+   flow (§6), and the HP withdraws or tops up the difference. The successor's
+   terms are agreed at the attestation and booked with that agreed
+   `created_at` (`roll --successor-created-at`), never stamped with the later
+   booking time: its funding transactions and co-signed exit set are built
+   before either funding broadcast, while booking waits for the old CET plus
+   both new funding transactions to confirm, so a booking-time stamp would
+   give the successor a different `vault_id` (which binds `created_at`) and a
+   maturity/refund unlock later than its co-signed refund by the whole
+   confirmation wait (premise check 2026-12-14). The agreed time is bounded —
+   at/after the attestation's `twap_end` (`P0_new = P1` exists only then), not
+   after booking, and booking inside its 24 h proposal window; older terms
+   are re-agreed and the refund re-signed, never booked expired.
 
 **Timeout:** if no valid attestation arrives within 24 h of maturity, the
 fallback in §5.5 applies (4-of-7 after a 48-hour timelock, settlement only).

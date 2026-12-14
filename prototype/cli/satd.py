@@ -1675,6 +1675,16 @@ def main(argv=None):
                         "(Phase 1 WP5 acceptance only; recorded)")
     p.add_argument("--hp-available-topup-sats", type=int,
                    help="fail closed if the top-up exceeds this")
+    p.add_argument("--successor-created-at", type=int,
+                   help="epoch second the successor vault's terms "
+                        "were agreed (at/after the attestation "
+                        "twap_end, before its funding/exit set "
+                        "were built); the successor is booked "
+                        "with exactly this created_at, so its "
+                        "vault_id and maturity/refund unlock match "
+                        "the co-signed exit set instead of the "
+                        "later booking time (default: booking "
+                        "time)")
     p.add_argument("--new-user-txid")
     p.add_argument("--new-hp-txid")
     p.add_argument("--mode", choices=("signet", "offline-fixture"),
@@ -1962,7 +1972,8 @@ def main(argv=None):
                 now=args.now,
                 cet_txid=cet_txid, cet_evidence=cet_evidence,
                 hp_available_topup_sats=args.hp_available_topup_sats,
-                new_funding=new_funding, manual=args.manual)
+                new_funding=new_funding, manual=args.manual,
+                successor_created_at=args.successor_created_at)
             _print({"old_vault": old, "new_vault": new, "detail": detail})
         elif args.cmd == "seed-fund":
             _print({"insurance_fund_sats": ledger.seed_insurance_fund_sats(

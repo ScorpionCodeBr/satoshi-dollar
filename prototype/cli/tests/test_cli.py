@@ -1689,6 +1689,115 @@ class TestVerificationClock(unittest.TestCase):
                       led.status()["settlement_mismatch_vaults"])
 
 
+class TestRollSuccessorTerms(unittest.TestCase):
+    """Premise check 2026-12-14: the roll successor was stamped
+    with the booking time, but its funding transactions and
+    co-signed exit set must be built before either funding
+    broadcast, and booking waits for the old CET plus both new
+    funding transactions to confirm. Terms agreed at the
+    attestation never matched the ledger successor -- a different
+    vault_id (created_at is bound into it) and a maturity/refund
+    unlock later than the co-signed refund by the whole
+    confirmation wait. The agreed created_at is now booked as
+    given, bounded to [twap_end, booking] inside the 24 h
+    proposal window; status() re-derives the same bounds."""
+
+    def test_agreed_successor_terms_booked_exactly(self):
+        led = ledger_mod.Ledger()
+        vault = active_vault(led)
+        terms_created = CREATED + 3600  # the attestation twap_end
+        old, new, detail = led.roll(
+            vault["vault_id"],
+            attestation(vault["vault_id"], 11_700_000,
+                        attestation_type="roll_check"),
+            ORACLE_PK, now=terms_created + 300,
+            successor_created_at=terms_created,
+            new_funding=dict(user_txid="fixture-roll-u2",
+                             hp_txid="fixture-roll-h2",
+                             user_confirmations=1, hp_confirmations=1,
+                             mode="offline-fixture"))
+        self.assertEqual(new["state"], "ACTIVE")
+        self.assertEqual(new["created_at"], terms_created)
+        self.assertEqual(new["maturity_at"], terms_created + 604_800)
+        self.assertEqual(
+            new["vault_id"],
+            oracle.vault_id(USER_PK, HP_PK, 11_700_000, MINT_CENTS,
+                            terms_created).hex())
+        self.assertEqual(detail["successor_created_at"],
+                         terms_created)
+        self.assertEqual(
+            led.status()["settlement_mismatch_vaults"], [])
+
+    def test_successor_terms_bounds_refuse_untouched(self):
+        for bad in (CREATED + 3599,      # before twap_end
+                    CREATED + 3901,      # after booking
+                    True, 1.5, "soon"):  # not an epoch integer
+            led = ledger_mod.Ledger()
+            vault = active_vault(led)
+            with self.assertRaises(ledger_mod.LedgerError):
+                led.roll(
+                    vault["vault_id"],
+                    attestation(vault["vault_id"], 11_700_000,
+                                attestation_type="roll_check"),
+                    ORACLE_PK, now=CREATED + 3900,
+                    successor_created_at=bad)
+            self.assertEqual(
+                led.status(vault["vault_id"])["state"], "ACTIVE")
+            self.assertEqual(len(led.data["vaults"]), 1)
+
+    def test_expired_successor_terms_refused_on_confirmed_cet(self):
+        # A confirmed CET books past the freshness bound, but
+        # successor terms agreed more than the 24 h proposal
+        # window before booking are expired: re-agree and re-sign
+        # the refund, never book them. The old vault stays ACTIVE
+        # so the roll can be retried with fresh terms.
+        wall = int(time.time())
+        led = ledger_mod.Ledger()
+        vid = aged_signet_vault(led, wall - 3 * 86_400)
+        att = attestation(vid, 11_700_000, end=wall - 90_000,
+                          attestation_type="roll_check")
+        evidence = {
+            "confirmations": 1,
+            "inputs": [{"txid": "ab" * 32, "vout": 0},
+                       {"txid": "cd" * 32, "vout": 1}],
+            "outputs": [
+                {"address": vault_address.payout_address(USER_PK),
+                 "sats": 8_547_009},
+                {"address": vault_address.payout_address(HP_PK),
+                 "sats": 13_675_213 - 212}],
+        }
+        with self.assertRaises(ledger_mod.LedgerError):
+            led.roll(vid, att, ORACLE_PK, now=wall,
+                     cet_txid="ef" * 32, cet_evidence=evidence,
+                     successor_created_at=wall - 90_000)
+        self.assertEqual(led.status(vid)["state"], "ACTIVE")
+        # Terms re-agreed inside the window book cleanly.
+        _old, new, _detail = led.roll(
+            vid, att, ORACLE_PK, now=wall, cet_txid="ef" * 32,
+            cet_evidence=evidence,
+            successor_created_at=wall - 3600)
+        self.assertEqual(new["created_at"], wall - 3600)
+        self.assertEqual(
+            led.status()["settlement_mismatch_vaults"], [])
+
+    def test_edited_successor_created_at_flagged(self):
+        led = ledger_mod.Ledger()
+        vault = active_vault(led)
+        _old, new, _detail = led.roll(
+            vault["vault_id"],
+            attestation(vault["vault_id"], 11_700_000,
+                        attestation_type="roll_check"),
+            ORACLE_PK, now=CREATED + 3900,
+            successor_created_at=CREATED + 3600)
+        self.assertEqual(
+            led.status()["settlement_mismatch_vaults"], [])
+        # Moving the successor's creation before the attestation
+        # (terms agreed before the price existed) is a hand-edit.
+        led.data["vaults"][new["vault_id"]]["created_at"] = CREATED
+        self.assertIn(new["vault_id"],
+                      led.status()["settlement_mismatch_vaults"])
+
+
 class TestTermsRederivation(unittest.TestCase):
     """Premise check 2026-12-13: derived terms were trusted as
     recorded. Editing collateral/total down 10x funded against

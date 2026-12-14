@@ -419,6 +419,25 @@ Once coins exist, in order:
    labelled manual with `--manual`, not trigger; the ledger refuses
    an unlabelled below-trigger roll): new vault at P0_new = P1, each side
    locks M / P1 BTC, HP withdrawal/top-up matches the simulation.
+   Sequence, in order: attest P1; agree the successor terms at
+   that moment and record the epoch second — it is the
+   successor's `created_at`, bound into its vault_id, maturity,
+   and refund locktime; build both successor funding
+   transactions and co-sign/cross-verify its whole exit set
+   exactly as in step 2 (never broadcast successor funding
+   before its exits exist); broadcast the old vault's CET and
+   both successor funding transactions with the gated
+   `broadcast`; wait for all three to confirm with the gated
+   `signet-tx --require-confirmations 1` read; then book with
+   `roll --cet-txid <old CET> --new-user-txid <txid>
+   --new-hp-txid <txid> --successor-created-at <agreed epoch>`
+   (same `--signet-source` as step 3). Booking without
+   `--successor-created-at` stamps the successor with the
+   booking time, which cannot match the exit set co-signed
+   before the confirmation waits; terms older than the 24 h
+   proposal window at booking refuse — re-agree them and
+   re-sign the successor refund at a fresh `created_at` instead
+   of booking expired terms.
    Reference: +30% from $90,000 → new vault at $117,000, each side
    0.085470 BTC, HP withdraws 0.051282 BTC. Two-leg chain
    $90,000 → $117,000 → $81,000: `simulate.py` exact-price HP net
