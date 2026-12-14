@@ -1463,6 +1463,28 @@ against. The floor is not a fee quote — a busier mempool can
 still delay confirmation. 71 Rust + 125 CLI tests; both WP5
 wallets re-checked 0/0. WP5 itself still needs faucet coins.
 
+**Test-payment gate DONE 2026-12-14**
+(`prototype/cli/satd.py` `signet-tx --expect-payment`):
+premise finding — WP1 acceptance (RUNBOOK §5 step 1) was
+booked from a bare `--require-confirmations 1` read, which
+proves only that some transaction confirmed; reproduced with
+a coinbase paying a stranger, and live-checked: tip block
+335119's coinbase passes confirmation and now refuses as a
+payment. The funding pair and CET are safe (fund/settle
+re-verify outputs), but the test payment has no ledger
+booking, so a wrong txid in the runbook table would record
+acceptance that never happened. `--expect-payment
+FROM:TO:MIN_SATS` (one txid, checksum-verified Signet
+addresses, sender != recipient) verifies the plain payment:
+every input spends FROM, every output pays TO or returns
+FROM change, TO receives at least MIN_SATS, and inputs minus
+outputs reproduces the reported fee exactly; coinbase,
+co-funded, third-party/unaddressed-output, reverse, and
+short payments report unverified with reasons, malformed or
+arithmetically inconsistent answers refuse. 126 CLI tests
+(was 125); both WP5 wallets re-checked 0/0. WP5 itself still
+needs faucet coins.
+
 ### WP6 — Gap-crash and insurance-fund draw demonstration
 
 Demonstrate the failure path that the fund exists for, on the local ledger

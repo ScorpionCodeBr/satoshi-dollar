@@ -3790,6 +3790,183 @@ class TestSignetTx(unittest.TestCase):
                                    msg=txid):
                 satd_mod._signet_tx_status(txid)
 
+    USER = "tb1q67kkpw78au6636408pckl7zyw03326t4z9xyx7"
+    HP = "tb1qenu33gghr3pmh604kdmq9xgmqhczpvmal5d9jr"
+
+    def payment_tx(self, **over):
+        # Plain user -> HP payment: 100,000 in, 10,000 to the
+        # HP (split across two outputs), 89,788 change, 212 fee.
+        tx = self.tx(
+            vin=[{"is_coinbase": False,
+                  "prevout": {"value": 100_000,
+                              "scriptpubkey_address": self.USER}}],
+            vout=[{"value": 6_000,
+                   "scriptpubkey_address": self.HP},
+                  {"value": 4_000,
+                   "scriptpubkey_address": self.HP},
+                  {"value": 89_788,
+                   "scriptpubkey_address": self.USER}])
+        tx.update(over)
+        return tx
+
+    def test_expect_payment_verifies_plain_user_to_hp(self):
+        """Premise check 2026-12-14: the WP1 test payment was
+        booked from --require-confirmations alone, which a
+        confirmed coinbase paying a stranger satisfies exactly
+        (reproduced); it has no ledger booking behind it, unlike
+        the funding pair and CET. --expect-payment must prove
+        sender, recipient, floor, and fee arithmetic."""
+        expect = (self.USER, self.HP, 10_000)
+        restore = self.serve(self.payment_tx())
+        try:
+            status = satd_mod._signet_tx_status(
+                self.TXID, expect_payment=expect)
+            self.assertTrue(status["payment"]["verified"])
+            self.assertEqual(status["payment"]["paid_sats"],
+                             10_000)
+            self.assertEqual(status["payment"]["change_sats"],
+                             89_788)
+            self.assertIsNone(status["payment"]["reason"])
+        finally:
+            restore()
+        # Well-formed txs that are not the payment report
+        # unverified with reasons, never verified.
+        not_payments = [
+            # Coinbase paying the HP: still not a user payment.
+            self.payment_tx(
+                vin=[{"is_coinbase": True, "prevout": None}],
+                vout=[{"value": 10_000,
+                       "scriptpubkey_address": self.HP}],
+                fee=0),
+            # Co-funded by a stranger.
+            self.payment_tx(vin=[
+                {"is_coinbase": False,
+                 "prevout": {"value": 50_000,
+                             "scriptpubkey_address": self.USER}},
+                {"is_coinbase": False,
+                 "prevout": {"value": 50_000,
+                             "scriptpubkey_address": self.HP}}]),
+            # Third-party / unaddressed output.
+            self.payment_tx(vout=[
+                {"value": 10_000,
+                 "scriptpubkey_address": self.HP},
+                {"value": 89_788,
+                 "scriptpubkey_address": None}]),
+            # Paid short of the floor (change absorbs it).
+            self.payment_tx(vout=[
+                {"value": 9_999,
+                 "scriptpubkey_address": self.HP},
+                {"value": 89_789,
+                 "scriptpubkey_address": self.USER}]),
+            # Reverse direction: HP -> user.
+            self.payment_tx(
+                vin=[{"is_coinbase": False,
+                      "prevout": {"value": 100_000,
+                                  "scriptpubkey_address":
+                                      self.HP}}],
+                vout=[{"value": 10_000,
+                       "scriptpubkey_address": self.USER},
+                      {"value": 89_788,
+                       "scriptpubkey_address": self.HP}]),
+        ]
+        for tx in not_payments:
+            restore = self.serve(tx)
+            try:
+                status = satd_mod._signet_tx_status(
+                    self.TXID, expect_payment=expect)
+                self.assertFalse(
+                    status["payment"]["verified"], msg=repr(tx))
+                self.assertTrue(status["payment"]["reason"])
+            finally:
+                restore()
+        # Unknown tx: no payment proven, said as unknown.
+        restore = self.serve(None)
+        try:
+            status = satd_mod._signet_tx_status(
+                self.TXID, expect_payment=expect)
+            self.assertFalse(status["payment"]["verified"])
+            self.assertIn("not known",
+                          status["payment"]["reason"])
+        finally:
+            restore()
+        # Inconsistent / malformed evidence refuses outright:
+        # fee arithmetic that does not reproduce, missing
+        # prevout, bool value, no vin/vout at all.
+        bad = [
+            self.payment_tx(fee=211),
+            self.payment_tx(vin=[{"is_coinbase": False,
+                                  "prevout": None}]),
+            self.payment_tx(vout=[
+                {"value": True,
+                 "scriptpubkey_address": self.HP}]),
+            self.tx(),
+        ]
+        for tx in bad:
+            restore = self.serve(tx)
+            try:
+                with self.assertRaises(
+                        ledger_mod.LedgerError, msg=repr(tx)):
+                    satd_mod._signet_tx_status(
+                        self.TXID, expect_payment=expect)
+            finally:
+                restore()
+        # Expectation parse: mainnet, self-payment, and a
+        # non-positive / non-integer floor refuse before any
+        # request.
+        for text in (
+                f"bc1q67kkpw78au6636408pckl7zyw03326t4z9xyx7:"
+                f"{self.HP}:10000",
+                f"{self.USER}:{self.USER}:10000",
+                f"{self.USER}:{self.HP}:0",
+                f"{self.USER}:{self.HP}:-5",
+                f"{self.USER}:{self.HP}:10.5",
+                f"{self.USER}:{self.HP}",
+                f"{self.USER}:{self.HP}:10000:extra"):
+            with self.assertRaises(ledger_mod.LedgerError,
+                                   msg=text):
+                satd_mod._parse_expect_payment(text)
+        # CLI: verified payment + confirmation passes; a
+        # coinbase refuses as payment-not-met after printing;
+        # two txids refuse before any request.
+        restore = self.serve(self.payment_tx())
+        try:
+            out = io.StringIO()
+            with contextlib.redirect_stdout(out):
+                rc = satd_mod.main(
+                    ["--signet-source", "public-api", "signet-tx",
+                     "--require-confirmations", "1",
+                     "--expect-payment",
+                     f"{self.USER}:{self.HP}:10000", self.TXID])
+            self.assertEqual(rc, 0)
+            self.assertTrue(json.loads(out.getvalue())[0]
+                            ["payment"]["verified"])
+        finally:
+            restore()
+        restore = self.serve(not_payments[0])
+        try:
+            out = io.StringIO()
+            with contextlib.redirect_stdout(out):
+                with self.assertRaises(SystemExit) as ctx:
+                    satd_mod.main(
+                        ["--signet-source", "public-api",
+                         "signet-tx", "--require-confirmations",
+                         "1", "--expect-payment",
+                         f"{self.USER}:{self.HP}:10000",
+                         self.TXID])
+            self.assertIn("payment requirement not met",
+                          str(ctx.exception))
+            self.assertIn("coinbase", str(ctx.exception))
+            self.assertEqual(len(json.loads(out.getvalue())), 1)
+        finally:
+            restore()
+        with self.assertRaises(SystemExit) as ctx:
+            satd_mod.main(
+                ["--signet-source", "public-api", "signet-tx",
+                 "--expect-payment",
+                 f"{self.USER}:{self.HP}:10000",
+                 self.TXID, self.TXID])
+        self.assertIn("exactly one txid", str(ctx.exception))
+
     def test_cli_require_confirmations_and_source_gate(self):
         restore = self.serve(self.tx(
             status={"confirmed": False}))

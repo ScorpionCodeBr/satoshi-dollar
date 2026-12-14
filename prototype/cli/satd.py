@@ -3,7 +3,10 @@
 
 Commands: propose, fund, activate, accrue-stability-fee, settle,
 roll, redeem, seed-fund, gap-default, cancel, status, broadcast,
-signet-balance, signet-tip. signet-tip is the WP5 chain-clock
+signet-balance, signet-tip, signet-tx. signet-tx is the WP5
+confirmation read, with --expect-payment for the WP1 test
+payment (confirmation alone proves some tx confirmed, not that
+the user paid the HP). signet-tip is the WP5 chain-clock
 read: the current Signet height and wall-clock time as one
 cross-checked pair, the inputs the Rust refund-locktime
 derivation is validated against (explicit --signet-source
@@ -803,7 +806,157 @@ def _signet_tip(now=None):
     }
 
 
-def _signet_tx_status(txid):
+def _parse_expect_payment(text):
+    """`FROM:TO:MIN_SATS` as a validated payment expectation.
+
+    Premise check 2026-12-14: WP5 step 1 books the WP1 test
+    payment from a `signet-tx --require-confirmations 1` read,
+    but that read proved only that *some* transaction confirmed
+    -- reproduced with a coinbase paying a stranger, which
+    passes the confirmation gate exactly as the user -> HP
+    payment would. The funding pair and the CET are safe (fund
+    and settle re-verify their outputs), but the test payment
+    has no ledger booking behind it, so a wrong txid pasted
+    into the runbook table would record WP1 acceptance that
+    never happened. --expect-payment closes that: the one tx
+    named must be a plain payment from the user address to the
+    HP address of at least MIN_SATS. Both addresses are
+    checksum-verified Signet addresses and must differ; the
+    floor is a positive satoshi count within the money supply.
+    """
+    parts = text.split(":") if isinstance(text, str) else []
+    if len(parts) != 3:
+        raise LedgerError(
+            "--expect-payment must be FROM:TO:MIN_SATS "
+            "(Signet addresses and a satoshi floor), "
+            f"not {text!r}")
+    from_address = _require_signet_address(parts[0])
+    to_address = _require_signet_address(parts[1])
+    if from_address == to_address:
+        raise LedgerError(
+            "--expect-payment sender and recipient must differ; "
+            "a self-payment proves no user -> HP transfer")
+    if not re.fullmatch(r"[0-9]+", parts[2]):
+        raise LedgerError(
+            "--expect-payment MIN_SATS must be a positive "
+            f"integer satoshi count, not {parts[2]!r}")
+    min_sats = int(parts[2])
+    if min_sats <= 0 or min_sats > 21_000_000 * 100_000_000:
+        raise LedgerError(
+            "--expect-payment MIN_SATS must be between 1 and "
+            f"the money supply, not {min_sats}")
+    return (from_address, to_address, min_sats)
+
+
+def _payment_evidence(data, txid, fee_sats, expect_payment):
+    """Whether one known tx is the expected plain payment.
+
+    Verified only when every input spends the sender address
+    (a coinbase, a co-funded input, or an input with no address
+    proves no user -> HP transfer), every output pays the
+    recipient or returns change to the sender (a third-party or
+    unaddressed output is not a plain payment), the recipient
+    total reaches the floor, and inputs - outputs reproduces
+    the reported fee exactly -- an answer whose own arithmetic
+    disagrees refuses as inconsistent evidence, like every
+    other public-API read. A well-formed tx that simply is not
+    the payment reports verified False with the reasons, so the
+    CLI prints the status and then refuses naming them.
+    """
+    from_address, to_address, min_sats = expect_payment
+    vin = data.get("vin")
+    vout = data.get("vout")
+    if not isinstance(vin, list) or not vin or not all(
+            isinstance(e, dict) for e in vin) \
+            or not isinstance(vout, list) or not vout or not all(
+                isinstance(e, dict) for e in vout):
+        raise LedgerError(
+            f"public Signet API reported malformed vin/vout "
+            f"for tx {txid}; cannot verify the expected payment")
+    reasons = []
+    input_sats = 0
+    coinbase = False
+    for n, entry in enumerate(vin):
+        is_coinbase = entry.get("is_coinbase", False)
+        if not isinstance(is_coinbase, bool):
+            raise LedgerError(
+                f"public Signet API reported malformed "
+                f"is_coinbase for tx {txid} input {n}: "
+                f"{is_coinbase!r}")
+        if is_coinbase:
+            coinbase = True
+            reasons.append(
+                "tx is a coinbase, not a payment from "
+                f"{from_address}")
+            continue
+        prevout = entry.get("prevout")
+        if not isinstance(prevout, dict):
+            raise LedgerError(
+                f"public Signet API reported no prevout for "
+                f"tx {txid} input {n}; cannot verify the "
+                f"expected payment")
+        value = prevout.get("value")
+        address = prevout.get("scriptpubkey_address")
+        if type(value) is not int or value <= 0 \
+                or value > 21_000_000 * 100_000_000 \
+                or (address is not None
+                    and not isinstance(address, str)):
+            raise LedgerError(
+                f"public Signet API reported malformed prevout "
+                f"for tx {txid} input {n}: value {value!r}, "
+                f"address {address!r}")
+        input_sats += value
+        if address != from_address:
+            reasons.append(
+                f"input {n} spends {address!r}, not the "
+                f"expected sender {from_address}")
+    paid_sats = 0
+    change_sats = 0
+    output_sats = 0
+    for n, entry in enumerate(vout):
+        value = entry.get("value")
+        address = entry.get("scriptpubkey_address")
+        if type(value) is not int or value < 0 \
+                or value > 21_000_000 * 100_000_000 \
+                or (address is not None
+                    and not isinstance(address, str)):
+            raise LedgerError(
+                f"public Signet API reported malformed output "
+                f"for tx {txid} output {n}: value {value!r}, "
+                f"address {address!r}")
+        output_sats += value
+        if address == to_address:
+            paid_sats += value
+        elif address == from_address:
+            change_sats += value
+        else:
+            reasons.append(
+                f"output {n} pays {address!r}, neither the "
+                f"expected recipient {to_address} nor sender "
+                f"change")
+    if not coinbase and input_sats - output_sats != fee_sats:
+        raise LedgerError(
+            f"public Signet API arithmetic for tx {txid} does "
+            f"not reproduce its fee: inputs {input_sats} - "
+            f"outputs {output_sats} != fee {fee_sats}; "
+            f"refusing inconsistent evidence")
+    if paid_sats < min_sats:
+        reasons.append(
+            f"recipient {to_address} receives {paid_sats} "
+            f"sats, short of the required {min_sats}")
+    return {
+        "from_address": from_address,
+        "to_address": to_address,
+        "min_sats": min_sats,
+        "paid_sats": paid_sats,
+        "input_sats": input_sats,
+        "change_sats": change_sats,
+        "verified": not reasons,
+        "reason": "; ".join(reasons) if reasons else None,
+    }
+
+
+def _signet_tx_status(txid, expect_payment=None):
     """One tx's confirmation state from the pinned public API,
     cross-checked, or a clean refusal.
 
@@ -828,16 +981,40 @@ def _signet_tx_status(txid):
     block record agreeing, an all-zero txid reported unknown.
     """
     _require_txid(txid)
+    if expect_payment is not None:
+        # Re-validate even a tuple built by a caller: the
+        # addresses reach the evidence comparison, and a
+        # mainnet or self-payment expectation must refuse
+        # before any request, exactly as the CLI parse does.
+        if not isinstance(expect_payment, (tuple, list)) \
+                or len(expect_payment) != 3:
+            raise LedgerError(
+                "expect_payment must be a "
+                "(from_address, to_address, min_sats) tuple")
+        expect_payment = _parse_expect_payment(
+            ":".join(str(part) for part in expect_payment))
     data = _public_api_get_json(f"/tx/{txid}",
                                 allow_not_found=True)
     tip_height = _public_tip_height()
     if data is None:
-        return {"txid": txid, "known": False,
-                "confirmed": False, "confirmations": 0,
-                "block_height": None, "block_hash": None,
-                "block_time": None, "fee_sats": None,
-                "vsize": None, "tip_height": tip_height,
-                "source": "public-api"}
+        result = {"txid": txid, "known": False,
+                  "confirmed": False, "confirmations": 0,
+                  "block_height": None, "block_hash": None,
+                  "block_time": None, "fee_sats": None,
+                  "vsize": None, "tip_height": tip_height,
+                  "source": "public-api"}
+        if expect_payment is not None:
+            from_address, to_address, min_sats = expect_payment
+            result["payment"] = {
+                "from_address": from_address,
+                "to_address": to_address,
+                "min_sats": min_sats, "paid_sats": 0,
+                "input_sats": 0, "change_sats": 0,
+                "verified": False,
+                "reason": "tx is not known to the public "
+                          "Signet API, so no payment is proven",
+            }
+        return result
     if data.get("txid") != txid:
         raise LedgerError(
             f"public Signet API answered tx "
@@ -861,6 +1038,9 @@ def _signet_tx_status(txid):
               "block_hash": None, "block_time": None,
               "fee_sats": fee, "vsize": (weight + 3) // 4,
               "tip_height": tip_height, "source": "public-api"}
+    if expect_payment is not None:
+        result["payment"] = _payment_evidence(
+            data, txid, fee, expect_payment)
     if not status["confirmed"]:
         if any(status.get(field) is not None for field in
                ("block_height", "block_hash", "block_time")):
@@ -1553,6 +1733,14 @@ def main(argv=None):
                    help="refuse (after printing every status) "
                         "unless each tx is known with at least "
                         "this many confirmations")
+    p.add_argument("--expect-payment",
+                   help="FROM:TO:MIN_SATS -- the single tx named "
+                        "must be a plain payment from FROM to TO "
+                        "of at least MIN_SATS (the WP1 test "
+                        "payment read: confirmation alone proves "
+                        "some tx confirmed, not that the user "
+                        "paid the HP); refuse after printing "
+                        "unless verified")
 
     args = parser.parse_args(argv)
     try:
@@ -1635,9 +1823,26 @@ def main(argv=None):
                 raise LedgerError(
                     "--require-confirmations must be a "
                     "positive number of confirmations")
-            statuses = [_signet_tx_status(t)
+            expect_payment = None
+            if args.expect_payment is not None:
+                if len(args.txids) != 1:
+                    raise LedgerError(
+                        "--expect-payment verifies one payment "
+                        "tx; name exactly one txid (the funding "
+                        "pair and CET reads take no payment "
+                        "expectation -- fund/settle verify "
+                        "their outputs)")
+                expect_payment = _parse_expect_payment(
+                    args.expect_payment)
+            statuses = [_signet_tx_status(
+                            t, expect_payment=expect_payment)
                         for t in args.txids]
             _print(statuses)
+            if expect_payment is not None \
+                    and not statuses[0]["payment"]["verified"]:
+                raise LedgerError(
+                    "payment requirement not met: "
+                    + statuses[0]["payment"]["reason"])
             if args.require_confirmations is not None:
                 short = []
                 for s in statuses:

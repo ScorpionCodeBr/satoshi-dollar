@@ -38,7 +38,8 @@ python3 satd.py --signet-source public-api signet-balance \
     [--require-sats N] <tb1... address> [<tb1... address> ...]
 python3 satd.py --signet-source public-api signet-tip
 python3 satd.py --signet-source public-api signet-tx \
-    [--require-confirmations N] <txid> [<txid> ...]
+    [--require-confirmations N] \
+    [--expect-payment FROM:TO:MIN_SATS] <txid> [<txid> ...]
 ```
 
 `broadcast` is the one network-writing command (WP5): it submits
@@ -90,7 +91,14 @@ not known to the API at all (never broadcast, dropped, or a
 wrong txid), which must never read as a wait.
 `--require-confirmations N` prints every status, then
 refuses unless each tx is known with at least N
-confirmations. Public API only, chosen explicitly: on the
+confirmations. `--expect-payment FROM:TO:MIN_SATS` (one txid
+only) additionally verifies the WP1 test payment itself:
+every input spends FROM, every output pays TO or returns
+FROM change, TO receives at least MIN_SATS, and inputs minus
+outputs reproduces the reported fee -- confirmation alone
+proves some tx confirmed (a coinbase paying a stranger
+satisfies it), and the test payment has no ledger booking
+behind it. Public API only, chosen explicitly: on the
 unsynced local node a confirmed tx would read as unknown.
 No ledger is loaded.
 

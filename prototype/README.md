@@ -773,6 +773,23 @@ prototype/
   per side); a hand-edited below-floor record is flagged.
   The floor is not a fee quote. Both WP5 wallets re-checked
   0/0; WP5 itself still needs faucet coins.
+- **Test-payment gate: done 2026-12-14** (`cli/satd.py
+  signet-tx --expect-payment`, 126 CLI tests). WP1 acceptance
+  was booked from a bare `--require-confirmations 1` read,
+  which proves only that some transaction confirmed --
+  reproduced with a coinbase paying a stranger, and live: tip
+  block 335119's coinbase passes confirmation and now refuses
+  as a payment. Unlike the funding pair and the CET, the test
+  payment has no ledger booking re-verifying its outputs, so
+  a wrong txid in the runbook table would record acceptance
+  that never happened. `--expect-payment FROM:TO:MIN_SATS`
+  verifies one tx as the plain payment: every input spends
+  FROM, every output pays TO or returns FROM change, TO
+  receives at least MIN_SATS, inputs minus outputs reproduces
+  the reported fee; coinbase, co-funded, third-party-output,
+  reverse-direction, and short payments report unverified
+  with reasons. Both WP5 wallets re-checked 0/0; WP5 itself
+  still needs faucet coins.
 
 ## Build and test
 

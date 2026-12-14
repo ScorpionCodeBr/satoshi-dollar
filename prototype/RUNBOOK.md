@@ -287,15 +287,27 @@ Once coins exist, in order:
    cannot tell a mempool wait from a tx the API does not know
    at all, which waits forever):
    `python3 prototype/cli/satd.py --signet-source public-api
-   signet-tx --require-confirmations 1 <txid>` prints each
-   tx's state (`known` / `confirmed` / `confirmations`, block
-   height/hash/time cross-checked against that block's record,
-   fee and vsize so a stuck tx shows its fee rate) and refuses
-   unless every tx named is known with at least that many
-   confirmations; an unknown txid refuses as unknown (never
-   broadcast, dropped, or wrong txid), not as a wait. The same
-   read, both txids in one call, is the funding-pair wait in
-   step 3 and the CET wait in step 4. Record the txid below.
+   signet-tx --require-confirmations 1
+   --expect-payment
+   tb1q67kkpw78au6636408pckl7zyw03326t4z9xyx7:tb1qenu33gghr3pmh604kdmq9xgmqhczpvmal5d9jr:<test-payment sats>
+   <txid>` prints the tx's state (`known` / `confirmed` /
+   `confirmations`, block height/hash/time cross-checked
+   against that block's record, fee and vsize so a stuck tx
+   shows its fee rate) and refuses unless it is known with at
+   least that many confirmations *and* is verified as the
+   plain user -> HP payment: every input spends the user
+   address, every output pays the HP or returns user change,
+   the HP total reaches the stated floor, and inputs minus
+   outputs reproduces the reported fee. Confirmation alone
+   proves some tx confirmed -- a coinbase paying a stranger
+   satisfies it -- and this payment has no ledger booking
+   behind it, so never record WP1 acceptance from a bare
+   confirmation read. An unknown txid refuses as unknown
+   (never broadcast, dropped, or wrong txid), not as a wait.
+   The same read without `--expect-payment`, both txids in
+   one call, is the funding-pair wait in step 3 and the CET
+   wait in step 4 (fund/settle verify those outputs). Record
+   the txid below.
 2. Propose the vault at the live TWAP entry price (or the canonical
    $90,000 with vectors recomputed from the actual entry price);
    build the P2TR funding output to the Taproot-tweaked MuSig2
