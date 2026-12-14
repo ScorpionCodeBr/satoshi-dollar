@@ -279,7 +279,9 @@ Once coins exist, in order:
    tb1qenu33gghr3pmh604kdmq9xgmqhczpvmal5d9jr`
    (canonical vault: 11,111,111 sats collateral per side plus the
    funding fee; readiness counts confirmed unspent sats only,
-   and the UTXO list must sum exactly to the reported balance).
+   the UTXO list must sum exactly to the reported balance, and
+   a duplicated address refuses before any request -- the same
+   wallet named twice never passes for the wallet not read).
    Then one plain user → HP test payment confirming on Signet
    (WP1 acceptance), its confirmation read with the gated
    confirmation command (never a manual curl, and never
@@ -377,7 +379,8 @@ Once coins exist, in order:
    gated `signet-tx --require-confirmations 1 <user-txid>
    <hp-txid>` read (step 1) — one side confirmed and the
    other unknown is a dropped/wrong tx to diagnose, not a
-   wait. Then `fund` with `--mode signet` and, on this machine,
+   wait, and the same txid named twice refuses before any
+   request instead of passing for both sides. Then `fund` with `--mode signet` and, on this machine,
    `--signet-source public-api` before the subcommand
    (confirmations and funding output read from the pinned public
    Signet API, each funding output re-read as still unspent via

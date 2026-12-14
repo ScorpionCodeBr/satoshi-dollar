@@ -6,7 +6,10 @@ roll, redeem, seed-fund, gap-default, cancel, status, broadcast,
 signet-balance, signet-tip, signet-tx. signet-tx is the WP5
 confirmation read, with --expect-payment for the WP1 test
 payment (confirmation alone proves some tx confirmed, not that
-the user paid the HP). signet-tip is the WP5 chain-clock
+the user paid the HP). Both pair reads refuse a duplicated
+argument before any request: the same wallet or funding txid
+named twice must not pass readiness or the confirmation wait
+for the side that was never read. signet-tip is the WP5 chain-clock
 read: the current Signet height and wall-clock time as one
 cross-checked pair, the inputs the Rust refund-locktime
 derivation is validated against (explicit --signet-source
@@ -252,6 +255,29 @@ def _require_txid(txid):
         raise LedgerError(
             f"signet txid must be 64 lowercase hex, not {txid!r}")
     return txid
+
+
+def _require_distinct(values, what):
+    """No value named twice in one multi-read command.
+
+    Premise check 2026-12-14: the WP5 pair reads judged each
+    argument independently, so naming the same wallet twice
+    passed `signet-balance --require-sats` readiness with the
+    other wallet never read, and naming the same funding txid
+    twice passed the `signet-tx --require-confirmations 1`
+    funding-pair wait with the other side's transaction never
+    checked -- both reproduced. A pasted-twice argument is the
+    operator error these gates exist to catch, so a duplicate
+    refuses before any request, naming the repeated value."""
+    seen = set()
+    for value in values:
+        if value in seen:
+            raise LedgerError(
+                f"{what} {value} is named twice; each argument "
+                f"must be a distinct {what}, or the other side "
+                f"of the pair is never read")
+        seen.add(value)
+    return values
 
 
 # Public Signet API transport, gated like the oracle's exchange
@@ -1788,6 +1814,13 @@ def main(argv=None):
                 raise LedgerError(
                     "--require-sats must be a positive number "
                     "of satoshis")
+            # Every address validated, and no address twice,
+            # before any request: readiness is both wallets,
+            # and the same wallet pasted twice must not pass
+            # for the pair.
+            for address in args.addresses:
+                _require_signet_address(address)
+            _require_distinct(args.addresses, "address")
             balances = [_signet_balance(a)
                         for a in args.addresses]
             _print(balances)
@@ -1823,6 +1856,13 @@ def main(argv=None):
                 raise LedgerError(
                     "--require-confirmations must be a "
                     "positive number of confirmations")
+            # Every txid validated, and no txid twice, before
+            # any request: the funding-pair wait is two
+            # transactions, and the same txid pasted twice must
+            # not pass for both sides.
+            for txid in args.txids:
+                _require_txid(txid)
+            _require_distinct(args.txids, "txid")
             expect_payment = None
             if args.expect_payment is not None:
                 if len(args.txids) != 1:

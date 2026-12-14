@@ -790,6 +790,17 @@ prototype/
   reverse-direction, and short payments report unverified
   with reasons. Both WP5 wallets re-checked 0/0; WP5 itself
   still needs faucet coins.
+- **Pair-distinctness gate: done 2026-12-14** (`cli/satd.py`,
+  128 CLI tests). The WP5 pair reads judged each argument
+  independently, so a pasted-twice argument passed for the
+  side never read -- the funded user wallet named twice
+  passed `signet-balance --require-sats` with the HP wallet
+  unread, one confirmed funding txid named twice passed the
+  `signet-tx` funding-pair wait with the other side
+  unchecked (both reproduced). Both commands now validate
+  every address/txid and refuse duplicates before any
+  request. Both WP5 wallets re-checked 0/0; WP5 itself
+  still needs faucet coins.
 
 ## Build and test
 

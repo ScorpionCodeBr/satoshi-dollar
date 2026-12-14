@@ -3542,6 +3542,49 @@ class TestSignetBalance(unittest.TestCase):
         finally:
             restore()
 
+    def test_duplicate_address_refuses_before_any_read(self):
+        """Premise check 2026-12-14: readiness judged each
+        argument independently, so the funded user wallet named
+        twice passed --require-sats with the HP wallet never
+        read (reproduced). A duplicate refuses before any
+        request, printing nothing."""
+        funded = (
+            {"address": self.USER,
+             "chain_stats": self.stats(11_111_323, 0),
+             "mempool_stats": self.stats(0, 0)},
+            [{"txid": "ab" * 32, "vout": 0, "value": 11_111_323,
+              "status": {"confirmed": True}}])
+        restore = self.serve({self.USER: funded})
+        try:
+            out = io.StringIO()
+            with contextlib.redirect_stdout(out):
+                with self.assertRaises(SystemExit) as ctx:
+                    satd_mod.main(
+                        ["--signet-source", "public-api",
+                         "signet-balance", "--require-sats",
+                         "11111323", self.USER, self.USER])
+            self.assertIn("named twice", str(ctx.exception))
+            self.assertIn(self.USER, str(ctx.exception))
+            self.assertEqual(out.getvalue(), "")
+        finally:
+            restore()
+        restore = self.serve({self.USER: funded,
+                              self.HP: self.zero(self.HP)})
+        try:
+            out = io.StringIO()
+            with contextlib.redirect_stdout(out):
+                with self.assertRaises(SystemExit) as ctx:
+                    satd_mod.main(
+                        ["--signet-source", "public-api",
+                         "signet-balance", "--require-sats",
+                         "11111323", self.USER, self.HP])
+            self.assertIn("WP5 readiness not met",
+                          str(ctx.exception))
+            self.assertEqual(
+                len(json.loads(out.getvalue())), 2)
+        finally:
+            restore()
+
 
 class TestSignetTip(unittest.TestCase):
     """Premise check 2026-12-14: WP5 setup derives the refund
@@ -3964,7 +4007,7 @@ class TestSignetTx(unittest.TestCase):
                 ["--signet-source", "public-api", "signet-tx",
                  "--expect-payment",
                  f"{self.USER}:{self.HP}:10000",
-                 self.TXID, self.TXID])
+                 self.TXID, "cd" * 32])
         self.assertIn("exactly one txid", str(ctx.exception))
 
     def test_cli_require_confirmations_and_source_gate(self):
@@ -4013,6 +4056,31 @@ class TestSignetTx(unittest.TestCase):
                          "--require-confirmations", "1",
                          self.TXID])
             self.assertIn("not known", str(ctx.exception))
+        finally:
+            restore()
+
+    def test_duplicate_txid_refuses_before_any_read(self):
+        """Premise check 2026-12-14: the funding-pair wait
+        judged each argument independently, so one confirmed
+        funding txid named twice passed
+        --require-confirmations 1 with the other side's
+        transaction never checked (reproduced) -- the pair
+        wait is exactly where a paste-twice hides a dropped
+        or never-broadcast funding tx. A duplicate refuses
+        before any request, printing nothing."""
+        restore = self.serve(self.tx())
+        try:
+            out = io.StringIO()
+            with contextlib.redirect_stdout(out):
+                with self.assertRaises(SystemExit) as ctx:
+                    satd_mod.main(
+                        ["--signet-source", "public-api",
+                         "signet-tx",
+                         "--require-confirmations", "1",
+                         self.TXID, self.TXID])
+            self.assertIn("named twice", str(ctx.exception))
+            self.assertIn(self.TXID, str(ctx.exception))
+            self.assertEqual(out.getvalue(), "")
         finally:
             restore()
 

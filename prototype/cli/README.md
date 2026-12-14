@@ -63,7 +63,10 @@ exactly to the reported balance; the answer must name the
 requested address), with `confirmed_utxo_sats` -- confirmed and
 not mempool-spent -- as the spendable figure. Addresses are
 checksum-verified Signet segwit (`tb1q`/`tb1p`) before any
-request; mainnet/regtest refuse. `--require-sats N` prints every
+request; mainnet/regtest refuse. Every address is validated
+and duplicates refuse before any request -- the same wallet
+named twice must not pass readiness for the wallet never
+read. `--require-sats N` prints every
 balance, then refuses unless each address holds at least N
 confirmed sats (collateral plus funding fee per side). Public
 API only, chosen explicitly: the local node cannot sync, so a
@@ -88,7 +91,10 @@ cross-checked against that block's own record, fee and vsize
 so a stuck mempool tx shows its fee rate. The three states
 stay distinct: confirmed, mempool at 0 confirmations, and
 not known to the API at all (never broadcast, dropped, or a
-wrong txid), which must never read as a wait.
+wrong txid), which must never read as a wait. Every txid is
+validated and duplicates refuse before any request -- one
+funding txid named twice must not pass the funding-pair
+wait for the side never checked.
 `--require-confirmations N` prints every status, then
 refuses unless each tx is known with at least N
 confirmations. `--expect-payment FROM:TO:MIN_SATS` (one txid
@@ -411,7 +417,7 @@ now flags `refund_mismatch_vaults`.
 
 ```
 cd prototype/cli
-python3 -m unittest discover -s tests -v   # 105 tests, no network
+python3 -m unittest discover -s tests -v   # 128 tests, no network
 ```
 
 Test keys in the tests are the integers 1, 2, 3 as secrets — public,

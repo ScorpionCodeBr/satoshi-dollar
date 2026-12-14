@@ -1485,6 +1485,22 @@ arithmetically inconsistent answers refuse. 126 CLI tests
 (was 125); both WP5 wallets re-checked 0/0. WP5 itself still
 needs faucet coins.
 
+**Pair-distinctness gate DONE 2026-12-14**
+(`prototype/cli/satd.py` `_require_distinct`): premise
+finding — the two WP5 pair reads judged each argument
+independently, so a pasted-twice argument passed for the
+side never read: the funded user wallet named twice passed
+`signet-balance --require-sats` readiness with the HP wallet
+unread, and one confirmed funding txid named twice passed
+the `signet-tx --require-confirmations 1` funding-pair wait
+with the other side's transaction unchecked — exactly where
+a paste error hides an unfunded wallet or a dropped funding
+tx (both reproduced). Both commands now validate every
+address/txid and refuse any duplicate, naming the repeated
+value, before any request. 128 CLI tests (was 126); both
+WP5 wallets re-checked 0/0, tip height 335125. WP5 itself
+still needs faucet coins.
+
 ### WP6 — Gap-crash and insurance-fund draw demonstration
 
 Demonstrate the failure path that the fund exists for, on the local ledger
