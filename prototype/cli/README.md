@@ -91,11 +91,16 @@ in the ledger JSON with the vault id, the attestation that caused it
 - `--mode signet` (default): confirmations and the funding output
   are read from the local Signet node with
   `bitcoin-cli getrawtransaction` (the transaction must be in a
-  wallet or the node needs txindex). Both funding transactions need
-  at least 1 confirmation before `activate`, and each must contain
-  exactly one output paying the collateral to the vault's bound
-  funding address (below). A confirmed transaction paying anywhere
-  else — including a wallet one party controls alone — is refused.
+  wallet or the node needs txindex), and each funding output is
+  re-read as still unspent with `bitcoin-cli gettxout` (mempool
+  included). Both funding transactions need at least 1 confirmation
+  before `activate`, and each must contain exactly one output
+  paying the collateral to the vault's bound funding address
+  (below), still unspent at funding and again at activation. A
+  confirmed transaction paying anywhere else — including a wallet
+  one party controls alone — is refused, and so is a lock a CET, a
+  refund, or a conflicting spend already took: minting against a
+  spent output would issue SATD backed by nothing.
 - `--mode offline-fixture`: no chain is involved at all. Transaction
   ids must start with `fixture-`, and the ledger records the mode, so
   a fixture run can never be mistaken for a Signet run. It exists so

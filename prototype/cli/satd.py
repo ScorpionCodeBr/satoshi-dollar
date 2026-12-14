@@ -96,12 +96,16 @@ def _load_attestation(path):
     return attestation
 
 
-def _signet_tx(txid):
+def _bitcoin_cli(*args):
     cli = shutil.which("bitcoin-cli") or os.path.expanduser(
         "~/.local/bin/bitcoin-cli")
-    proc = subprocess.run(
-        [cli, "-signet", "getrawtransaction", txid, "true"],
+    return subprocess.run(
+        [cli, "-signet", *args],
         capture_output=True, text=True, timeout=30)
+
+
+def _signet_tx(txid):
+    proc = _bitcoin_cli("getrawtransaction", txid, "true")
     if proc.returncode != 0:
         raise LedgerError(
             f"Signet node cannot report tx {txid}: "
@@ -109,14 +113,54 @@ def _signet_tx(txid):
     return json.loads(proc.stdout)
 
 
+def _signet_tx_out(txid, vout):
+    """The unspent output {value, scriptPubKey, confirmations} at
+    txid:vout, or None when it is spent (or never existed).
+
+    `gettxout` with mempool inclusion: an output a mempool CET or
+    refund already spends reads as spent here, before it confirms.
+    `getrawtransaction` alone cannot tell a live lock from a spent
+    one -- it reports the funding transaction identically either
+    way (premise check 2026-12-13)."""
+    proc = _bitcoin_cli("gettxout", txid, str(vout), "true")
+    if proc.returncode != 0:
+        raise LedgerError(
+            f"Signet node cannot report output {txid}:{vout}: "
+            f"{proc.stderr.strip() or proc.stdout.strip()}")
+    if not proc.stdout.strip():
+        return None
+    return json.loads(proc.stdout)
+
+
+def _require_unspent(txid, vout, address, sats):
+    """Refuse unless txid:vout is still unspent, paying exactly
+    `sats` to `address` -- the live lock, not its history."""
+    out = _signet_tx_out(txid, vout)
+    if out is None:
+        raise LedgerError(
+            f"funding output {txid}:{vout} is already spent; "
+            "the lock it paid has left the vault, so it backs "
+            "no funding or mint")
+    value_sats = Decimal(str(out.get("value", 0))) * 100_000_000
+    out_address = out.get("scriptPubKey", {}).get("address")
+    if value_sats != sats or out_address != address:
+        raise LedgerError(
+            f"unspent output {txid}:{vout} pays {value_sats} sats "
+            f"to {out_address}, not {sats} sats to the vault "
+            f"funding address {address}")
+
+
 def _signet_funding_evidence(txid, address, sats):
     """(confirmations, output evidence) for one funding tx.
 
     The tx must contain exactly one output paying `sats` to the
-    vault's bound funding `address`. Zero matches means the lock
-    went somewhere else (or for the wrong amount); more than one
-    means the evidence is ambiguous. Both are refused here, before
-    the ledger is touched."""
+    vault's bound funding `address`, and that output must still be
+    unspent (`gettxout`, mempool included). Zero matches means the
+    lock went somewhere else (or for the wrong amount); more than
+    one means the evidence is ambiguous; a spent match means the
+    collateral already left through a CET, a refund, or a
+    conflicting spend. All are refused here, before the ledger is
+    touched."""
     tx = _signet_tx(txid)
     matches = []
     for vout in tx.get("vout", []):
@@ -129,8 +173,10 @@ def _signet_funding_evidence(txid, address, sats):
             f"funding tx {txid} has {len(matches)} outputs paying "
             f"{sats} sats to the vault funding address {address}; "
             "exactly one is required")
+    _require_unspent(txid, matches[0], address, sats)
     return int(tx.get("confirmations", 0)), {
-        "address": address, "sats": sats, "vout": matches[0]}
+        "address": address, "sats": sats, "vout": matches[0],
+        "unspent": True}
 
 
 def _cet_evidence_from_tx(tx):
@@ -167,6 +213,24 @@ def _cet_args(args, ledger, vault_id):
         return args.cet_txid, _cet_evidence_from_tx(
             _signet_tx(args.cet_txid))
     return args.cet_txid, None
+
+
+def _funding_unspent(ledger, vault_id):
+    """{"user": True, "hp": True} re-read from the node for a
+    Signet-funded vault, else None (fixture: no chain to read).
+
+    Activation mints, so both funding outputs are re-proved
+    unspent at that moment; a spend between fund and activate
+    refuses here and in the ledger."""
+    vault = ledger.status(vault_id)
+    funding = vault.get("funding") or {}
+    if funding.get("mode") != "signet":
+        return None
+    for role in ("user", "hp"):
+        output = funding.get(f"{role}_output") or {}
+        _require_unspent(funding[f"{role}_txid"], output["vout"],
+                         output["address"], output["sats"])
+    return {"user": True, "hp": True}
 
 
 def _expected_funding(ledger, vault_id, attestation=None):
@@ -312,7 +376,10 @@ def main(argv=None):
                 args.vault_id, now=args.now,
                 **_funding_args(args, ledger, args.vault_id)))
         elif args.cmd == "activate":
-            _print(ledger.activate(args.vault_id, now=args.now))
+            _print(ledger.activate(
+                args.vault_id, now=args.now,
+                funding_unspent=_funding_unspent(
+                    ledger, args.vault_id)))
         elif args.cmd in ("settle", "redeem"):
             fn = ledger.settle if args.cmd == "settle" else ledger.redeem
             cet_txid, cet_evidence = _cet_args(

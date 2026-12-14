@@ -1139,6 +1139,27 @@ that stays the attestation check's job. 71 Rust tests (was 70).
 WP5 itself still needs faucet coins (environment check green
 2026-12-13).
 
+**Unspent-funding gate DONE 2026-12-13** (`prototype/cli/ledger.py`
+`fund`/`activate`, `prototype/cli/satd.py` `_require_unspent`):
+premise finding — funding evidence was read from
+`getrawtransaction` alone, which reports a funding transaction
+identically whether its vault output still sits locked or was
+already spent (a CET or refund confirmed, or a conflicting spend),
+so `fund()` + `activate()` minted the full $9,990 against
+collateral that had already left the vault, `status()` clean
+(reproduced). Funding evidence must now be exactly
+`{address, sats, vout, unspent}` with `unspent` exactly `True`,
+read back via `gettxout` with mempool inclusion (a mempool spend
+already counts); activation of a Signet vault re-proves both
+outputs unspent at mint time and records the proof in the
+activation event, so a spend between fund and activate mints
+nothing. A roll successor carries the proof its `fund()` just
+gated in the same call. Editing the stored proof away flags
+`funding_mismatch_vaults`. 91 CLI tests (was 89). WP5 itself still
+needs faucet coins (environment check green 2026-12-13; node
+Signet block 0, `satd-user` / `satd-hp` re-checked: 0 sats both
+sides).
+
 ### WP6 — Gap-crash and insurance-fund draw demonstration
 
 Demonstrate the failure path that the fund exists for, on the local ledger

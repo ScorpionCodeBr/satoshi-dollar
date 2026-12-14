@@ -630,11 +630,13 @@ class Ledger:
                     mismatches.append(f"{role}_output")
                 continue
             if not isinstance(output, dict) \
-                    or set(output) != {"address", "sats", "vout"} \
+                    or set(output) != {"address", "sats", "vout",
+                                       "unspent"} \
                     or output.get("address") != bound \
                     or output.get("sats") != collateral \
                     or not is_int(output.get("vout")) \
-                    or output["vout"] < 0:
+                    or output["vout"] < 0 \
+                    or output.get("unspent") is not True:
                 mismatches.append(f"{role}_output")
         if len(funded_events) == 1:
             event = funded_events[0]
@@ -730,10 +732,28 @@ class Ledger:
             return mismatches
         mismatches = []
         activation_ts = events[0].get("ts") if len(events) == 1 else None
+        # A Signet activation re-checked both funding outputs
+        # unspent at mint time and records it; a fixture activation
+        # records it only when the caller supplied the check.
+        plain_detail = {"mint_fee_cents": mint_fee}
+        checked_detail = {"mint_fee_cents": mint_fee,
+                          "funding_unspent": {"user": True,
+                                              "hp": True}}
+        funding_mode = (vault.get("funding") or {}).get("mode") \
+            if isinstance(vault.get("funding"), dict) else None
+        detail = events[0].get("detail") if len(events) == 1 else None
+        # `is True`, not ==: a hand-edited 1 must not pass as the
+        # recorded unspent proof (1 == True in a dict compare).
+        detail_ok = detail == checked_detail and isinstance(
+            detail, dict) and isinstance(
+                detail.get("funding_unspent"), dict) and \
+            detail["funding_unspent"].get("user") is True and \
+            detail["funding_unspent"].get("hp") is True
+        if funding_mode != "signet":
+            detail_ok = detail_ok or detail == plain_detail
         if len(events) != 1 or events[0].get("attestation") is not None \
                 or events[0].get("txids") != {} \
-                or events[0].get("detail") != {
-                    "mint_fee_cents": mint_fee} \
+                or not detail_ok \
                 or not is_int(activation_ts) or activation_ts < 0:
             mismatches.append("activation_event")
             activation_ts = None
@@ -2093,10 +2113,20 @@ class Ledger:
         different transactions; neither txid is already booked as
         funding or CET for any vault; in signet mode both txids are
         64-hex and each side carries output evidence
-        {address, sats, vout} paying exactly the collateral to this
-        vault's bound funding address (re-derived from the keys).
-        Fixture mode may pass evidence too; if it does, it is checked
-        the same way.
+        {address, sats, vout, unspent} paying exactly the collateral
+        to this vault's bound funding address (re-derived from the
+        keys) and still unspent. Fixture mode may pass evidence too;
+        if it does, it is checked the same way.
+
+        Unspent gate (premise check 2026-12-13): the evidence was
+        read from `getrawtransaction` alone, which reports a funding
+        transaction identically whether its vault output still sits
+        locked or was already spent -- a CET or refund confirmed, or
+        a conflicting spend -- so fund() + activate() minted the
+        full $9,990 against collateral that had already left the
+        vault, status() clean. The caller must now also read the
+        output back as unspent (`gettxout`, mempool included) and
+        the evidence must say so exactly; anything else refuses.
 
         Proposal-window gate (spec section 2): funding must land
         within 24 h of `created_at`, on a clock the mode allows --
@@ -2152,9 +2182,9 @@ class Ledger:
             if user_funding_output is None or hp_funding_output is None:
                 raise LedgerError(
                     "signet funding needs output evidence for both "
-                    "sides (address, sats, vout read from the node); "
-                    "a confirmation count alone does not prove the "
-                    "vault was paid")
+                    "sides (address, sats, vout, unspent read from "
+                    "the node); a confirmation count alone does not "
+                    "prove the vault was paid and still holds it")
         if user_txid == hp_txid:
             raise LedgerError(
                 "user and HP funding are the same transaction; each "
@@ -2176,9 +2206,12 @@ class Ledger:
                                ("hp", hp_funding_output)):
             if evidence is None:
                 continue
-            if not isinstance(evidence, dict):
+            if not isinstance(evidence, dict) or set(evidence) != {
+                    "address", "sats", "vout", "unspent"}:
                 raise LedgerError(
-                    f"{role} funding output evidence must be a dict")
+                    f"{role} funding output evidence must be exactly "
+                    "{address, sats, vout, unspent}, not "
+                    f"{evidence!r}")
             if evidence.get("address") != bound_address:
                 raise LedgerError(
                     f"{role} funding pays {evidence.get('address')}, "
@@ -2192,9 +2225,15 @@ class Ledger:
             if not isinstance(vout, int) or isinstance(vout, bool) \
                     or vout < 0:
                 raise LedgerError(f"{role} funding vout is invalid")
+            if evidence.get("unspent") is not True:
+                raise LedgerError(
+                    f"{role} funding output is not proven unspent "
+                    f"({evidence.get('unspent')!r}); a spent lock "
+                    "backs no mint -- the CET/refund that spent it "
+                    "is the exit to book, not a new funding")
             outputs[role] = {"address": bound_address,
                              "sats": vault["collateral_sats_per_side"],
-                             "vout": vout}
+                             "vout": vout, "unspent": True}
         vault["funding"] = {
             "mode": mode,
             "user_txid": user_txid,
@@ -2213,7 +2252,7 @@ class Ledger:
         self.save()
         return vault
 
-    def activate(self, vault_id_hex, now=None):
+    def activate(self, vault_id_hex, now=None, funding_unspent=None):
         """FUNDED -> ACTIVE; mints M minus the 0.10% mint fee.
 
         Activation must land at/after funding and before maturity
@@ -2221,7 +2260,16 @@ class Ledger:
         a fixture): minting at/after maturity would issue SATD
         against a vault already settleable at the maturity
         trigger, with no hedge period run (premise check
-        2026-12-13, with the fund() proposal window)."""
+        2026-12-13, with the fund() proposal window).
+
+        A Signet vault also re-proves both funding outputs unspent
+        at mint time (`funding_unspent` exactly {"user": True,
+        "hp": True}, read back from the node by the caller): the
+        fund-time check does not cover a CET or refund broadcast
+        between fund and activate, and minting is the moment the
+        collateral must actually be there. A fixture vault may
+        pass the same check; if it does, it is held to it and
+        recorded the same way."""
         vault = self._vault(vault_id_hex)
         if vault["state"] != "FUNDED":
             raise LedgerError(
@@ -2249,9 +2297,28 @@ class Ledger:
                 f"activating at {effective_now} would mint against "
                 "an already-matured hedge -- cancel through the "
                 "refund path and re-propose")
+        mode = (vault.get("funding") or {}).get("mode")
+        if funding_unspent is not None and not (
+                isinstance(funding_unspent, dict)
+                and set(funding_unspent) == {"user", "hp"}
+                and funding_unspent["user"] is True
+                and funding_unspent["hp"] is True):
+            raise LedgerError(
+                "funding_unspent must be exactly {'user': True, "
+                f"'hp': True}}, not {funding_unspent!r}; a spent "
+                "funding output backs no mint")
+        if mode == "signet" and funding_unspent is None:
+            raise LedgerError(
+                "activating a Signet vault needs both funding "
+                "outputs re-read as unspent from the node "
+                "(funding_unspent); the fund-time check does not "
+                "cover a spend between fund and activate")
         fee_cents = vault["mint_cents"] * MINT_FEE_BPS // 10_000
+        detail = {"mint_fee_cents": fee_cents}
+        if funding_unspent is not None:
+            detail["funding_unspent"] = {"user": True, "hp": True}
         self._transition(vault, "ACTIVE", now=effective_now,
-                         detail={"mint_fee_cents": fee_cents})
+                         detail=detail)
         vault["satd_minted_cents"] = vault["mint_cents"] - fee_cents
         self._charge_fee(vault, "mint", fee_cents,
                          FUND_SHARE_MINT_REDEEM_BPS)
@@ -2625,7 +2692,13 @@ class Ledger:
                 if new_funding is not None:
                     clone.fund(successor["vault_id"], now=now,
                                **new_funding)
-                    clone.activate(successor["vault_id"], now=now)
+                    # fund() just gated both successor outputs
+                    # unspent in this same call; carry that proof
+                    # into the mint instead of re-reading the node.
+                    clone.activate(
+                        successor["vault_id"], now=now,
+                        funding_unspent={"user": True, "hp": True}
+                        if new_funding["mode"] == "signet" else None)
             except LedgerError as exc:
                 raise LedgerError(
                     "roll successor cannot open, old vault left "
@@ -2668,7 +2741,10 @@ class Ledger:
         detail["new_vault_id"] = new_vault["vault_id"]
         if new_funding is not None:
             self.fund(new_vault["vault_id"], now=now, **new_funding)
-            self.activate(new_vault["vault_id"], now=now)
+            self.activate(
+                new_vault["vault_id"], now=now,
+                funding_unspent={"user": True, "hp": True}
+                if new_funding["mode"] == "signet" else None)
         self.save()
         return vault, new_vault, detail
 

@@ -305,11 +305,14 @@ Once coins exist, in order:
    178 vB unsigned / 212 vB signed, adaptor-signed per input with
    four distinct nonce seeds.
 3. `fund` with `--mode signet` (confirmations and funding output read
-   from the local node via `bitcoin-cli getrawtransaction`; both
-   funding txs need ≥1 confirmation and exactly one output each
-   paying the collateral to the vault's bound funding address —
-   printed by `propose`, re-derived by the ledger — or funding is
-   refused), then `activate`. The funding-model divergence recorded
+   from the local node via `bitcoin-cli getrawtransaction`, and each
+   funding output re-read as still unspent via `gettxout` with
+   mempool inclusion; both funding txs need ≥1 confirmation and
+   exactly one output each paying the collateral to the vault's
+   bound funding address — printed by `propose`, re-derived by the
+   ledger — and that output must not already be spent by a CET, a
+   refund, or a conflicting spend, or funding is refused), then
+   `activate` (which re-proves both outputs unspent at mint time). The funding-model divergence recorded
    here earlier is resolved (2026-12-12): the Rust builder now
    spends both C outputs in one two-input CET, matching spec §3 —
    no joint funding transaction is needed.

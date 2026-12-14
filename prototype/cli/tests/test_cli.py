@@ -109,9 +109,9 @@ def aged_signet_vault(led, created_at, activate=True):
         "hp_txid": "cd" * 32, "user_confirmations": 1,
         "hp_confirmations": 1, "funding_address": addr,
         "user_output": {"address": addr, "sats": 11_111_111,
-                        "vout": 0},
+                        "vout": 0, "unspent": True},
         "hp_output": {"address": addr, "sats": 11_111_111,
-                      "vout": 1},
+                      "vout": 1, "unspent": True},
     }
     record["state"] = "FUNDED"
     led.data["events"].append({
@@ -129,7 +129,9 @@ def aged_signet_vault(led, created_at, activate=True):
         led.data["events"].append({
             "ts": created_at, "vault_id": vid, "from": "FUNDED",
             "to": "ACTIVE", "attestation": None, "txids": {},
-            "detail": {"mint_fee_cents": 1_000}})
+            "detail": {"mint_fee_cents": 1_000,
+                       "funding_unspent": {"user": True,
+                                           "hp": True}}})
     return vid
 
 
@@ -289,9 +291,9 @@ class TestFundingBinding(unittest.TestCase):
         vault = self.propose(led, created_at=int(time.time()))
         vid = vault["vault_id"]
         good_user = {"address": self.GOLDEN_ADDRESS,
-                     "sats": 11_111_111, "vout": 0}
+                     "sats": 11_111_111, "vout": 0, "unspent": True}
         good_hp = {"address": self.GOLDEN_ADDRESS,
-                   "sats": 11_111_111, "vout": 1}
+                   "sats": 11_111_111, "vout": 1, "unspent": True}
         base = dict(user_txid="ab" * 32, hp_txid="cd" * 32,
                     user_confirmations=1, hp_confirmations=1,
                     mode="signet")
@@ -300,7 +302,7 @@ class TestFundingBinding(unittest.TestCase):
         with self.assertRaises(ledger_mod.LedgerError):  # wrong address
             led.fund(vid, user_funding_output={
                          "address": "tb1p" + "q" * 58,
-                         "sats": 11_111_111, "vout": 0},
+                         "sats": 11_111_111, "vout": 0, "unspent": True},
                      hp_funding_output=good_hp, **base)
         with self.assertRaises(ledger_mod.LedgerError):  # wrong amount
             led.fund(vid, user_funding_output=good_user,
@@ -312,6 +314,84 @@ class TestFundingBinding(unittest.TestCase):
         self.assertEqual(funded["funding"]["user_output"], good_user)
         self.assertEqual(funded["funding"]["funding_address"],
                          self.GOLDEN_ADDRESS)
+
+    def test_spent_funding_output_refused(self):
+        # Premise check 2026-12-13: funding evidence came from
+        # getrawtransaction alone, which reports a funding tx
+        # identically whether its vault output still sits locked
+        # or was already spent (CET/refund confirmed, conflicting
+        # spend), so fund() + activate() minted $9,990 against
+        # collateral that had left the vault. The evidence must
+        # now prove the output unspent, exactly.
+        led = ledger_mod.Ledger()
+        vault = self.propose(led, created_at=int(time.time()))
+        vid = vault["vault_id"]
+        good_user = {"address": self.GOLDEN_ADDRESS,
+                     "sats": 11_111_111, "vout": 0, "unspent": True}
+        good_hp = {"address": self.GOLDEN_ADDRESS,
+                   "sats": 11_111_111, "vout": 1, "unspent": True}
+        base = dict(user_txid="ab" * 32, hp_txid="cd" * 32,
+                    user_confirmations=5, hp_confirmations=5,
+                    mode="signet")
+        for bad in ({**good_user, "unspent": False},
+                    {k: v for k, v in good_user.items()
+                     if k != "unspent"},
+                    {**good_user, "unspent": 1},
+                    {**good_user, "unspent": "true"},
+                    {**good_user, "extra": True}):
+            with self.assertRaises(ledger_mod.LedgerError):
+                led.fund(vid, user_funding_output=bad,
+                         hp_funding_output=good_hp, **base)
+            self.assertEqual(led.status(vid)["state"], "PROPOSED")
+        led.fund(vid, user_funding_output=good_user,
+                 hp_funding_output=good_hp, **base)
+        # Activation re-proves unspent at mint time: no proof, or
+        # a spent side, mints nothing.
+        for proof in (None, {"user": True, "hp": False},
+                      {"user": True}, {"user": 1, "hp": 1}):
+            with self.assertRaises(ledger_mod.LedgerError):
+                led.activate(vid, funding_unspent=proof)
+            self.assertEqual(led.status(vid)["state"], "FUNDED")
+            self.assertEqual(
+                led.status(vid)["satd_minted_cents"], 0)
+        activated = led.activate(
+            vid, funding_unspent={"user": True, "hp": True})
+        self.assertEqual(activated["state"], "ACTIVE")
+        self.assertEqual(
+            led.status()["funding_mismatch_vaults"], [])
+        self.assertEqual(
+            led.status()["activation_mismatch_vaults"], [])
+        # Editing the stored proof away is flagged, never clean.
+        led.data["vaults"][vid]["funding"]["user_output"][
+            "unspent"] = False
+        self.assertEqual(
+            led.status()["funding_mismatch_vaults"], [vid])
+
+    def test_cli_funding_evidence_reads_unspent_from_node(self):
+        # The CLI half of the gate: _signet_funding_evidence must
+        # ask gettxout (mempool included) and refuse a spent
+        # output before the ledger is touched.
+        tx = {"confirmations": 3, "vout": [
+            {"n": 0, "value": 0.11111111,
+             "scriptPubKey": {"address": self.GOLDEN_ADDRESS}}]}
+        unspent = {"value": 0.11111111, "confirmations": 3,
+                   "scriptPubKey": {
+                       "address": self.GOLDEN_ADDRESS}}
+        saved = (satd_mod._signet_tx, satd_mod._signet_tx_out)
+        try:
+            satd_mod._signet_tx = lambda txid: tx
+            satd_mod._signet_tx_out = (
+                lambda txid, vout: unspent)
+            conf, evidence = satd_mod._signet_funding_evidence(
+                "ab" * 32, self.GOLDEN_ADDRESS, 11_111_111)
+            self.assertEqual(conf, 3)
+            self.assertEqual(evidence["unspent"], True)
+            satd_mod._signet_tx_out = lambda txid, vout: None
+            with self.assertRaises(ledger_mod.LedgerError):
+                satd_mod._signet_funding_evidence(
+                    "ab" * 32, self.GOLDEN_ADDRESS, 11_111_111)
+        finally:
+            satd_mod._signet_tx, satd_mod._signet_tx_out = saved
 
     def test_tampered_funding_address_refused(self):
         led = ledger_mod.Ledger()
@@ -1017,11 +1097,12 @@ class TestCetEvidence(unittest.TestCase):
                  hp_txid="cd" * 32, user_confirmations=1,
                  hp_confirmations=1, mode="signet",
                  user_funding_output={"address": addr,
-                                      "sats": 11_111_111, "vout": 0},
+                                      "sats": 11_111_111, "vout": 0, "unspent": True},
                  hp_funding_output={"address": addr,
-                                    "sats": 11_111_111, "vout": 1},
+                                    "sats": 11_111_111, "vout": 1, "unspent": True},
                  now=self.wall)
-        led.activate(vault["vault_id"], now=self.wall)
+        led.activate(vault["vault_id"], now=self.wall,
+                     funding_unspent={"user": True, "hp": True})
         return led.status(vault["vault_id"])
 
     def evidence(self, user_sats, hp_paid, confirmations=1):
@@ -1321,11 +1402,11 @@ class TestTermsRederivation(unittest.TestCase):
                      user_funding_output={
                          "address": record["funding_address"],
                          "sats": record["collateral_sats_per_side"],
-                         "vout": 0},
+                         "vout": 0, "unspent": True},
                      hp_funding_output={
                          "address": record["funding_address"],
                          "sats": record["collateral_sats_per_side"],
-                         "vout": 0})
+                         "vout": 0, "unspent": True})
         self.assertEqual(record["state"], "PROPOSED")
         self.assertEqual(led.status()["terms_mismatch_vaults"], [vid])
         # Cancel stays available: the safe exit for a bad record.
@@ -1834,10 +1915,10 @@ class TestCancelRefundGate(unittest.TestCase):
                  now=CREATED,
                  user_funding_output={
                      "address": vault["funding_address"],
-                     "sats": 11_111_111, "vout": 0},
+                     "sats": 11_111_111, "vout": 0, "unspent": True},
                  hp_funding_output={
                      "address": vault["funding_address"],
-                     "sats": 11_111_111, "vout": 1})
+                     "sats": 11_111_111, "vout": 1, "unspent": True})
         return vault
 
     def evidence(self, vault, user_sats, hp_sats):
@@ -1996,7 +2077,7 @@ class TestProposalWindowGate(unittest.TestCase):
         led = ledger_mod.Ledger()
         vault = self.propose(led, created_at=wall - 30 * 86_400)
         addr = vault["funding_address"]
-        output = {"address": addr, "sats": 11_111_111, "vout": 0}
+        output = {"address": addr, "sats": 11_111_111, "vout": 0, "unspent": True}
         # Backdated rehearsal clock, and wall clock outside the
         # expired window: both refused, state unchanged.
         for now in (wall - 30 * 86_400, wall):
@@ -2030,16 +2111,20 @@ class TestProposalWindowGate(unittest.TestCase):
         led2 = ledger_mod.Ledger()
         vault2 = self.propose(led2, created_at=wall - 3600)
         addr = vault2["funding_address"]
-        output = {"address": addr, "sats": 11_111_111, "vout": 0}
+        output = {"address": addr, "sats": 11_111_111, "vout": 0, "unspent": True}
         led2.fund(vault2["vault_id"], user_txid="ab" * 32,
                   hp_txid="cd" * 32, user_confirmations=1,
                   hp_confirmations=1, mode="signet", now=wall,
                   user_funding_output=output,
                   hp_funding_output=dict(output, vout=1))
         with self.assertRaises(ledger_mod.LedgerError):
-            led2.activate(vault2["vault_id"], now=wall - 3600)
+            led2.activate(vault2["vault_id"], now=wall - 3600,
+                          funding_unspent={"user": True,
+                                           "hp": True})
         self.assertEqual(
-            led2.activate(vault2["vault_id"], now=wall)["state"],
+            led2.activate(vault2["vault_id"], now=wall,
+                          funding_unspent={"user": True,
+                                           "hp": True})["state"],
             "ACTIVE")
 
     def test_edited_event_timestamps_are_flagged(self):

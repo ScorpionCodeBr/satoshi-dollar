@@ -183,6 +183,18 @@ timestamps must re-derive inside those windows. Terms are integer
 cents/seconds: a float mint truncated on store while collateral
 derived from the untruncated value is refused at proposal.
 
+**Unspent funding outputs:** booking a funding, and again minting
+at activation, requires each side's funding output proven still
+unspent at that moment (prototype: `gettxout` with mempool
+inclusion, so a mempool CET/refund already counts as spent). A
+confirmed funding transaction alone does not prove the lock is
+still there — it reports identically after a CET, a refund, or a
+conflicting spend has taken the output — and minting against a
+spent lock issues SATD backed by nothing. The stored funding
+record carries the unspent proof and the activation event records
+the mint-time re-check; editing either away is flagged, never
+clean.
+
 **Failure modes at setup:** if only one side funds within 24 h, the funded
 side reclaims its lock after `refund_locktime` via its **partial-funding
 refund**: a single-input transaction, co-signed at setup (step 3), that

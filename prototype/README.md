@@ -539,6 +539,15 @@ prototype/
   witness one 64-byte `SIGHASH_DEFAULT` signature verifying
   under the tweaked aggregate key. WP5 itself still needs
   faucet coins.
+- **Unspent-funding gate: done 2026-12-13** (`cli/ledger.py`
+  `fund`/`activate`, `cli/satd.py` `_require_unspent`, 91 CLI
+  tests). Funding evidence came from `getrawtransaction` alone,
+  which reports a funding transaction identically whether its
+  vault output still sits locked or was already spent, so
+  fund + activate minted $9,990 against collateral that had
+  left the vault. Evidence must now prove each output unspent
+  (`gettxout`, mempool included), and activation re-proves
+  both at mint time. WP5 itself still needs faucet coins.
 
 ## Build and test
 
