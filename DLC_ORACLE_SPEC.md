@@ -371,7 +371,12 @@ Phase 2+ generalization of the same equations).
    after booking, and its funding confirming inside the 24 h proposal
    window (a late booking over in-window blocks is `confirmed-funding`);
    older terms are re-agreed and the refund re-signed, never booked
-   expired.
+   expired. The lineage audit judges the same window by the successor's
+   funding blocks, never by booking time alone (premise check
+   2026-12-14: it did, so a late roll over in-window successor funding
+   settled the old vault, saved the successor, and then refused to fund
+   it as a lineage mismatch — SATD neither rolled nor redeemable, the
+   successor unfundable, the roll unretryable).
 
 **Timeout:** if no valid attestation arrives within 24 h of maturity, the
 fallback in §5.5 applies (4-of-7 after a 48-hour timelock, settlement only).

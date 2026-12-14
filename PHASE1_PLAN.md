@@ -1875,6 +1875,26 @@ exit 0, env check green; the pinned public Signet API answered
 this round and both WP5 wallets still hold 0 sats. WP5 itself
 still needs faucet coins.
 
+**Confirmed-successor lineage gate DONE 2026-12-14**
+(`prototype/cli/ledger.py` `_settlement_mismatches`/`fund`,
+spec §4): premise finding — `roll()` books a late successor
+whose Signet funding confirmed inside the 24 h proposal
+window (`confirmed-funding`), but the lineage auditor judged
+that window by booking time alone, so `fund()` refused the
+successor the writer had just opened — after the old vault
+had settled and `propose()` had saved (reproduced: successor
+terms 100,000 s before booking, both funding blocks
+in-window). SATD was neither rolled nor redeemable, the
+successor could never fund, and the roll could not retry;
+the dry-run clone cannot catch it because it proposes
+without `rolled_from`. The auditor now mirrors the writer —
+in-window funding `block_time`s (recorded, or the pending
+evidence `fund()` is booking) book late clean, a block past
+window + miner skew still refuses untouched. 157 CLI tests
+(was 156), 61 oracle tests, 119 root tests, simulate.py
+exit 0, env check green; both WP5 wallets re-checked 0/0
+this round. WP5 itself still needs faucet coins.
+
 ### WP6 — Gap-crash and insurance-fund draw demonstration
 
 Demonstrate the failure path that the fund exists for, on the local ledger

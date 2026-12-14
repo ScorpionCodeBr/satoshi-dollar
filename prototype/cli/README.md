@@ -507,7 +507,7 @@ reloads and retries instead of overwriting. Without `fcntl`
 
 ```
 cd prototype/cli
-python3 -m unittest discover -s tests -v   # 156 tests, no network
+python3 -m unittest discover -s tests -v   # 157 tests, no network
 ```
 
 Test keys in the tests are the integers 1, 2, 3 as secrets — public,

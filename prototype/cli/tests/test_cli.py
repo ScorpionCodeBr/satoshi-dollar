@@ -1883,6 +1883,78 @@ class TestRollSuccessorTerms(unittest.TestCase):
         self.assertEqual(
             led.status()["settlement_mismatch_vaults"], [])
 
+    def test_confirmed_successor_funding_books_late_roll(self):
+        # Premise check 2026-12-14: roll() allows a late booking
+        # when the successor's Signet funding confirmed inside
+        # the 24 h proposal window (confirmed-funding), but the
+        # lineage auditor judged the window by booking time
+        # alone, so fund() refused the successor the writer had
+        # just opened -- after the old vault had settled and
+        # propose() had saved, stranding SATD neither rolled nor
+        # redeemable with a successor that could never fund.
+        # The auditor now mirrors the writer: in-window funding
+        # block_times book late clean; a block outside the
+        # window still refuses with the old vault untouched.
+        wall = int(time.time())
+        # Booking 13,600 s past the 24 h window; a block at wall
+        # is past window + 7,200 s miner skew, so it cannot pass
+        # as in-window confirmation.
+        successor_created = wall - 100_000
+        for block_time, books in ((successor_created + 3600, True),
+                                  (wall, False)):
+            led = ledger_mod.Ledger()
+            vid = aged_signet_vault(led, wall - 3 * 86_400)
+            att = attestation(vid, 11_700_000,
+                              end=successor_created,
+                              attestation_type="roll_check")
+            evidence = {
+                "confirmations": 1,
+                "inputs": [{"txid": "ab" * 32, "vout": 0},
+                           {"txid": "cd" * 32, "vout": 1}],
+                "outputs": [
+                    {"address": vault_address.payout_address(USER_PK),
+                     "sats": 8_547_009},
+                    {"address": vault_address.payout_address(HP_PK),
+                     "sats": 13_675_213 - 212}],
+            }
+            addr = led.status(vid)["funding_address"]
+            # Successor lock per side: collateral_sats($10,000,
+            # $117,000) = 8,547,008 sats.
+            new_funding = dict(
+                user_txid="12" * 32, hp_txid="34" * 32,
+                user_confirmations=1, hp_confirmations=1,
+                mode="signet",
+                user_funding_output={
+                    "address": addr, "sats": 8_547_008, "vout": 0,
+                    "unspent": True, "block_time": block_time},
+                hp_funding_output={
+                    "address": addr, "sats": 8_547_008, "vout": 1,
+                    "unspent": True, "block_time": block_time})
+            if not books:
+                with self.assertRaises(ledger_mod.LedgerError):
+                    led.roll(vid, att, ORACLE_PK, now=wall,
+                             cet_txid="ef" * 32,
+                             cet_evidence=evidence,
+                             successor_created_at=successor_created,
+                             new_funding=new_funding)
+                self.assertEqual(led.status(vid)["state"], "ACTIVE")
+                self.assertEqual(len(led.data["vaults"]), 1)
+                continue
+            _old, new, _detail = led.roll(
+                vid, att, ORACLE_PK, now=wall, cet_txid="ef" * 32,
+                cet_evidence=evidence,
+                successor_created_at=successor_created,
+                new_funding=new_funding)
+            self.assertEqual(new["state"], "ACTIVE")
+            self.assertEqual(new["created_at"], successor_created)
+            funded = [e for e in led.data["events"]
+                      if e["vault_id"] == new["vault_id"]
+                      and e["to"] == "FUNDED"]
+            self.assertEqual(funded[0]["detail"]["booking"],
+                             "confirmed-funding")
+            self.assertEqual(
+                led.status()["settlement_mismatch_vaults"], [])
+
     def test_edited_successor_created_at_flagged(self):
         led = ledger_mod.Ledger()
         vault = active_vault(led)

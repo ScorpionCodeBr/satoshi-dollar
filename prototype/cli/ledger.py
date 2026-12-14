@@ -1361,7 +1361,7 @@ class Ledger:
             mismatches.append("cet_fee_sats")
         return mismatches
 
-    def _settlement_mismatches(self, vault):
+    def _settlement_mismatches(self, vault, pending_funding=None):
         """Every way the recorded settlement disagrees with the
         state, terms, funding, transition log, pinned oracle
         attestation, CET evidence, roll successor, and haircut
@@ -1422,6 +1422,18 @@ class Ledger:
         # twap_end (the entry price exists only then) and booked
         # within the 24 h proposal window, never after the roll
         # event that opened it (successor-terms gate, 2026-12-14).
+        # The window judges when the successor funding confirmed,
+        # not the booking, exactly as roll()/fund() judge it: a
+        # Signet successor whose both funding blocks landed
+        # in-window books late as confirmed-funding. Premise check
+        # 2026-12-14: this auditor judged booking time alone, so
+        # a late roll over in-window successor funding settled
+        # the old vault, saved the successor, and then refused
+        # to fund it as a rolled_from mismatch -- SATD neither
+        # rolled nor redeemable, the successor unfundable, the
+        # roll unretryable. The dry-run clone cannot catch it: it
+        # proposes without rolled_from, so lineage never audits
+        # pre-settlement.
         rolled_from = vault.get("rolled_from")
         if rolled_from is not None:
             predecessor = self.data.get("vaults", {}).get(
@@ -1438,6 +1450,29 @@ class Ledger:
                 v for v in self.data.get("vaults", {}).values()
                 if isinstance(v, dict)
                 and v.get("rolled_from") == rolled_from]
+            # fund() audits lineage before it records the funding
+            # it is booking, so a late-booked successor's
+            # in-window blocks arrive as pending_funding; once
+            # recorded, the record itself is what audits.
+            funding = vault.get("funding") \
+                if isinstance(vault.get("funding"), dict) else (
+                    pending_funding
+                    if isinstance(pending_funding, dict) else {})
+            created_at = vault.get("created_at")
+            block_times = [
+                (funding.get(f"{role}_output") or {}).get("block_time")
+                if isinstance(funding.get(f"{role}_output"), dict)
+                else None
+                for role in ("user", "hp")]
+            confirmed_in_window = (
+                funding.get("mode") == "signet"
+                and is_int(created_at)
+                and all(
+                    is_int(bt)
+                    and created_at - BLOCK_TIME_SKEW_SECONDS <= bt
+                    <= created_at + PROPOSAL_TIMEOUT_SECONDS
+                    + BLOCK_TIME_SKEW_SECONDS
+                    for bt in block_times))
             if not isinstance(predecessor, dict) \
                     or predecessor.get("state") != "SETTLED" \
                     or not isinstance(pred_settlement, dict) \
@@ -1471,8 +1506,9 @@ class Ledger:
                     or vault["created_at"] \
                     < pred_events[0]["attestation"]["twap_end"] \
                     or vault["created_at"] > pred_events[0]["ts"] \
-                    or pred_events[0]["ts"] > vault["created_at"] \
-                    + PROPOSAL_TIMEOUT_SECONDS \
+                    or (pred_events[0]["ts"] > vault["created_at"]
+                        + PROPOSAL_TIMEOUT_SECONDS
+                        and not confirmed_in_window) \
                     or pred_events[0]["detail"].get(
                         "successor_created_at",
                         vault["created_at"]) != vault["created_at"]:
@@ -1780,12 +1816,13 @@ class Ledger:
             vault, settlement, total_sats, 0))
         return mismatches
 
-    def _require_settlement(self, vault):
+    def _require_settlement(self, vault, pending_funding=None):
         """Refuse to move a vault whose recorded settlement (or
         claimed roll lineage) does not re-derive (see
         _settlement_mismatches), state unchanged. Cancel is
         exempt: it is the safe exit for a bad record."""
-        mismatches = self._settlement_mismatches(vault)
+        mismatches = self._settlement_mismatches(
+            vault, pending_funding=pending_funding)
         if mismatches:
             raise LedgerError(
                 "vault settlement record does not re-derive from "
@@ -2733,7 +2770,14 @@ class Ledger:
         self._require_terms(vault)
         self._require_funding(vault)
         self._require_activation(vault)
-        self._require_settlement(vault)
+        # A roll successor booked late over in-window funding
+        # blocks audits its lineage against the funding being
+        # booked here, not yet recorded (see
+        # _settlement_mismatches); the evidence itself is fully
+        # validated below before anything records.
+        self._require_settlement(vault, pending_funding={
+            "mode": mode, "user_output": user_funding_output,
+            "hp_output": hp_funding_output})
         self._require_refund(vault)
         if mode not in ("signet", "offline-fixture"):
             raise LedgerError(f"unknown funding mode: {mode}")
