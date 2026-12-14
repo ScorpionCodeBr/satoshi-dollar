@@ -2,9 +2,10 @@
 """SATD Phase 1 CLI lifecycle driver (PHASE1_PLAN.md WP4).
 
 Commands: propose, fund, activate, settle, roll, redeem, seed-fund,
-gap-default, status. gap-default is the WP6 failure path: a `default`
-attestation below the DLC floor defaults the vault, the BTC insurance
-fund pays the shortfall first, and the remainder is a recorded haircut.
+gap-default, cancel, status. gap-default is the WP6 failure
+path: a `default` attestation below the DLC floor defaults the
+vault, the BTC insurance fund pays the shortfall first, and the
+remainder is a recorded haircut.
 Each moves a vault through exactly the spec section 2 states; the
 local ledger (ledger.py) is the rollup stub of spec section 9 and
 never holds BTC.
@@ -94,6 +95,29 @@ def _load_attestation(path):
     if not isinstance(attestation, dict):
         raise LedgerError("attestation is not a JSON object")
     return attestation
+
+
+def _load_refund_evidence(path):
+    """Refund evidence {confirmations, inputs, outputs} from a
+    file, read strictly (duplicate keys / non-JSON constants
+    refuse, never last-wins). Fixture vaults only: a Signet
+    refund's evidence is read back from the node, so a file can
+    never substitute for the broadcast transaction. The ledger
+    checks the exact shape and split."""
+    try:
+        with open(path) as f:
+            data = json.load(
+                f, object_pairs_hook=_strict_json_object,
+                parse_constant=_reject_json_constant)
+    except LedgerError:
+        raise
+    except (OSError, ValueError) as exc:
+        raise LedgerError(
+            f"cannot read refund evidence file {path}: {exc}"
+        ) from None
+    if not isinstance(data, dict):
+        raise LedgerError("refund evidence file is not a JSON object")
+    return data
 
 
 def _bitcoin_cli(*args):
@@ -213,6 +237,40 @@ def _cet_args(args, ledger, vault_id):
         return args.cet_txid, _cet_evidence_from_tx(
             _signet_tx(args.cet_txid))
     return args.cet_txid, None
+
+
+def _refund_args(args, ledger, vault_id):
+    """(refund_txid, refund_evidence) for cancel.
+
+    Premise check 2026-12-13: Ledger.cancel existed with its
+    joint-refund gate, but the CLI had no cancel command at all,
+    so an expired proposal could not be cancelled and a FUNDED
+    vault's broadcast joint refund could not be booked by the
+    operator -- the exit existed only as a library call. The
+    evidence source follows the vault's recorded state/mode,
+    never a caller flag, exactly like _cet_args: a Signet FUNDED
+    vault's refund evidence is read back from the node (a
+    --refund-evidence file is refused, never substituted); a
+    fixture FUNDED vault takes the evidence file (its refund
+    claim needs the same proof, labelled fixture); a PROPOSED
+    or bad-record vault cancels plainly and the ledger refuses
+    any refund claim attached to it."""
+    vault = ledger.status(vault_id)
+    mode = (vault.get("funding") or {}).get("mode")
+    if vault.get("state") == "FUNDED" and mode == "signet":
+        if args.refund_evidence:
+            raise LedgerError(
+                "signet-funded vault cancels only against the "
+                "joint refund read back from the node; "
+                "--refund-evidence is fixture-only and cannot "
+                "substitute for the broadcast transaction")
+        if not args.refund_txid:
+            return None, None  # ledger: plain safe exit or refusal
+        return args.refund_txid, _cet_evidence_from_tx(
+            _signet_tx(args.refund_txid))
+    evidence = (_load_refund_evidence(args.refund_evidence)
+                if args.refund_evidence else None)
+    return args.refund_txid, evidence
 
 
 def _funding_unspent(ledger, vault_id):
@@ -363,6 +421,22 @@ def main(argv=None):
                    help="rehearsal verification time, "
                         "offline-fixture vaults only")
 
+    p = sub.add_parser("cancel")
+    p.add_argument("vault_id")
+    p.add_argument("--refund-txid",
+                   help="joint refund transaction id (FUNDED vaults "
+                        "only, at/after maturity + 7 days; Signet "
+                        "evidence is read back from the node)")
+    p.add_argument("--refund-evidence",
+                   help="refund evidence JSON file "
+                        "{confirmations, inputs, outputs} "
+                        "(offline-fixture vaults only)")
+    p.add_argument("--reason", default="funding timeout")
+    p.add_argument("--now", type=int,
+                   help="rehearsal cancellation time, "
+                        "offline-fixture vaults only "
+                        "(default: wall clock)")
+
     p = sub.add_parser("status")
     p.add_argument("vault_id", nargs="?")
 
@@ -433,6 +507,13 @@ def main(argv=None):
                 bytes.fromhex(args.oracle_pubkey), now=args.now,
                 cet_txid=cet_txid, cet_evidence=cet_evidence)
             _print({"vault": vault, "detail": detail})
+        elif args.cmd == "cancel":
+            refund_txid, refund_evidence = _refund_args(
+                args, ledger, args.vault_id)
+            _print(ledger.cancel(
+                args.vault_id, now=args.now, reason=args.reason,
+                refund_txid=refund_txid,
+                refund_evidence=refund_evidence))
         elif args.cmd == "status":
             _print(ledger.status(args.vault_id))
     except LedgerError as exc:

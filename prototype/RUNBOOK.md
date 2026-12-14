@@ -205,7 +205,15 @@ a roll charges mint/redeem fees is open question 11.7, undecided, and
 the recorded zero must stay explicit. `redeem` charges the 0.10%
 redeem fee (50% to the fund). `status [vault_id]` prints the ledger
 state; every transition is logged with vault id, attestation, and the
-transaction ids known at that point. Any transition outside the spec
+transaction ids known at that point. `cancel` exits a vault that
+never activated: a PROPOSED vault cancels plainly (expired
+proposal; a refund claim attached to it is refused), and a FUNDED
+vault at/after maturity + 7 days cancels only through the joint
+refund — `--refund-txid <txid>` with the evidence read back from
+the node on Signet, or `--refund-txid fixture-...`
+`--refund-evidence evidence.json` (`{confirmations, inputs,
+outputs}`) on a fixture vault; a bare refund txid with no evidence
+books nothing. Any transition outside the spec
 §2 state machine is rejected and leaves the ledger unchanged — if a
 command is rejected, read the error, do not hand-edit the ledger JSON.
 

@@ -1160,6 +1160,25 @@ needs faucet coins (environment check green 2026-12-13; node
 Signet block 0, `satd-user` / `satd-hp` re-checked: 0 sats both
 sides).
 
+**Cancel CLI + refund-evidence gate DONE 2026-12-13**
+(`prototype/cli/satd.py` `cancel`/`_refund_args`,
+`prototype/cli/ledger.py` `cancel`/`_cet_evidence_mismatches`):
+premise finding — `Ledger.cancel` had the joint-refund gate but
+the CLI had no `cancel` command, so an expired proposal could not
+be cancelled and a FUNDED vault's broadcast joint refund could not
+be booked by the operator; and a fixture FUNDED cancel with a bare
+`fixture-` refund txid and no evidence booked both collaterals
+returned with `status()` clean (fixture CET evidence is optional
+because the attestation carries that exit; a refund has no
+attestation). `cancel` now routes by recorded state/mode — PROPOSED
+plain, Signet FUNDED evidence from the node only (an evidence file
+is refused), fixture FUNDED from a strictly-read evidence file —
+and refund evidence is required in both modes, with pre-guard
+evidence-free refund records flagged `refund_mismatch_vaults`.
+96 CLI tests (was 92). WP5 itself still needs faucet coins
+(`satd-user` / `satd-hp` re-checked 2026-12-13: 0 sats both sides,
+public Signet API; chain tip 335074).
+
 **Agreed-exit-fee gate DONE 2026-12-13** (`prototype/cli/ledger.py`
 `propose`/`_verify_cet_evidence`/`_cet_evidence_mismatches`,
 `prototype/cli/satd.py` `--cet-fee-sats` /

@@ -969,6 +969,17 @@ class Ledger:
                     isinstance(cet_txid, str)
                     and cet_txid.startswith("fixture-")):
                 mismatches.append("cet_txid")
+            # A joint refund is the whole exit claim, unlike a
+            # fixture CET id (optional colour on a settlement the
+            # attestation already proves): a FUNDED cancellation
+            # recorded with a refund txid but no evidence booked
+            # the collateral returned on a bare string, status
+            # clean (premise check 2026-12-13).
+            if split == "refund" and (
+                    not (isinstance(cet_txid, str)
+                         and cet_txid.startswith("fixture-"))
+                    or evidence is None):
+                mismatches.append("cet_evidence")
         else:
             mismatches.append("cet_evidence_mode")
         if isinstance(cet_txid, str):
@@ -2939,6 +2950,19 @@ class Ledger:
                 "cancelling a FUNDED vault needs the joint refund "
                 "transaction id; an unrecorded refund is the "
                 "stranded lock this gate exists to prevent")
+        if refund_evidence is None:
+            # _verify_cet_evidence lets a fixture settlement omit
+            # evidence (the attestation carries that exit); a
+            # refund has no attestation, so evidence is the exit
+            # proof in both modes -- a bare fixture- txid booked
+            # both collaterals returned with status clean
+            # (premise check 2026-12-13).
+            raise LedgerError(
+                "cancelling a FUNDED vault needs refund evidence "
+                "(confirmations, inputs, outputs: both funding "
+                "outpoints spent, each side back C minus its fee "
+                "share); a refund txid alone does not prove the "
+                "lock was returned")
         collateral = vault["collateral_sats_per_side"]
         evidence = self._verify_cet_evidence(
             vault, refund_txid, refund_evidence,

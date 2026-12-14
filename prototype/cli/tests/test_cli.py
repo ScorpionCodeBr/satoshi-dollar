@@ -10,6 +10,8 @@ simulate.py. Standard library only; run with:
 No network calls, no node, no funds. Funding uses the offline-fixture
 mode, which is labelled as such everywhere it appears.
 """
+import contextlib
+import io
 import json
 import os
 import subprocess
@@ -2025,6 +2027,10 @@ class TestCancelRefundGate(unittest.TestCase):
             dict(now=self.UNLOCK, refund_txid="fixture-refund",
                  refund_evidence=self.evidence(
                      vault, 11_111_111, 11_111_111 - 212)),  # unequal
+            # A bare fixture- refund txid, no evidence: the
+            # attestation-free exit booked both collaterals
+            # returned on a string, status clean (2026-12-13).
+            dict(now=self.UNLOCK, refund_txid="fixture-refund"),
         ]
         for kwargs in bad:
             with self.assertRaises(ledger_mod.LedgerError):
@@ -2106,6 +2112,176 @@ class TestCancelRefundGate(unittest.TestCase):
                                refund_evidence=evidence)
         self.assertEqual(cancelled["state"], "CANCELLED")
         self.assertEqual(led.status()["refund_mismatch_vaults"], [])
+
+
+    def test_evidence_free_refund_record_is_flagged(self):
+        # Pre-guard shape: FUNDED cancelled with a refund txid
+        # and refund_evidence None. Re-derivation must flag it,
+        # never present it as a proven return of the lock.
+        led = ledger_mod.Ledger()
+        vault = self.funded(led)
+        vid = vault["vault_id"]
+        led.cancel(vid, now=self.UNLOCK,
+                   refund_txid="fixture-refund",
+                   refund_evidence=self.evidence(
+                       vault, 11_111_111 - 106, 11_111_111 - 106))
+        self.assertEqual(led.status()["refund_mismatch_vaults"], [])
+        led.data["vaults"][vid]["refund"]["refund_evidence"] = None
+        self.assertEqual(
+            led.status()["refund_mismatch_vaults"], [vid])
+
+
+class TestCancelCli(unittest.TestCase):
+    """Premise check 2026-12-13: Ledger.cancel had the joint-
+    refund gate but satd.py had no cancel command, so the
+    operator could neither cancel an expired proposal nor book
+    a FUNDED vault's broadcast joint refund -- the exit existed
+    only as a library call. The CLI now routes by the recorded
+    state/mode: Signet refund evidence from the node only, a
+    fixture refund from its evidence file, PROPOSED plain."""
+
+    UNLOCK = CREATED + 604_800 + 604_800
+
+    def run_cli(self, path, *argv):
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            rc = satd_mod.main(["--ledger", path, *argv])
+        self.assertEqual(rc, 0)
+        return json.loads(out.getvalue())
+
+    def run_cli_rejected(self, path, *argv):
+        with contextlib.redirect_stdout(io.StringIO()):
+            with self.assertRaises(SystemExit) as ctx:
+                satd_mod.main(["--ledger", path, *argv])
+        self.assertTrue(
+            str(ctx.exception).startswith("rejected:"),
+            ctx.exception)
+
+    def propose_funded_fixture(self, path):
+        vault = self.run_cli(
+            path, "propose",
+            "--user-pubkey", USER_PK.hex(),
+            "--hp-pubkey", HP_PK.hex(),
+            "--oracle-pubkey", ORACLE_PK.hex(),
+            "--created-at", str(CREATED))
+        vid = vault["vault_id"]
+        self.run_cli(
+            path, "fund", vid,
+            "--user-txid", "fixture-cu", "--hp-txid", "fixture-ch",
+            "--mode", "offline-fixture", "--now", str(CREATED))
+        return vault
+
+    def evidence_file(self, vault, user_sats=11_111_111 - 106,
+                      hp_sats=11_111_111 - 106):
+        fd, path = tempfile.mkstemp(suffix=".json")
+        with os.fdopen(fd, "w") as f:
+            json.dump({
+                "confirmations": 1,
+                "inputs": [{"txid": "fixture-cu", "vout": 0},
+                           {"txid": "fixture-ch", "vout": 1}],
+                "outputs": [
+                    {"address": vault["user_payout_address"],
+                     "sats": user_sats},
+                    {"address": vault["hp_payout_address"],
+                     "sats": hp_sats}]}, f)
+        self.addCleanup(os.unlink, path)
+        return path
+
+    def test_proposed_cancel_and_refund_claim_refused(self):
+        with tempfile.TemporaryDirectory() as d:
+            path = os.path.join(d, "ledger.json")
+            vault = self.run_cli(
+                path, "propose",
+                "--user-pubkey", USER_PK.hex(),
+                "--hp-pubkey", HP_PK.hex(),
+                "--oracle-pubkey", ORACLE_PK.hex(),
+                "--created-at", str(CREATED))
+            vid = vault["vault_id"]
+            self.run_cli_rejected(
+                path, "cancel", vid, "--now", str(CREATED),
+                "--refund-txid", "fixture-refund")
+            cancelled = self.run_cli(
+                path, "cancel", vid, "--now", str(CREATED))
+            self.assertEqual(cancelled["state"], "CANCELLED")
+            status = self.run_cli(path, "status")
+            self.assertEqual(status["refund_mismatch_vaults"], [])
+
+    def test_funded_fixture_cancel_needs_evidence_file(self):
+        with tempfile.TemporaryDirectory() as d:
+            path = os.path.join(d, "ledger.json")
+            vault = self.propose_funded_fixture(path)
+            vid = vault["vault_id"]
+            # No evidence file: a bare refund txid proves nothing.
+            self.run_cli_rejected(
+                path, "cancel", vid, "--now", str(self.UNLOCK),
+                "--refund-txid", "fixture-refund")
+            # Signet-looking refund id on a fixture vault.
+            self.run_cli_rejected(
+                path, "cancel", vid, "--now", str(self.UNLOCK),
+                "--refund-txid", "ef" * 32,
+                "--refund-evidence", self.evidence_file(vault))
+            # Unequal split is not the pre-signed joint refund.
+            self.run_cli_rejected(
+                path, "cancel", vid, "--now", str(self.UNLOCK),
+                "--refund-txid", "fixture-refund",
+                "--refund-evidence", self.evidence_file(
+                    vault, 11_111_111, 11_111_111 - 212))
+            self.assertEqual(
+                self.run_cli(path, "status", vid)["state"],
+                "FUNDED")
+            cancelled = self.run_cli(
+                path, "cancel", vid, "--now", str(self.UNLOCK),
+                "--refund-txid", "fixture-refund",
+                "--refund-evidence", self.evidence_file(vault))
+            self.assertEqual(cancelled["state"], "CANCELLED")
+            self.assertEqual(
+                cancelled["refund"]["refund_evidence"]["fee_sats"],
+                212)
+            status = self.run_cli(path, "status")
+            self.assertEqual(status["refund_mismatch_vaults"], [])
+
+    def test_signet_cancel_evidence_from_node_only(self):
+        with tempfile.TemporaryDirectory() as d:
+            path = os.path.join(d, "ledger.json")
+            led = ledger_mod.Ledger(path)
+            wall = int(time.time())
+            created = wall - 2 * 604_800 - 3600  # unlock past
+            vid = aged_signet_vault(led, created, activate=False)
+            led.save()
+            vault = led.status(vid)
+            refund_tx = {
+                "confirmations": 1,
+                "vin": [{"txid": "ab" * 32, "vout": 0},
+                        {"txid": "cd" * 32, "vout": 1}],
+                "vout": [
+                    {"n": 0, "value": 0.11111005,
+                     "scriptPubKey": {
+                         "address":
+                             vault["user_payout_address"]}},
+                    {"n": 1, "value": 0.11111005,
+                     "scriptPubKey": {
+                         "address": vault["hp_payout_address"]}}]}
+            saved = satd_mod._signet_tx
+            try:
+                satd_mod._signet_tx = lambda txid: refund_tx
+                # An evidence file can never substitute for the
+                # node on a Signet vault, even a correct one.
+                self.run_cli_rejected(
+                    path, "cancel", vid,
+                    "--refund-txid", "ef" * 32,
+                    "--refund-evidence",
+                    self.evidence_file(vault))
+                cancelled = self.run_cli(
+                    path, "cancel", vid,
+                    "--refund-txid", "ef" * 32)
+            finally:
+                satd_mod._signet_tx = saved
+            self.assertEqual(cancelled["state"], "CANCELLED")
+            self.assertEqual(
+                cancelled["refund"]["refund_evidence"]
+                ["user_paid_sats"], 11_111_005)
+            status = self.run_cli(path, "status")
+            self.assertEqual(status["refund_mismatch_vaults"], [])
 
 
 class TestProposalWindowGate(unittest.TestCase):

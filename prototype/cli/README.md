@@ -28,6 +28,8 @@ python3 satd.py redeem <vault_id> --attestation att.json \
 python3 satd.py seed-fund --sats N [--note "..."]
 python3 satd.py gap-default <vault_id> --attestation att.json \
     --oracle-pubkey <hex>
+python3 satd.py cancel <vault_id> [--refund-txid <txid>] \
+    [--refund-evidence evidence.json] [--reason "..."]
 python3 satd.py status [vault_id]
 ```
 
@@ -295,6 +297,27 @@ state), and the seed takes only a positive integer satoshi
 amount within the money supply, a string note, and a
 non-negative integer time. Every refusal is a `LedgerError`
 with the state unchanged.
+
+## Cancel / joint-refund booking (2026-12-13 premise check)
+
+`Ledger.cancel` had the joint-refund gate but `satd.py` had no
+`cancel` command, so the operator could neither cancel an expired
+proposal nor book a FUNDED vault's broadcast joint refund — the
+exit existed only as a library call. `cancel` now routes by the
+recorded state/mode, never a caller flag: a PROPOSED vault cancels
+plainly (a refund claim attached to it is refused); a Signet FUNDED
+vault at/after maturity + 7 days cancels only against
+`--refund-txid` evidence read back from the node (a
+`--refund-evidence` file is refused, never substituted for the
+broadcast transaction); a fixture FUNDED vault takes
+`--refund-evidence evidence.json` (`{confirmations, inputs,
+outputs}`, read strictly — duplicate keys refuse). The refund
+evidence is required in both modes: a bare `fixture-` refund txid
+previously booked both collaterals returned with `status` clean,
+because fixture CET evidence is optional colour on an exit the
+attestation proves, while a refund has no attestation — the
+evidence is the exit proof. A pre-guard evidence-free refund record
+now flags `refund_mismatch_vaults`.
 
 ## Tests
 

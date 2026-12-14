@@ -548,6 +548,18 @@ prototype/
   left the vault. Evidence must now prove each output unspent
   (`gettxout`, mempool included), and activation re-proves
   both at mint time. WP5 itself still needs faucet coins.
+- **Cancel CLI + refund-evidence gate: done 2026-12-13**
+  (`cli/satd.py` `cancel`, `cli/ledger.py`, 96 CLI tests).
+  `Ledger.cancel` had the joint-refund gate but the CLI had no
+  `cancel` command — an expired proposal could not be cancelled
+  and a FUNDED vault's broadcast joint refund could not be booked
+  by the operator — and a bare `fixture-` refund txid with no
+  evidence booked both collaterals returned, `status` clean.
+  `cancel` routes by recorded state/mode (PROPOSED plain; Signet
+  FUNDED evidence from the node only, evidence file refused;
+  fixture FUNDED from a strictly-read evidence file) and refund
+  evidence is required in both modes. WP5 itself still needs
+  faucet coins.
 - **Agreed-exit-fee gate: done 2026-12-13** (`cli/ledger.py`
   `propose`/`_verify_cet_evidence`, 92 CLI tests). The ledger
   recorded no agreed exit fees and required only a non-negative
