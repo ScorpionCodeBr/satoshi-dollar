@@ -2569,6 +2569,95 @@ class TestCancelRefundGate(unittest.TestCase):
         self.assertEqual(led.status()["refund_mismatch_vaults"], [])
 
 
+    def test_active_cancel_books_joint_refund(self):
+        # Premise check 2026-12-14: the joint refund is co-signed
+        # for the live vault (dead-oracle exit, spec section 4.3),
+        # but cancel accepted it only from FUNDED. Once WP5
+        # activated, a confirmed refund had no booking: settle/
+        # roll/redeem need an attestation that will never exist,
+        # so the ledger stayed ACTIVE, audit-clean, SATD
+        # outstanding over a lock already spent. ACTIVE now takes
+        # the same evidence-bound refund gate as FUNDED, and its
+        # mint/fee accounting re-derives after cancellation.
+        led = ledger_mod.Ledger()
+        vault = self.funded(led)
+        vid = vault["vault_id"]
+        led.activate(vid, now=CREATED)
+        good = self.evidence(vault, 11_111_111 - 106,
+                             11_111_111 - 106)
+        bad = [
+            dict(now=self.UNLOCK - 1,        # before unlock
+                 refund_txid="fixture-refund",
+                 refund_evidence=good),
+            dict(now=self.UNLOCK),           # no refund id
+            dict(now=self.UNLOCK, refund_txid="fixture-refund"),
+            dict(now=self.UNLOCK, refund_txid="fixture-refund",
+                 refund_evidence=self.evidence(
+                     vault, 11_111_111, 11_111_111 - 212)),
+        ]
+        for kwargs in bad:
+            with self.assertRaises(ledger_mod.LedgerError):
+                led.cancel(vid, **kwargs)
+            self.assertEqual(led.status(vid)["state"], "ACTIVE")
+        cancelled = led.cancel(vid, now=self.UNLOCK,
+                               refund_txid="fixture-refund",
+                               refund_evidence=good)
+        self.assertEqual(cancelled["state"], "CANCELLED")
+        self.assertEqual(cancelled["satd_minted_cents"], 999_000)
+        self.assertEqual(
+            cancelled["refund"]["refund_evidence"]["fee_sats"], 212)
+        status = led.status()
+        self.assertEqual(status["refund_mismatch_vaults"], [])
+        self.assertEqual(status["activation_mismatch_vaults"], [])
+        self.assertTrue(led.status(vid)["audit"]["clean"])
+        # Hand-edited ACTIVE -> CANCELLED with no refund record
+        # flags, never presents as a proven return of the lock.
+        led2 = ledger_mod.Ledger()
+        vault2 = self.funded(led2)
+        led2.activate(vault2["vault_id"], now=CREATED)
+        led2.data["vaults"][vault2["vault_id"]]["state"] = \
+            "CANCELLED"
+        led2.data["events"].append({
+            "ts": self.UNLOCK, "vault_id": vault2["vault_id"],
+            "from": "ACTIVE", "to": "CANCELLED",
+            "attestation": None, "txids": {},
+            "detail": {"reason": "funding timeout"}})
+        self.assertEqual(led2.status()["refund_mismatch_vaults"],
+                         [vault2["vault_id"]])
+
+    def test_signet_active_cancel_needs_node_evidence(self):
+        # Same gate on the Signet path: an aged ACTIVE vault
+        # books its confirmed joint refund against node-shaped
+        # evidence at wall time; a rehearsal clock refuses.
+        led = ledger_mod.Ledger()
+        wall = int(time.time())
+        created = wall - 2 * 604_800 - 3600  # unlock an hour ago
+        vid = aged_signet_vault(led, created, activate=True)
+        vault = led.status(vid)
+        evidence = {
+            "confirmations": 1,
+            "inputs": [{"txid": "ab" * 32, "vout": 0},
+                       {"txid": "cd" * 32, "vout": 1}],
+            "outputs": [
+                {"address": vault["user_payout_address"],
+                 "sats": 11_111_111 - 106},
+                {"address": vault["hp_payout_address"],
+                 "sats": 11_111_111 - 106}],
+        }
+        with self.assertRaises(ledger_mod.LedgerError):
+            led.cancel(vid, now=wall)  # bare, no refund evidence
+        with self.assertRaises(ledger_mod.LedgerError):
+            led.cancel(vid, now=created + 2 * 604_800,
+                       refund_txid="ef" * 32,
+                       refund_evidence=evidence)  # rehearsal clock
+        cancelled = led.cancel(vid, now=wall,
+                               refund_txid="ef" * 32,
+                               refund_evidence=evidence)
+        self.assertEqual(cancelled["state"], "CANCELLED")
+        status = led.status()
+        self.assertEqual(status["refund_mismatch_vaults"], [])
+        self.assertEqual(status["activation_mismatch_vaults"], [])
+
     def test_evidence_free_refund_record_is_flagged(self):
         # Pre-guard shape: FUNDED cancelled with a refund txid
         # and refund_evidence None. Re-derivation must flag it,
@@ -2696,47 +2785,53 @@ class TestCancelCli(unittest.TestCase):
             self.assertEqual(status["refund_mismatch_vaults"], [])
 
     def test_signet_cancel_evidence_from_node_only(self):
-        with tempfile.TemporaryDirectory() as d:
-            path = os.path.join(d, "ledger.json")
-            led = ledger_mod.Ledger(path)
-            wall = int(time.time())
-            created = wall - 2 * 604_800 - 3600  # unlock past
-            vid = aged_signet_vault(led, created, activate=False)
-            led.save()
-            vault = led.status(vid)
-            refund_tx = {
-                "confirmations": 1,
-                "vin": [{"txid": "ab" * 32, "vout": 0},
-                        {"txid": "cd" * 32, "vout": 1}],
-                "vout": [
-                    {"n": 0, "value": 0.11111005,
-                     "scriptPubKey": {
-                         "address":
-                             vault["user_payout_address"]}},
-                    {"n": 1, "value": 0.11111005,
-                     "scriptPubKey": {
-                         "address": vault["hp_payout_address"]}}]}
-            saved = satd_mod._signet_tx
-            try:
-                satd_mod._signet_tx = lambda txid, source="node": refund_tx
-                # An evidence file can never substitute for the
-                # node on a Signet vault, even a correct one.
-                self.run_cli_rejected(
-                    path, "cancel", vid,
-                    "--refund-txid", "ef" * 32,
-                    "--refund-evidence",
-                    self.evidence_file(vault))
-                cancelled = self.run_cli(
-                    path, "cancel", vid,
-                    "--refund-txid", "ef" * 32)
-            finally:
-                satd_mod._signet_tx = saved
-            self.assertEqual(cancelled["state"], "CANCELLED")
-            self.assertEqual(
-                cancelled["refund"]["refund_evidence"]
-                ["user_paid_sats"], 11_111_005)
-            status = self.run_cli(path, "status")
-            self.assertEqual(status["refund_mismatch_vaults"], [])
+        # FUNDED and ACTIVE (dead-oracle refund after minting,
+        # premise check 2026-12-14): both read evidence from
+        # the node only.
+          for activate in (False, True):
+            with self.subTest(activate=activate), \
+                  tempfile.TemporaryDirectory() as d:
+                path = os.path.join(d, "ledger.json")
+                led = ledger_mod.Ledger(path)
+                wall = int(time.time())
+                created = wall - 2 * 604_800 - 3600  # unlock past
+                vid = aged_signet_vault(led, created,
+                                        activate=activate)
+                led.save()
+                vault = led.status(vid)
+                refund_tx = {
+                    "confirmations": 1,
+                    "vin": [{"txid": "ab" * 32, "vout": 0},
+                            {"txid": "cd" * 32, "vout": 1}],
+                    "vout": [
+                        {"n": 0, "value": 0.11111005,
+                         "scriptPubKey": {
+                             "address":
+                                 vault["user_payout_address"]}},
+                        {"n": 1, "value": 0.11111005,
+                         "scriptPubKey": {
+                             "address": vault["hp_payout_address"]}}]}
+                saved = satd_mod._signet_tx
+                try:
+                    satd_mod._signet_tx = lambda txid, source="node": refund_tx
+                    # An evidence file can never substitute for the
+                    # node on a Signet vault, even a correct one.
+                    self.run_cli_rejected(
+                        path, "cancel", vid,
+                        "--refund-txid", "ef" * 32,
+                        "--refund-evidence",
+                        self.evidence_file(vault))
+                    cancelled = self.run_cli(
+                        path, "cancel", vid,
+                        "--refund-txid", "ef" * 32)
+                finally:
+                    satd_mod._signet_tx = saved
+                self.assertEqual(cancelled["state"], "CANCELLED")
+                self.assertEqual(
+                    cancelled["refund"]["refund_evidence"]
+                    ["user_paid_sats"], 11_111_005)
+                status = self.run_cli(path, "status")
+                self.assertEqual(status["refund_mismatch_vaults"], [])
 
 
 class TestProposalWindowGate(unittest.TestCase):

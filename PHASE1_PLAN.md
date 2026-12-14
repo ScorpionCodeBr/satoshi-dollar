@@ -1834,6 +1834,27 @@ refuses an announcement under any other key, a degenerate
 nonce, or a pinned key equal to a party's x. 73 Rust tests
 (was 72). WP5 itself still needs faucet coins.
 
+
+Active-vault refund booking (2026-12-14 premise check):
+the joint refund is co-signed at setup for the live vault
+(dead-oracle exit, spec section 4.3), but `Ledger.cancel`
+accepted it only from FUNDED — once WP5 activates and mints, a
+refund confirming at maturity + 7 days had no ledger transition
+(settle/roll/redeem need an attestation that will never exist),
+so the ledger stayed ACTIVE, audit-clean, with 999,000 cents of
+SATD recorded outstanding over collateral already spent
+(reproduced; the identical evidence from FUNDED booked clean).
+ACTIVE -> CANCELLED now takes the same gate as FUNDED (unlock,
+refund txid, evidence spending both funding outpoints with the
+equal per-side fee split, wall clock on Signet / rehearsal clock
+on fixture, plain flagged exit only for a record that does not
+re-derive); `_refund_mismatches` accepts the ACTIVE cancel event,
+a cancelled-after-activation vault re-derives its mint/fee
+accounting in full, and the CLI reads Signet refund evidence from
+the node for ACTIVE as for FUNDED (it previously fell into the
+fixture evidence-file branch). 156 CLI tests (was 154). WP5 itself
+still needs faucet coins.
+
 ### WP6 — Gap-crash and insurance-fund draw demonstration
 
 Demonstrate the failure path that the fund exists for, on the local ledger

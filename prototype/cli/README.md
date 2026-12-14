@@ -406,14 +406,14 @@ with the state unchanged.
 
 `Ledger.cancel` had the joint-refund gate but `satd.py` had no
 `cancel` command, so the operator could neither cancel an expired
-proposal nor book a FUNDED vault's broadcast joint refund — the
+proposal nor book a funded vault's broadcast joint refund — the
 exit existed only as a library call. `cancel` now routes by the
 recorded state/mode, never a caller flag: a PROPOSED vault cancels
-plainly (a refund claim attached to it is refused); a Signet FUNDED
-vault at/after maturity + 7 days cancels only against
+plainly (a refund claim attached to it is refused); a Signet
+FUNDED/ACTIVE vault at/after maturity + 7 days cancels only against
 `--refund-txid` evidence read back from the node (a
 `--refund-evidence` file is refused, never substituted for the
-broadcast transaction); a fixture FUNDED vault takes
+broadcast transaction); a fixture FUNDED/ACTIVE vault takes
 `--refund-evidence evidence.json` (`{confirmations, inputs,
 outputs}`, read strictly — duplicate keys refuse). The refund
 evidence is required in both modes: a bare `fixture-` refund txid
@@ -421,7 +421,15 @@ previously booked both collaterals returned with `status` clean,
 because fixture CET evidence is optional colour on an exit the
 attestation proves, while a refund has no attestation — the
 evidence is the exit proof. A pre-guard evidence-free refund record
-now flags `refund_mismatch_vaults`.
+now flags `refund_mismatch_vaults`. Update 2026-12-14: the same
+booking now exists from ACTIVE — the joint refund is co-signed for
+the live vault (dead-oracle exit), but cancel accepted it only from
+FUNDED, so a refund confirming after activation stranded the ledger
+ACTIVE, audit-clean, with SATD outstanding over a spent lock. An
+ACTIVE vault takes the identical unlock/evidence gate (Signet
+evidence from the node only), its mint/fee accounting re-derives
+after cancellation, and a hand-edited ACTIVE -> CANCELLED without
+refund evidence flags `refund_mismatch_vaults`.
 
 ## Identity/state gate (2026-12-14 premise check)
 
@@ -499,7 +507,7 @@ reloads and retries instead of overwriting. Without `fcntl`
 
 ```
 cd prototype/cli
-python3 -m unittest discover -s tests -v   # 154 tests, no network
+python3 -m unittest discover -s tests -v   # 156 tests, no network
 ```
 
 Test keys in the tests are the integers 1, 2, 3 as secrets — public,

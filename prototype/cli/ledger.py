@@ -85,7 +85,12 @@ MIN_REFUND_FEE_PER_SIDE_SATS = DEFAULT_REFUND_FEE_PER_SIDE_SATS
 TRANSITIONS = {
     "PROPOSED": {"FUNDED", "CANCELLED"},
     "FUNDED": {"ACTIVE", "CANCELLED"},
-    "ACTIVE": {"SETTLING", "ROLLING"},
+    # ACTIVE -> CANCELLED is the joint-refund exit (premise check
+    # 2026-12-14): the refund is co-signed at setup for a live
+    # vault too (spec section 4.3 dead-oracle path), so a refund
+    # that confirms after activation must book, or the ledger
+    # stays ACTIVE with SATD outstanding over a spent lock.
+    "ACTIVE": {"SETTLING", "ROLLING", "CANCELLED"},
     "SETTLING": {"SETTLED", "DEFAULTED"},
     "ROLLING": {"SETTLED"},
     "SETTLED": set(),
@@ -1041,7 +1046,12 @@ class Ledger:
             and e.get("vault_id") == vault.get("vault_id")
             and e.get("from") == "FUNDED" and e.get("to") == "ACTIVE"]
         fees = vault.get("fees")
-        if state in ("PROPOSED", "FUNDED", "CANCELLED"):
+        # A CANCELLED vault that had activated (joint-refund exit
+        # from ACTIVE) keeps its mint/fee accounting and re-derives
+        # it in full below; only a never-activated cancellation
+        # takes the empty branch.
+        if state in ("PROPOSED", "FUNDED") or (
+                state == "CANCELLED" and not events):
             mismatches = []
             if events:
                 mismatches.append("activation_event")
@@ -1801,7 +1811,12 @@ class Ledger:
         bad PROPOSED record stays allowed; cancelling FUNDED now
         needs the refund evidence (both funding outpoints spent,
         each side back C minus its fee share) at or after the
-        unlock, and the recorded refund re-derives here. A
+        unlock, and the recorded refund re-derives here. The same
+        evidence-bound exit now books from ACTIVE too (premise
+        check 2026-12-14): the joint refund is co-signed for the
+        live vault, and with no ACTIVE booking a confirmed
+        dead-oracle refund stranded the ledger ACTIVE, SATD
+        outstanding, over a lock already spent. A
         pre-guard FUNDED cancellation without refund evidence is
         flagged, never silently clean. Never raises."""
         def is_int(value):
@@ -1830,7 +1845,7 @@ class Ledger:
                     or set(event["detail"]) != {"reason"}:
                 return ["refund"]
             return []
-        if event.get("from") != "FUNDED":
+        if event.get("from") not in ("FUNDED", "ACTIVE"):
             return ["cancel_event"]
         mismatches = []
         if not isinstance(refund, dict) or set(refund) != {
@@ -3472,13 +3487,16 @@ class Ledger:
                refund_txid=None, refund_evidence=None):
         """PROPOSED -> CANCELLED (funding timeout; also the safe
         exit for a bad record, so no re-derivation is demanded),
-        or FUNDED -> CANCELLED only through the joint refund:
-        at/after maturity + 7 days, against refund evidence
-        spending both funding outpoints and returning each side
-        C minus its fee share (spec sections 2/3/4.3). A FUNDED
-        vault cancelled without that booked a terminal exit
-        while both collaterals sat locked and unrecorded
-        (premise check 2026-12-13)."""
+        or FUNDED/ACTIVE -> CANCELLED only through the joint
+        refund: at/after maturity + 7 days, against refund
+        evidence spending both funding outpoints and returning
+        each side C minus its fee share (spec sections 2/3/4.3).
+        A FUNDED vault cancelled without that booked a terminal
+        exit while both collaterals sat locked and unrecorded
+        (premise check 2026-12-13); an ACTIVE vault had no refund
+        booking at all, so a confirmed dead-oracle refund left
+        the ledger ACTIVE with SATD outstanding over a spent
+        lock, audit-clean (premise check 2026-12-14)."""
         vault = self._vault(vault_id_hex, write=True)
         if vault["state"] == "PROPOSED":
             if refund_txid is not None or refund_evidence is not None:
@@ -3490,10 +3508,10 @@ class Ledger:
                              event_vault_id=vault_id_hex)
             self.save()
             return vault
-        if vault["state"] != "FUNDED":
+        if vault["state"] not in ("FUNDED", "ACTIVE"):
             raise LedgerError(
-                f"cancel needs a PROPOSED or FUNDED vault, not "
-                f"{vault['state']}")
+                f"cancel needs a PROPOSED, FUNDED, or ACTIVE "
+                f"vault, not {vault['state']}")
         if (self._shape_mismatches(vault)
                 or self._terms_mismatches(vault)
                 or self._funding_mismatches(vault)
@@ -3501,10 +3519,10 @@ class Ledger:
                 or self._settlement_mismatches(vault)
                 or self._refund_mismatches(vault)):
             # A record that does not re-derive books no trustworthy
-            # lock (edited FUNDED, phantom mint): cancel stays the
+            # lock (edited record, phantom mint): cancel stays the
             # safe exit for a bad record, and the cancellation
             # itself is flagged refund_mismatch_vaults forever --
-            # never silently clean. An honest FUNDED record
+            # never silently clean. An honest FUNDED/ACTIVE record
             # re-derives and takes the refund gate below.
             if refund_txid is not None or refund_evidence is not None:
                 raise LedgerError(
@@ -3523,12 +3541,12 @@ class Ledger:
         if effective_now < unlock_at:
             raise LedgerError(
                 f"joint refund unlocks at maturity + 7 days "
-                f"({unlock_at}); cancelling a FUNDED vault at "
+                f"({unlock_at}); cancelling a funded vault at "
                 f"{effective_now} would book an exit the locked "
                 "collateral cannot take")
         if not refund_txid:
             raise LedgerError(
-                "cancelling a FUNDED vault needs the joint refund "
+                "cancelling a funded vault needs the joint refund "
                 "transaction id; an unrecorded refund is the "
                 "stranded lock this gate exists to prevent")
         if refund_evidence is None:
@@ -3539,7 +3557,7 @@ class Ledger:
             # both collaterals returned with status clean
             # (premise check 2026-12-13).
             raise LedgerError(
-                "cancelling a FUNDED vault needs refund evidence "
+                "cancelling a funded vault needs refund evidence "
                 "(confirmations, inputs, outputs: both funding "
                 "outpoints spent, each side back C minus its fee "
                 "share); a refund txid alone does not prove the "

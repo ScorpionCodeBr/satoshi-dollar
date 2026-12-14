@@ -65,9 +65,9 @@ section 4 is pinned by the CLI suite).
 python3 simulate.py            # exit 0; last line: "All rows match
                                # WHITEPAPER.md sections 4.3, ... 8, 8.1."
 python3 -m unittest discover -s tests            # 119 tests, OK
-cd prototype/cli        && python3 -m unittest discover -s tests   # 154 tests, OK
+cd prototype/cli        && python3 -m unittest discover -s tests   # 156 tests, OK
 cd ../satd-oracle       && python3 -m unittest discover -s tests   # 60 tests, OK
-cd ..                   && cargo test --offline  # 72 tests passed
+cd ..                   && cargo test --offline  # 73 tests passed
 ```
 
 The five spec §8 settlement rows (canonical vault: mint $10,000 at
@@ -219,14 +219,18 @@ the recorded zero must stay explicit. `redeem` charges the 0.10%
 redeem fee (50% to the fund). `status [vault_id]` prints the ledger
 state; every transition is logged with vault id, attestation, and the
 transaction ids known at that point. `cancel` exits a vault that
-never activated: a PROPOSED vault cancels plainly (expired
+never settled: a PROPOSED vault cancels plainly (expired
 proposal; a refund claim attached to it is refused), and a FUNDED
-vault at/after maturity + 7 days cancels only through the joint
+or ACTIVE vault at/after maturity + 7 days cancels only through the joint
 refund — `--refund-txid <txid>` with the evidence read back from
 the node on Signet, or `--refund-txid fixture-...`
 `--refund-evidence evidence.json` (`{confirmations, inputs,
 outputs}`) on a fixture vault; a bare refund txid with no evidence
-books nothing. Any transition outside the spec
+books nothing. The ACTIVE leg is the dead-oracle exit: if no
+attestation arrives, the co-signed joint refund confirms and
+`cancel --refund-txid <txid>` books it (Signet evidence read back
+from the node) instead of stranding the ledger ACTIVE with SATD
+outstanding over a spent lock. Any transition outside the spec
 §2 state machine is rejected and leaves the ledger unchanged — if a
 command is rejected, read the error, do not hand-edit the ledger JSON.
 

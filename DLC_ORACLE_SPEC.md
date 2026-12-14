@@ -61,19 +61,20 @@ A vault moves through exactly these states. There is no other path.
 PROPOSED -> FUNDED -> ACTIVE -> SETTLING -> SETTLED
                 |          |          |
                 |          +-> ROLLING -> ACTIVE (new P0, new vault id)
-                |                     |
-                +-> CANCELLED         +-> DEFAULTED (gap crash, fund pays)
+                |          |          |
+                +----------+-> CANCELLED (joint refund, maturity + 7d)
+                                      +-> DEFAULTED (gap crash, fund pays)
 ```
 
 | State | Meaning | Exit condition |
 |---|---|---|
 | `PROPOSED` | Terms agreed (see §3), funding tx not yet confirmed | Funding tx confirms within 24 h of `created_at`, or 24 h timeout -> `CANCELLED` (an expired proposal is re-proposed at a fresh `P0`, never funded; prototype premise check 2026-12-13: the timeout was enforced nowhere, so a vault proposed 30 days in the past funded, activated, and settled at the maturity trigger the same day, stale-`P0` collateral and no hedge period run — `Ledger.fund`/`activate` proposal-window gate, funding/activation event timestamps re-derived) |
 | `FUNDED` | Both sides locked `C` BTC in the Taproot address; lock proof submitted to the rollup | Rollup verifies lock proof -> `ACTIVE` |
-| `ACTIVE` | Vault live; SATD minted; roll clock running | Maturity (7 days), ±30% roll trigger, or user redeems -> `SETTLING` / `ROLLING` |
+| `ACTIVE` | Vault live; SATD minted; roll clock running | Maturity (7 days), ±30% roll trigger, or user redeems -> `SETTLING` / `ROLLING`; no attestation by maturity + 7 days -> joint refund -> `CANCELLED` (dead-oracle exit, §4.3) |
 | `SETTLING` | Oracle attestation requested for price `P1` | Valid 5-of-7 attestation -> payout CET broadcast -> `SETTLED` |
 | `ROLLING` | Settlement done; new vault opens at `P0_new = P1` | New vault `FUNDED` -> `ACTIVE`; old vault -> `SETTLED` |
 | `SETTLED` | Payout executed; vault closed | Terminal |
-| `CANCELLED` | Funding timed out or one side never locked | Terminal; any partial lock refunded by timeout path. A `FUNDED` vault (both sides locked) cancels only through the joint refund at/after maturity + 7 days, evidence-bound like a CET (both funding outpoints spent, each side back `C` minus its fee share); cancelling it earlier or without refund evidence books a terminal exit while the lock sits untouched (prototype premise check 2026-12-13: `Ledger.cancel` gate + `_refund_mismatches`, flagged as `refund_mismatch_vaults`; the CLI `cancel` command books it — Signet evidence read back from the node only, fixture evidence from file, evidence required in both modes since a refund has no attestation to carry the exit) |
+| `CANCELLED` | Funding timed out or one side never locked | Terminal; any partial lock refunded by timeout path. A `FUNDED` or `ACTIVE` vault (both sides locked) cancels only through the joint refund at/after maturity + 7 days, evidence-bound like a CET (both funding outpoints spent, each side back `C` minus its fee share); cancelling it earlier or without refund evidence books a terminal exit while the lock sits untouched (prototype premise check 2026-12-13: `Ledger.cancel` gate + `_refund_mismatches`, flagged as `refund_mismatch_vaults`; the CLI `cancel` command books it — Signet evidence read back from the node only, fixture evidence from file, evidence required in both modes since a refund has no attestation to carry the exit). The `ACTIVE` leg is prototype premise check 2026-12-14: the refund is co-signed for the live vault, but booking existed only from `FUNDED`, so a confirmed dead-oracle refund stranded the ledger `ACTIVE` with SATD outstanding over a spent lock; mint/fee accounting re-derives after an `ACTIVE` cancellation |
 | `DEFAULTED` | Gap crash: vault total < `M` at settlement | Insurance fund covers shortfall (§7); remainder is a pro-rata haircut; terminal |
 
 **Invariants (must hold in every state):**

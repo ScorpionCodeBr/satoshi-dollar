@@ -61,7 +61,7 @@ There is also no live deployment, no audit, and no guarantee the numbers hold in
 
 ## Run the simulation
 
-The payout math in the whitepaper (§4.3, §5.2, §5.3, §5.4, §5.5, §5.6, §5.7, §6.2, §6.3, §6.4, §6.5, §7.4, §7.5, §8, §8.1) is verified by `simulate.py` and covered by a test suite in `tests/test_simulate.py` (114 tests, standard library only). No network calls, no real funds. The same five §8 settlement rows are also reproduced in integer satoshis by the Rust prototype (`prototype/satd-vault`, 72 tests) — see [PHASE1_PLAN.md](PHASE1_PLAN.md) WP2.
+The payout math in the whitepaper (§4.3, §5.2, §5.3, §5.4, §5.5, §5.6, §5.7, §6.2, §6.3, §6.4, §6.5, §7.4, §7.5, §8, §8.1) is verified by `simulate.py` and covered by a test suite in `tests/test_simulate.py` (114 tests, standard library only). No network calls, no real funds. The same five §8 settlement rows are also reproduced in integer satoshis by the Rust prototype (`prototype/satd-vault`, 73 tests) — see [PHASE1_PLAN.md](PHASE1_PLAN.md) WP2.
 
 ```bash
 python3 simulate.py
@@ -83,7 +83,7 @@ It prints the settlement table ($81k / $99k / $45k / $180k / $117k), the two-leg
 | [simulate.py](simulate.py) | DLC vault simulation (verified) |
 | [tests/test_simulate.py](tests/test_simulate.py) | Test suite for the payout, roll-chain, fee, insurance-fund, oracle-staleness, staleness-mitigation, roll-trigger-lag, CET-quantization, hedge-provider-economics, circuit-breaker-lag, median-robustness, and roll-cost math (114 tests) |
 | [tests/test_signet_env.py](tests/test_signet_env.py) | Test suite for the WP1 environment check (5 tests) |
-| [prototype/satd-vault](prototype/satd-vault) | Rust crate (WP2): `VaultTerms`, the 301-CET payout grid in integer satoshis, MuSig2 key aggregation, adaptor signatures, and the hand-rolled CET transaction builder with the real BIP-341 sighash (72 tests) |
+| [prototype/satd-vault](prototype/satd-vault) | Rust crate (WP2): `VaultTerms`, the 301-CET payout grid in integer satoshis, MuSig2 key aggregation, adaptor signatures, and the hand-rolled CET transaction builder with the real BIP-341 sighash (73 tests) |
 | [prototype/RUST_DLC_EVALUATION.md](prototype/RUST_DLC_EVALUATION.md) | rust-dlc 0.8 evaluation: builds as `dlc`, does not build as `dlc-manager` on current stable Rust, and its CET machinery is ECDSA-based, not the spec's Taproot/Schnorr design |
 | [scripts/check_signet_env.py](scripts/check_signet_env.py) | WP1 environment check: reports which Signet prerequisites are present on the machine |
 | [prototype/WP1_ENVIRONMENT.md](prototype/WP1_ENVIRONMENT.md) | WP1 preparation: environment-check result, install steps, faucet and key rules |

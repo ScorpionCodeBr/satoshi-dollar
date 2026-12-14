@@ -1668,16 +1668,20 @@ def _refund_args(args, ledger, vault_id):
     vault's broadcast joint refund could not be booked by the
     operator -- the exit existed only as a library call. The
     evidence source follows the vault's recorded state/mode,
-    never a caller flag, exactly like _cet_args: a Signet FUNDED
-    vault's refund evidence is read back from the node (a
-    --refund-evidence file is refused, never substituted); a
-    fixture FUNDED vault takes the evidence file (its refund
+    never a caller flag, exactly like _cet_args: a Signet
+    FUNDED/ACTIVE vault's refund evidence is read back from the
+    node (a --refund-evidence file is refused, never
+    substituted; an ACTIVE vault left on the fixture branch
+    could not supply node evidence for its dead-oracle refund
+    at all, premise check 2026-12-14); a
+    fixture FUNDED/ACTIVE vault takes the evidence file (its refund
     claim needs the same proof, labelled fixture); a PROPOSED
     or bad-record vault cancels plainly and the ledger refuses
     any refund claim attached to it."""
     vault = ledger.status(vault_id)
     mode = _record_funding(vault).get("mode")
-    if vault.get("state") == "FUNDED" and mode == "signet":
+    if vault.get("state") in ("FUNDED", "ACTIVE") \
+            and mode == "signet":
         if args.refund_evidence:
             raise LedgerError(
                 "signet-funded vault cancels only against the "
@@ -1931,8 +1935,9 @@ def main(argv=None):
     p = sub.add_parser("cancel")
     p.add_argument("vault_id")
     p.add_argument("--refund-txid",
-                   help="joint refund transaction id (FUNDED vaults "
-                        "only, at/after maturity + 7 days; Signet "
+                   help="joint refund transaction id (FUNDED/ACTIVE "
+                        "vaults only, at/after maturity + 7 days; "
+                        "Signet "
                         "evidence is read back from the node)")
     p.add_argument("--refund-evidence",
                    help="refund evidence JSON file "
