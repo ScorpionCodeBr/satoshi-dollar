@@ -335,7 +335,16 @@ Once coins exist, in order:
    rebuild after co-signing would change the txid and strand the
    funding output with no pre-signed exit. Do **not** broadcast
    yet: with the two funding outpoints known, co-sign and
-   cross-verify the whole exit set first — all 301 CETs
+   cross-verify the whole exit set first — under the oracle
+   announcement for the oracle key pinned at `propose`, never an
+   announcement the counterparty hands over unchecked: pass that
+   pinned key as `expected_oracle_xonly` to the CET
+   pre-sign/verify/complete gates, in `VaultSetupParams`, and to
+   `decode_presigned_setup` when reloading a stored set. An
+   announcement under any other key (the HP's own key, a stale
+   oracle key) refuses at every gate — co-signing under it would
+   let that key's holder attest the settlement step alone, or
+   strand the lock until the refund. All 301 CETs
    (`presign_all_cets_two_inputs` / `verify_presigned_cets`), the
    joint timeout refund (`sign_refund_tx_two_inputs` /
    `verify_signed_refund`), and one partial-funding refund per side

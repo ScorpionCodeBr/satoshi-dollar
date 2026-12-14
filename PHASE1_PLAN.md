@@ -1811,6 +1811,29 @@ covers the three shapes). The pinned public Signet API timed
 out again, so the WP5 wallets were not re-checked. WP5 itself
 still needs faucet coins.
 
+**Oracle-announcement pin gate DONE 2026-12-14** (Rust
+`satd-vault/src/tx.rs`, RUNBOOK §5 step 2): premise finding —
+the ledger pins the oracle key at `propose` and settlement
+attests under that key, but no Rust gate ever received it:
+`VaultSetupParams` and the CET pre-sign/verify/complete gates
+judged only that the announcement's nonce differed from its
+oracle key, and `decode_presigned_setup` verified a stored set
+against the announcement in its own header. An announcement
+supplied by the counterparty, from the wrong file, or under a
+stale key passed every gate (reproduced: an announcement whose
+oracle key is the HP's own key pre-signed, verified and
+completed the cap CET under an attestation only the HP could
+make; a foreign oracle's announcement instead strands the lock
+until the refund, since the real oracle's attestation adapts
+nothing). Every gate now takes the pinned oracle x-only key —
+`expected_oracle_xonly` on `presign_all_cets_two_inputs`,
+`verify_presigned_cets`, `complete_presigned_cet` and
+`decode_presigned_setup`, and as a `VaultSetupParams` field the
+setup session, aggregation and storage gates all judge — and
+refuses an announcement under any other key, a degenerate
+nonce, or a pinned key equal to a party's x. 73 Rust tests
+(was 72). WP5 itself still needs faucet coins.
+
 ### WP6 — Gap-crash and insurance-fund draw demonstration
 
 Demonstrate the failure path that the fund exists for, on the local ledger

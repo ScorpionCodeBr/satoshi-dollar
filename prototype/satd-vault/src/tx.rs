@@ -2177,6 +2177,52 @@ fn check_signers(
     check_party_keys(terms, &user_pk, &hp_pk, funding_txouts)
 }
 
+/// The announcement must be the pinned oracle's, for this vault.
+///
+/// Premise check 2026-12-14: the ledger pins the oracle key at
+/// `propose` and settlement attests under that key, but no Rust
+/// gate ever received it -- `VaultSetupParams` and the CET
+/// pre-sign/verify/complete gates judged only that the
+/// announcement's nonce differed from its oracle key. An
+/// announcement supplied by the counterparty, from the wrong
+/// file, or under an old key therefore passed every gate
+/// (reproduced: an announcement whose oracle key is the HP's own
+/// key pre-signed, verified and completed the cap CET under an
+/// attestation only the HP could make, draining the vault; a
+/// foreign oracle's announcement instead strands the lock until
+/// the refund, since the real oracle's attestation adapts
+/// nothing). Every gate now takes the oracle x-only key pinned
+/// for the vault -- the same key the ledger recorded at
+/// `propose` -- and refuses an announcement under any other key,
+/// a degenerate nonce, or a pinned key that is a party's own x
+/// (that party could attest its own settlement price).
+fn check_announcement(
+    announcement: &OracleAnnouncement,
+    expected_oracle_xonly: &[u8; 32],
+    terms: &VaultTerms,
+) -> Result<(), TxError> {
+    if announcement.oracle_xonly == announcement.nonce_xonly {
+        return Err(TxError::InvalidKeys(
+            "oracle announcement nonce equals the oracle key; use a fresh nonce".into(),
+        ));
+    }
+    if announcement.oracle_xonly != *expected_oracle_xonly {
+        return Err(TxError::InvalidKeys(
+            "oracle announcement is not under the oracle key pinned for this vault;              refusing to co-sign exits only another key can unlock"
+                .into(),
+        ));
+    }
+    if expected_oracle_xonly.as_slice() == &terms.user_pubkey[1..]
+        || expected_oracle_xonly.as_slice() == &terms.hp_pubkey[1..]
+    {
+        return Err(TxError::InvalidKeys(
+            "pinned oracle key equals a party key; that party could attest its own              settlement price"
+                .into(),
+        ));
+    }
+    Ok(())
+}
+
 /// Pre-sign the whole CET grid — all 301 steps, both inputs —
 /// before funding, and verify every adaptor signature before
 /// returning.
@@ -2216,6 +2262,7 @@ pub fn presign_all_cets_two_inputs(
     user_sk: &SecretKey,
     hp_sk: &SecretKey,
     announcement: &OracleAnnouncement,
+    expected_oracle_xonly: &[u8; 32],
     terms: &VaultTerms,
     user_funding_outpoint: OutPoint,
     hp_funding_outpoint: OutPoint,
@@ -2230,11 +2277,7 @@ pub fn presign_all_cets_two_inputs(
             "master nonce seeds must be nonzero, distinct secret randomness".into(),
         ));
     }
-    if announcement.oracle_xonly == announcement.nonce_xonly {
-        return Err(TxError::InvalidKeys(
-            "oracle announcement nonce equals the oracle key; use a fresh nonce".into(),
-        ));
-    }
+    check_announcement(announcement, expected_oracle_xonly, terms)?;
     let secp = Secp256k1::new();
     let user_pk = PublicKey::from_secret_key(&secp, user_sk);
     let hp_pk = PublicKey::from_secret_key(&secp, hp_sk);
@@ -2329,6 +2372,7 @@ pub fn presign_all_cets_two_inputs(
 pub fn verify_presigned_cets(
     presigned: &[PresignedCet],
     announcement: &OracleAnnouncement,
+    expected_oracle_xonly: &[u8; 32],
     terms: &VaultTerms,
     user_pk: &PublicKey,
     hp_pk: &PublicKey,
@@ -2338,11 +2382,7 @@ pub fn verify_presigned_cets(
     fee_sats: u64,
 ) -> Result<(), TxError> {
     require_min_relay_fee("CET grid", fee_sats, TWO_INPUT_EXIT_SIGNED_VSIZE)?;
-    if announcement.oracle_xonly == announcement.nonce_xonly {
-        return Err(TxError::InvalidKeys(
-            "oracle announcement nonce equals the oracle key; use a fresh nonce".into(),
-        ));
-    }
+    check_announcement(announcement, expected_oracle_xonly, terms)?;
     check_party_keys(terms, user_pk, hp_pk, &funding_txouts)?;
     if presigned.len() != CET_COUNT {
         return Err(TxError::InvalidTransaction(format!(
@@ -2454,6 +2494,7 @@ pub fn verify_presigned_cets(
 pub fn complete_presigned_cet(
     cet: &PresignedCet,
     announcement: &OracleAnnouncement,
+    expected_oracle_xonly: &[u8; 32],
     terms: &VaultTerms,
     user_pk: &PublicKey,
     hp_pk: &PublicKey,
@@ -2462,11 +2503,7 @@ pub fn complete_presigned_cet(
     funding_txouts: [&TxOut; 2],
     adaptation_secret: &[u8; 32],
 ) -> Result<Transaction, TxError> {
-    if announcement.oracle_xonly == announcement.nonce_xonly {
-        return Err(TxError::InvalidKeys(
-            "oracle announcement nonce equals the oracle key; use a fresh nonce".into(),
-        ));
-    }
+    check_announcement(announcement, expected_oracle_xonly, terms)?;
     check_party_keys(terms, user_pk, hp_pk, &funding_txouts)?;
     let expected = all_cets(terms)
         .into_iter()
@@ -2788,6 +2825,10 @@ pub struct VaultPartialSignatures {
 #[derive(Debug, Clone)]
 pub struct VaultSetupParams {
     pub announcement: OracleAnnouncement,
+    /// The oracle x-only key pinned for this vault at `propose`
+    /// (the ledger's recorded key). `announcement` must be under
+    /// exactly this key; see `check_announcement`.
+    pub expected_oracle_xonly: [u8; 32],
     pub terms: VaultTerms,
     pub user_funding_outpoint: OutPoint,
     pub hp_funding_outpoint: OutPoint,
@@ -2855,11 +2896,7 @@ impl VaultSetupParams {
         ] {
             require_min_relay_fee(what, fee, vsize)?;
         }
-        if self.announcement.oracle_xonly == self.announcement.nonce_xonly {
-            return Err(TxError::InvalidKeys(
-                "oracle announcement nonce equals the oracle key; use a fresh nonce".into(),
-            ));
-        }
+        check_announcement(&self.announcement, &self.expected_oracle_xonly, &self.terms)?;
         let (user_pk, hp_pk) = self.party_keys()?;
         check_party_keys(&self.terms, &user_pk, &hp_pk, &self.funding_txouts())?;
         validate_refund_locktime(
@@ -3380,6 +3417,7 @@ pub fn aggregate_vault_signatures(
     verify_presigned_cets(
         &presigned,
         &params.announcement,
+        &params.expected_oracle_xonly,
         &params.terms,
         &user_pk,
         &hp_pk,
@@ -3708,6 +3746,7 @@ fn verify_setup_set(
     verify_presigned_cets(
         presigned,
         &params.announcement,
+        &params.expected_oracle_xonly,
         &params.terms,
         &user_pk,
         &hp_pk,
@@ -3828,7 +3867,11 @@ pub fn encode_presigned_setup(
 /// buffer are all refused here, while the funding transactions
 /// can still be withheld — not at settlement, when the CET is
 /// the only exit.
-pub fn decode_presigned_setup(bytes: &[u8], terms: &VaultTerms) -> Result<PresignedSetup, TxError> {
+pub fn decode_presigned_setup(
+    bytes: &[u8],
+    terms: &VaultTerms,
+    expected_oracle_xonly: &[u8; 32],
+) -> Result<PresignedSetup, TxError> {
     let expected_len = SETUP_PRESIGNED_HEADER_LEN + CET_COUNT * 2 * 65 + 4 * 64;
     if bytes.len() != expected_len {
         return Err(TxError::InvalidTransaction(format!(
@@ -3888,6 +3931,7 @@ pub fn decode_presigned_setup(bytes: &[u8], terms: &VaultTerms) -> Result<Presig
     let side_txout = side_funding_txout(terms)?;
     let params = VaultSetupParams {
         announcement,
+        expected_oracle_xonly: *expected_oracle_xonly,
         terms: terms.clone(),
         user_funding_outpoint: read_outpoint(101),
         hp_funding_outpoint: read_outpoint(137),
@@ -4135,6 +4179,11 @@ mod tests {
         )
         .expect("oracle attests");
         crate::oracle::adaptation_secret(&sig)
+    }
+
+    /// The oracle key pinned for the canonical vault (secret 3).
+    fn pinned_oracle_xonly() -> [u8; 32] {
+        crate::oracle::announce(&secret(3), &secret(5)).oracle_xonly
     }
 
     fn pubkey_of(sk: &SecretKey) -> PublicKey {
@@ -5873,6 +5922,7 @@ mod tests {
             &secret(1),
             &secret(2),
             &announcement,
+            &pinned_oracle_xonly(),
             &terms,
             funding_outpoint(),
             hp_funding_outpoint(),
@@ -5929,6 +5979,7 @@ mod tests {
         verify_presigned_cets(
             &presigned,
             &announcement,
+            &pinned_oracle_xonly(),
             &terms,
             &pubkey_of(&secret(1)),
             &pubkey_of(&secret(2)),
@@ -5978,6 +6029,7 @@ mod tests {
             verify_presigned_cets(
                 set,
                 &announcement,
+                &pinned_oracle_xonly(),
                 &terms,
                 &pubkey_of(&secret(1)),
                 &pubkey_of(&secret(2)),
@@ -6009,6 +6061,7 @@ mod tests {
         assert!(verify_presigned_cets(
             &presigned,
             &other,
+            &pinned_oracle_xonly(),
             &terms,
             &pubkey_of(&secret(1)),
             &pubkey_of(&secret(2)),
@@ -6036,6 +6089,7 @@ mod tests {
         assert!(verify_presigned_cets(
             &presigned,
             &announcement,
+            &pinned_oracle_xonly(),
             &terms,
             &pubkey_of(&secret(1)),
             &pubkey_of(&secret(2)),
@@ -6050,6 +6104,7 @@ mod tests {
         assert!(verify_presigned_cets(
             &presigned,
             &announcement,
+            &pinned_oracle_xonly(),
             &terms,
             &pubkey_of(&secret(1)),
             &pubkey_of(&secret(2)),
@@ -6063,6 +6118,7 @@ mod tests {
         assert!(verify_presigned_cets(
             &presigned,
             &announcement,
+            &pinned_oracle_xonly(),
             &terms,
             &pubkey_of(&secret(1)),
             &pubkey_of(&secret(2)),
@@ -6087,6 +6143,7 @@ mod tests {
                 &secret(1),
                 &secret(2),
                 ann,
+                &pinned_oracle_xonly(),
                 &terms,
                 funding_outpoint(),
                 hp_funding_outpoint(),
@@ -6136,6 +6193,97 @@ mod tests {
     }
 
     #[test]
+    fn announcement_must_be_under_the_pinned_oracle_key() {
+        // Premise check 2026-12-14: no Rust gate received the
+        // oracle key pinned at propose, so an announcement whose
+        // oracle key is the HP's own key pre-signed, verified and
+        // completed the cap CET under an attestation only the HP
+        // could make. Every gate now refuses an announcement
+        // under any key but the pinned one.
+        let terms = canonical_terms();
+        let (user_funding, hp_funding) = side_fundings();
+        let pinned = pinned_oracle_xonly();
+        let hp_as_oracle = crate::oracle::announce(&secret(2), &secret(5));
+        let foreign = crate::oracle::announce(&secret(4), &secret(5));
+        for announcement in [&hp_as_oracle, &foreign] {
+            assert!(presign_all_cets_two_inputs(
+                &secret(1),
+                &secret(2),
+                announcement,
+                &pinned,
+                &terms,
+                funding_outpoint(),
+                hp_funding_outpoint(),
+                [&user_funding, &hp_funding],
+                212,
+                [0x51; 32],
+                [0x52; 32],
+            )
+            .is_err());
+        }
+        // A pinned key that is a party's own x refuses even with
+        // that party's announcement: the party could attest its
+        // own settlement price.
+        assert!(presign_all_cets_two_inputs(
+            &secret(1),
+            &secret(2),
+            &hp_as_oracle,
+            &hp_as_oracle.oracle_xonly,
+            &terms,
+            funding_outpoint(),
+            hp_funding_outpoint(),
+            [&user_funding, &hp_funding],
+            212,
+            [0x51; 32],
+            [0x52; 32],
+        )
+        .is_err());
+
+        // The receiving and completion gates judge the same pin:
+        // the canonical grid refuses under a foreign expected key
+        // and under the HP-as-oracle announcement.
+        let presigned = presign_canonical_grid(212);
+        let announcement = crate::oracle::announce(&secret(3), &secret(5));
+        assert!(verify_presigned_cets(
+            &presigned,
+            &announcement,
+            &foreign.oracle_xonly,
+            &terms,
+            &pubkey_of(&secret(1)),
+            &pubkey_of(&secret(2)),
+            funding_outpoint(),
+            hp_funding_outpoint(),
+            [&user_funding, &hp_funding],
+            212,
+        )
+        .is_err());
+        let cet = &presigned[300];
+        assert!(complete_presigned_cet(
+            cet,
+            &hp_as_oracle,
+            &pinned,
+            &terms,
+            &pubkey_of(&secret(1)),
+            &pubkey_of(&secret(2)),
+            funding_outpoint(),
+            hp_funding_outpoint(),
+            [&user_funding, &hp_funding],
+            &attestation_secret(&terms, &cet.payout),
+        )
+        .is_err());
+
+        // The setup session refuses before any nonce exists, both
+        // for a counterparty announcement and for a party pin.
+        let mut params = setup_params();
+        params.announcement = hp_as_oracle;
+        assert!(begin_vault_signing(VaultSide::User, &secret(1), params, [0x71; 32]).is_err());
+        let mut params = setup_params();
+        params.announcement = hp_as_oracle;
+        params.expected_oracle_xonly = hp_as_oracle.oracle_xonly;
+        assert!(begin_vault_signing(VaultSide::User, &secret(1), params, [0x71; 32]).is_err());
+    }
+
+    #[test]
     fn complete_presigned_cet_produces_broadcast_ready_tx() {
         let terms = canonical_terms();
         let (user_funding, hp_funding) = side_fundings();
@@ -6148,6 +6296,7 @@ mod tests {
         let tx = complete_presigned_cet(
             cet,
             &announcement,
+            &pinned_oracle_xonly(),
             &terms,
             &pubkey_of(&secret(1)),
             &pubkey_of(&secret(2)),
@@ -6191,6 +6340,7 @@ mod tests {
             complete_presigned_cet(
                 cet,
                 &announcement,
+                &pinned_oracle_xonly(),
                 &terms,
                 &pubkey_of(&secret(1)),
                 &pubkey_of(&secret(2)),
@@ -6224,6 +6374,7 @@ mod tests {
         assert!(complete_presigned_cet(
             cet,
             &other,
+            &pinned_oracle_xonly(),
             &terms,
             &pubkey_of(&secret(1)),
             &pubkey_of(&secret(2)),
@@ -6244,6 +6395,7 @@ mod tests {
         assert!(complete_presigned_cet(
             cet,
             &announcement,
+            &pinned_oracle_xonly(),
             &terms,
             &pubkey_of(&secret(1)),
             &pubkey_of(&secret(2)),
@@ -6256,6 +6408,7 @@ mod tests {
         assert!(complete_presigned_cet(
             cet,
             &announcement,
+            &pinned_oracle_xonly(),
             &terms,
             &pubkey_of(&secret(1)),
             &pubkey_of(&secret(2)),
@@ -6315,6 +6468,7 @@ mod tests {
         let (user_funding, hp_funding) = side_fundings();
         VaultSetupParams {
             announcement: crate::oracle::announce(&secret(3), &secret(5)),
+            expected_oracle_xonly: pinned_oracle_xonly(),
             terms,
             user_funding_outpoint: funding_outpoint(),
             hp_funding_outpoint: hp_funding_outpoint(),
@@ -6379,6 +6533,7 @@ mod tests {
             &secret(1),
             &secret(2),
             &announcement,
+            &pinned_oracle_xonly(),
             &terms,
             funding_outpoint(),
             hp_funding_outpoint(),
@@ -6392,6 +6547,7 @@ mod tests {
         assert!(verify_presigned_cets(
             &presigned,
             &announcement,
+            &pinned_oracle_xonly(),
             &terms,
             &pubkey_of(&secret(1)),
             &pubkey_of(&secret(2)),
@@ -6440,6 +6596,7 @@ mod tests {
         let completed = complete_presigned_cet(
             cet,
             &params.announcement,
+            &params.expected_oracle_xonly,
             &terms,
             &pubkey_of(&secret(1)),
             &pubkey_of(&secret(2)),
@@ -6662,43 +6819,59 @@ mod tests {
             1_700_000_000,
         )
         .expect("other terms");
-        assert!(decode_presigned_setup(&stored, &other_terms).is_err());
-        assert!(decode_presigned_setup(&stored[..stored.len() - 1], &terms).is_err());
+        assert!(decode_presigned_setup(&stored, &other_terms, &pinned_oracle_xonly()).is_err());
+        assert!(decode_presigned_setup(
+            &stored[..stored.len() - 1],
+            &terms,
+            &pinned_oracle_xonly()
+        )
+        .is_err());
         let mut over_long = stored.clone();
         over_long.push(0);
-        assert!(decode_presigned_setup(&over_long, &terms).is_err());
+        assert!(decode_presigned_setup(&over_long, &terms, &pinned_oracle_xonly()).is_err());
         // Neighbouring steps' first-input adaptor signatures swapped.
         let mut swapped = stored.clone();
         let (first, second) = (229, 229 + 2 * 65);
         for i in 0..65 {
             swapped.swap(first + i, second + i);
         }
-        assert!(decode_presigned_setup(&swapped, &terms).is_err());
+        assert!(decode_presigned_setup(&swapped, &terms, &pinned_oracle_xonly()).is_err());
         // One corrupted byte inside the first adaptor signature.
         let mut corrupted = stored.clone();
         corrupted[229 + 10] ^= 1;
-        assert!(decode_presigned_setup(&corrupted, &terms).is_err());
+        assert!(decode_presigned_setup(&corrupted, &terms, &pinned_oracle_xonly()).is_err());
         // Header tampering: CET fee, refund locktime moved early,
         // funding outpoint, oracle announcement key, kind byte.
         let mut fee_tampered = stored.clone();
         fee_tampered[180] ^= 1;
-        assert!(decode_presigned_setup(&fee_tampered, &terms).is_err());
+        assert!(decode_presigned_setup(&fee_tampered, &terms, &pinned_oracle_xonly()).is_err());
         let mut locktime_tampered = stored.clone();
         locktime_tampered[181..185].copy_from_slice(&(SETUP_HEIGHT + 1).to_be_bytes());
-        assert!(decode_presigned_setup(&locktime_tampered, &terms).is_err());
+        assert!(
+            decode_presigned_setup(&locktime_tampered, &terms, &pinned_oracle_xonly()).is_err()
+        );
         let mut outpoint_tampered = stored.clone();
         outpoint_tampered[101] ^= 1;
-        assert!(decode_presigned_setup(&outpoint_tampered, &terms).is_err());
+        assert!(
+            decode_presigned_setup(&outpoint_tampered, &terms, &pinned_oracle_xonly()).is_err()
+        );
         let mut announcement_tampered = stored.clone();
         announcement_tampered[37] ^= 1;
-        assert!(decode_presigned_setup(&announcement_tampered, &terms).is_err());
+        assert!(
+            decode_presigned_setup(&announcement_tampered, &terms, &pinned_oracle_xonly()).is_err()
+        );
         let mut kind_tampered = stored.clone();
         kind_tampered[4] = SETUP_KIND_PUBNONCES;
-        assert!(decode_presigned_setup(&kind_tampered, &terms).is_err());
+        assert!(decode_presigned_setup(&kind_tampered, &terms, &pinned_oracle_xonly()).is_err());
 
         // The reloaded set completes exactly like the in-process
         // one: attested +10% CET, joint refund, partial refunds.
-        let loaded = decode_presigned_setup(&stored, &terms).expect("reload stored setup");
+        // A stored set under any oracle key but the pinned one
+        // refuses on reload, however consistent its header is.
+        let foreign_pin = crate::oracle::announce(&secret(4), &secret(5)).oracle_xonly;
+        assert!(decode_presigned_setup(&stored, &terms, &foreign_pin).is_err());
+        let loaded = decode_presigned_setup(&stored, &terms, &pinned_oracle_xonly())
+            .expect("reload stored setup");
         assert_eq!(loaded.params.cet_fee_sats, 212);
         assert_eq!(loaded.params.refund_locktime, 400_000);
         assert_eq!(loaded.presigned.len(), CET_COUNT);
@@ -6707,6 +6880,7 @@ mod tests {
         let completed = complete_presigned_cet(
             cet,
             &loaded.params.announcement,
+            &loaded.params.expected_oracle_xonly,
             &terms,
             &pubkey_of(&secret(1)),
             &pubkey_of(&secret(2)),
@@ -7248,6 +7422,7 @@ mod tests {
         let completed_cet = complete_presigned_cet(
             cet,
             &announcement,
+            &pinned_oracle_xonly(),
             &terms,
             &user_pk,
             &hp_pk,
