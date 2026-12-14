@@ -18,6 +18,7 @@ python3 satd.py --ledger satd-ledger.json propose \
 python3 satd.py fund <vault_id> --user-txid <txid> --hp-txid <txid> \
     [--mode signet|offline-fixture]
 python3 satd.py activate <vault_id>
+python3 satd.py accrue-stability-fee <vault_id> --days N
 python3 satd.py settle <vault_id> --attestation att.json \
     --oracle-pubkey <hex> [--cet-txid <txid>]
 python3 satd.py roll <vault_id> --attestation att.json \
@@ -54,7 +55,7 @@ in the ledger JSON with the vault id, the attestation that caused it
 - `activate` mints M minus the 0.10% mint fee; `redeem` charges the
   0.10% redeem fee; 50% of each goes to the insurance fund, as does
   20% of the stability fee (300 bps annual, accrued via
-  `Ledger.accrue_stability_fee` for whole days already elapsed
+  `accrue-stability-fee` for whole days already elapsed
   since activation, period recorded on the entry). The fund balance is fee-income
   accounting in USD cents; converting it to BTC through the redeem
   path (spec section 7) is not modelled in Phase 1.
@@ -323,7 +324,7 @@ now flags `refund_mismatch_vaults`.
 
 ```
 cd prototype/cli
-python3 -m unittest discover -s tests -v   # 84 tests, no network
+python3 -m unittest discover -s tests -v   # 97 tests, no network
 ```
 
 Test keys in the tests are the integers 1, 2, 3 as secrets — public,

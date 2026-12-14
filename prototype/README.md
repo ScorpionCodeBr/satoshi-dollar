@@ -560,6 +560,17 @@ prototype/
   fixture FUNDED from a strictly-read evidence file) and refund
   evidence is required in both modes. WP5 itself still needs
   faucet coins.
+- **Stability-fee CLI: done 2026-12-14** (`cli/satd.py`
+  `accrue-stability-fee`, 97 CLI tests).
+  `Ledger.accrue_stability_fee` had its elapsed-time period gate
+  but no CLI command, so the operator could not book the
+  stability fee or its 20% insurance-fund share through the
+  lifecycle driver at all. The command routes to the ledger
+  (clock rule unchanged: `--now` rehearsal-only for fixture
+  vaults, wall time for Signet) and prints the fee and fund
+  balance; re-accruing an elapsed period, zero days, and a
+  period ending after `now` refuse with state unchanged. WP5
+  itself still needs faucet coins.
 - **Agreed-exit-fee gate: done 2026-12-13** (`cli/ledger.py`
   `propose`/`_verify_cet_evidence`, 92 CLI tests). The ledger
   recorded no agreed exit fees and required only a non-negative

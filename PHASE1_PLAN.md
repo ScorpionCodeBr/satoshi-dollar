@@ -1219,6 +1219,24 @@ faucet coins (environment check green 2026-12-14; `satd-user` /
 `satd-hp` re-checked via two public Signet APIs: 0 sats both
 sides, both endpoints agreeing).
 
+**Stability-fee CLI DONE 2026-12-14**
+(`prototype/cli/satd.py` `accrue-stability-fee`): the ledger's
+`accrue_stability_fee` — with its elapsed-time period gate — had
+no CLI command, so the operator could not book the stability fee
+or its 20% insurance-fund share through the lifecycle driver at
+all; the fee existed only as a library call (the same shape as
+the earlier missing `cancel`). `accrue-stability-fee <vault_id>
+--days N [--now T]` now routes to it, the clock rule staying the
+ledger's (`--now` is a rehearsal clock for offline-fixture
+vaults only, wall time for Signet), and prints the fee and the
+fund balance. 97 CLI tests (was 96): the 7-day $10,000 vector
+books 575 cents, 115 to the fund (615 with the mint share), and
+re-accruing the same period, a zero-day accrual, and a period
+ending after `now` are all refused with state unchanged. WP5
+itself still needs faucet coins (environment check green
+2026-12-14; node restarted, `satd-user` / `satd-hp` loaded,
+balances 0).
+
 ### WP6 — Gap-crash and insurance-fund draw demonstration
 
 Demonstrate the failure path that the fund exists for, on the local ledger

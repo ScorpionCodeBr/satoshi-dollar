@@ -868,6 +868,60 @@ class TestPersistenceAndCli(unittest.TestCase):
             self.assertEqual(status["vaults"][0]["state"], "SETTLED")
             self.assertEqual(status["insurance_fund_cents"], 500)
 
+    def test_cli_accrue_stability_fee(self):
+        # Premise check 2026-12-14: accrue_stability_fee existed
+        # only as a library call -- satd.py had no command for it,
+        # so the operator could not book the stability fee (or
+        # its 20% insurance-fund share) through the CLI at all.
+        with tempfile.TemporaryDirectory() as tmp:
+            ledger_path = os.path.join(tmp, "ledger.json")
+
+            def run(*argv, expect=0):
+                proc = subprocess.run(
+                    [sys.executable, os.path.join(CLI_DIR, "satd.py"),
+                     "--ledger", ledger_path, *argv],
+                    capture_output=True, text=True, timeout=60)
+                self.assertEqual(proc.returncode, expect, proc.stderr)
+                return proc
+
+            vault = json.loads(run(
+                "propose", "--user-pubkey", USER_PK.hex(),
+                "--hp-pubkey", HP_PK.hex(),
+                "--oracle-pubkey", ORACLE_PK.hex(),
+                "--created-at", str(CREATED)).stdout)
+            vid = vault["vault_id"]
+            run("fund", vid, "--user-txid", "fixture-u",
+                "--hp-txid", "fixture-h", "--mode", "offline-fixture",
+                "--now", str(CREATED))
+            run("activate", vid, "--now", str(CREATED))
+            out = json.loads(run(
+                "accrue-stability-fee", vid, "--days", "7",
+                "--now", str(CREATED + 7 * 86_400)).stdout)
+            # Same vector as test_stability_fee_accrual: 575 cents,
+            # 115 to the fund on top of the 500 mint share.
+            self.assertEqual(out["stability_fee_cents"], 575)
+            self.assertEqual(out["insurance_fund_cents"], 615)
+            # The same elapsed period cannot accrue twice, and a
+            # zero-day accrual is refused; both leave state intact.
+            for days, now in (("7", CREATED + 7 * 86_400),
+                              ("0", CREATED + 7 * 86_400),
+                              ("1", CREATED + 7 * 86_400)):
+                proc = run("accrue-stability-fee", vid,
+                           "--days", days, "--now", str(now),
+                           expect=1)
+                self.assertIn("rejected:", proc.stderr)
+            status = json.loads(run("status").stdout)
+            self.assertEqual(status["insurance_fund_cents"], 615)
+            with open(ledger_path) as f:
+                record = json.load(f)["vaults"][vid]
+            fees = [f for f in record["fees"]
+                    if f["kind"] == "stability"]
+            self.assertEqual(len(fees), 1)
+            self.assertEqual(fees[0]["days"], 7)
+            self.assertEqual(fees[0]["accrued_from"], CREATED)
+            self.assertEqual(fees[0]["accrued_through"],
+                             CREATED + 7 * 86_400)
+
 
 # WP6 gap-crash rows (PHASE1_PLAN.md WP6; spec section 7): one $10,000
 # Shortfall/remaining include the 212-sat agreed CET fee: the user

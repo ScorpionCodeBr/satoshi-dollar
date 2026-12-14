@@ -1,8 +1,9 @@
 #!/usr/bin/env python3
 """SATD Phase 1 CLI lifecycle driver (PHASE1_PLAN.md WP4).
 
-Commands: propose, fund, activate, settle, roll, redeem, seed-fund,
-gap-default, cancel, status. gap-default is the WP6 failure
+Commands: propose, fund, activate, accrue-stability-fee, settle,
+roll, redeem, seed-fund, gap-default, cancel, status.
+gap-default is the WP6 failure
 path: a `default` attestation below the DLC floor defaults the
 vault, the BTC insurance fund pays the shortfall first, and the
 remainder is a recorded haircut.
@@ -437,6 +438,17 @@ def main(argv=None):
                         "offline-fixture vaults only "
                         "(default: wall clock)")
 
+    p = sub.add_parser("accrue-stability-fee")
+    p.add_argument("vault_id")
+    p.add_argument("--days", type=int, required=True,
+                   help="whole days already elapsed since activation "
+                        "(or since the last accrual); the ledger "
+                        "refuses a period ending after now")
+    p.add_argument("--now", type=int,
+                   help="rehearsal accrual time, "
+                        "offline-fixture vaults only "
+                        "(default: wall clock)")
+
     p = sub.add_parser("status")
     p.add_argument("vault_id", nargs="?")
 
@@ -514,6 +526,21 @@ def main(argv=None):
                 args.vault_id, now=args.now, reason=args.reason,
                 refund_txid=refund_txid,
                 refund_evidence=refund_evidence))
+        elif args.cmd == "accrue-stability-fee":
+            # Premise check 2026-12-14: Ledger.accrue_stability_fee
+            # existed (with its elapsed-time period gate) but the
+            # CLI had no command for it, so the operator could not
+            # book the stability fee -- or its 20% insurance-fund
+            # share -- through the lifecycle driver at all; the
+            # fee existed only as a library call. The clock rule
+            # is the ledger's: --now is a rehearsal clock for
+            # offline-fixture vaults only, wall time for Signet.
+            fee_cents = ledger.accrue_stability_fee(
+                args.vault_id, days=args.days, now=args.now)
+            _print({"vault_id": args.vault_id, "days": args.days,
+                    "stability_fee_cents": fee_cents,
+                    "insurance_fund_cents":
+                        ledger.status()["insurance_fund_cents"]})
         elif args.cmd == "status":
             _print(ledger.status(args.vault_id))
     except LedgerError as exc:
