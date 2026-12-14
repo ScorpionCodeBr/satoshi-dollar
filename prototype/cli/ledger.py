@@ -20,7 +20,9 @@
 import copy
 import json
 import os
+import stat
 import sys
+import tempfile
 import time
 
 sys.path.insert(
@@ -369,13 +371,54 @@ class Ledger:
             }
 
     def save(self):
+        """Write the ledger durably, never through a planted path.
+
+        Premise check 2026-12-14: the old save wrote to the
+        predictable ``<path>.tmp`` with a plain open(), so a symlink
+        planted there was followed -- the save overwrote the link's
+        target and the ledger path itself became that symlink
+        (reproduced); and with no fsync, a crash after a booked
+        transition could resurrect the previous ledger or an empty
+        file, the same failure the oracle event-state gate closed
+        for the nonce burn. The ledger is the WP5 evidence record,
+        so it gets the same treatment: an exclusive temp file in
+        the ledger's own directory (mode 0600 for a new ledger, the
+        existing ledger's mode preserved on rewrite), fsynced
+        before it takes the ledger's name, directory fsynced after.
+        NaN/Infinity refuse instead of writing a file the strict
+        loader would reject.
+        """
         if not self.path:
             return
-        tmp = self.path + ".tmp"
-        with open(tmp, "w") as f:
-            json.dump(self.data, f, indent=2, sort_keys=True)
-            f.write("\n")
-        os.replace(tmp, self.path)
+        directory = os.path.dirname(os.path.abspath(self.path))
+        try:
+            mode = stat.S_IMODE(os.stat(self.path).st_mode)
+        except OSError:
+            mode = 0o600
+        fd, tmp = tempfile.mkstemp(
+            dir=directory,
+            prefix=os.path.basename(self.path) + ".",
+            suffix=".tmp")
+        try:
+            os.fchmod(fd, mode)
+            with os.fdopen(fd, "w") as f:
+                json.dump(self.data, f, indent=2, sort_keys=True,
+                          allow_nan=False)
+                f.write("\n")
+                f.flush()
+                os.fsync(f.fileno())
+            os.replace(tmp, self.path)
+        except BaseException:
+            try:
+                os.unlink(tmp)
+            except OSError:
+                pass
+            raise
+        dir_fd = os.open(directory, os.O_RDONLY)
+        try:
+            os.fsync(dir_fd)
+        finally:
+            os.close(dir_fd)
 
     # -- internals -----------------------------------------------------
 

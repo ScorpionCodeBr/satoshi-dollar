@@ -1256,6 +1256,24 @@ refuse: rebuild with `bootstrap` or `sample`, never invent
 provenance. 54 oracle tests (was 53). WP5 itself still needs
 faucet coins.
 
+**Ledger-save gate DONE 2026-12-14**
+(`prototype/cli/ledger.py` `Ledger.save`): premise finding — the
+ledger is the WP5 evidence record, but its save wrote through the
+predictable `<path>.tmp` with a plain `open()`, so a symlink planted
+there was followed: the save overwrote the link's target and the
+ledger path itself became that symlink (reproduced); and with no
+fsync, a crash after a booked transition could resurrect the
+previous ledger or an empty file — the same failure the oracle
+event-state gate closed for the nonce burn. Save now writes an
+exclusive temp file in the ledger's own directory (mode 0600 for a
+new ledger, the existing ledger's mode preserved on rewrite),
+fsyncs it before it takes the ledger's name, fsyncs the directory
+after, removes the temp on any failure, and refuses NaN/Infinity
+instead of writing a file the strict loader would reject. 100 CLI
+tests (was 97). WP5 itself still needs faucet coins (environment
+check green 2026-12-14; `satd-user` / `satd-hp` re-checked via two
+public Signet APIs: 0 sats both sides, both endpoints agreeing).
+
 ### WP6 — Gap-crash and insurance-fund draw demonstration
 
 Demonstrate the failure path that the fund exists for, on the local ledger

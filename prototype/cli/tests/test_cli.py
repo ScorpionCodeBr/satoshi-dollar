@@ -2652,5 +2652,54 @@ class TestExactShapeRecordGate(unittest.TestCase):
                          [vid])
 
 
+
+class TestLedgerSaveGate(unittest.TestCase):
+    """save() must never write through a planted symlink, and a
+    booked transition must survive a crash (fsync before rename,
+    directory fsync after) -- the ledger is the WP5 evidence."""
+
+    def test_planted_tmp_symlink_is_not_followed(self):
+        with tempfile.TemporaryDirectory() as d:
+            victim = os.path.join(d, "victim.txt")
+            with open(victim, "w") as f:
+                f.write("ORIGINAL")
+            path = os.path.join(d, "ledger.json")
+            os.symlink(victim, path + ".tmp")
+            ledger_mod.Ledger(path).save()
+            with open(victim) as f:
+                self.assertEqual(f.read(), "ORIGINAL")
+            self.assertFalse(os.path.islink(path))
+            reloaded = ledger_mod.Ledger(path)
+            self.assertEqual(reloaded.data["version"], 1)
+            self.assertEqual(os.stat(path).st_mode & 0o777, 0o600)
+
+    def test_rewrite_preserves_mode_and_leaves_no_temp(self):
+        with tempfile.TemporaryDirectory() as d:
+            path = os.path.join(d, "ledger.json")
+            led = ledger_mod.Ledger(path)
+            led.save()
+            os.chmod(path, 0o640)
+            led.data["insurance_fund_cents"] = 123
+            led.save()
+            self.assertEqual(os.stat(path).st_mode & 0o777, 0o640)
+            self.assertEqual(
+                ledger_mod.Ledger(path).data["insurance_fund_cents"],
+                123)
+            self.assertEqual(sorted(os.listdir(d)), ["ledger.json"])
+
+    def test_nan_refuses_and_keeps_previous_ledger(self):
+        with tempfile.TemporaryDirectory() as d:
+            path = os.path.join(d, "ledger.json")
+            led = ledger_mod.Ledger(path)
+            led.save()
+            led.data["insurance_fund_cents"] = float("nan")
+            with self.assertRaises(ValueError):
+                led.save()
+            self.assertEqual(
+                ledger_mod.Ledger(path).data["insurance_fund_cents"],
+                0)
+            self.assertEqual(sorted(os.listdir(d)), ["ledger.json"])
+
+
 if __name__ == "__main__":
     unittest.main()
