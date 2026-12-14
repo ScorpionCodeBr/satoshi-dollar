@@ -388,9 +388,11 @@ def fetch_minute_medians(minutes=60):
         if len(present) < MIN_SOURCES:
             evidence.append({"ts": ts, "sources": sorted(present), "skipped": True})
             continue
-        price, _, _, _ = attested_median(present)
+        price, kept, discarded, fallback = attested_median(present)
         samples.append((ts, price))
-        evidence.append({"ts": ts, "sources": sorted(present), "median": price})
+        evidence.append({"ts": ts, "sources": sorted(present),
+                         "kept": kept, "discarded": discarded,
+                         "fallback": fallback, "median": price})
     return samples, evidence
 
 

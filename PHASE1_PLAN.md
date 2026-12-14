@@ -1237,6 +1237,25 @@ itself still needs faucet coins (environment check green
 2026-12-14; node restarted, `satd-user` / `satd-hp` loaded,
 balances 0).
 
+**Signed-sources provenance gate DONE 2026-12-14**
+(`prototype/satd-oracle/attest.py`, spec section 5.3): `attest`
+and `attest-outcome` signed a hardcoded source list
+(coinbase/kraken/bitstamp) whatever the samples actually came
+from — reproduced: 61 sample rows with no provenance at all
+loaded and would sign as "3 of 4 present". Every sample row must
+now carry provenance with at least 3 known sources present (live
+rows: kept prices under `sources` plus `discarded` names;
+bootstrap rows: present names under `sources`, now written by
+`bootstrap` from the per-minute evidence, which also records
+kept/discarded/fallback), and the signed list is the
+intersection over the TWAP window — a source missing for part of
+the hour is not signed, and rotation leaving fewer than 3 in
+common refuses even if each minute had 3. Legacy rows without
+provenance (including the tracked 2026-12-11 `samples.jsonl`)
+refuse: rebuild with `bootstrap` or `sample`, never invent
+provenance. 54 oracle tests (was 53). WP5 itself still needs
+faucet coins.
+
 ### WP6 — Gap-crash and insurance-fund draw demonstration
 
 Demonstrate the failure path that the fund exists for, on the local ledger

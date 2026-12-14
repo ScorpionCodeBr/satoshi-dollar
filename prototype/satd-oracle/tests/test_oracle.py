@@ -549,7 +549,9 @@ class TestTwap(unittest.TestCase):
         import tempfile
         import attest
         good = ('{"ts": 1796000000, "median_usd": 90000, '
-                '"source": "candle-bootstrap"}')
+                '"source": "candle-bootstrap", '
+                '"sources": ["bitstamp", "coinbase", "kraken"], '
+                '"discarded": [], "fallback": false}')
         bad_rows = [
             '{"ts": true, "median_usd": 90000}',
             '{"ts": 1796000060.9, "median_usd": 90000}',
@@ -577,6 +579,79 @@ class TestTwap(unittest.TestCase):
                         attest._load_samples()
         finally:
             attest.SAMPLES_FILE = original
+
+    def test_signed_sources_come_from_sample_provenance(self):
+        # Premise check 2026-12-14: cmd_attest and cmd_attest_outcome
+        # signed a hardcoded [coinbase, kraken, bitstamp] whatever
+        # the samples came from — 61 rows with no provenance at all
+        # loaded and signed as "3 of 4 present". Now every row must
+        # carry provenance with at least 3 known sources present,
+        # and the signed list is the intersection over the window.
+        import tempfile
+        import attest
+        base = 1796000000
+        live = {"ts": base, "median_usd": 90000,
+                "sources": {"coinbase": 90000, "kraken": 90010},
+                "discarded": ["bitstamp"], "fallback": False}
+        bad_rows = [
+            {"ts": base + 60, "median_usd": 90000},
+            {"ts": base + 60, "median_usd": 90000,
+             "source": "candle-bootstrap"},
+            {"ts": base + 60, "median_usd": 90000,
+             "sources": ["coinbase", "kraken"]},
+            {"ts": base + 60, "median_usd": 90000,
+             "sources": ["coinbase", "coinbase", "kraken"]},
+            {"ts": base + 60, "median_usd": 90000,
+             "sources": ["coinbase", "kraken", "made-up"]},
+            {"ts": base + 60, "median_usd": 90000,
+             "sources": {"coinbase": 90000, "kraken": 90000},
+             "discarded": ["coinbase"]},
+            {"ts": base + 60, "median_usd": 90000,
+             "sources": ["coinbase", "kraken", "bitstamp"],
+             "discarded": ["binance"]},
+            {"ts": base + 60, "median_usd": 90000,
+             "sources": {"coinbase": "90000", "kraken": 90000,
+                         "bitstamp": 90000}},
+        ]
+        original = attest.SAMPLES_FILE
+        try:
+            with tempfile.TemporaryDirectory() as tmp:
+                path = os.path.join(tmp, "samples.jsonl")
+                attest.SAMPLES_FILE = path
+                with open(path, "w") as f:
+                    f.write(json.dumps(live) + "\n")
+                rows = attest._load_samples_with_sources()
+                # Present = kept + discarded.
+                self.assertEqual(
+                    rows, [(base, 90000.0,
+                            frozenset({"coinbase", "kraken",
+                                       "bitstamp"}))])
+                for bad in bad_rows:
+                    with open(path, "w") as f:
+                        f.write(json.dumps(live) + "\n")
+                        f.write(json.dumps(bad) + "\n")
+                    with self.assertRaises(SystemExit, msg=repr(bad)):
+                        attest._load_samples_with_sources()
+        finally:
+            attest.SAMPLES_FILE = original
+        # Intersection over the window: binance present for only
+        # part of the hour is not signed; rotation that leaves
+        # fewer than 3 in common refuses even though every minute
+        # individually had 3.
+        rows = [(i * 60, 90000.0,
+                 frozenset({"coinbase", "kraken", "bitstamp"}
+                           | ({"binance"} if i < 30 else set())))
+                for i in range(61)]
+        self.assertEqual(
+            attest._window_sources(rows, 0, 3600),
+            ["bitstamp", "coinbase", "kraken"])
+        rotating = [(i * 60, 90000.0,
+                     frozenset({"coinbase", "kraken", "bitstamp"})
+                     if i < 30 else
+                     frozenset({"coinbase", "kraken", "binance"}))
+                    for i in range(61)]
+        with self.assertRaises(SystemExit):
+            attest._window_sources(rotating, 0, 3600)
 
     def test_latest_full_window_skips_gappy_edges(self):
         # 90 minutes with a gap in the middle: the latest fully

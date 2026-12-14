@@ -30,6 +30,13 @@ never holds funds and cannot move them.
   feeds rarely line up at the edges — one source lags a few minutes.
   The bootstrap is labelled `source: candle-bootstrap` in the samples
   file; it is real exchange data, not synthetic prices.
+- Every sample row carries source provenance (live rows: kept
+  prices under `sources` plus `discarded` names; bootstrap rows:
+  present names under `sources`). Signing derives the attested
+  `sources` list as the intersection over the window and refuses
+  rows without provenance or with fewer than 3 sources present —
+  rebuild a legacy `samples.jsonl` with `bootstrap`/`sample`
+  rather than editing provenance in by hand (2026-12-14).
 - The TWAP is the trapezoid rule over the per-minute medians, so a
   linear move's TWAP is its midpoint — the §8 vector reproduces
   exactly ($90,000 → $63,000 attests $76,500; 15-minute TWAP $66,375).

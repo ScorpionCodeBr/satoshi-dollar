@@ -139,7 +139,99 @@ def _load_json_file(path, what):
         sys.exit(1)
 
 
+def _row_present_sources(row, lineno):
+    """The set of sources present for one sample row, or refused.
+
+    Premise check 2026-12-14: the attestation signed a hardcoded
+    source list (coinbase/kraken/bitstamp) whatever the samples
+    actually came from — rows with no provenance at all, or from a
+    single source, signed as "3 of 4 present" (spec section 5.3).
+    Provenance is now part of the signing input. A live `sample`
+    row records the kept sources' prices under `sources` and the
+    discarded names under `discarded` (present = kept + discarded:
+    a discarded source was present, it just did not survive the
+    1% rule). A `bootstrap` row records the present names as a
+    list under `sources`, with `discarded` a subset. Anything
+    else — missing, unknown, duplicated, or fewer than
+    MIN_SOURCES present — refuses: re-run `bootstrap` or `sample`
+    to rebuild the file with provenance; never invent it."""
+    def refuse(why):
+        sys.exit(f"REFUSE TO SIGN: {SAMPLES_FILE} line {lineno}: {why}")
+
+    discarded = row.get("discarded", [])
+    if not isinstance(discarded, list) or not all(
+            isinstance(s, str) for s in discarded) \
+            or len(set(discarded)) != len(discarded) \
+            or any(s not in oracle.SOURCES for s in discarded):
+        refuse(f"discarded {discarded!r} is not a list of distinct "
+               "known source names")
+    if "fallback" in row and not isinstance(row["fallback"], bool):
+        refuse(f"fallback {row['fallback']!r} is not a boolean")
+    sources = row.get("sources")
+    if isinstance(sources, dict):
+        # Live sample row: kept source -> its spot price.
+        for name, value in sources.items():
+            if name not in oracle.SOURCES:
+                refuse(f"unknown source {name!r} in sources")
+            if isinstance(value, bool) \
+                    or not isinstance(value, (int, float)) \
+                    or not math.isfinite(value) or value <= 0:
+                refuse(f"sources[{name!r}] {value!r} is not a finite "
+                       "positive USD price")
+        if set(discarded) & set(sources):
+            refuse("a source is both kept and discarded")
+        present = set(sources) | set(discarded)
+    elif isinstance(sources, list):
+        # Bootstrap row: the names present that minute.
+        if not all(isinstance(s, str) for s in sources) \
+                or len(set(sources)) != len(sources) \
+                or any(s not in oracle.SOURCES for s in sources):
+            refuse(f"sources {sources!r} is not a list of distinct "
+                   "known source names")
+        if not set(discarded) <= set(sources):
+            refuse("discarded is not a subset of sources")
+        present = set(sources)
+    else:
+        refuse("sample row carries no source provenance (sources); "
+               "rebuild samples.jsonl with `bootstrap` or `sample`")
+    if len(present) < oracle.MIN_SOURCES:
+        refuse(f"only {len(present)} source(s) present "
+               f"{sorted(present)}, need at least "
+               f"{oracle.MIN_SOURCES} of {len(oracle.SOURCES)}")
+    return frozenset(present)
+
+
+def _window_sources(rows, start, end):
+    """Sources present in EVERY sample of the TWAP window.
+
+    The signed `sources` list is this intersection, never a
+    hardcoded list: a source missing for part of the hour was not
+    present for the attested window. If the intersection drops
+    below the spec's 3-of-4 rule, signing refuses even though each
+    minute individually had 3 — the attestation could not honestly
+    name 3 sources for the whole window."""
+    in_window = [present for ts, _price, present in rows
+                 if start <= ts <= end]
+    if not in_window:
+        sys.exit("REFUSE TO SIGN: no samples in the TWAP window")
+    common = set(in_window[0])
+    for present in in_window[1:]:
+        common &= present
+    if len(common) < oracle.MIN_SOURCES:
+        sys.exit(
+            f"REFUSE TO SIGN: only {sorted(common)} present in every "
+            f"sample of the window, need at least "
+            f"{oracle.MIN_SOURCES} of {len(oracle.SOURCES)} for the "
+            "whole hour (spec section 5.3)")
+    return sorted(common)
+
+
 def _load_samples():
+    return [(ts, price) for ts, price, _present
+            in _load_samples_with_sources()]
+
+
+def _load_samples_with_sources():
     """Samples from samples.jsonl, exactly as written or refused.
 
     Premise check 2026-12-13: the loader coerced whatever it read
@@ -150,7 +242,11 @@ def _load_samples():
     (one appended row moved a flat $90,000 hour to $90,750).
     A signing input is never coerced: each row is one JSON
     object with an integer `ts` and a finite positive numeric
-    `median_usd`, and no timestamp repeats."""
+    `median_usd`, and no timestamp repeats. Premise check
+    2026-12-14: each row must also carry its source provenance
+    (see `_row_present_sources`); returns (ts, price, present)
+    triples so the signed source list can be derived from the
+    window instead of hardcoded."""
     samples = []
     seen = set()
     if os.path.exists(SAMPLES_FILE):
@@ -192,7 +288,8 @@ def _load_samples():
                         f"REFUSE TO SIGN: {SAMPLES_FILE} line "
                         f"{lineno}: duplicate sample timestamp {ts}")
                 seen.add(ts)
-                samples.append((ts, float(price)))
+                samples.append(
+                    (ts, float(price), _row_present_sources(row, lineno)))
     return sorted(samples)
 
 
@@ -281,9 +378,20 @@ def cmd_bootstrap(args):
     if found is None:
         sys.exit(f"no fully covered 60-minute window in {len(samples)} medians")
     start, end, window = found
+    by_ts = {e["ts"]: e for e in evidence if not e.get("skipped")}
     with open(SAMPLES_FILE, "w") as f:
         for ts, price in window:
-            row = {"ts": ts, "median_usd": price, "source": "candle-bootstrap"}
+            # Provenance travels with the row (premise check
+            # 2026-12-14): the signed source list is derived from
+            # these, so a bootstrap row must say which sources were
+            # actually present that minute, and which the discard
+            # rule dropped.
+            minute = by_ts[ts]
+            row = {"ts": ts, "median_usd": price,
+                   "source": "candle-bootstrap",
+                   "sources": minute["sources"],
+                   "discarded": minute["discarded"],
+                   "fallback": minute["fallback"]}
             f.write(json.dumps(row, allow_nan=False) + "\n")
     skipped = [e for e in evidence if e.get("skipped")]
     print(f"bootstrapped {len(window)} per-minute medians "
@@ -295,7 +403,8 @@ def cmd_bootstrap(args):
 def cmd_attest(args):
     secret = _load_key()
     pub = pubkey_from_secret(secret)
-    samples = _load_samples()
+    rows = _load_samples_with_sources()
+    samples = [(ts, price) for ts, price, _present in rows]
     if not samples:
         sys.exit("no samples: run `sample` or `bootstrap` first")
     end = samples[-1][0]
@@ -306,6 +415,9 @@ def cmd_attest(args):
         oracle.require_twap_density(samples, start, end)
     except ValueError as exc:
         sys.exit(f"REFUSE TO SIGN: {exc}")
+    # The signed source list is derived from the samples, never
+    # hardcoded (premise check 2026-12-14).
+    window_sources = _window_sources(rows, start, end)
     twap_1h = oracle.twap(samples, start, end)
     twap_15m = oracle.twap(samples, end - 900, end)
     price_cents = oracle.round_to_cents(twap_1h)
@@ -331,7 +443,7 @@ def cmd_attest(args):
         price_cents=price_cents,
         twap_start=start,
         twap_end=end,
-        sources=["coinbase", "kraken", "bitstamp"],
+        sources=window_sources,
     )
     failures = oracle.verify_attestation(attestation, pub, p0_cents)
     if failures:
@@ -352,6 +464,7 @@ def cmd_attest(args):
         "price_usd_cents": price_cents,
         "p0_usd_cents": p0_cents,
         "samples_used": len([s for s in samples if start <= s[0] <= end]),
+        "sources_present_in_every_sample": window_sources,
         "window": {"start": start, "end": end},
         "breaker": breaker,
         "note": "15-minute TWAP is logged for the Phase 2 staleness "
@@ -582,7 +695,8 @@ def cmd_attest_outcome(args):
         price_cents = args.price_cents
         price_source = "crafted-rehearsal (no TWAP evidence; WP5/WP6 drills only)"
     else:
-        samples = _load_samples()
+        rows = _load_samples_with_sources()
+        samples = [(ts, price) for ts, price, _present in rows]
         if not samples:
             sys.exit("no samples: run `sample` or `bootstrap` first")
         end = samples[-1][0]
@@ -593,6 +707,8 @@ def cmd_attest_outcome(args):
             oracle.require_twap_density(samples, start, end)
         except ValueError as exc:
             sys.exit(f"REFUSE TO ATTEST: {exc}")
+        # Derived from the samples, never hardcoded (2026-12-14).
+        window_sources = _window_sources(rows, start, end)
         twap_1h = oracle.twap(samples, start, end)
         price_cents = oracle.round_to_cents(twap_1h)
         price_source = "1-hour TWAP from samples.jsonl"
@@ -605,7 +721,7 @@ def cmd_attest_outcome(args):
             price_cents=price_cents,
             twap_start=start,
             twap_end=end,
-            sources=["coinbase", "kraken", "bitstamp"],
+            sources=window_sources,
         )
         failures = oracle.verify_attestation(
             price_attestation, pubkey_from_secret(secret), args.p0_cents)
