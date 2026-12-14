@@ -1567,6 +1567,21 @@ oracle 26 → 57, Rust 36 → 71; `tests/` 119 confirmed). 140 CLI tests (was
 138); both WP5 wallets re-checked 0/0, tip height 335140.
 WP5 itself still needs faucet coins.
 
+**U64 terms gate DONE 2026-12-14** (CLI `ledger.py` propose /
+terms re-derivation, oracle `vault_id`): premise finding — mint,
+entry price and `created_at` are big-endian u64 in the vault-id
+preimage (spec section 3, Rust `VaultTerms`), but only their sign
+was judged, so a term at or above 2**64 crashed `propose()` with a
+raw `OverflowError` from `to_bytes` (reproduced), and a hand-edited
+record carrying one crashed `status()` — whose terms checker
+promises never to raise and to flag edited records instead. Terms
+outside u64, and a `created_at` whose maturity (`created_at +
+604800`) leaves u64 as Rust's `checked_add` refuses, now refuse at
+propose with `LedgerError` and flag as terms mismatches in
+`status()`; `oracle.vault_id` itself refuses non-u64 terms with
+`ValueError`. 141 CLI tests (was 140); both WP5 wallets re-checked
+0/0, tip height 335141. WP5 itself still needs faucet coins.
+
 ### WP6 — Gap-crash and insurance-fund draw demonstration
 
 Demonstrate the failure path that the fund exists for, on the local ledger

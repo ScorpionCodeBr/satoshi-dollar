@@ -532,6 +532,13 @@ def vault_id(user_pubkey33, hp_pubkey33, p0_cents, mint_cents, created_at):
     Pubkeys are 33-byte compressed; integers are big-endian u64 — the
     same encoding as `satd-vault::VaultTerms` (cross-checked in tests).
     """
+    for field, value in (("p0_cents", p0_cents),
+                         ("mint_cents", mint_cents),
+                         ("created_at", created_at)):
+        if not isinstance(value, int) or isinstance(value, bool) \
+                or not 0 <= value <= 2**64 - 1:
+            raise ValueError(
+                f"{field} must be a u64 integer, not {value!r}")
     h = hashlib.sha256()
     h.update(user_pubkey33)
     h.update(hp_pubkey33)

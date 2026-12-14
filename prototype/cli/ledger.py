@@ -82,6 +82,11 @@ TRANSITIONS = {
 P2TR_DUST_SATS = 330
 # The vault total 2*C cannot exceed the 21M BTC money supply.
 MAX_COLLATERAL_SATS = 21_000_000 * SATS_PER_BTC // 2
+# Vault terms are big-endian u64 in the vault-id preimage (spec
+# section 3, satd-vault VaultTerms): a term outside u64 has no
+# encoding either side can sign, and created_at must leave room
+# for maturity (created_at + 604800) inside u64 as in Rust.
+MAX_U64 = 2**64 - 1
 
 
 def _cet_waterfall(user_sats, hp_sats, fee_sats):
@@ -570,9 +575,10 @@ class Ledger:
         p0 = vault.get("p0_cents")
         created = vault.get("created_at")
         for field, value in (("mint_cents", mint), ("p0_cents", p0)):
-            if not is_int(value) or value <= 0:
+            if not is_int(value) or value <= 0 or value > MAX_U64:
                 mismatches.append(field)
-        if not is_int(created) or created < 0:
+        if not is_int(created) or created < 0 \
+                or created > MAX_U64 - MATURITY_SECONDS:
             mismatches.append("created_at")
         try:
             user_pk = bytes.fromhex(vault.get("user_pubkey") or "")
@@ -2199,6 +2205,27 @@ class Ledger:
             raise LedgerError("mint and entry price must be positive")
         if created_at is not None and created_at < 0:
             raise LedgerError("created_at must not be negative")
+        # U64 terms gate (premise check 2026-12-14): mint, entry
+        # price and created_at are u64 in the vault-id preimage,
+        # but only their sign was judged, so a term at/above 2**64
+        # crashed propose() with a raw OverflowError from
+        # to_bytes -- and a hand-edited record carrying one crashed
+        # status(), whose terms checker promises never to raise and
+        # to flag edited records instead. Terms outside u64 (or a
+        # created_at whose maturity leaves u64, as Rust's
+        # checked_add refuses) now refuse/flag cleanly.
+        for field, value in (("mint_cents", mint_cents),
+                             ("p0_cents", p0_cents)):
+            if value > MAX_U64:
+                raise LedgerError(
+                    f"{field} {value} does not fit the u64 vault-"
+                    "terms encoding (spec section 3)")
+        if created_at is not None \
+                and created_at > MAX_U64 - MATURITY_SECONDS:
+            raise LedgerError(
+                f"created_at {created_at} leaves maturity "
+                "(created_at + 604800) outside the u64 vault-terms "
+                "encoding (spec section 3)")
         # Keys must be real curve points, and the two vault keys must
         # differ: a 2-of-2 whose keys are one key is a 1-of-1, and a
         # non-point key can never sign its half of a CET. Length

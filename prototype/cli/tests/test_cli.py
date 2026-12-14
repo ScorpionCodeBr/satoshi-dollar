@@ -2763,6 +2763,40 @@ class TestProposalWindowGate(unittest.TestCase):
                 led.propose(**args)
         self.assertEqual(led.status()["vaults"], [])
 
+    def test_u64_terms_gate_refuses_and_flags(self):
+        # Premise check 2026-12-14: terms are u64 in the vault-id
+        # preimage, but only their sign was judged -- a mint or
+        # created_at at/above 2**64 crashed propose() with a raw
+        # OverflowError, and a hand-edited record carrying one
+        # crashed status() instead of being flagged.
+        led = ledger_mod.Ledger()
+        for kwargs in ({"mint_cents": 2**64},
+                       {"p0_cents": 2**64},
+                       {"created_at": 2**64},
+                       # Maturity must stay inside u64 too.
+                       {"created_at": 2**64 - 604_800}):
+            args = dict(user_pubkey33=USER_PK, hp_pubkey33=HP_PK,
+                        oracle_pubkey32=ORACLE_PK,
+                        mint_cents=MINT_CENTS, p0_cents=P0_CENTS,
+                        created_at=CREATED)
+            args.update(kwargs)
+            with self.assertRaises(ledger_mod.LedgerError):
+                led.propose(**args)
+        self.assertEqual(led.status()["vaults"], [])
+        vault = led.propose(user_pubkey33=USER_PK, hp_pubkey33=HP_PK,
+                            oracle_pubkey32=ORACLE_PK,
+                            mint_cents=MINT_CENTS, p0_cents=P0_CENTS,
+                            created_at=CREATED)
+        vid = vault["vault_id"]
+        for field in ("mint_cents", "p0_cents", "created_at"):
+            record = led.data["vaults"][vid]
+            original = record[field]
+            record[field] = 2**64
+            self.assertEqual(
+                led.status()["terms_mismatch_vaults"], [vid], field)
+            record[field] = original
+        self.assertEqual(led.status()["terms_mismatch_vaults"], [])
+
 
 class TestWriterBoundaryStrictness(unittest.TestCase):
     """Premise check 2026-12-13: the evidence/seed writers booked
