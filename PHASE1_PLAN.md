@@ -1545,6 +1545,28 @@ of the old ±2-second lineage check. 138 CLI tests (was 134);
 both WP5 wallets re-checked 0/0, tip height 335134. WP5 itself
 still needs faucet coins.
 
+**Runbook walkthrough gate DONE 2026-12-14**
+(`prototype/RUNBOOK.md` sections 2 and 4, CLI test
+`TestRunbookWalkthrough`): premise finding — the section 4
+deterministic walkthrough proposes at `created_at` 1796000000
+but its `fund`/`activate` lines carried no `--now`, so after
+the proposal-window and maturity gates landed, `fund` judged
+the 24 h window against wall time and refused (reproduced),
+and `activate` refused the already-matured vault: the
+documented acceptance sequence could not reach ACTIVE on any
+later date, while its settle/gap-default lines already carried
+their rehearsal clocks. Both lines now carry
+`--now 1796000000` with the reason stated, a CLI test executes
+the documented sequence end to end (propose → fund → activate
+→ manual settle at the +10% §8 row, and the WP6 seed →
+gap-default row, numbers unchanged), and the runbook text plus
+the stated CLI test counts are pinned to the suite so the docs
+cannot drift from a sequence that runs. Section 2's stale
+suite counts were re-verified the same way (CLI 36 → 140,
+oracle 26 → 57, Rust 36 → 71; `tests/` 119 confirmed). 140 CLI tests (was
+138); both WP5 wallets re-checked 0/0, tip height 335140.
+WP5 itself still needs faucet coins.
+
 ### WP6 — Gap-crash and insurance-fund draw demonstration
 
 Demonstrate the failure path that the fund exists for, on the local ledger

@@ -4302,5 +4302,106 @@ class TestSignetTx(unittest.TestCase):
             restore()
 
 
+class TestRunbookWalkthrough(unittest.TestCase):
+    """RUNBOOK section 4 is the repeatable acceptance walkthrough;
+    it must run as written, on any later date.
+
+    Premise check 2026-12-14: the walkthrough proposes at the
+    deterministic created_at 1796000000 but its fund/activate
+    lines carried no --now, so once the proposal-window and
+    maturity gates landed, fund judged the 24 h window against
+    wall time and refused (reproduced), and activate refused the
+    already-matured vault -- the documented sequence could not
+    reach ACTIVE at all, while settle/gap-default below it
+    already carried their rehearsal clocks. The fund/activate
+    lines now carry --now 1796000000, and this test executes the
+    documented sequence end to end (settle and gap rows included)
+    and pins the runbook text and the stated CLI test counts to
+    it, so the docs cannot drift from a sequence that runs."""
+
+    V = "5f1088fbf97c975895b2dce427e5c59875a5003ff9b295c6266bf4ef07e75519"
+
+    def run_cli(self, ledger_path, *argv):
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            rc = satd_mod.main(
+                ["--ledger", ledger_path, *argv])
+        self.assertEqual(rc, 0, argv)
+        return json.loads(out.getvalue())
+
+    def propose_fund_activate(self, ledger_path):
+        vault = self.run_cli(
+            ledger_path, "propose",
+            "--user-pubkey", USER_PK.hex(),
+            "--hp-pubkey", HP_PK.hex(),
+            "--oracle-pubkey", ORACLE_PK.hex(),
+            "--mint-cents", "1000000", "--p0-cents", "9000000",
+            "--created-at", "1796000000")
+        self.assertEqual(vault["vault_id"], self.V)
+        self.assertEqual(vault["state"], "PROPOSED")
+        self.assertEqual(vault["collateral_sats_per_side"], 11_111_111)
+        self.assertEqual(vault["total_sats"], 22_222_222)
+        funded = self.run_cli(
+            ledger_path, "fund", self.V,
+            "--user-txid", "fixture-user", "--hp-txid", "fixture-hp",
+            "--mode", "offline-fixture", "--now", "1796000000")
+        self.assertEqual(funded["state"], "FUNDED")
+        active = self.run_cli(
+            ledger_path, "activate", self.V, "--now", "1796000000")
+        self.assertEqual(active["state"], "ACTIVE")
+        self.assertEqual(active["satd_minted_cents"], 999_000)
+
+    def test_walkthrough_settle_and_gap_rows(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            settle_att = os.path.join(tmp, "settle-99000.json")
+            with open(settle_att, "w") as f:
+                json.dump(attestation(self.V, 9_900_000), f)
+            ledger_path = os.path.join(tmp, "satd-ledger.json")
+            self.propose_fund_activate(ledger_path)
+            settled = self.run_cli(
+                ledger_path, "settle", self.V,
+                "--attestation", settle_att,
+                "--oracle-pubkey", ORACLE_PK.hex(),
+                "--now", "1796003600", "--manual")
+            self.assertEqual(settled["vault"]["state"], "SETTLED")
+            self.assertEqual(settled["cet"]["user_sats"], 10_101_010)
+            self.assertEqual(settled["cet"]["hp_sats"], 12_121_212)
+
+            gap_att = os.path.join(tmp, "gap-42750.json")
+            with open(gap_att, "w") as f:
+                json.dump(attestation(self.V, 4_275_000,
+                                      attestation_type="default"), f)
+            ledger2 = os.path.join(tmp, "satd-ledger2.json")
+            self.propose_fund_activate(ledger2)
+            seeded = self.run_cli(
+                ledger2, "seed-fund", "--sats", "1166667",
+                "--note", "WP6 demo seed: 10.5% target")
+            self.assertEqual(seeded["insurance_fund_sats"], 1_166_667)
+            defaulted = self.run_cli(
+                ledger2, "gap-default", self.V,
+                "--attestation", gap_att,
+                "--oracle-pubkey", ORACLE_PK.hex(),
+                "--now", "1796003600")
+            self.assertEqual(defaulted["vault"]["state"], "DEFAULTED")
+            detail = defaulted["detail"]
+            self.assertEqual(detail["shortfall_sats"], 1_169_803)
+            self.assertEqual(detail["fund_paid_sats"], 1_166_667)
+            self.assertEqual(detail["remaining_shortfall_sats"], 3_136)
+            self.assertEqual(detail["haircut_bps"], 2)
+            self.assertEqual(detail["hp_sats"], 0)
+            self.assertEqual(detail["user_sats"], 23_388_677)
+
+    def test_runbook_text_and_counts_match(self):
+        with open(os.path.join(REPO, "prototype", "RUNBOOK.md")) as f:
+            runbook = f.read()
+        # Both rehearsal clocks are in the documented sequence.
+        self.assertGreaterEqual(runbook.count("--now 1796000000"), 2)
+        count = unittest.defaultTestLoader.loadTestsFromModule(
+            sys.modules[__name__]).countTestCases()
+        self.assertIn(f"# {count} tests", runbook)
+        with open(os.path.join(CLI_DIR, "README.md")) as f:
+            self.assertIn(f"# {count} tests", f.read())
+
+
 if __name__ == "__main__":
     unittest.main()

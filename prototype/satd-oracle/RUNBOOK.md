@@ -15,7 +15,7 @@ never holds funds and cannot move them.
 | `bip340.py` | Pure-Python BIP340 Schnorr sign/verify (no third-party secp256k1 library is available here). Cross-checked against the Rust `secp256k1` 0.31 crate — reproduces the official BIP340 test vector 0 exactly (see §4). |
 | `oracle.py` | Spot fetchers (4 sources), median + 1% discard with the empty-set fallback, trapezoid TWAP, canonical §5.3 attestation build/verify (all four checks), circuit breaker (both readings), `vault_id` in the same encoding as `satd-vault::VaultTerms`. |
 | `attest.py` | CLI: `keygen`, `sample`, `bootstrap`, `attest`, `verify`. |
-| `tests/test_oracle.py` | 25 unit tests, all passing (`python3 -m unittest discover -s tests`). |
+| `tests/test_oracle.py` | 57 unit tests, all passing (`python3 -m unittest discover -s tests`). |
 | `samples.jsonl` | Live per-minute median samples (bootstrapped, see §2). |
 | `runs/attestation-2026-12-11T061400Z.json` | First live attestation (see §6). |
 

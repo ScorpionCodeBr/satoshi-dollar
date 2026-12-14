@@ -58,15 +58,16 @@ If `cargo` is not on `PATH`, add the toolchain dir first:
 ## 2. Verify the reference numbers and test suites
 
 Run all of these before any vault work. Expected results are the ones
-observed on 2026-12-11 while writing this runbook.
+observed on 2026-12-14 (counts re-verified; the walkthrough in
+section 4 is pinned by the CLI suite).
 
 ```bash
 python3 simulate.py            # exit 0; last line: "All rows match
                                # WHITEPAPER.md sections 4.3, ... 8, 8.1."
 python3 -m unittest discover -s tests            # 119 tests, OK
-cd prototype/cli        && python3 -m unittest discover -s tests   # 36 tests, OK
-cd ../satd-oracle       && python3 -m unittest discover -s tests   # 26 tests, OK
-cd ..                   && cargo test --offline  # 36 tests passed
+cd prototype/cli        && python3 -m unittest discover -s tests   # 140 tests, OK
+cd ../satd-oracle       && python3 -m unittest discover -s tests   # 57 tests, OK
+cd ..                   && cargo test --offline  # 71 tests passed
 ```
 
 The five spec §8 settlement rows (canonical vault: mint $10,000 at
@@ -154,10 +155,18 @@ python3 satd.py --ledger /tmp/satd-ledger.json propose \
 #         "total_sats": 22222222, "vault_id": "$V"
 
 python3 satd.py --ledger /tmp/satd-ledger.json fund $V \
-    --user-txid fixture-user --hp-txid fixture-hp --mode offline-fixture
+    --user-txid fixture-user --hp-txid fixture-hp --mode offline-fixture \
+    --now 1796000000
 # expect: "state": "FUNDED"
+# --now is the rehearsal clock, and it is not optional here: the
+# deterministic created_at above is in the past for any later run,
+# so without it fund judges the 24 h proposal window (spec
+# section 2) against wall time and refuses, and activate then
+# refuses a vault whose maturity has also passed. A Signet vault
+# never takes a rehearsal clock; this walkthrough is fixture-only.
 
-python3 satd.py --ledger /tmp/satd-ledger.json activate $V
+python3 satd.py --ledger /tmp/satd-ledger.json activate $V \
+    --now 1796000000
 # expect: "state": "ACTIVE", "satd_minted_cents": 999000
 #         ($10,000 minus the 0.10% mint fee; 50% of the fee to the fund)
 ```
