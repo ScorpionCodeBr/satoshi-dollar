@@ -898,6 +898,27 @@ class TestPersistenceAndCli(unittest.TestCase):
                            "note": "wrapper"}, f)
             self.assertEqual(satd_mod._load_attestation(path),
                              {"price_usd_cents": 5})
+            # attest-outcome evidence (the WP5 settlement path)
+            # nests the price attestation under
+            # "price_attestation"; it must unwrap identically,
+            # or settle refuses the wrapper after the nonce burn.
+            with open(path, "w") as f:
+                json.dump({"announcement": {},
+                           "outcome_attestation": {},
+                           "price_attestation":
+                               {"price_usd_cents": 5},
+                           "note": "outcome evidence"}, f)
+            self.assertEqual(satd_mod._load_attestation(path),
+                             {"price_usd_cents": 5})
+            for wrapper in (
+                    {"attestation": {"price_usd_cents": 5},
+                     "price_attestation": {"price_usd_cents": 6}},
+                    {"price_attestation": None}):
+                with open(path, "w") as f:
+                    json.dump(wrapper, f)
+                with self.assertRaises(ledger_mod.LedgerError,
+                                       msg=str(wrapper)):
+                    satd_mod._load_attestation(path)
 
     def test_cli_offline_fixture_cycle(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -4334,6 +4355,67 @@ class TestSignetTx(unittest.TestCase):
             self.assertEqual(out.getvalue(), "")
         finally:
             restore()
+
+
+class TestUnhashableRecordGate(unittest.TestCase):
+    """Premise check 2026-12-14: every checker promises never to
+    raise, so status() flags hand-edited state -- but a JSON
+    array/object where a string belongs (valid JSON, so the strict
+    loader accepts the file) crashed status() with TypeError:
+    unhashable state/rolled_from/event vault_id/funding and CET
+    txids/haircut vault_id, and non-string pubkeys crashing
+    bytes.fromhex. The audit that is the WP5 evidence record died
+    on exactly the edited record it exists to flag. Checkers now
+    flag those values, and the writer boundary (propose
+    rolled_from, gap_default attestation, vault id) refuses them
+    with LedgerError instead of a traceback."""
+
+    def test_unhashable_hand_edits_flagged_not_crash(self):
+        tampers = [
+            lambda led, vid: led.data["vaults"][vid].update(
+                state=["ACTIVE"]),
+            lambda led, vid: led.data["vaults"][vid].update(
+                rolled_from=["x"]),
+            lambda led, vid: led.data["vaults"][vid].update(
+                user_pubkey=["x"]),
+            lambda led, vid: led.data["vaults"][vid].update(
+                oracle_pubkey={"x": 1}),
+            lambda led, vid: led.data["events"][-1].update(
+                vault_id=["x"]),
+            lambda led, vid: led.data["vaults"][vid]["funding"].update(
+                user_txid=["x"]),
+            lambda led, vid: led.data["haircuts"].append(
+                {"vault_id": ["x"], "fund_paid_sats": 1}),
+        ]
+        for tamper in tampers:
+            led = ledger_mod.Ledger()
+            vid = active_vault(led)["vault_id"]
+            tamper(led, vid)
+            status = led.status()  # flags, never raises
+            flagged = (
+                status["unaudited_events"]
+                or status["terms_mismatch_vaults"]
+                or status["funding_mismatch_vaults"]
+                or status["settlement_mismatch_vaults"]
+                or status["insurance_fund_sats_mismatch"])
+            self.assertTrue(flagged, status)
+
+    def test_writer_boundary_refuses_unhashable(self):
+        led = ledger_mod.Ledger()
+        with self.assertRaises(ledger_mod.LedgerError):
+            led.propose(user_pubkey33=USER_PK, hp_pubkey33=HP_PK,
+                        oracle_pubkey32=ORACLE_PK,
+                        mint_cents=MINT_CENTS, p0_cents=P0_CENTS,
+                        created_at=CREATED, rolled_from=["x"])
+        self.assertEqual(led.status()["vaults"], [])
+        vid = active_vault(led)["vault_id"]
+        for bad in (None, [], "x", 42):
+            with self.assertRaises(ledger_mod.LedgerError):
+                led.gap_default(vid, bad, ORACLE_PK,
+                                now=CREATED + 3600)
+        with self.assertRaises(ledger_mod.LedgerError):
+            led.status(["x"])
+        self.assertEqual(led.status(vid)["state"], "ACTIVE")
 
 
 class TestRunbookWalkthrough(unittest.TestCase):

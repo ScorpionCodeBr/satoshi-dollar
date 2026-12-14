@@ -173,8 +173,26 @@ def _load_attestation(path):
     crashed with AttributeError instead of a refusal. The oracle
     writer never emits duplicates or non-JSON constants."""
     data = _load_json_object(path, "attestation")
-    # Accept a raw attestation or the oracle service evidence wrapper.
-    attestation = data.get("attestation", data)
+    # Accept a raw attestation or an oracle evidence wrapper:
+    # `attest` nests it under "attestation", `attest-outcome`
+    # (the WP5 settlement path: it burns the event nonce and
+    # releases the CET scalar) under "price_attestation".
+    # Premise check 2026-12-14: only the first key unwrapped, so
+    # settle/roll/gap-default handed the whole outcome-evidence
+    # wrapper to the ledger and refused it -- after the nonce
+    # was burned and the CET broadcast, stranding the ledger
+    # ACTIVE; a fresh attest at a moved price then mismatches
+    # the confirmed split. Exactly one wrapper key may name the
+    # attestation; both is ambiguous, and a null
+    # price_attestation (crafted-price / re-released outcome
+    # evidence carries no TWAP attestation) refuses cleanly.
+    keys = [k for k in ("attestation", "price_attestation")
+            if k in data]
+    if len(keys) > 1:
+        raise LedgerError(
+            "evidence file carries both attestation and "
+            "price_attestation; refusing an ambiguous attestation")
+    attestation = data[keys[0]] if keys else data
     if not isinstance(attestation, dict):
         raise LedgerError("attestation is not a JSON object")
     return attestation

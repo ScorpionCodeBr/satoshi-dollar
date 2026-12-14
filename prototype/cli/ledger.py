@@ -442,6 +442,9 @@ class Ledger:
     # -- internals -----------------------------------------------------
 
     def _vault(self, vault_id_hex):
+        if not isinstance(vault_id_hex, str):
+            raise LedgerError(
+                f"vault id must be a string, not {vault_id_hex!r}")
         try:
             vault = self.data["vaults"][vault_id_hex]
         except KeyError:
@@ -491,7 +494,8 @@ class Ledger:
         try:
             pinned = bytes.fromhex(vault.get("oracle_pubkey") or "")
             vault_address.validate_xonly_pubkey(pinned)
-        except (ValueError, vault_address.VaultAddressError):
+        except (TypeError, ValueError,
+                vault_address.VaultAddressError):
             return None
         if oracle.oracle_set_id(pinned).hex() != vault.get("oracle_set_id"):
             return None
@@ -517,12 +521,18 @@ class Ledger:
         the ledger does not hold: the transition log is the
         evidence every re-derivation reads, so an entry no writer
         could have appended is unaudited content in it. Never
-        raises."""
+        raises -- including on unhashable hand-edited values
+        (a JSON array/object where a string belongs), which
+        crashed status() with TypeError instead of being flagged
+        (premise check 2026-12-14, unhashable-record gate; the
+        same guard now covers state, rolled_from, txids, haircut
+        vault ids, and non-string pubkeys in every checker)."""
         vaults = self.data.get("vaults", {})
         count = 0
         for event in self.data.get("events", []):
             if not isinstance(event, dict) \
                     or set(event) != _EVENT_FIELDS \
+                    or not isinstance(event.get("vault_id"), str) \
                     or event.get("vault_id") not in vaults:
                 count += 1
         return count
@@ -587,7 +597,8 @@ class Ledger:
                 raise vault_address.VaultAddressError("not a point")
             if user_pk == hp_pk:
                 raise vault_address.VaultAddressError("identical keys")
-        except (ValueError, vault_address.VaultAddressError):
+        except (TypeError, ValueError,
+                vault_address.VaultAddressError):
             mismatches.append("party_pubkeys")
             user_pk = hp_pk = None
         if self._pinned_oracle_pubkey(vault) is None:
@@ -671,7 +682,7 @@ class Ledger:
             return isinstance(value, int) and not isinstance(value, bool)
 
         state = vault.get("state")
-        if state not in TRANSITIONS:
+        if not isinstance(state, str) or state not in TRANSITIONS:
             return ["state"]
         funding = vault.get("funding")
         funded_events = [
@@ -721,7 +732,8 @@ class Ledger:
             bound = vault_address.funding_address(
                 bytes.fromhex(vault.get("user_pubkey") or ""),
                 bytes.fromhex(vault.get("hp_pubkey") or ""))["address"]
-        except (ValueError, vault_address.VaultAddressError):
+        except (TypeError, ValueError,
+                vault_address.VaultAddressError):
             bound = None
         if bound is None or funding.get("funding_address") != bound:
             mismatches.append("funding_address")
@@ -762,7 +774,8 @@ class Ledger:
                 mismatches.append("funding_event_ts")
         booked = self._booked_txids()
         for txid in (user_txid, hp_txid):
-            holders = booked.get(txid) or []
+            holders = booked.get(txid) or [] \
+                if isinstance(txid, str) else []
             if len(holders) > 1:
                 mismatches.append("duplicate_txid")
                 break
@@ -814,7 +827,7 @@ class Ledger:
             return isinstance(value, int) and not isinstance(value, bool)
 
         state = vault.get("state")
-        if state not in TRANSITIONS:
+        if not isinstance(state, str) or state not in TRANSITIONS:
             return ["state"]
         mint = vault.get("mint_cents")
         if not is_int(mint) or mint <= 0:
@@ -1098,7 +1111,8 @@ class Ledger:
                 bytes.fromhex(vault.get("user_pubkey") or ""))
             hp_address = vault_address.payout_address(
                 bytes.fromhex(vault.get("hp_pubkey") or ""))
-        except (ValueError, vault_address.VaultAddressError):
+        except (TypeError, ValueError,
+                vault_address.VaultAddressError):
             user_address = hp_address = None
         if evidence.get("user_payout_address") != user_address:
             mismatches.append("cet_user_payout_address")
@@ -1164,7 +1178,7 @@ class Ledger:
             return isinstance(value, int) and not isinstance(value, bool)
 
         state = vault.get("state")
-        if state not in TRANSITIONS:
+        if not isinstance(state, str) or state not in TRANSITIONS:
             return ["state"]
         mint, p0 = vault.get("mint_cents"), vault.get("p0_cents")
         if not is_int(mint) or mint <= 0 \
@@ -1197,7 +1211,8 @@ class Ledger:
         # event that opened it (successor-terms gate, 2026-12-14).
         rolled_from = vault.get("rolled_from")
         if rolled_from is not None:
-            predecessor = self.data.get("vaults", {}).get(rolled_from)
+            predecessor = self.data.get("vaults", {}).get(
+                rolled_from) if isinstance(rolled_from, str) else None
             pred_settlement = predecessor.get("settlement") \
                 if isinstance(predecessor, dict) else None
             pred_events = [
@@ -1590,7 +1605,7 @@ class Ledger:
             return isinstance(value, int) and not isinstance(value, bool)
 
         state = vault.get("state")
-        if state not in TRANSITIONS:
+        if not isinstance(state, str) or state not in TRANSITIONS:
             return ["state"]
         refund = vault.get("refund")
         cancel_events = [
@@ -1706,12 +1721,14 @@ class Ledger:
             settlement = vault.get("settlement")
             paid = settlement.get("fund_paid_sats") \
                 if isinstance(settlement, dict) else None
-            if not is_int(paid) or paid < 0:
+            if not is_int(paid) or paid < 0 \
+                    or not isinstance(vault.get("vault_id"), str):
                 return True
             draws[vault.get("vault_id")] = paid
         recorded = {}
         for haircut in haircuts:
             if not isinstance(haircut, dict) \
+                    or not isinstance(haircut.get("vault_id"), str) \
                     or haircut.get("vault_id") in recorded \
                     or not is_int(haircut.get("fund_paid_sats")):
                 return True
@@ -2031,7 +2048,8 @@ class Ledger:
                 bytes.fromhex(vault["user_pubkey"]))
             hp_address = vault_address.payout_address(
                 bytes.fromhex(vault["hp_pubkey"]))
-        except (vault_address.VaultAddressError, ValueError) as exc:
+        except (vault_address.VaultAddressError, TypeError,
+                ValueError) as exc:
             raise LedgerError(
                 f"vault keys do not derive payout addresses: {exc}"
             ) from None
@@ -2201,6 +2219,11 @@ class Ledger:
                     not isinstance(value, int)
                     or isinstance(value, bool)):
                 raise LedgerError(f"{field} must be an integer")
+        if rolled_from is not None \
+                and not isinstance(rolled_from, str):
+            raise LedgerError(
+                f"rolled_from must be a vault id string or None, "
+                f"not {rolled_from!r}")
         if mint_cents <= 0 or p0_cents <= 0:
             raise LedgerError("mint and entry price must be positive")
         if created_at is not None and created_at < 0:
@@ -2355,17 +2378,21 @@ class Ledger:
             if not isinstance(funding, dict):
                 funding = {}
             for role in ("user_txid", "hp_txid"):
-                if funding.get(role):
+                if isinstance(funding.get(role), str) \
+                        and funding.get(role):
                     booked.setdefault(funding[role], []).append(
                         (v.get("vault_id"), role))
             settlement = v.get("settlement")
             if not isinstance(settlement, dict):
                 settlement = {}
-            if settlement.get("cet_txid"):
+            if isinstance(settlement.get("cet_txid"), str) \
+                    and settlement.get("cet_txid"):
                 booked.setdefault(settlement["cet_txid"], []).append(
                     (v.get("vault_id"), "cet_txid"))
             refund = v.get("refund") or {}
-            if isinstance(refund, dict) and refund.get("refund_txid"):
+            if isinstance(refund, dict) \
+                    and isinstance(refund.get("refund_txid"), str) \
+                    and refund.get("refund_txid"):
                 booked.setdefault(refund["refund_txid"], []).append(
                     (v.get("vault_id"), "refund_txid"))
         return booked
@@ -2408,7 +2435,8 @@ class Ledger:
             derived = vault_address.funding_address(
                 bytes.fromhex(vault["user_pubkey"]),
                 bytes.fromhex(vault["hp_pubkey"]))
-        except (vault_address.VaultAddressError, ValueError) as exc:
+        except (vault_address.VaultAddressError, TypeError,
+                ValueError) as exc:
             raise LedgerError(
                 f"vault keys do not derive a funding address: {exc}"
             ) from None
@@ -2816,6 +2844,8 @@ class Ledger:
         self._require_settlement(vault)
         self._require_refund(vault)
         self._require_insurance_fund_sats()
+        if not isinstance(attestation, dict):
+            raise LedgerError("attestation is not an object")
         if attestation.get("attestation_type") != "default":
             raise LedgerError(
                 "gap_default needs a 'default' attestation, not "

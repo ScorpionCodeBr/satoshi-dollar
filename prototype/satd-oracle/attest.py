@@ -695,8 +695,19 @@ def cmd_attest(args):
 
 def cmd_verify(args):
     data = _load_json_file(args.file, "attestation")
-    attestation = data.get("attestation", data) \
-        if isinstance(data, dict) else data
+    # Same unwrap as the CLI loader: attest evidence nests the
+    # attestation under "attestation", attest-outcome evidence
+    # under "price_attestation" (null there is no attestation).
+    if isinstance(data, dict):
+        keys = [k for k in ("attestation", "price_attestation")
+                if k in data]
+        if len(keys) > 1:
+            print("INVALID: evidence file carries both attestation "
+                  "and price_attestation; ambiguous")
+            sys.exit(1)
+        attestation = data[keys[0]] if keys else data
+    else:
+        attestation = data
     try:
         pub = bytes.fromhex(args.oracle_pubkey)
     except ValueError:

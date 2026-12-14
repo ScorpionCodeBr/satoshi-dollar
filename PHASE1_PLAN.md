@@ -1582,6 +1582,35 @@ propose with `LedgerError` and flag as terms mismatches in
 `ValueError`. 141 CLI tests (was 140); both WP5 wallets re-checked
 0/0, tip height 335141. WP5 itself still needs faucet coins.
 
+**Unhashable-record + outcome-evidence gates DONE 2026-12-14**
+(CLI `ledger.py` checkers / writer boundary, `satd.py`
+attestation loader, oracle `attest.py verify`): premise findings
+— (1) every checker promises never to raise so `status()` flags
+hand-edited state, but a JSON array/object where a string
+belongs (valid JSON, so the strict loader accepts the file)
+crashed `status()` with `TypeError` instead of being flagged
+(reproduced for state, `rolled_from`, event `vault_id`, funding
+and CET txids, haircut `vault_id`, and non-string pubkeys
+crashing `bytes.fromhex`): the audit that is the WP5 evidence
+record died on exactly the edited record it exists to flag.
+Checkers now flag those values; `propose` `rolled_from`,
+`gap_default` attestation, and vault-id arguments refuse
+non-string/non-object input with `LedgerError`. (2) The
+attestation loader unwrapped only the `attest` wrapper key
+(`attestation`), but `attest-outcome` — the WP5 settlement
+path that burns the event nonce and releases the CET scalar —
+nests the price attestation under `price_attestation`, so
+`settle`/`roll`/`gap-default` handed the whole evidence
+wrapper to the ledger and refused it after the nonce burn (and,
+in step 4, after the CET broadcast), stranding the ledger
+ACTIVE while a fresh attest at a moved price mismatches the
+confirmed split. Both loaders now unwrap exactly one of the
+two keys, refuse a file carrying both as ambiguous, and refuse
+a null `price_attestation` (crafted-price / re-released outcome
+evidence) cleanly. 143 CLI tests (was 141); both WP5 wallets
+re-checked 0/0, tip height 335143. WP5 itself still needs
+faucet coins.
+
 ### WP6 — Gap-crash and insurance-fund draw demonstration
 
 Demonstrate the failure path that the fund exists for, on the local ledger
