@@ -242,7 +242,10 @@ def _load_ledger_file(path):
                 parse_constant=_reject_json_constant)
     except LedgerError:
         raise
-    except (OSError, ValueError) as exc:
+    except (OSError, ValueError, RecursionError) as exc:
+        # RecursionError: a deeply nested document escapes the
+        # ValueError handler as a traceback (premise check
+        # 2026-12-14, CLI boundary gate).
         raise LedgerError(f"cannot read ledger file {path}: {exc}") \
             from None
     if not isinstance(data, dict):

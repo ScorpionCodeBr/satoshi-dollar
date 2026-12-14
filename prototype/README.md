@@ -622,6 +622,19 @@ prototype/
   writes an exclusive fsynced temp file, and renames it over
   the samples path, replacing a planted link itself. WP5
   itself still needs faucet coins.
+- **CLI boundary gate: done 2026-12-14**
+  (`cli/satd.py` loaders / hex arguments / node read-back,
+  `cli/ledger.py` loader, 104 CLI tests). The ledger refused
+  cleanly but its boundary did not: mistyped pubkey hex,
+  deeply nested or arbitrarily large evidence files, a
+  missing/timing-out `bitcoin-cli`, and non-JSON/non-object
+  or malformed node output all ended in tracebacks
+  (reproduced). Evidence reads are now bounded (1 MB) and
+  refuse deep nesting; hex arguments, node failures, and
+  malformed node shapes (confirmations, inputs/outputs,
+  output index, sub-satoshi values) refuse as `LedgerError`
+  before any transition runs. WP5 itself still needs
+  faucet coins.
 
 ## Build and test
 

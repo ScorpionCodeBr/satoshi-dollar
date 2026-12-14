@@ -2701,5 +2701,139 @@ class TestLedgerSaveGate(unittest.TestCase):
             self.assertEqual(sorted(os.listdir(d)), ["ledger.json"])
 
 
+
+class TestCliBoundaryGate(unittest.TestCase):
+    """Every operator/node input at the CLI boundary refuses
+    cleanly (LedgerError -> "rejected:"), never as a traceback,
+    and evidence files are read boundedly.
+
+    Premise check 2026-12-14, all reproduced before the fix: a
+    mistyped --user-pubkey raised ValueError out of main(); a
+    deeply nested attestation raised RecursionError past the
+    refusal handler; a 20 MB attestation was read whole before
+    any check; a missing/timing-out bitcoin-cli raised
+    FileNotFoundError/TimeoutExpired mid-read-back; non-JSON
+    node stdout raised JSONDecodeError and a JSON array raised
+    AttributeError on .get()."""
+
+    def test_invalid_hex_pubkey_is_clean_rejection(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            ledger_path = os.path.join(tmp, "ledger.json")
+            proc = subprocess.run(
+                [sys.executable, os.path.join(CLI_DIR, "satd.py"),
+                 "--ledger", ledger_path, "propose",
+                 "--user-pubkey", "zz", "--hp-pubkey", HP_PK.hex(),
+                 "--oracle-pubkey", ORACLE_PK.hex()],
+                capture_output=True, text=True, timeout=60)
+            self.assertNotEqual(proc.returncode, 0)
+            self.assertIn("rejected:", proc.stderr)
+            self.assertIn("--user-pubkey is not valid hex",
+                          proc.stderr)
+            self.assertNotIn("Traceback", proc.stderr)
+            # No transition ran, so no ledger was written.
+            self.assertFalse(os.path.exists(ledger_path))
+
+    def test_deep_and_oversized_evidence_refused(self):
+        deep = '{"a":' * 100_000 + "1" + "}" * 100_000
+        oversized = '{"x":"' + "A" * 1_000_001 + '"}'
+        with tempfile.TemporaryDirectory() as tmp:
+            for name, loader in (
+                    ("att.json", satd_mod._load_attestation),
+                    ("refund.json", satd_mod._load_refund_evidence)):
+                path = os.path.join(tmp, name)
+                for text in (deep, oversized):
+                    with open(path, "w") as f:
+                        f.write(text)
+                    with self.assertRaises(ledger_mod.LedgerError):
+                        loader(path)
+            # A deeply nested ledger file refuses the same way.
+            path = os.path.join(tmp, "ledger.json")
+            with open(path, "w") as f:
+                f.write(deep)
+            with self.assertRaises(ledger_mod.LedgerError):
+                ledger_mod.Ledger(path)
+
+    def test_node_failures_are_clean_refusals(self):
+        saved = satd_mod.subprocess.run
+        try:
+            for boom in (
+                    FileNotFoundError("no bitcoin-cli"),
+                    subprocess.TimeoutExpired("bitcoin-cli", 30)):
+                def run(*_a, _boom=boom, **_k):
+                    raise _boom
+                satd_mod.subprocess.run = run
+                with self.assertRaises(ledger_mod.LedgerError):
+                    satd_mod._signet_tx("ab" * 32)
+            for stdout in ("not json", "[1, 2]", '"a string"'):
+                satd_mod.subprocess.run = (
+                    lambda *_a, _out=stdout, **_k:
+                    subprocess.CompletedProcess(
+                        _a, 0, stdout=_out, stderr=""))
+                with self.assertRaises(ledger_mod.LedgerError):
+                    satd_mod._signet_tx("ab" * 32)
+                with self.assertRaises(ledger_mod.LedgerError):
+                    satd_mod._signet_tx_out("ab" * 32, 0)
+        finally:
+            satd_mod.subprocess.run = saved
+
+    def test_malformed_node_tx_shapes_refused(self):
+        address = "tb1qexample"
+        good_vout = {"n": 0, "value": 0.11111111,
+                     "scriptPubKey": {"address": address}}
+        malformed = [
+            # confirmations: bool / string / negative
+            {"confirmations": True, "vout": [good_vout]},
+            {"confirmations": "1", "vout": [good_vout]},
+            {"confirmations": -1, "vout": [good_vout]},
+            # vout not a list of objects
+            {"confirmations": 1, "vout": {"n": 0}},
+            {"confirmations": 1, "vout": [42]},
+            # value: bool / text / sub-satoshi / non-finite
+            {"confirmations": 1, "vout": [
+                dict(good_vout, value=True)]},
+            {"confirmations": 1, "vout": [
+                dict(good_vout, value="lots")]},
+            {"confirmations": 1, "vout": [
+                dict(good_vout, value=0.111111111)]},
+            {"confirmations": 1, "vout": [
+                dict(good_vout, value=float("inf"))]},
+            # output index: bool / missing on the matching output
+            {"confirmations": 1, "vout": [
+                dict(good_vout, n=True)]},
+            {"confirmations": 1, "vout": [
+                {k: v for k, v in good_vout.items() if k != "n"}]},
+        ]
+        saved = (satd_mod._signet_tx, satd_mod._signet_tx_out)
+        try:
+            satd_mod._signet_tx_out = lambda txid, vout: {
+                "value": 0.11111111,
+                "scriptPubKey": {"address": address}}
+            for tx in malformed:
+                satd_mod._signet_tx = lambda txid, _tx=tx: _tx
+                with self.assertRaises(ledger_mod.LedgerError,
+                                       msg=repr(tx)):
+                    satd_mod._signet_funding_evidence(
+                        "ab" * 32, address, 11_111_111)
+            # The well-formed shape still reads back exactly.
+            satd_mod._signet_tx = lambda txid: {
+                "confirmations": 1, "vout": [good_vout]}
+            conf, evidence = satd_mod._signet_funding_evidence(
+                "ab" * 32, address, 11_111_111)
+            self.assertEqual(conf, 1)
+            self.assertEqual(evidence["vout"], 0)
+            # CET extraction refuses the same malformed shapes
+            # instead of truncating a sub-satoshi value.
+            for tx in ({"confirmations": 1, "vin": [],
+                        "vout": [dict(good_vout,
+                                      value=0.101010101)]},
+                       {"confirmations": 1, "vin": "x",
+                        "vout": []},
+                       [1, 2]):
+                with self.assertRaises(ledger_mod.LedgerError):
+                    satd_mod._cet_evidence_from_tx(tx)
+        finally:
+            satd_mod._signet_tx, satd_mod._signet_tx_out = saved
+
+
 if __name__ == "__main__":
     unittest.main()

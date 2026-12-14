@@ -46,7 +46,7 @@ import sys
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 
-from decimal import Decimal  # noqa: E402
+from decimal import Decimal, InvalidOperation  # noqa: E402
 
 from ledger import Ledger, LedgerError, collateral_sats  # noqa: E402
 import vault_address  # noqa: E402
@@ -61,14 +61,53 @@ def _strict_json_object(pairs):
     for key, value in pairs:
         if key in obj:
             raise LedgerError(
-                f"duplicate JSON key in attestation file: {key}")
+                f"duplicate JSON key in evidence file: {key}")
         obj[key] = value
     return obj
 
 
 def _reject_json_constant(name):
     raise LedgerError(
-        f"non-JSON constant in attestation file: {name}")
+        f"non-JSON constant in evidence file: {name}")
+
+
+# An attestation or refund-evidence file is ~1 KB of JSON. The cap
+# is three orders of magnitude above that, so no honest file is
+# refused, and a hostile or corrupted one cannot make the CLI
+# read unbounded input into memory before refusing it.
+_MAX_EVIDENCE_BYTES = 1_000_000
+
+
+def _load_json_object(path, what):
+    """One evidence file as a JSON object, read strictly and
+    boundedly, or refused as LedgerError.
+
+    Premise check 2026-12-14: the loaders used plain json.load
+    on the open file, so a deeply nested document crashed with
+    RecursionError (not a ValueError, so it escaped the refusal
+    handler as a traceback) and an arbitrarily large file was
+    read whole into memory before any check ran (both
+    reproduced). A rejected input is information the operator
+    acts on (RUNBOOK section 8); a traceback is not."""
+    try:
+        with open(path, "rb") as f:
+            raw = f.read(_MAX_EVIDENCE_BYTES + 1)
+        if len(raw) > _MAX_EVIDENCE_BYTES:
+            raise LedgerError(
+                f"{what} file {path} exceeds "
+                f"{_MAX_EVIDENCE_BYTES} bytes; refusing to read it")
+        data = json.loads(
+            raw.decode("utf-8"),
+            object_pairs_hook=_strict_json_object,
+            parse_constant=_reject_json_constant)
+    except LedgerError:
+        raise
+    except (OSError, ValueError, RecursionError) as exc:
+        raise LedgerError(
+            f"cannot read {what} file {path}: {exc}") from None
+    if not isinstance(data, dict):
+        raise LedgerError(f"{what} file is not a JSON object")
+    return data
 
 
 def _load_attestation(path):
@@ -79,18 +118,7 @@ def _load_attestation(path):
     settling at another loaded silently; a non-object file
     crashed with AttributeError instead of a refusal. The oracle
     writer never emits duplicates or non-JSON constants."""
-    try:
-        with open(path) as f:
-            data = json.load(
-                f, object_pairs_hook=_strict_json_object,
-                parse_constant=_reject_json_constant)
-    except LedgerError:
-        raise
-    except (OSError, ValueError) as exc:
-        raise LedgerError(
-            f"cannot read attestation file {path}: {exc}") from None
-    if not isinstance(data, dict):
-        raise LedgerError("attestation file is not a JSON object")
+    data = _load_json_object(path, "attestation")
     # Accept a raw attestation or the oracle service evidence wrapper.
     attestation = data.get("attestation", data)
     if not isinstance(attestation, dict):
@@ -105,28 +133,60 @@ def _load_refund_evidence(path):
     refund's evidence is read back from the node, so a file can
     never substitute for the broadcast transaction. The ledger
     checks the exact shape and split."""
+    return _load_json_object(path, "refund evidence")
+
+
+def _hex_arg(value, what):
+    """Operator-supplied hex as bytes, or a clean refusal.
+
+    Premise check 2026-12-14: bytes.fromhex on the pubkey
+    arguments raised ValueError straight out of main(), so a
+    mistyped --user-pubkey ended in a traceback instead of the
+    "rejected:" line every ledger refusal gets (reproduced)."""
     try:
-        with open(path) as f:
-            data = json.load(
-                f, object_pairs_hook=_strict_json_object,
-                parse_constant=_reject_json_constant)
-    except LedgerError:
-        raise
-    except (OSError, ValueError) as exc:
-        raise LedgerError(
-            f"cannot read refund evidence file {path}: {exc}"
-        ) from None
-    if not isinstance(data, dict):
-        raise LedgerError("refund evidence file is not a JSON object")
-    return data
+        return bytes.fromhex(value)
+    except (TypeError, ValueError):
+        raise LedgerError(f"{what} is not valid hex: {value!r}") \
+            from None
 
 
 def _bitcoin_cli(*args):
     cli = shutil.which("bitcoin-cli") or os.path.expanduser(
         "~/.local/bin/bitcoin-cli")
-    return subprocess.run(
-        [cli, "-signet", *args],
-        capture_output=True, text=True, timeout=30)
+    try:
+        return subprocess.run(
+            [cli, "-signet", *args],
+            capture_output=True, text=True, timeout=30)
+    except (OSError, subprocess.TimeoutExpired) as exc:
+        # Premise check 2026-12-14: a missing bitcoin-cli or a
+        # node that never answers raised FileNotFoundError /
+        # TimeoutExpired out of the CLI as a traceback, in the
+        # middle of the WP5 funding/settlement read-back
+        # (reproduced). The node being unreachable is a refusal
+        # the operator can act on, not a crash; no ledger
+        # transition has run yet at any call site.
+        raise LedgerError(
+            f"Signet node unreachable via bitcoin-cli: {exc}"
+        ) from None
+
+
+def _node_json(proc, what):
+    """bitcoin-cli stdout as a JSON object, or a clean refusal.
+
+    Premise check 2026-12-14: non-JSON stdout raised
+    JSONDecodeError and a JSON array raised AttributeError on
+    .get() (both reproduced) -- the read-back trusted the
+    shape of whatever answered on the RPC port."""
+    try:
+        data = json.loads(proc.stdout)
+    except (ValueError, RecursionError):
+        raise LedgerError(
+            f"Signet node returned non-JSON {what}: "
+            f"{proc.stdout.strip()[:200]!r}") from None
+    if not isinstance(data, dict):
+        raise LedgerError(
+            f"Signet node returned a non-object {what}")
+    return data
 
 
 def _signet_tx(txid):
@@ -135,7 +195,7 @@ def _signet_tx(txid):
         raise LedgerError(
             f"Signet node cannot report tx {txid}: "
             f"{proc.stderr.strip() or proc.stdout.strip()}")
-    return json.loads(proc.stdout)
+    return _node_json(proc, f"tx {txid}")
 
 
 def _signet_tx_out(txid, vout):
@@ -154,7 +214,60 @@ def _signet_tx_out(txid, vout):
             f"{proc.stderr.strip() or proc.stdout.strip()}")
     if not proc.stdout.strip():
         return None
-    return json.loads(proc.stdout)
+    return _node_json(proc, f"output {txid}:{vout}")
+
+
+def _confirmations(tx, what):
+    conf = tx.get("confirmations", 0)
+    if type(conf) is not int or conf < 0:
+        raise LedgerError(
+            f"Signet node reported malformed confirmations "
+            f"for {what}: {conf!r}")
+    return conf
+
+
+def _value_sats(vout, what):
+    """One node output's value in satoshis, exactly.
+
+    A bool, a non-numeric or non-finite value, or a sub-satoshi
+    remainder refuses instead of crashing Decimal/int or --
+    worse -- truncating into a split the ledger then verifies
+    against the wrong number."""
+    value = vout.get("value", 0) if isinstance(vout, dict) else None
+    if isinstance(value, bool) or not isinstance(
+            value, (int, float, str)):
+        raise LedgerError(
+            f"Signet node reported malformed value for {what}: "
+            f"{value!r}")
+    try:
+        sats = Decimal(str(value)) * 100_000_000
+    except InvalidOperation:
+        raise LedgerError(
+            f"Signet node reported malformed value for {what}: "
+            f"{value!r}") from None
+    if not sats.is_finite() or sats != sats.to_integral_value():
+        raise LedgerError(
+            f"Signet node reported non-satoshi value for {what}: "
+            f"{value!r}")
+    return int(sats)
+
+
+def _output_address(vout):
+    script = vout.get("scriptPubKey") if isinstance(vout, dict) \
+        else None
+    if not isinstance(script, dict):
+        return None
+    return script.get("address")
+
+
+def _tx_list(tx, field, txid):
+    entries = tx.get(field, [])
+    if not isinstance(entries, list) or not all(
+            isinstance(e, dict) for e in entries):
+        raise LedgerError(
+            f"Signet node reported malformed {field} for tx "
+            f"{txid}")
+    return entries
 
 
 def _require_unspent(txid, vout, address, sats):
@@ -166,8 +279,8 @@ def _require_unspent(txid, vout, address, sats):
             f"funding output {txid}:{vout} is already spent; "
             "the lock it paid has left the vault, so it backs "
             "no funding or mint")
-    value_sats = Decimal(str(out.get("value", 0))) * 100_000_000
-    out_address = out.get("scriptPubKey", {}).get("address")
+    value_sats = _value_sats(out, f"output {txid}:{vout}")
+    out_address = _output_address(out)
     if value_sats != sats or out_address != address:
         raise LedgerError(
             f"unspent output {txid}:{vout} pays {value_sats} sats "
@@ -188,18 +301,22 @@ def _signet_funding_evidence(txid, address, sats):
     touched."""
     tx = _signet_tx(txid)
     matches = []
-    for vout in tx.get("vout", []):
-        script = vout.get("scriptPubKey", {})
-        value_sats = Decimal(str(vout.get("value", 0))) * 100_000_000
-        if script.get("address") == address and value_sats == sats:
-            matches.append(vout["n"])
+    for vout in _tx_list(tx, "vout", txid):
+        if _output_address(vout) == address and \
+                _value_sats(vout, f"tx {txid} output") == sats:
+            n = vout.get("n")
+            if type(n) is not int or n < 0:
+                raise LedgerError(
+                    f"Signet node reported malformed output "
+                    f"index for tx {txid}: {n!r}")
+            matches.append(n)
     if len(matches) != 1:
         raise LedgerError(
             f"funding tx {txid} has {len(matches)} outputs paying "
             f"{sats} sats to the vault funding address {address}; "
             "exactly one is required")
     _require_unspent(txid, matches[0], address, sats)
-    return int(tx.get("confirmations", 0)), {
+    return _confirmations(tx, f"tx {txid}"), {
         "address": address, "sats": sats, "vout": matches[0],
         "unspent": True}
 
@@ -209,15 +326,17 @@ def _cet_evidence_from_tx(tx):
 
     Pure extraction; the ledger checks it against the vault's
     funding outpoints, payout addresses, and CET split."""
+    if not isinstance(tx, dict):
+        raise LedgerError("Signet node returned a non-object tx")
+    txid = tx.get("txid", "?")
     return {
-        "confirmations": int(tx.get("confirmations", 0)),
+        "confirmations": _confirmations(tx, f"tx {txid}"),
         "inputs": [{"txid": vin.get("txid"), "vout": vin.get("vout")}
-                   for vin in tx.get("vin", [])],
+                   for vin in _tx_list(tx, "vin", txid)],
         "outputs": [
-            {"address": vout.get("scriptPubKey", {}).get("address"),
-             "sats": int(Decimal(str(vout.get("value", 0)))
-                         * 100_000_000)}
-            for vout in tx.get("vout", [])],
+            {"address": _output_address(vout),
+             "sats": _value_sats(vout, f"tx {txid} output")}
+            for vout in _tx_list(tx, "vout", txid)],
     }
 
 
@@ -301,8 +420,9 @@ def _expected_funding(ledger, vault_id, attestation=None):
     address = vault.get("funding_address")
     if not address:  # pre-binding record: derive from the keys
         address = vault_address.funding_address(
-            bytes.fromhex(vault["user_pubkey"]),
-            bytes.fromhex(vault["hp_pubkey"]))["address"]
+            _hex_arg(vault.get("user_pubkey"), "recorded user_pubkey"),
+            _hex_arg(vault.get("hp_pubkey"),
+                     "recorded hp_pubkey"))["address"]
     if attestation is not None:
         sats = collateral_sats(vault["mint_cents"],
                                attestation["price_usd_cents"])
@@ -459,9 +579,10 @@ def main(argv=None):
         ledger = Ledger(args.ledger)
         if args.cmd == "propose":
             vault = ledger.propose(
-                user_pubkey33=bytes.fromhex(args.user_pubkey),
-                hp_pubkey33=bytes.fromhex(args.hp_pubkey),
-                oracle_pubkey32=bytes.fromhex(args.oracle_pubkey),
+                user_pubkey33=_hex_arg(args.user_pubkey, "--user-pubkey"),
+                hp_pubkey33=_hex_arg(args.hp_pubkey, "--hp-pubkey"),
+                oracle_pubkey32=_hex_arg(args.oracle_pubkey,
+                                         "--oracle-pubkey"),
                 mint_cents=args.mint_cents, p0_cents=args.p0_cents,
                 created_at=args.created_at,
                 cet_fee_sats=args.cet_fee_sats,
@@ -485,7 +606,8 @@ def main(argv=None):
                 else {}
             vault, cet = fn(
                 args.vault_id, _load_attestation(args.attestation),
-                bytes.fromhex(args.oracle_pubkey), now=args.now,
+                _hex_arg(args.oracle_pubkey, "--oracle-pubkey"),
+                now=args.now,
                 cet_txid=cet_txid, cet_evidence=cet_evidence, **kwargs)
             _print({"vault": vault, "cet": cet})
         elif args.cmd == "roll":
@@ -503,7 +625,8 @@ def main(argv=None):
                 args, ledger, args.vault_id)
             old, new, detail = ledger.roll(
                 args.vault_id, attestation,
-                bytes.fromhex(args.oracle_pubkey), now=args.now,
+                _hex_arg(args.oracle_pubkey, "--oracle-pubkey"),
+                now=args.now,
                 cet_txid=cet_txid, cet_evidence=cet_evidence,
                 hp_available_topup_sats=args.hp_available_topup_sats,
                 new_funding=new_funding, manual=args.manual)
@@ -516,7 +639,8 @@ def main(argv=None):
                 args, ledger, args.vault_id)
             vault, detail = ledger.gap_default(
                 args.vault_id, _load_attestation(args.attestation),
-                bytes.fromhex(args.oracle_pubkey), now=args.now,
+                _hex_arg(args.oracle_pubkey, "--oracle-pubkey"),
+                now=args.now,
                 cet_txid=cet_txid, cet_evidence=cet_evidence)
             _print({"vault": vault, "detail": detail})
         elif args.cmd == "cancel":

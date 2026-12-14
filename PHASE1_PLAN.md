@@ -1319,6 +1319,32 @@ green 2026-12-14; node at Signet block 0, `satd-user` /
 `satd-hp` balances re-checked via the local node: 0 sats both
 sides).
 
+**CLI boundary gate DONE 2026-12-14**
+(`prototype/cli/satd.py` loaders / hex arguments / node
+read-back, `prototype/cli/ledger.py` loader): premise finding —
+the ledger's refusals were clean, but the CLI boundary around
+them was not: a mistyped `--user-pubkey` raised `ValueError`
+out of `main()`, a deeply nested attestation raised
+`RecursionError` past the refusal handler, a 20 MB attestation
+was read whole into memory before any check, a missing or
+timing-out `bitcoin-cli` raised `FileNotFoundError` /
+`TimeoutExpired` in the middle of the WP5 funding/settlement
+read-back, and non-JSON or non-object node stdout raised
+`JSONDecodeError` / `AttributeError` (all reproduced).
+Evidence files (attestation, refund evidence) now read
+boundedly (1 MB cap, ~1000x the honest size) and refuse deep
+nesting; pubkey hex arguments refuse as `--user-pubkey is not
+valid hex`; node failures and malformed node shapes
+(confirmations, `vin`/`vout`, output index, bool/text/
+sub-satoshi/non-finite values — never truncated into a split)
+refuse as `LedgerError`, so every boundary failure reaches
+the operator as the runbook's `rejected:` line with no
+transition run. 104 CLI tests (was 100). WP5 itself still
+needs faucet coins (environment check green 2026-12-14; node
+restarted, Signet block 0, `satd-user` / `satd-hp` loaded,
+balances 0 sats both sides locally and via the public Signet
+API at tip 335091).
+
 ### WP6 — Gap-crash and insurance-fund draw demonstration
 
 Demonstrate the failure path that the fund exists for, on the local ledger
