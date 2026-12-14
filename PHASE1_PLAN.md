@@ -1444,6 +1444,25 @@ an all-zero txid reported unknown and refusing the
 requirement as unknown; both WP5 wallets re-checked 0/0.
 125 CLI tests (was 122). WP5 itself still needs faucet coins.
 
+**Minimum-relay-fee gate DONE 2026-12-14** (`satd-vault/src/tx.rs`
++ `prototype/cli/ledger.py`): premise finding — the exit gates
+refused only a *zero* fee, so an agreed CET fee of 1 sat on the
+212 vB two-input CET and a 1-sat-per-side joint refund passed
+`propose`, co-signing and every receiving gate; funding could be
+locked against exits no default-policy node relays (minimum
+relay fee 1 sat/vB; the pinned public Signet API reported
+`minimumFee: 1` live). Every Phase 1 transaction now refuses a
+fee below 1 sat/vB for its signed size: CET grid and joint
+refund 212 sats total, each partial refund 111, each side's
+funding transaction its estimated signed size (P2WPKH/P2TR
+witness estimates; a many-small-UTXO funding at a one-input fee
+refuses instead of stranding the co-signed txid with no RBF).
+The ledger floors are the propose defaults (212 / 106 per side),
+and a hand-edited below-floor record is flagged, never settled
+against. The floor is not a fee quote — a busier mempool can
+still delay confirmation. 71 Rust + 125 CLI tests; both WP5
+wallets re-checked 0/0. WP5 itself still needs faucet coins.
+
 ### WP6 — Gap-crash and insurance-fund draw demonstration
 
 Demonstrate the failure path that the fund exists for, on the local ledger

@@ -234,7 +234,12 @@ propose time (`cet_fee_sats`, default 212; joint refund
 (2026-12-13) only a non-negative implied fee was required, so a
 spend paying the user 331 sats and burning 22,221,891 as "miner
 fee", and a zero-fee spend, both settled clean. Roll successors
-inherit the agreed fees.
+inherit the agreed fees. The defaults are also floors (premise
+check 2026-12-14): a merely nonzero fee is as dead as a zero
+fee, so `propose` refuses a CET fee under 212 sats or a refund
+fee under 106 sats per side — the 212 vB signed exits at the
+1 sat/vB minimum relay fee — and a hand-edited below-floor
+record is flagged in `status`, never settled against.
 
 ## Funding-record re-derivation (2026-12-13 premise check)
 

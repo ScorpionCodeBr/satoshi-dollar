@@ -259,14 +259,21 @@ floor CET pays the user `T_sats - fee` in a single output (169 vB
 signed for the canonical vault, vs 212 vB for two-output CETs) and
 relays. The ledger's CET-evidence check mirrors the same waterfall, so
 a split no pre-signed CET could produce is refused at settlement. The
-agreed fee itself must be nonzero — for the CET grid, the joint
-refund (in total), and each partial refund: a zero-fee exit does not
-relay, so the prototype refuses it at co-signing, at the pre-funding
-receiving gates, and on stored-setup decode, never only at
-completion when funding is already locked against it. The agreed
+agreed fee itself must clear the minimum relay fee for the signed
+size — 1 sat/vB (Bitcoin Core's default `minrelaytxfee`) over
+212 vB for the CET grid and the joint refund (in total), 111 vB
+for each partial refund, and the estimated signed size for each
+side's funding transaction. A merely nonzero fee is as dead as a
+zero fee (premise check 2026-12-14: a 1-sat CET fee passed every
+gate), so the prototype refuses a below-floor fee at propose, at
+co-signing, at the pre-funding receiving gates, and on
+stored-setup decode, never only at completion when funding is
+already locked against it. The floor is not a fee quote: a
+busier mempool can still delay confirmation. The agreed
 fees are terms, recorded per vault at propose time in the ledger
 (`cet_fee_sats`, `refund_fee_per_side_sats`; defaults 212 and 106,
-the signed 212 vB exits at 1 sat/vB), and settlement/refund
+the signed 212 vB exits at 1 sat/vB, which are also the floors),
+and settlement/refund
 evidence must carry exactly the agreed fee (effective, dust fold
 included): premise check 2026-12-13, the ledger required only a
 non-negative implied fee, so a spend paying the user 331 sats and

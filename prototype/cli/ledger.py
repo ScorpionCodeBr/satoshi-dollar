@@ -55,9 +55,16 @@ FUND_TARGET_BPS = 1_050              # 10.5% of supply, held in BTC (spec s.7)
 # Agreed exit fees, recorded per vault at propose time (mirroring
 # satd-vault VaultSetupParams.cet_fee_sats / refund fee shares).
 # Defaults are the rehearsed WP5 sizes at 1 sat/vB: the signed
-# two-input CET and joint refund each measure 212 vB.
+# two-input CET and joint refund each measure 212 vB. Those
+# defaults are also the floors (premise check 2026-12-14): the
+# gates refused only a zero fee, so propose accepted a 1-sat CET
+# fee and a 1-sat-per-side refund — exits no default-policy node
+# relays (minimum relay fee 1 sat/vB), locked in at co-signing.
+# A merely nonzero fee is as dead as a zero fee.
 DEFAULT_CET_FEE_SATS = 212
 DEFAULT_REFUND_FEE_PER_SIDE_SATS = 106
+MIN_CET_FEE_SATS = DEFAULT_CET_FEE_SATS
+MIN_REFUND_FEE_PER_SIDE_SATS = DEFAULT_REFUND_FEE_PER_SIDE_SATS
 
 # Spec section 2: exactly these transitions, no other path.
 TRANSITIONS = {
@@ -104,13 +111,17 @@ def _cet_effective_fee_sats(user_sats, hp_sats, agreed_fee_sats):
 
 def _agreed_exit_fees(vault):
     """(cet_fee_sats, refund_fee_per_side_sats) as recorded, or
-    (None, None) when either is not a positive integer (legacy or
-    hand-edited record: no agreed fee was ever bound)."""
+    (None, None) when either is not an integer at or above its
+    minimum relay fee (legacy or hand-edited record: no agreed,
+    relayable fee was ever bound)."""
     fees = []
-    for field in ("cet_fee_sats", "refund_fee_per_side_sats"):
+    for field, floor in (("cet_fee_sats", MIN_CET_FEE_SATS),
+                         ("refund_fee_per_side_sats",
+                          MIN_REFUND_FEE_PER_SIDE_SATS)):
         value = vault.get(field) if isinstance(vault, dict) else None
         fees.append(value if isinstance(value, int)
-                    and not isinstance(value, bool) and value > 0
+                    and not isinstance(value, bool)
+                    and value >= floor
                     else None)
     return tuple(fees)
 
@@ -604,8 +615,9 @@ class Ledger:
                 mismatches.append(field)
         # The agreed exit fees are primitive terms (like the mint):
         # they cannot re-derive from other fields, but they must be
-        # present, positive, and leave every exit above dust -- the
-        # floor CET pays the user 2C - cet_fee, the joint refund
+        # present, at or above the minimum relay fee, and leave
+        # every exit above dust -- the floor CET pays the user
+        # 2C - cet_fee, the joint refund
         # returns each side C - refund_fee_per_side. A record with
         # no agreed fee bound (legacy/hand-edited) is flagged, never
         # settled against whatever fee the evidence implies.
@@ -2132,13 +2144,24 @@ class Ledger:
             raise LedgerError(
                 "collateral per side exceeds half the 21M BTC "
                 "money supply")
-        # Agreed exit fees (spec section 4.2): nonzero, and every
-        # exit still pays above dust -- the floor CET pays the user
-        # 2C - cet_fee, the joint refund C - refund_fee per side.
-        if cet_fee_sats <= 0 or refund_fee_per_side_sats <= 0:
+        # Agreed exit fees (spec section 4.2): at or above the
+        # minimum relay fee for the signed exit size (212 vB CET,
+        # 212 vB joint refund split per side, at 1 sat/vB), and
+        # every exit still pays above dust -- the floor CET pays
+        # the user 2C - cet_fee, the joint refund C - refund_fee
+        # per side.
+        if cet_fee_sats < MIN_CET_FEE_SATS:
             raise LedgerError(
-                "agreed exit fees must be positive: a zero-fee CET "
-                "or refund never relays")
+                f"agreed CET fee {cet_fee_sats} sats is below the "
+                f"{MIN_CET_FEE_SATS}-sat minimum relay fee for the "
+                f"212 vB signed CET at 1 sat/vB; it would not relay")
+        if refund_fee_per_side_sats < MIN_REFUND_FEE_PER_SIDE_SATS:
+            raise LedgerError(
+                f"agreed refund fee {refund_fee_per_side_sats} sats "
+                f"per side is below the "
+                f"{MIN_REFUND_FEE_PER_SIDE_SATS}-sat-per-side minimum "
+                f"relay fee for the 212 vB signed joint refund at "
+                f"1 sat/vB; it would not relay")
         if 2 * c_sats - cet_fee_sats <= P2TR_DUST_SATS:
             raise LedgerError(
                 f"agreed CET fee {cet_fee_sats} sats leaves the "

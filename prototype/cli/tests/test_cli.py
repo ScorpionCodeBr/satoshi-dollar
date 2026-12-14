@@ -1389,9 +1389,20 @@ class TestCetEvidence(unittest.TestCase):
         self.assertIn(vid2,
                       led2.status()["settlement_mismatch_vaults"])
         self.assertIn(vid2, led2.status()["terms_mismatch_vaults"])
-        # Propose refuses dead or dust-leaving agreed fees.
+        # A hand-edited below-relay-floor fee is likewise flagged,
+        # never settled against as an agreed fee.
+        led2.data["vaults"][vid2]["cet_fee_sats"] = 1
+        self.assertIn(vid2, led2.status()["terms_mismatch_vaults"])
+        # Propose refuses dead or dust-leaving agreed fees. A
+        # merely nonzero fee is dead too (premise check
+        # 2026-12-14: a 1-sat CET fee passed every gate): the
+        # floors are the 212 vB signed exits at 1 sat/vB.
         for kwargs in ({"cet_fee_sats": 0},
+                       {"cet_fee_sats": 1},
+                       {"cet_fee_sats": 211},
                        {"refund_fee_per_side_sats": 0},
+                       {"refund_fee_per_side_sats": 1},
+                       {"refund_fee_per_side_sats": 105},
                        {"cet_fee_sats": 22_222_222},
                        {"refund_fee_per_side_sats": 11_111_111},
                        {"cet_fee_sats": True}):

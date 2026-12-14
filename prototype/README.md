@@ -758,6 +758,21 @@ prototype/
   Live-checked: tip block 335113's coinbase at 1
   confirmation, an all-zero txid unknown, both WP5 wallets
   0/0. WP5 itself still needs faucet coins.
+- **Minimum-relay-fee gate: done 2026-12-14** (`tx.rs` +
+  `cli/ledger.py`, 71 Rust + 125 CLI tests). The exit gates
+  refused only a zero fee, so a 1-sat CET fee on the 212 vB
+  two-input CET (and a 1-sat-per-side joint refund) passed
+  propose, co-signing and every receiving gate -- funding
+  locked against exits no default-policy node relays
+  (minimum relay fee 1 sat/vB; the pinned public Signet API
+  reported `minimumFee: 1` live). Every Phase 1 transaction
+  now refuses a fee below 1 sat/vB for its signed size: CET
+  grid and joint refund 212 sats total, each partial refund
+  111, each side's funding transaction its estimated signed
+  size. Ledger floors are the propose defaults (212 / 106
+  per side); a hand-edited below-floor record is flagged.
+  The floor is not a fee quote. Both WP5 wallets re-checked
+  0/0; WP5 itself still needs faucet coins.
 
 ## Build and test
 

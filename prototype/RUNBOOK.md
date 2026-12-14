@@ -354,7 +354,13 @@ Once coins exist, in order:
    the CET to broadcast is the two-input
    form spending both funding UTXOs (`cet_tx_two_inputs`), measured
    178 vB unsigned / 212 vB signed, adaptor-signed per input with
-   four distinct nonce seeds.
+   four distinct nonce seeds. Every agreed fee must clear the
+   1 sat/vB minimum relay fee for its signed size — CET grid and
+   joint refund 212 sats total, each partial refund 111, each
+   funding transaction its estimated signed size — and the
+   builder/sign/verify gates refuse a merely nonzero fee below
+   that floor; agree fees at or above it, higher if the mempool
+   is busy (the floor is not a fee quote).
 3. Wait for both funding transactions to confirm with the
    gated `signet-tx --require-confirmations 1 <user-txid>
    <hp-txid>` read (step 1) — one side confirmed and the

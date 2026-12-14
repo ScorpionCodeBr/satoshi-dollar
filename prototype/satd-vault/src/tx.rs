@@ -105,6 +105,56 @@ impl std::fmt::Display for TxError {
 
 impl std::error::Error for TxError {}
 
+/// Minimum relay fee rate every Phase 1 transaction must carry:
+/// Bitcoin Core's default `minrelaytxfee` (1 sat/vB; the pinned
+/// public Signet API likewise reported `minimumFee: 1` when this
+/// gate was added, 2026-12-14). Premise check that day: the exit
+/// gates refused only a *zero* fee, so an agreed CET fee of 1 sat
+/// on the 212 vB two-input CET (0.005 sat/vB) — and a 2-sat joint
+/// refund — passed propose, co-signing and every receiving gate,
+/// and funding could be locked against exits no default-policy
+/// node relays. Nonzero is not relayable; the fee must cover the
+/// signed size at this rate. This is a floor, not a fee quote:
+/// a busier mempool can still delay confirmation, and the agreed
+/// fee is chosen at setup for an exit broadcast later.
+pub const MIN_RELAY_FEE_SAT_PER_VB: u64 = 1;
+/// Signed vsize of the two-input, two-output CET and of the joint
+/// refund (measured in tests). The single-output floor CET is
+/// 169 vB, so a grid fee covering 212 vB relays at every step.
+pub const TWO_INPUT_EXIT_SIGNED_VSIZE: u64 = 212;
+/// Signed vsize of a partial-funding refund (one P2TR input, one
+/// P2TR output; measured in tests).
+pub const PARTIAL_REFUND_SIGNED_VSIZE: u64 = 111;
+
+/// Refuse a fee below `MIN_RELAY_FEE_SAT_PER_VB` for a transaction
+/// of `signed_vsize` vB. `what` names the transaction in the
+/// refusal, which states the fee, the size and the floor so the
+/// operator can fix the agreed fee instead of guessing.
+fn require_min_relay_fee(what: &str, fee_sats: u64, signed_vsize: u64) -> Result<(), TxError> {
+    let floor = signed_vsize * MIN_RELAY_FEE_SAT_PER_VB;
+    if fee_sats < floor {
+        return Err(TxError::InvalidTransaction(format!(
+            "{what} carries a {fee_sats}-sat fee for a {signed_vsize} vB signed \
+             transaction, below the {MIN_RELAY_FEE_SAT_PER_VB} sat/vB minimum relay \
+             fee ({floor} sats); it will not relay — agree a fee of at least \
+             {floor} sats before funding is broadcast against a dead exit"
+        )));
+    }
+    Ok(())
+}
+
+/// Estimated signed vsize of an unsigned transaction whose inputs
+/// will carry `witness_bytes` of witness each (stack count and
+/// item lengths included): stripped size at 4 weight units per
+/// byte, plus the 2-byte segwit marker/flag, plus the witnesses.
+/// Exact for the witness shapes Phase 1 signs (P2TR key-path
+/// 66 bytes, P2WPKH at most 108); a lower bound for anything else.
+fn estimated_signed_vsize(tx: &Transaction, witness_bytes: &[u64]) -> u64 {
+    let stripped = tx.base_size() as u64;
+    let weight = stripped * 4 + 2 + witness_bytes.iter().sum::<u64>();
+    weight.div_ceil(4)
+}
+
 impl From<AdaptorError> for TxError {
     fn from(e: AdaptorError) -> Self {
         match e {
@@ -456,13 +506,6 @@ pub fn side_funding_psbt(
             "collateral is 0 sats; mint too small to fund".to_string(),
         ));
     }
-    if fee_sats == 0 {
-        return Err(TxError::InvalidTransaction(
-            "funding fee is 0 sats; a zero-fee funding transaction \
-             would not relay"
-                .to_string(),
-        ));
-    }
     // The same UTXO offered twice would be counted twice toward
     // the collateral and produce a transaction that spends it
     // twice — invalid on chain, while the side looks funded.
@@ -506,6 +549,33 @@ pub fn side_funding_psbt(
             .collect(),
         output,
     };
+    // The explicit fee must relay the transaction as signed, not
+    // merely be nonzero: a side funding from many small faucet
+    // UTXOs at a fee picked for one input builds a transaction
+    // under the minimum relay rate, with no RBF sequence to bump
+    // it (Sequence::MAX above) and the exit set already co-signed
+    // against its txid. Witness estimates: P2WPKH at most 108
+    // bytes (72-byte signature item + 33-byte pubkey item + stack
+    // count), P2TR key-path 66; any other witness program counts
+    // only its stack-count byte here (a lower bound — the final
+    // gate refuses those inputs as unsupported anyway).
+    let witness_bytes: Vec<u64> = inputs
+        .iter()
+        .map(|input| {
+            if input.txout.script_pubkey.is_p2wpkh() {
+                108
+            } else if input.txout.script_pubkey.is_p2tr() {
+                66
+            } else {
+                1
+            }
+        })
+        .collect();
+    require_min_relay_fee(
+        &format!("{} funding transaction", side.label()),
+        fee_sats,
+        estimated_signed_vsize(&tx, &witness_bytes),
+    )?;
     let mut psbt = Psbt::from_unsigned_tx(tx)
         .map_err(|e| TxError::InvalidTransaction(format!("funding PSBT failed: {e}")))?;
     for (psbt_input, input) in psbt.inputs.iter_mut().zip(inputs.iter()) {
@@ -1494,12 +1564,11 @@ pub fn sign_refund_tx_two_inputs(
     user_nonce_seeds: [[u8; 32]; 2],
     hp_nonce_seeds: [[u8; 32]; 2],
 ) -> Result<SignedRefund, TxError> {
-    if user_fee_sats == 0 && hp_fee_sats == 0 {
-        return Err(TxError::InvalidTransaction(
-            "refund carries no fee and will not relay; refuse it at setup,              before funding is broadcast against a dead exit"
-                .into(),
-        ));
-    }
+    require_min_relay_fee(
+        "joint refund",
+        user_fee_sats.saturating_add(hp_fee_sats),
+        TWO_INPUT_EXIT_SIGNED_VSIZE,
+    )?;
     let seeds = [
         user_nonce_seeds[0],
         user_nonce_seeds[1],
@@ -1594,12 +1663,11 @@ pub fn verify_signed_refund(
     // timeout, not merely match what was signed: both parties
     // agreeing on height 1 would otherwise verify.
     validate_refund_locktime(terms, expected_locktime, current_height, now)?;
-    if expected_user_fee_sats == 0 && expected_hp_fee_sats == 0 {
-        return Err(TxError::InvalidTransaction(
-            "refund carries no fee and will not relay; refuse it before              funding is broadcast against a dead exit"
-                .into(),
-        ));
-    }
+    require_min_relay_fee(
+        "joint refund",
+        expected_user_fee_sats.saturating_add(expected_hp_fee_sats),
+        TWO_INPUT_EXIT_SIGNED_VSIZE,
+    )?;
     verify_signed_refund_inner(
         refund,
         terms,
@@ -1702,11 +1770,11 @@ pub fn complete_signed_refund(
         expected_user_fee_sats,
         expected_hp_fee_sats,
     )?;
-    if expected_user_fee_sats + expected_hp_fee_sats == 0 {
-        return Err(TxError::InvalidTransaction(
-            "refund carries no fee and will not relay".into(),
-        ));
-    }
+    require_min_relay_fee(
+        "joint refund",
+        expected_user_fee_sats.saturating_add(expected_hp_fee_sats),
+        TWO_INPUT_EXIT_SIGNED_VSIZE,
+    )?;
     let mut tx = refund.tx.clone();
     for (input_index, sig) in refund.signatures.iter().enumerate() {
         let sig_bytes: [u8; 64] =
@@ -1856,12 +1924,7 @@ pub fn sign_partial_refund_tx(
     user_nonce_seed: [u8; 32],
     hp_nonce_seed: [u8; 32],
 ) -> Result<SignedPartialRefund, TxError> {
-    if fee_sats == 0 {
-        return Err(TxError::InvalidTransaction(
-            "partial refund carries no fee and will not relay; refuse it              at setup, before funding is broadcast against a dead exit"
-                .into(),
-        ));
-    }
+    require_min_relay_fee("partial refund", fee_sats, PARTIAL_REFUND_SIGNED_VSIZE)?;
     if user_nonce_seed == hp_nonce_seed {
         return Err(TxError::SigningFailed(
             "nonce seeds must differ between signers".into(),
@@ -1927,12 +1990,11 @@ pub fn verify_signed_partial_refund(
     now: u64,
 ) -> Result<(), TxError> {
     validate_refund_locktime(terms, expected_locktime, current_height, now)?;
-    if expected_fee_sats == 0 {
-        return Err(TxError::InvalidTransaction(
-            "partial refund carries no fee and will not relay; refuse it              before funding is broadcast against a dead exit"
-                .into(),
-        ));
-    }
+    require_min_relay_fee(
+        "partial refund",
+        expected_fee_sats,
+        PARTIAL_REFUND_SIGNED_VSIZE,
+    )?;
     verify_signed_partial_refund_inner(
         refund,
         terms,
@@ -2022,11 +2084,11 @@ pub fn complete_signed_partial_refund(
         expected_locktime,
         expected_fee_sats,
     )?;
-    if expected_fee_sats == 0 {
-        return Err(TxError::InvalidTransaction(
-            "partial refund carries no fee and will not relay".into(),
-        ));
-    }
+    require_min_relay_fee(
+        "partial refund",
+        expected_fee_sats,
+        PARTIAL_REFUND_SIGNED_VSIZE,
+    )?;
     let mut tx = refund.tx.clone();
     let sig_bytes: [u8; 64] =
         secp256k1::schnorr::Signature::from(refund.signature.compact()).to_byte_array();
@@ -2144,12 +2206,7 @@ pub fn presign_all_cets_two_inputs(
     user_seed: [u8; 32],
     hp_seed: [u8; 32],
 ) -> Result<Vec<PresignedCet>, TxError> {
-    if fee_sats == 0 {
-        return Err(TxError::InvalidTransaction(
-            "CET grid carries no fee and will not relay; refuse it at              setup, before funding is broadcast against a dead exit"
-                .into(),
-        ));
-    }
+    require_min_relay_fee("CET grid", fee_sats, TWO_INPUT_EXIT_SIGNED_VSIZE)?;
     if user_seed == [0u8; 32] || hp_seed == [0u8; 32] || user_seed == hp_seed {
         return Err(TxError::SigningFailed(
             "master nonce seeds must be nonzero, distinct secret randomness".into(),
@@ -2262,12 +2319,7 @@ pub fn verify_presigned_cets(
     funding_txouts: [&TxOut; 2],
     fee_sats: u64,
 ) -> Result<(), TxError> {
-    if fee_sats == 0 {
-        return Err(TxError::InvalidTransaction(
-            "CET grid carries no fee and will not relay; refuse it before              funding is broadcast against a dead exit"
-                .into(),
-        ));
-    }
+    require_min_relay_fee("CET grid", fee_sats, TWO_INPUT_EXIT_SIGNED_VSIZE)?;
     if announcement.oracle_xonly == announcement.nonce_xonly {
         return Err(TxError::InvalidKeys(
             "oracle announcement nonce equals the oracle key; use a fresh nonce".into(),
@@ -2431,12 +2483,11 @@ pub fn complete_presigned_cet(
             expected.step
         )));
     }
-    if cet.fee_sats == 0 {
-        return Err(TxError::InvalidTransaction(format!(
-            "step {} CET carries no fee and will not relay",
-            expected.step
-        )));
-    }
+    require_min_relay_fee(
+        &format!("step {} CET", expected.step),
+        cet.fee_sats,
+        estimated_signed_vsize(&cet.tx, &[66, 66]),
+    )?;
     for output in cet.tx.output.iter() {
         if output.value.to_sat() <= P2TR_DUST_SATS {
             return Err(TxError::InvalidTransaction(format!(
@@ -2572,12 +2623,11 @@ pub fn verify_completed_cet(
                 expected_payout.step
             ))
         })?;
-    if cet_fee_sats(&expected, fee_sats) == 0 {
-        return Err(TxError::InvalidTransaction(format!(
-            "step {} CET carries no fee and will not relay",
-            expected.step
-        )));
-    }
+    require_min_relay_fee(
+        &format!("step {} CET", expected.step),
+        cet_fee_sats(&expected, fee_sats),
+        tx.vsize() as u64,
+    )?;
     let rebuilt = cet_tx_two_inputs(
         user_funding_outpoint,
         hp_funding_outpoint,
@@ -2623,11 +2673,11 @@ pub fn verify_completed_refund(
     expected_hp_fee_sats: u64,
 ) -> Result<(), TxError> {
     check_party_keys(terms, user_pk, hp_pk, &funding_txouts)?;
-    if expected_user_fee_sats + expected_hp_fee_sats == 0 {
-        return Err(TxError::InvalidTransaction(
-            "refund carries no fee and will not relay".into(),
-        ));
-    }
+    require_min_relay_fee(
+        "joint refund",
+        expected_user_fee_sats.saturating_add(expected_hp_fee_sats),
+        TWO_INPUT_EXIT_SIGNED_VSIZE,
+    )?;
     let rebuilt = refund_tx_two_inputs(
         terms,
         user_funding_outpoint,
@@ -2669,11 +2719,11 @@ pub fn verify_completed_partial_refund(
     expected_fee_sats: u64,
 ) -> Result<(), TxError> {
     check_party_keys(terms, user_pk, hp_pk, &[funding_txout])?;
-    if expected_fee_sats == 0 {
-        return Err(TxError::InvalidTransaction(
-            "partial refund carries no fee and will not relay".into(),
-        ));
-    }
+    require_min_relay_fee(
+        "partial refund",
+        expected_fee_sats,
+        PARTIAL_REFUND_SIGNED_VSIZE,
+    )?;
     let rebuilt = partial_refund_tx(
         terms,
         expected_side,
@@ -2758,26 +2808,34 @@ impl VaultSetupParams {
     /// section 4.3 timeout, and every transaction of the exchange
     /// buildable under the agreed fees.
     fn validate(&self) -> Result<(PublicKey, PublicKey), TxError> {
-        // Every exit of the exchange must relay as signed. The
-        // completion gates already refuse a zero fee, but by then
-        // funding is locked in the 2-of-2 and the dead exit is the
-        // only one there is; refuse here, before any nonce exists
-        // (and on decode, before a stored dead set is trusted).
-        for (what, fee) in [
-            ("CET grid", self.cet_fee_sats),
+        // Every exit of the exchange must relay as signed, at or
+        // above the minimum relay fee rate for its signed size —
+        // a merely nonzero fee (1 sat on a 212 vB CET) is as dead
+        // as a zero fee. The completion gates refuse it too, but
+        // by then funding is locked in the 2-of-2 and the dead
+        // exit is the only one there is; refuse here, before any
+        // nonce exists (and on decode, before a stored dead set
+        // is trusted).
+        for (what, fee, vsize) in [
+            ("CET grid", self.cet_fee_sats, TWO_INPUT_EXIT_SIGNED_VSIZE),
             (
                 "joint refund",
                 self.refund_user_fee_sats
                     .saturating_add(self.refund_hp_fee_sats),
+                TWO_INPUT_EXIT_SIGNED_VSIZE,
             ),
-            ("user partial refund", self.partial_refund_user_fee_sats),
-            ("HP partial refund", self.partial_refund_hp_fee_sats),
+            (
+                "user partial refund",
+                self.partial_refund_user_fee_sats,
+                PARTIAL_REFUND_SIGNED_VSIZE,
+            ),
+            (
+                "HP partial refund",
+                self.partial_refund_hp_fee_sats,
+                PARTIAL_REFUND_SIGNED_VSIZE,
+            ),
         ] {
-            if fee == 0 {
-                return Err(TxError::InvalidTransaction(format!(
-                    "{what} carries no fee and will not relay; refuse the                      setup before funding is broadcast against a dead exit"
-                )));
-            }
+            require_min_relay_fee(what, fee, vsize)?;
         }
         if self.announcement.oracle_xonly == self.announcement.nonce_xonly {
             return Err(TxError::InvalidKeys(
@@ -5782,11 +5840,11 @@ mod tests {
         let terms = canonical_terms();
         let (user_funding, hp_funding) = side_fundings();
         let announcement = crate::oracle::announce(&secret(3), &secret(5));
-        let presigned = presign_canonical_grid(200);
+        let presigned = presign_canonical_grid(212);
         assert_eq!(presigned.len(), CET_COUNT);
         for (i, cet) in presigned.iter().enumerate() {
             assert_eq!(cet.payout.step, i as u32);
-            assert_eq!(cet.fee_sats, cet_fee_sats(&cet.payout, 200));
+            assert_eq!(cet.fee_sats, cet_fee_sats(&cet.payout, 212));
             assert_eq!(cet.tx.input.len(), 2);
             // Every CET in the grid relays: nonzero fee, no dust
             // or zero-value output, outputs + fee conserve 2C.
@@ -5804,15 +5862,15 @@ mod tests {
         }
         // Floor CET: HP share 0, so the waterfall takes the fee
         // from the user's share and omits the HP output — one
-        // output of 2C - 200 that relays, instead of a zero-fee
+        // output of 2C - 212 that relays, instead of a zero-fee
         // CET with a zero-value output that never could.
-        assert_eq!(presigned[0].fee_sats, 200);
+        assert_eq!(presigned[0].fee_sats, 212);
         assert_eq!(presigned[0].tx.output.len(), 1);
         assert_eq!(
             presigned[0].tx.output[0].value.to_sat(),
-            presigned[0].payout.user_sats - 200
+            presigned[0].payout.user_sats - 212
         );
-        assert_eq!(presigned[120].fee_sats, 200);
+        assert_eq!(presigned[120].fee_sats, 212);
         assert_eq!(
             presigned[120].tx.output[0].value.to_sat(),
             presigned[120].payout.user_sats
@@ -5828,7 +5886,7 @@ mod tests {
             funding_outpoint(),
             hp_funding_outpoint(),
             [&user_funding, &hp_funding],
-            200,
+            212,
         )
         .expect("received set verifies");
 
@@ -5866,7 +5924,7 @@ mod tests {
         let terms = canonical_terms();
         let (user_funding, hp_funding) = side_fundings();
         let announcement = crate::oracle::announce(&secret(3), &secret(5));
-        let presigned = presign_canonical_grid(200);
+        let presigned = presign_canonical_grid(212);
         let verify = |set: &[PresignedCet]| {
             verify_presigned_cets(
                 set,
@@ -5877,7 +5935,7 @@ mod tests {
                 funding_outpoint(),
                 hp_funding_outpoint(),
                 [&user_funding, &hp_funding],
-                200,
+                212,
             )
         };
         // One CET missing: that outcome could not settle.
@@ -5908,7 +5966,7 @@ mod tests {
             funding_outpoint(),
             hp_funding_outpoint(),
             [&user_funding, &hp_funding],
-            200,
+            212,
         )
         .is_err());
         // A set pre-signed over foreign funding outpoints: the
@@ -5935,7 +5993,7 @@ mod tests {
             foreign_user,
             foreign_hp,
             [&user_funding, &hp_funding],
-            200,
+            212,
         )
         .is_err());
         // The agreed outpoints swapped: input order is part of
@@ -5949,7 +6007,7 @@ mod tests {
             hp_funding_outpoint(),
             funding_outpoint(),
             [&user_funding, &hp_funding],
-            200,
+            212,
         )
         .is_err());
         // One side foreign, the other agreed.
@@ -5962,7 +6020,7 @@ mod tests {
             funding_outpoint(),
             foreign_hp,
             [&user_funding, &hp_funding],
-            200,
+            212,
         )
         .is_err());
     }
@@ -5984,7 +6042,7 @@ mod tests {
                 funding_outpoint(),
                 hp_funding_outpoint(),
                 funding,
-                200,
+                212,
                 user_seed,
                 hp_seed,
             )
@@ -6033,9 +6091,9 @@ mod tests {
         let terms = canonical_terms();
         let (user_funding, hp_funding) = side_fundings();
         let announcement = crate::oracle::announce(&secret(3), &secret(5));
-        let presigned = presign_canonical_grid(200);
+        let presigned = presign_canonical_grid(212);
         // +10% step: user 10,101,010 / HP 12,121,212 minus the
-        // 200-sat fee from the HP share.
+        // 212-sat fee from the HP share.
         let cet = &presigned[120];
         let s = attestation_secret(&terms, &cet.payout);
         let tx = complete_presigned_cet(
@@ -6051,7 +6109,7 @@ mod tests {
         )
         .expect("attested CET completes");
         assert_eq!(tx.output[0].value.to_sat(), 10_101_010);
-        assert_eq!(tx.output[1].value.to_sat(), 12_121_212 - 200);
+        assert_eq!(tx.output[1].value.to_sat(), 12_121_212 - 212);
         assert_eq!(tx.vsize(), 212);
         // Both witnesses are 64-byte key-path signatures verifying
         // against the tweaked aggregate key and their sighashes.
@@ -6079,7 +6137,7 @@ mod tests {
         let terms = canonical_terms();
         let (user_funding, hp_funding) = side_fundings();
         let announcement = crate::oracle::announce(&secret(3), &secret(5));
-        let presigned = presign_canonical_grid(200);
+        let presigned = presign_canonical_grid(212);
         let complete = |cet: &PresignedCet, s: &[u8; 32]| {
             complete_presigned_cet(
                 cet,
@@ -6159,12 +6217,12 @@ mod tests {
         )
         .is_err());
         // Floor CET completes under the waterfall: single user
-        // output of 2C - 200, relayable, witnesses verify.
+        // output of 2C - 212, relayable, witnesses verify.
         let floor = &presigned[0];
         let floor_s = attestation_secret(&terms, &floor.payout);
         let floor_tx = complete(floor, &floor_s).expect("floor CET completes");
         assert_eq!(floor_tx.output.len(), 1);
-        assert_eq!(floor_tx.output[0].value.to_sat(), 22_222_222 - 200);
+        assert_eq!(floor_tx.output[0].value.to_sat(), 22_222_222 - 212);
         assert_eq!(floor_tx.vsize(), 169);
         // A zero-fee CET still refuses at completion: the setup
         // gates now refuse to pre-sign one, so build it through the
@@ -6215,10 +6273,10 @@ mod tests {
             hp_funding_outpoint: hp_funding_outpoint(),
             user_funding_txout: user_funding,
             hp_funding_txout: hp_funding,
-            cet_fee_sats: 200,
+            cet_fee_sats: 212,
             refund_locktime: 400_000,
-            refund_user_fee_sats: 100,
-            refund_hp_fee_sats: 100,
+            refund_user_fee_sats: 106,
+            refund_hp_fee_sats: 106,
             partial_refund_user_fee_sats: 200,
             partial_refund_hp_fee_sats: 200,
             current_height: SETUP_HEIGHT,
@@ -6233,15 +6291,27 @@ mod tests {
         // receiving verification, storage and the two-party session
         // all accepted one — funding could be broadcast against a
         // CET grid / refund / partial refund that can never relay,
-        // leaving the timelock (or nothing) as the only exit.
+        // leaving the timelock (or nothing) as the only exit. A
+        // merely nonzero fee is the same dead exit (premise check
+        // 2026-12-14: a 1-sat CET fee passed every gate), so each
+        // case below also runs one satoshi under the minimum relay
+        // fee for the exit's signed size: 212 vB CET grid and
+        // joint refund, 111 vB partial refunds, at 1 sat/vB.
         for zero in [
             |p: &mut VaultSetupParams| p.cet_fee_sats = 0,
+            |p: &mut VaultSetupParams| p.cet_fee_sats = 211,
             |p: &mut VaultSetupParams| {
                 p.refund_user_fee_sats = 0;
                 p.refund_hp_fee_sats = 0;
             },
+            |p: &mut VaultSetupParams| {
+                p.refund_user_fee_sats = 105;
+                p.refund_hp_fee_sats = 106;
+            },
             |p: &mut VaultSetupParams| p.partial_refund_user_fee_sats = 0,
+            |p: &mut VaultSetupParams| p.partial_refund_user_fee_sats = 110,
             |p: &mut VaultSetupParams| p.partial_refund_hp_fee_sats = 0,
+            |p: &mut VaultSetupParams| p.partial_refund_hp_fee_sats = 110,
         ] {
             let mut params = setup_params();
             zero(&mut params);
@@ -6250,7 +6320,7 @@ mod tests {
         // One side carrying the whole joint-refund fee still relays.
         let mut params = setup_params();
         params.refund_user_fee_sats = 0;
-        params.refund_hp_fee_sats = 200;
+        params.refund_hp_fee_sats = 212;
         assert!(begin_vault_signing(VaultSide::User, &secret(1), params, [0x71; 32]).is_ok());
 
         // The both-secrets grid helper and its receiving gate refuse
@@ -6271,7 +6341,7 @@ mod tests {
             [0x52; 32],
         )
         .is_err());
-        let presigned = presign_canonical_grid(200);
+        let presigned = presign_canonical_grid(212);
         assert!(verify_presigned_cets(
             &presigned,
             &announcement,
@@ -6334,9 +6404,9 @@ mod tests {
         .expect("attested CET completes");
         assert_eq!(completed.vsize(), 212);
         assert_eq!(completed.output[0].value.to_sat(), 10_101_010);
-        assert_eq!(completed.output[1].value.to_sat(), 12_121_212 - 200);
+        assert_eq!(completed.output[1].value.to_sat(), 12_121_212 - 212);
 
-        // Joint refund: C - 100 back per side at the locktime.
+        // Joint refund: C - 106 back per side at the locktime.
         let refund_tx = complete_signed_refund(
             &refund,
             &terms,
@@ -6346,15 +6416,15 @@ mod tests {
             hp_funding_outpoint(),
             [&user_funding, &hp_funding],
             400_000,
-            100,
-            100,
+            106,
+            106,
         )
         .expect("joint refund completes");
         assert_eq!(refund_tx.lock_time.to_consensus_u32(), 400_000);
         assert!(refund_tx
             .output
             .iter()
-            .all(|o| o.value.to_sat() == terms.collateral_sats - 100));
+            .all(|o| o.value.to_sat() == terms.collateral_sats - 106));
 
         // Partial refunds: each side's own C - 200, one input.
         for (partial, side, outpoint, txout) in [
@@ -6582,7 +6652,7 @@ mod tests {
         // The reloaded set completes exactly like the in-process
         // one: attested +10% CET, joint refund, partial refunds.
         let loaded = decode_presigned_setup(&stored, &terms).expect("reload stored setup");
-        assert_eq!(loaded.params.cet_fee_sats, 200);
+        assert_eq!(loaded.params.cet_fee_sats, 212);
         assert_eq!(loaded.params.refund_locktime, 400_000);
         assert_eq!(loaded.presigned.len(), CET_COUNT);
         let (user_funding, hp_funding) = side_fundings();
@@ -6601,7 +6671,7 @@ mod tests {
         .expect("attested CET completes from the reloaded set");
         assert_eq!(completed.vsize(), 212);
         assert_eq!(completed.output[0].value.to_sat(), 10_101_010);
-        assert_eq!(completed.output[1].value.to_sat(), 12_121_212 - 200);
+        assert_eq!(completed.output[1].value.to_sat(), 12_121_212 - 212);
         let refund_tx = complete_signed_refund(
             &loaded.refund,
             &terms,
@@ -6611,8 +6681,8 @@ mod tests {
             loaded.params.hp_funding_outpoint,
             [&user_funding, &hp_funding],
             400_000,
-            100,
-            100,
+            106,
+            106,
         )
         .expect("joint refund completes from the reloaded set");
         assert_eq!(refund_tx.lock_time.to_consensus_u32(), 400_000);
@@ -6996,8 +7066,13 @@ mod tests {
             side_funding_psbt(&terms, VaultSide::User, inputs, change, fee)
         };
         assert!(build(std::slice::from_ref(&input), &change_script(0x33), 500).is_ok());
-        // Zero fee would not relay.
+        // Zero fee would not relay — and neither would a merely
+        // nonzero one: this shape (one P2WPKH input, P2TR funding
+        // output + P2TR change) measures 165 vB signed, so the
+        // 1 sat/vB floor is 165 sats and 164 refuses.
         assert!(build(std::slice::from_ref(&input), &change_script(0x33), 0).is_err());
+        assert!(build(std::slice::from_ref(&input), &change_script(0x33), 164).is_err());
+        assert!(build(std::slice::from_ref(&input), &change_script(0x33), 165).is_ok());
         // Short side, duplicate UTXO, no inputs.
         let short = owned_p2wpkh_input(&secret(11), 0x54, terms.collateral_sats);
         assert!(build(std::slice::from_ref(&short), &change_script(0x33), 500).is_err());
@@ -7120,7 +7195,7 @@ mod tests {
         // CET: the +10% step completed from the attestation verifies
         // as the expected step at the agreed fee, and only there.
         let announcement = crate::oracle::announce(&secret(3), &secret(5));
-        let presigned = presign_canonical_grid(200);
+        let presigned = presign_canonical_grid(212);
         let cet = &presigned[120];
         let s = attestation_secret(&terms, &cet.payout);
         let completed_cet = complete_presigned_cet(
@@ -7148,38 +7223,38 @@ mod tests {
                 fee,
             )
         };
-        verify_cet(&completed_cet, &cet.payout, 200).expect("completed CET verifies");
+        verify_cet(&completed_cet, &cet.payout, 212).expect("completed CET verifies");
         // Neighbouring step, wrong fee, and zero fee all refuse.
-        assert!(verify_cet(&completed_cet, &presigned[121].payout, 200).is_err());
+        assert!(verify_cet(&completed_cet, &presigned[121].payout, 212).is_err());
         assert!(verify_cet(&completed_cet, &cet.payout, 201).is_err());
         assert!(verify_cet(&completed_cet, &cet.payout, 0).is_err());
         // One satoshi moved between outputs.
         let mut moved = completed_cet.clone();
         moved.output[0].value = Amount::from_sat(moved.output[0].value.to_sat() + 1);
         moved.output[1].value = Amount::from_sat(moved.output[1].value.to_sat() - 1);
-        assert!(verify_cet(&moved, &cet.payout, 200).is_err());
+        assert!(verify_cet(&moved, &cet.payout, 212).is_err());
         // Unsigned, half-signed, corrupted, swapped and 65-byte
         // (weaker-sighash) witnesses all refuse.
         let mut unsigned = completed_cet.clone();
         unsigned.input[0].witness = bitcoin::Witness::new();
         unsigned.input[1].witness = bitcoin::Witness::new();
-        assert!(verify_cet(&unsigned, &cet.payout, 200).is_err());
+        assert!(verify_cet(&unsigned, &cet.payout, 212).is_err());
         let mut half = completed_cet.clone();
         half.input[1].witness = bitcoin::Witness::new();
-        assert!(verify_cet(&half, &cet.payout, 200).is_err());
+        assert!(verify_cet(&half, &cet.payout, 212).is_err());
         let mut corrupted = completed_cet.clone();
         let mut bad = corrupted.input[0].witness[0].to_vec();
         bad[40] ^= 1;
         corrupted.input[0].witness = bitcoin::Witness::from_slice(&[bad]);
-        assert!(verify_cet(&corrupted, &cet.payout, 200).is_err());
+        assert!(verify_cet(&corrupted, &cet.payout, 212).is_err());
         let mut swapped = completed_cet.clone();
         swapped.input.swap(0, 1);
-        assert!(verify_cet(&swapped, &cet.payout, 200).is_err());
+        assert!(verify_cet(&swapped, &cet.payout, 212).is_err());
         let mut sighash_byte = completed_cet.clone();
         let mut long = sighash_byte.input[0].witness[0].to_vec();
         long.push(0x03); // SIGHASH_SINGLE
         sighash_byte.input[0].witness = bitcoin::Witness::from_slice(&[long]);
-        assert!(verify_cet(&sighash_byte, &cet.payout, 200).is_err());
+        assert!(verify_cet(&sighash_byte, &cet.payout, 212).is_err());
 
         // Joint refund: verifies at the agreed locktime and fees.
         let refund = signed_canonical_refund(400_000, 106);
@@ -7238,7 +7313,7 @@ mod tests {
             funding_outpoint(),
             &user_funding,
             400_000,
-            106,
+            111,
             SETUP_HEIGHT,
             SETUP_NOW,
             [0x61; 32],
@@ -7254,7 +7329,7 @@ mod tests {
             funding_outpoint(),
             &user_funding,
             400_000,
-            106,
+            111,
         )
         .expect("partial refund completes");
         let verify_partial = |tx: &Transaction, side: VaultSide, locktime: u32, fee: u64| {
@@ -7270,20 +7345,20 @@ mod tests {
                 fee,
             )
         };
-        verify_partial(&completed_partial, VaultSide::User, 400_000, 106)
+        verify_partial(&completed_partial, VaultSide::User, 400_000, 111)
             .expect("completed partial refund verifies");
-        assert!(verify_partial(&completed_partial, VaultSide::Hp, 400_000, 106).is_err());
+        assert!(verify_partial(&completed_partial, VaultSide::Hp, 400_000, 111).is_err());
         assert!(verify_partial(&completed_partial, VaultSide::User, 399_999, 106).is_err());
         assert!(verify_partial(&completed_partial, VaultSide::User, 400_000, 0).is_err());
         let mut redirected = completed_partial.clone();
         redirected.output[0].script_pubkey =
             payout_script_pubkey(&terms.hp_pubkey).expect("payout script");
-        assert!(verify_partial(&redirected, VaultSide::User, 400_000, 106).is_err());
+        assert!(verify_partial(&redirected, VaultSide::User, 400_000, 111).is_err());
         let mut corrupted_partial = completed_partial.clone();
         let mut bad = corrupted_partial.input[0].witness[0].to_vec();
         bad[40] ^= 1;
         corrupted_partial.input[0].witness = bitcoin::Witness::from_slice(&[bad]);
-        assert!(verify_partial(&corrupted_partial, VaultSide::User, 400_000, 106).is_err());
+        assert!(verify_partial(&corrupted_partial, VaultSide::User, 400_000, 111).is_err());
     }
 
     #[test]

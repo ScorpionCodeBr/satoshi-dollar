@@ -44,5 +44,6 @@ pub use tx::{
     verify_presigned_setup_against_existing, verify_side_funding_psbt,
     verify_signed_partial_refund, verify_signed_refund, FundingInput, PresignedCet, PresignedSetup,
     SideFundingPlan, SignedPartialRefund, SignedRefund, TxError, VaultPartialSignatures,
-    VaultPubNonces, VaultSetupParams, VaultSide, VaultSigningSession, SETUP_SIGNING_COUNT,
+    VaultPubNonces, VaultSetupParams, VaultSide, VaultSigningSession, MIN_RELAY_FEE_SAT_PER_VB,
+    PARTIAL_REFUND_SIGNED_VSIZE, SETUP_SIGNING_COUNT, TWO_INPUT_EXIT_SIGNED_VSIZE,
 };
