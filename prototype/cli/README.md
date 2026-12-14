@@ -36,6 +36,7 @@ python3 satd.py --signet-source public-api broadcast \
     --raw-hex <signed raw tx hex> --expect-txid <verified txid>
 python3 satd.py --signet-source public-api signet-balance \
     [--require-sats N] <tb1... address> [<tb1... address> ...]
+python3 satd.py --signet-source public-api signet-tip
 ```
 
 `broadcast` is the one network-writing command (WP5): it submits
@@ -64,6 +65,17 @@ balance, then refuses unless each address holds at least N
 confirmed sats (collateral plus funding fee per side). Public
 API only, chosen explicitly: the local node cannot sync, so a
 node balance would be a stale zero. No ledger is loaded.
+
+`signet-tip` is the WP5 chain-clock read (RUNBOOK section 5
+step 2): `{height, hash, block_timestamp, mediantime, now}`
+from the pinned public API, the pair the refund locktime is
+derived from. Tip height, tip hash, and that hash's block must
+agree (same height, fresh not-future timestamp), and the
+height is re-read last so a block arriving mid-read refuses
+for a rerun. Public API only, chosen explicitly: a locktime
+derived from the local node's block-0 height is already past
+on the real chain, so the joint refund would be spendable as
+soon as funding confirms. No ledger is loaded.
 
 States are exactly the spec section 2 machine
 (`PROPOSED -> FUNDED -> ACTIVE -> SETTLING -> SETTLED`, with

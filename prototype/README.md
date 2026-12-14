@@ -728,6 +728,20 @@ prototype/
   the readiness refusal naming both shortfalls, and a funded
   address spent entirely in the mempool cross-checking exactly.
   WP5 itself still needs faucet coins.
+- **Chain-clock gate: done 2026-12-14** (`cli/satd.py
+  signet-tip`, 122 CLI tests). WP5 setup derives the refund
+  locktime from `(current_height, now)` and every Rust gate
+  validates against the height it is handed, but no tool read
+  that height -- a manual curl nothing checked, or the local
+  node's block 0, from which the locktime is already past on
+  the real chain and the joint refund spendable as soon as
+  funding confirms. `signet-tip` samples `now`, cross-checks
+  tip height / tip hash / that hash's block (same height,
+  fresh not-future timestamp), and re-reads the height so a
+  block arriving mid-read refuses for a rerun. Public API
+  only, explicit. Live-checked: height 335111, block
+  timestamp 143 s before `now`, both WP5 wallets 0/0. WP5
+  itself still needs faucet coins.
 
 ## Build and test
 

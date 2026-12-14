@@ -3,7 +3,14 @@
 
 Commands: propose, fund, activate, accrue-stability-fee, settle,
 roll, redeem, seed-fund, gap-default, cancel, status, broadcast,
-signet-balance. signet-balance is the WP5 readiness read: both
+signet-balance, signet-tip. signet-tip is the WP5 chain-clock
+read: the current Signet height and wall-clock time as one
+cross-checked pair, the inputs the Rust refund-locktime
+derivation is validated against (explicit --signet-source
+public-api only; the local node sits at block 0, and a locktime
+derived from that height is already past on the real chain, so
+the refund would be spendable immediately). signet-balance is
+the WP5 readiness read: both
 wallets' confirmed spendable balance and UTXOs from the pinned
 public Signet API (explicit --signet-source public-api only; the
 local node cannot sync, so a node balance would read a stale
@@ -700,6 +707,102 @@ def _signet_balance(address):
     }
 
 
+# A tip block older than this is a stale source, not a chain
+# clock: Signet targets a block every 10 minutes, so two days is
+# ~288 missed blocks. A stale height paired with a fresh `now`
+# derives a refund locktime the real chain has already passed.
+_MAX_TIP_AGE_SECONDS = 2 * 24 * 3600
+# Consensus allows a block timestamp at most 2 hours ahead of
+# network-adjusted time; anything further is not this chain now.
+_MAX_TIP_FUTURE_SECONDS = 2 * 3600
+
+
+def _signet_tip(now=None):
+    """The Signet chain clock {height, hash, block_timestamp,
+    mediantime, now} from the pinned public API, cross-checked,
+    or a clean refusal.
+
+    Premise check 2026-12-14: WP5 setup derives the refund
+    locktime from (current_height, now) -- VaultTerms::
+    refund_locktime_height -- and every Rust sign/verify gate
+    validates the locktime against the current_height it is
+    handed, so a wrong height defeats the gates instead of
+    tripping them. The runbook said "derive from the current
+    Signet height" with no tool to read it: a manual curl
+    nothing checked, or worse the local node's height (block 0
+    on this machine, WP1_ENVIRONMENT.md section 5), from which
+    the derived locktime is already past on the real chain and
+    the joint refund is spendable the moment funding confirms --
+    either side unwinds instead of settling. This read pairs
+    the height with the wall clock sampled before the requests,
+    and cross-checks three answers against each other: the tip
+    height, the tip hash, and that hash's block (which must name
+    the hash and the same height, with a fresh, not-future
+    timestamp); the height is re-read last, so a block arriving
+    mid-read refuses for a rerun instead of pairing a height
+    with a `now` from before it existed. Live-checked
+    2026-12-14: height 335111, block timestamp 143 s before
+    `now`."""
+    if now is None:
+        now = int(time.time())
+    if type(now) is not int or now <= 0:
+        raise LedgerError(f"chain-clock now must be a positive "
+                          f"integer, not {now!r}")
+    height = _public_tip_height()
+    block_hash = _public_api_get(
+        "/blocks/tip/hash", "text/plain").strip()
+    if not _TXID_TEXT.fullmatch(block_hash):
+        raise LedgerError(
+            f"public Signet API reported malformed tip hash "
+            f"{block_hash[:100]!r}")
+    block = _public_api_get_json(f"/block/{block_hash}")
+    if block.get("id") != block_hash:
+        raise LedgerError(
+            f"public Signet API answered block "
+            f"{block.get('id')!r} for requested tip hash "
+            f"{block_hash}")
+    block_height = block.get("height")
+    if type(block_height) is not int \
+            or block_height != height:
+        raise LedgerError(
+            f"public Signet API tip height {height} does not "
+            f"match tip block {block_hash} at height "
+            f"{block_height!r}; refusing inconsistent evidence")
+    if not 0 < height < 500_000_000:
+        raise LedgerError(
+            f"public Signet API tip height {height} is outside "
+            f"the height-locktime range; refusing it as a chain "
+            f"clock")
+    times = {}
+    for field in ("timestamp", "mediantime"):
+        value = block.get(field)
+        if type(value) is not int or value <= 0 \
+                or value > now + _MAX_TIP_FUTURE_SECONDS:
+            raise LedgerError(
+                f"public Signet API tip block {field} "
+                f"{value!r} is not a plausible chain time at "
+                f"now {now}; refusing inconsistent evidence")
+        times[field] = value
+    if times["timestamp"] < now - _MAX_TIP_AGE_SECONDS:
+        raise LedgerError(
+            f"public Signet API tip block timestamp "
+            f"{times['timestamp']} is over "
+            f"{_MAX_TIP_AGE_SECONDS} seconds before now {now}; "
+            f"a stale tip is not a chain clock")
+    if _public_tip_height() != height:
+        raise LedgerError(
+            f"Signet tip moved past height {height} during the "
+            f"read; rerun for a height paired with a fresh now")
+    return {
+        "height": height,
+        "hash": block_hash,
+        "block_timestamp": times["timestamp"],
+        "mediantime": times["mediantime"],
+        "now": now,
+        "source": "public-api",
+    }
+
+
 def _signet_tx(txid, source="node"):
     _require_txid(txid)
     if source == "public-api":
@@ -1333,6 +1436,11 @@ def main(argv=None):
                         "collateral plus funding fee each side "
                         "must lock")
 
+    sub.add_parser(
+        "signet-tip",
+        help="the Signet chain clock (height + now, cross-"
+             "checked) the refund locktime is derived from")
+
     args = parser.parse_args(argv)
     try:
         if args.cmd == "broadcast":
@@ -1342,6 +1450,23 @@ def main(argv=None):
             # still happens only via fund/settle read-back.
             _print(_broadcast(args.raw_hex, args.expect_txid,
                               args.signet_source))
+            return 0
+        if args.cmd == "signet-tip":
+            # No ledger either: a chain-clock read. Public API
+            # only, chosen explicitly -- the local node sits at
+            # block 0, and a refund locktime derived from that
+            # height is already past on the real chain, so the
+            # joint refund would be spendable as soon as funding
+            # confirms; never substituted silently.
+            if args.signet_source != "public-api":
+                raise LedgerError(
+                    "signet-tip reads the pinned public Signet "
+                    "API only; pass --signet-source public-api "
+                    "before the subcommand (the local node "
+                    "cannot sync, so its height would derive a "
+                    "refund locktime already past on the real "
+                    "chain)")
+            _print(_signet_tip())
             return 0
         if args.cmd == "signet-balance":
             # No ledger either: a readiness read. Public API

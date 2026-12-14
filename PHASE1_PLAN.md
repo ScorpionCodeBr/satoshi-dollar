@@ -1396,6 +1396,29 @@ tests. WP5 itself still needs faucet coins (environment
 check green 2026-12-14; node at Signet block 0,
 `satd-user` / `satd-hp` loaded, balances 0 sats both sides).
 
+**Chain-clock gate DONE 2026-12-14**
+(`prototype/cli/satd.py` `signet-tip`): premise finding — WP5
+setup derives the refund locktime from `(current_height, now)`
+(`VaultTerms::refund_locktime_height`) and every Rust sign/verify
+gate validates the locktime against the `current_height` it is
+handed, but no tool read that height: the runbook said "derive
+from the current Signet height", leaving a manual curl nothing
+checked — or the local node's height (block 0 here), from which
+the derived locktime is already past on the real chain and the
+joint refund is spendable as soon as funding confirms, so either
+side unwinds instead of settling. `signet-tip` (pinned public
+API only, explicit `--signet-source public-api`; the node source
+refuses) samples `now` before the requests and cross-checks the
+tip height, the tip hash, and that hash's block against each
+other — the block must name the hash and the same height, with a
+fresh (≤2 days), not-future (≤2 hours, the consensus bound)
+timestamp — then re-reads the height, so a block arriving
+mid-read refuses for a rerun instead of pairing a height with a
+`now` from before it existed. Live-checked 2026-12-14: height
+335111, block timestamp 143 s before `now`; both WP5 wallets
+re-checked 0/0. 122 CLI tests (was 119). WP5 itself still needs
+faucet coins.
+
 ### WP6 — Gap-crash and insurance-fund draw demonstration
 
 Demonstrate the failure path that the fund exists for, on the local ledger

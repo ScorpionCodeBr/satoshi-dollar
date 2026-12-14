@@ -3532,5 +3532,117 @@ class TestSignetBalance(unittest.TestCase):
             restore()
 
 
+class TestSignetTip(unittest.TestCase):
+    """Premise check 2026-12-14: WP5 setup derives the refund
+    locktime from (current_height, now) and every Rust gate
+    validates against the height it is handed, but no tool read
+    that height -- a manual curl nothing checked, or the local
+    node's block 0, from which the locktime is already past on
+    the real chain and the joint refund spendable as soon as
+    funding confirms. signet-tip pairs height with a sampled
+    now and cross-checks tip height, tip hash, and that hash's
+    block against each other. Live-checked the same day: height
+    335111, block timestamp 143 s before now."""
+
+    NOW = 1_797_244_573
+    HASH = "00" * 31 + "ab"
+
+    def serve(self, heights, block, block_hash=None):
+        """heights: successive /blocks/tip/height answers."""
+        saved = (satd_mod._public_api_get,
+                 satd_mod._public_api_get_json)
+        answers = iter(heights)
+
+        def get(path, content_type):
+            if path == "/blocks/tip/height":
+                return str(next(answers))
+            self.assertEqual(path, "/blocks/tip/hash")
+            return (block_hash or self.HASH) + "\n"
+
+        def get_json(path):
+            self.assertEqual(path, "/block/" + self.HASH)
+            return block
+
+        satd_mod._public_api_get = get
+        satd_mod._public_api_get_json = get_json
+
+        def restore():
+            satd_mod._public_api_get = saved[0]
+            satd_mod._public_api_get_json = saved[1]
+        return restore
+
+    def block(self, **over):
+        block = {"id": self.HASH, "height": 335_111,
+                 "timestamp": self.NOW - 143,
+                 "mediantime": self.NOW - 3_579}
+        block.update(over)
+        return block
+
+    def test_tip_pair_cross_checks(self):
+        restore = self.serve([335_111, 335_111], self.block())
+        try:
+            tip = satd_mod._signet_tip(now=self.NOW)
+            self.assertEqual(tip["height"], 335_111)
+            self.assertEqual(tip["hash"], self.HASH)
+            self.assertEqual(tip["now"], self.NOW)
+            self.assertEqual(tip["block_timestamp"],
+                             self.NOW - 143)
+        finally:
+            restore()
+
+    def test_inconsistent_answers_refuse(self):
+        cases = [
+            # Block names another hash / another height.
+            ([335_111], self.block(id="cd" * 32), None),
+            ([335_111], self.block(height=335_110), None),
+            ([335_111], self.block(height=True), None),
+            # Height outside the locktime range.
+            ([0], self.block(height=0), None),
+            ([500_000_000],
+             self.block(height=500_000_000), None),
+            # Future / stale / malformed chain times.
+            ([335_111],
+             self.block(timestamp=self.NOW + 7_201), None),
+            ([335_111],
+             self.block(timestamp=self.NOW - 172_801), None),
+            ([335_111], self.block(mediantime="soon"), None),
+            # Malformed tip hash never reaches the block read.
+            ([335_111], self.block(), "not-a-hash"),
+            # Tip moved during the read: no stale pairing.
+            ([335_111, 335_112], self.block(), None),
+        ]
+        for heights, block, block_hash in cases:
+            restore = self.serve(heights, block, block_hash)
+            try:
+                with self.assertRaises(
+                        ledger_mod.LedgerError,
+                        msg=repr((heights, block, block_hash))):
+                    satd_mod._signet_tip(now=self.NOW)
+            finally:
+                restore()
+
+    def test_cli_source_gate(self):
+        # Node source refuses before any request: never a
+        # block-0 height deriving an already-past locktime.
+        with self.assertRaises(SystemExit) as ctx:
+            satd_mod.main(["signet-tip"])
+        self.assertIn("public-api", str(ctx.exception))
+        restore = self.serve([335_111, 335_111], self.block())
+        saved_time = satd_mod.time.time
+        satd_mod.time.time = lambda: self.NOW
+        try:
+            out = io.StringIO()
+            with contextlib.redirect_stdout(out):
+                rc = satd_mod.main(
+                    ["--signet-source", "public-api",
+                     "signet-tip"])
+            self.assertEqual(rc, 0)
+            self.assertEqual(json.loads(out.getvalue())["height"],
+                             335_111)
+        finally:
+            satd_mod.time.time = saved_time
+            restore()
+
+
 if __name__ == "__main__":
     unittest.main()

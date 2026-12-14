@@ -306,7 +306,15 @@ Once coins exist, in order:
    exit if the counterparty never funds; same locktime as the
    joint refund). Derive that one `refund_locktime` height from
    the current Signet height and wall-clock time
-   (`VaultTerms::refund_locktime_height`): it estimates an unlock
+   (`VaultTerms::refund_locktime_height`), read as one
+   cross-checked pair with the gated chain-clock command
+   (never a manual curl, and never the local node's height --
+   block 0 here derives a locktime already past on the real
+   chain, making the refund spendable as soon as funding
+   confirms): `python3 prototype/cli/satd.py --signet-source
+   public-api signet-tip` prints `{height, hash,
+   block_timestamp, mediantime, now}` after cross-checking tip
+   height, tip hash, and that hash's block. It estimates an unlock
    at maturity + 7 days (spec §4.3), and the sign/verify gates
    refuse a past, early, or far-future height — never pick a
    height by hand. Only then sign each funding transaction in its
