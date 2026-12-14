@@ -40,8 +40,8 @@ pub use tx::{
     taproot_output_key_manual, tweaked_aggregate_pubkey, validate_refund_locktime,
     vault_funding_address, vault_funding_script, vault_internal_key, verify_final_funding_tx_pair,
     verify_final_side_funding_tx, verify_funding_psbt_pair, verify_presigned_cets,
-    verify_side_funding_psbt, verify_signed_partial_refund, verify_signed_refund, FundingInput,
-    PresignedCet, PresignedSetup, SideFundingPlan, SignedPartialRefund, SignedRefund, TxError,
-    VaultPartialSignatures, VaultPubNonces, VaultSetupParams, VaultSide, VaultSigningSession,
-    SETUP_SIGNING_COUNT,
+    verify_presigned_setup_against_existing, verify_side_funding_psbt,
+    verify_signed_partial_refund, verify_signed_refund, FundingInput, PresignedCet, PresignedSetup,
+    SideFundingPlan, SignedPartialRefund, SignedRefund, TxError, VaultPartialSignatures,
+    VaultPubNonces, VaultSetupParams, VaultSide, VaultSigningSession, SETUP_SIGNING_COUNT,
 };

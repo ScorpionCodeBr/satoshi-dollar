@@ -3706,6 +3706,70 @@ pub fn decode_presigned_setup(bytes: &[u8], terms: &VaultTerms) -> Result<Presig
     })
 }
 
+/// Cross-vault setup gate, run before funding a new vault (a roll
+/// successor above all) while earlier vaults' pre-signed setups
+/// are still held. Every receiving gate so far judges one setup
+/// in isolation, so a successor announced under the predecessor's
+/// oracle nonce point verified cleanly on its own: settling both
+/// vaults then publishes two attestation scalars under one nonce
+/// with different challenges (the outcome message binds the vault
+/// id), which recovers the oracle secret — or the oracle's
+/// event-state burn refuses the second attestation and strands
+/// the successor on its refund locktime. A funding outpoint
+/// offered to two vaults is the same shape on the money side:
+/// both grids verify, only one vault's exits can ever confirm.
+/// The candidate must therefore be a distinct vault, announced
+/// under a nonce point no held setup uses (under any oracle key:
+/// a copied nonce point means someone else may hold its secret,
+/// and an attestation under it leaks this oracle's secret to
+/// them), spending funding outpoints no held setup spends. The
+/// held setups are checked against each other too, and every set
+/// is re-verified, so a setup hand-edited after decode is refused
+/// here rather than trusted from its earlier load.
+pub fn verify_presigned_setup_against_existing(
+    candidate: &PresignedSetup,
+    existing: &[PresignedSetup],
+) -> Result<(), TxError> {
+    let all: Vec<&PresignedSetup> = std::iter::once(candidate).chain(existing).collect();
+    for (i, a) in all.iter().enumerate() {
+        for b in &all[i + 1..] {
+            if a.params.terms.vault_id == b.params.terms.vault_id {
+                return Err(TxError::InvalidTransaction(
+                    "two pre-signed setups claim the same vault id; a vault is set up once".into(),
+                ));
+            }
+            if a.params.announcement.nonce_xonly == b.params.announcement.nonce_xonly {
+                return Err(TxError::InvalidKeys(
+                    "two vaults are announced under one oracle nonce point; settling both \
+                     leaks the oracle secret, so each vault needs a fresh announcement"
+                        .into(),
+                ));
+            }
+            for outpoint in [a.params.user_funding_outpoint, a.params.hp_funding_outpoint] {
+                if outpoint == b.params.user_funding_outpoint
+                    || outpoint == b.params.hp_funding_outpoint
+                {
+                    return Err(TxError::InvalidTransaction(
+                        "two vaults spend one funding outpoint; only one vault's exits \
+                         could ever confirm"
+                            .into(),
+                    ));
+                }
+            }
+        }
+    }
+    for setup in all {
+        setup.params.validate()?;
+        verify_setup_set(
+            &setup.params,
+            &setup.presigned,
+            &setup.refund,
+            &setup.partial_refunds,
+        )?;
+    }
+    Ok(())
+}
+
 /// Adaptor-sign one sighash under the Taproot-tweaked aggregate key.
 fn sign_sighash_adaptor(
     user_sk: &SecretKey,
@@ -6343,6 +6407,118 @@ mod tests {
             .expect("partial refund completes from the reloaded set");
             assert_eq!(tx.output[0].value.to_sat(), terms.collateral_sats - 200);
         }
+    }
+
+    #[test]
+    fn cross_vault_setup_gate_refuses_shared_nonce_vault_and_funding() {
+        // Each setup was gated only in isolation, so a roll
+        // successor announced under the predecessor's oracle nonce
+        // point passed every receiving gate: settling both vaults
+        // publishes two attestation scalars under one nonce with
+        // different challenges (the outcome message binds the
+        // vault id) and recovers the oracle secret, or the
+        // oracle's event-state burn refuses the second attestation
+        // and strands the successor on its refund locktime.
+        fn build_setup(params: VaultSetupParams, seed: u8) -> PresignedSetup {
+            let (user_session, user_nonces) =
+                begin_vault_signing(VaultSide::User, &secret(1), params.clone(), [seed; 32])
+                    .expect("user session begins");
+            let (hp_session, hp_nonces) =
+                begin_vault_signing(VaultSide::Hp, &secret(2), params.clone(), [seed + 1; 32])
+                    .expect("HP session begins");
+            let user_partials = user_session.sign(&hp_nonces).expect("user partial-signs");
+            let hp_partials = hp_session.sign(&user_nonces).expect("HP partial-signs");
+            let (presigned, refund, partial_refunds) = aggregate_vault_signatures(
+                &params,
+                &user_nonces,
+                &hp_nonces,
+                &user_partials,
+                &hp_partials,
+            )
+            .expect("setup passes its isolated receiving gates");
+            PresignedSetup {
+                params,
+                presigned,
+                refund,
+                partial_refunds,
+            }
+        }
+        fn successor_params(nonce_secret: u8) -> VaultSetupParams {
+            // The +10% roll successor: fresh entry price, fresh
+            // funding outpoints, same parties and oracle.
+            let base = canonical_terms();
+            let terms = VaultTerms::new(
+                base.user_pubkey,
+                base.hp_pubkey,
+                9_900_000,
+                base.mint_cents,
+                base.created_at,
+            )
+            .expect("successor terms are valid");
+            let side = side_funding_txout(&terms).expect("successor side funding works");
+            let mut params = setup_params();
+            params.announcement = crate::oracle::announce(&secret(3), &secret(nonce_secret));
+            params.terms = terms;
+            params.user_funding_outpoint = OutPoint::new(
+                Txid::from_raw_hash(sha256d::Hash::from_byte_array([0xef; 32])),
+                0,
+            );
+            params.hp_funding_outpoint = OutPoint::new(
+                Txid::from_raw_hash(sha256d::Hash::from_byte_array([0x12; 32])),
+                1,
+            );
+            params.user_funding_txout = side.clone();
+            params.hp_funding_txout = side;
+            params
+        }
+
+        let predecessor = build_setup(setup_params(), 0x71);
+        // Fresh nonce (secret 6): the successor is admitted.
+        let successor = build_setup(successor_params(6), 0x73);
+        verify_presigned_setup_against_existing(&successor, std::slice::from_ref(&predecessor))
+            .expect("fresh-nonce successor passes against the predecessor");
+        verify_presigned_setup_against_existing(&successor, &[])
+            .expect("successor passes with nothing held");
+
+        // The predecessor's announcement copied onto the successor
+        // (nonce secret 5) passes its isolated gates — aggregation
+        // already proved that — and only the cross-vault gate
+        // refuses it.
+        let copied_nonce = build_setup(successor_params(5), 0x75);
+        assert!(verify_presigned_setup_against_existing(
+            &copied_nonce,
+            std::slice::from_ref(&predecessor)
+        )
+        .is_err());
+
+        // The same vault set up twice, a funding outpoint shared
+        // with the predecessor, a held list that already contains
+        // a duplicate, and a setup hand-edited after its gates all
+        // refuse.
+        assert!(verify_presigned_setup_against_existing(
+            &predecessor,
+            std::slice::from_ref(&predecessor)
+        )
+        .is_err());
+        let mut shared_funding = successor.clone();
+        shared_funding.params.user_funding_outpoint = predecessor.params.user_funding_outpoint;
+        assert!(verify_presigned_setup_against_existing(
+            &shared_funding,
+            std::slice::from_ref(&predecessor)
+        )
+        .is_err());
+        assert!(verify_presigned_setup_against_existing(
+            &successor,
+            &[predecessor.clone(), predecessor.clone()]
+        )
+        .is_err());
+        let mut hand_edited = successor.clone();
+        hand_edited.params.cet_fee_sats = 201;
+        assert!(verify_presigned_setup_against_existing(
+            &hand_edited,
+            std::slice::from_ref(&predecessor)
+        )
+        .is_err());
     }
 
     #[test]

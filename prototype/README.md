@@ -515,6 +515,19 @@ prototype/
   under the 3-of-4 rule, never a coerced price. `verify` /
   `verify-outcome` load their public files strictly too.
   WP5 itself still needs faucet coins.
+- **Cross-vault setup gate: done 2026-12-13**
+  (`satd-vault/src/tx.rs`
+  `verify_presigned_setup_against_existing`, 70 Rust tests).
+  Every receiving gate judged one setup in isolation, so a roll
+  successor copying its predecessor's oracle announcement passed
+  them all — settling both vaults would publish two attestation
+  scalars under one nonce and recover the oracle secret (or the
+  event-state burn strands the successor), and a funding
+  outpoint offered to two vaults verified twice while only one
+  vault's exits could confirm. A new setup must now be a
+  distinct vault, under a nonce point no held setup uses,
+  spending funding outpoints no held setup spends, with every
+  held set re-verified. WP5 itself still needs faucet coins.
 
 ## Build and test
 

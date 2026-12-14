@@ -1094,6 +1094,28 @@ last-wins. 52 oracle tests (was 46). WP5 itself still needs faucet
 coins (environment check green 2026-12-13; node Signet block 0,
 `satd-user` / `satd-hp` re-checked: 0 sats both sides).
 
+**Cross-vault setup gate DONE 2026-12-13**
+(`prototype/satd-vault/src/tx.rs`
+`verify_presigned_setup_against_existing`): premise finding —
+every receiving gate judged one pre-signed setup in isolation,
+so a roll successor announced under its predecessor's oracle
+nonce point passed them all: settling both vaults publishes two
+attestation scalars under one nonce with different challenges
+(the outcome message binds the vault id) and recovers the
+oracle secret, or the oracle's event-state burn refuses the
+second attestation and strands the successor on its refund
+locktime; a funding outpoint offered to two vaults verified
+twice while only one vault's exits could ever confirm. Before
+funding a new vault, the candidate must now be a distinct vault
+id, announced under a nonce point no held setup uses (under any
+oracle key — a copied point may mean someone else holds its
+secret), spending funding outpoints no held setup spends; held
+setups are checked against each other and every set is
+re-verified, so a setup hand-edited after decode refuses here.
+70 Rust tests (was 69). WP5 itself still needs faucet coins
+(environment check green 2026-12-13; node Signet block 0,
+`satd-user` / `satd-hp` re-checked: 0 sats both sides).
+
 ### WP6 — Gap-crash and insurance-fund draw demonstration
 
 Demonstrate the failure path that the fund exists for, on the local ledger

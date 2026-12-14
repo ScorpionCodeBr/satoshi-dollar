@@ -298,7 +298,13 @@ revealing the oracle's long-term secret to settle, unlocking every
 CET of every vault on that key; that is not a DLC and must not be
 used. The oracle must announce a fresh nonce per vault event and
 attest at most one outcome with it: two attestations under one
-nonce leak the oracle secret. Each input's MuSig2 signing session
+nonce leak the oracle secret. The receiving side enforces this
+before funding a new vault against the setups it already holds
+(`verify_presigned_setup_against_existing`): a distinct vault id,
+a nonce point no held setup uses, and funding outpoints no held
+setup spends — a roll successor copying its predecessor's
+announcement, or two vaults claiming one funding output, refuse
+while funding can still be withheld. Each input's MuSig2 signing session
 needs its own fresh nonce per signer: reusing a secret nonce
 across the two input sighashes leaks the signer's key. This is the
 standard DLC construction: the oracle never holds funds and cannot
