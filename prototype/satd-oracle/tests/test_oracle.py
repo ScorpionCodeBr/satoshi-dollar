@@ -205,9 +205,17 @@ class TestExchangeFeedStrictness(unittest.TestCase):
             oracle._http_get_json = original
 
     def test_http_json_refuses_duplicates_constants_and_oversize(self):
+        class FakeHeaders:
+            def get_content_type(self):
+                return "application/json"
+
         class FakeResponse:
-            def __init__(self, body):
+            def __init__(self, body, url="https://example.invalid/"):
                 self.body = body
+                self.url = url
+                self.status = 200
+                self.headers = FakeHeaders()
+                self.offset = 0
 
             def __enter__(self):
                 return self
@@ -215,27 +223,118 @@ class TestExchangeFeedStrictness(unittest.TestCase):
             def __exit__(self, *exc):
                 return False
 
-            def read(self, limit=-1):
-                return self.body[:limit] if limit >= 0 else self.body
+            def geturl(self):
+                return self.url
 
-        original = oracle.urllib.request.urlopen
+            def read(self, limit=-1):
+                if limit < 0:
+                    limit = len(self.body) - self.offset
+                chunk = self.body[self.offset:self.offset + limit]
+                self.offset += len(chunk)
+                return chunk
+
+        original = oracle._open_venue
         try:
             for body in (b'{"last": "90000", "last": "1"}',
                          b'{"last": NaN}',
                          b'{"last": Infinity}',
                          b'{"last": 1e999}',
+                         b'{"last": "\xff"}',
                          b'{"last": "90000"}' + b" " * 5_000_001):
-                oracle.urllib.request.urlopen = (
-                    lambda req, timeout=15, body=body: FakeResponse(body))
+                oracle._open_venue = (
+                    lambda req, timeout, body=body: FakeResponse(
+                        body, url=req.full_url))
                 with self.assertRaises(ValueError, msg=body[:40]):
                     oracle._http_get_json("https://example.invalid/")
-            oracle.urllib.request.urlopen = (
-                lambda req, timeout=15: FakeResponse(b'{"last": "90000"}'))
+            oracle._open_venue = (
+                lambda req, timeout: FakeResponse(
+                    b'{"last": "90000"}', url=req.full_url))
             self.assertEqual(
                 oracle._http_get_json("https://example.invalid/"),
                 {"last": "90000"})
         finally:
-            oracle.urllib.request.urlopen = original
+            oracle._open_venue = original
+
+    def test_http_transport_refuses_redirects_and_slow_drip(self):
+        # Premise check 2026-12-14: urlopen followed redirects, so
+        # a 30x to another host serving a plausible shape attested
+        # as the venue (reproduced: redirected Coinbase -> $1.00),
+        # and one read() under a per-recv timeout let a slow-drip
+        # body hold the producer past the nominal timeout.
+        handler = oracle._NoRedirectHandler()
+        self.assertIsNone(handler.redirect_request(
+            None, None, 302, "Found", {},
+            "https://attacker.invalid/price"))
+
+        class FakeHeaders:
+            def __init__(self, content_type="application/json"):
+                self.content_type = content_type
+
+            def get_content_type(self):
+                return self.content_type
+
+        class FakeResponse:
+            def __init__(self, url, status=200,
+                         content_type="application/json", chunks=()):
+                self.url = url
+                self.status = status
+                self.headers = FakeHeaders(content_type)
+                self.chunks = list(chunks)
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *exc):
+                return False
+
+            def geturl(self):
+                return self.url
+
+            def read1(self, limit=-1):
+                return self.chunks.pop(0) if self.chunks else b""
+
+        url = "https://api.coinbase.com/v2/prices/BTC-USD/spot"
+        good = b'{"data": {"base": "BTC", "currency": "USD",' \
+               b' "amount": "90000"}}'
+        cases = [
+            FakeResponse("https://attacker.invalid/price",
+                         chunks=[good]),
+            FakeResponse(url, status=302, chunks=[good]),
+            FakeResponse(url, content_type="text/html",
+                         chunks=[good]),
+        ]
+        original_open = oracle._open_venue
+        original_time = oracle.time
+        try:
+            for response in cases:
+                oracle._open_venue = (
+                    lambda req, timeout, response=response: response)
+                with self.assertRaises(ValueError):
+                    oracle._http_get_json(url)
+            # Slow drip: each chunk arrives, but the total budget
+            # is one deadline, not one timeout per chunk.
+            clock = [1000.0]
+
+            class DripResponse(FakeResponse):
+                def read1(self, limit=-1):
+                    clock[0] += 10.0
+                    return b"{"
+
+            oracle.time = type("FakeTime", (), {
+                "monotonic": staticmethod(lambda: clock[0])})()
+            oracle._open_venue = (
+                lambda req, timeout: DripResponse(url))
+            with self.assertRaises(ValueError):
+                oracle._http_get_json(url, timeout=15)
+            oracle.time = original_time
+            with self.assertRaises(ValueError):
+                oracle._http_get_json(
+                    "http://api.coinbase.com/v2/prices/BTC-USD/spot")
+            with self.assertRaises(ValueError):
+                oracle._http_get_json(url, timeout=True)
+        finally:
+            oracle._open_venue = original_open
+            oracle.time = original_time
 
     def test_spot_accepts_each_sources_real_shape(self):
         cases = [

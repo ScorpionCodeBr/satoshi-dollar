@@ -571,12 +571,25 @@ prototype/
   evidence must carry exactly the agreed fee; gap shortfall is
   charged against the floor payout, fee included. WP5 itself still
   needs faucet coins.
+- **Exchange-transport gate: done 2026-12-14**
+  (`satd-oracle/oracle.py` `_http_get_json` / `_NoRedirectHandler`,
+  53 oracle tests). Payload parsing was strict but the transport
+  followed redirects — a 30x to another host serving a plausible
+  shape attested as the venue (reproduced: redirected Coinbase
+  accepted $1.00) — and one `read()` under a per-recv timeout let
+  a slow-drip body hold the producer past the nominal timeout.
+  Venue fetches now refuse redirects, require the final URL to be
+  exactly the pinned venue URL (200, JSON content type, HTTPS),
+  and read in chunks under one total deadline and the byte cap;
+  live-checked 2026-12-14, the three reachable venues answer at
+  the requested URL with no redirect. WP5 itself still needs
+  faucet coins.
 
 ## Build and test
 
 ```bash
 cd prototype
-cargo test --offline   # 56 tests; dependencies are in the local cargo cache
+cargo test --offline   # 71 tests; dependencies are in the local cargo cache
 cargo clippy --offline --all-targets
 cargo fmt --check
 ```

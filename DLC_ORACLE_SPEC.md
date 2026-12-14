@@ -420,6 +420,17 @@ witnesses; that the oracle attested the CET's step remains the
    source under the 3-of-4 rule, never a coerced price. The public
    attestation/announcement files verify under the same strict
    parsing, so the file a reader inspects is the file that verifies.
+   The transport is bound the same way (premise check 2026-12-14:
+   the fetcher followed redirects, so a 30x from a venue to another
+   host serving a plausible BTC/USD shape attested as that venue —
+   reproduced with a redirected Coinbase fetch accepted at $1.00 —
+   and one `read()` under a per-recv socket timeout let a
+   slow-drip body hold the producer far past the nominal timeout).
+   A venue fetch refuses redirects, requires the final URL to be
+   exactly the pinned venue URL with status 200 and a JSON content
+   type, and reads in chunks under one total deadline and the
+   byte cap; a redirecting, slow, or oversize venue is a missing
+   source under the 3-of-4 rule.
 4. Round to the nearest USD cent. That is the attested price.
 
 Each oracle publishes its four source prices and its TWAP inputs alongside

@@ -1198,6 +1198,27 @@ agreed fee bound is flagged, never settled. Gap-default accounting
 now charges the shortfall against the floor payout (total minus
 fee). 92 CLI tests (was 91). WP5 itself still needs faucet coins.
 
+**Exchange-transport gate DONE 2026-12-14**
+(`prototype/satd-oracle/oracle.py` `_http_get_json` /
+`_NoRedirectHandler`, spec section 5.2): the payload parsing was
+strict, but the transport was not — `urlopen` followed redirects,
+so a 30x from a venue to another host serving a plausible BTC/USD
+shape attested as that venue (reproduced: a redirected Coinbase
+fetch accepted $1.00), and a single `read()` under a per-recv
+socket timeout let a slow-drip body hold the oracle producer far
+past the nominal 15-second timeout. Venue fetches now refuse
+redirects, require the final URL to be exactly the pinned venue
+URL (status 200, JSON content type, HTTPS only), and read in
+chunks under one total deadline and the 5 MB cap, with invalid
+UTF-8 refused; a redirecting or slow venue is a missing source
+under the 3-of-4 rule. Live-checked 2026-12-14: Coinbase, Kraken
+and Bitstamp spot and candle answers are 200 at the requested
+URL (at most ~57 KB, no redirects), Binance still region-blocked
+(HTTP 451). 53 oracle tests (was 52). WP5 itself still needs
+faucet coins (environment check green 2026-12-14; `satd-user` /
+`satd-hp` re-checked via two public Signet APIs: 0 sats both
+sides, both endpoints agreeing).
+
 ### WP6 — Gap-crash and insurance-fund draw demonstration
 
 Demonstrate the failure path that the fund exists for, on the local ledger

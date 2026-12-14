@@ -113,6 +113,10 @@ Rules that must never be bent:
 - Binance is region-blocked from this environment; live attestations
   stand on Coinbase + Kraken + Bitstamp. Log the missing source; do
   not retry Binance automatically and do not fabricate its price.
+- Venue fetches never follow redirects: the answer must come from
+  exactly the pinned venue URL (200, JSON content type) inside one
+  total deadline and the byte cap. A redirecting or slow venue is
+  a missing source under the 3-of-4 rule, never a followed price.
 - The 15-minute TWAP is logged on every attestation for the Phase 2
   staleness decision (spec §11.6); it is never used for settlement.
 - First live attestation on record (2026-12-11): 1-hour TWAP

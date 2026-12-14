@@ -69,7 +69,21 @@ _CANDLE_URLS = {
 # timestamp silently overwritten by dict() in fetch_minute_medians).
 # A malformed source is a missing source (logged, 3-of-4 rule),
 # never a coerced price.
+#
+# The transport is gated the same way (premise check 2026-12-14):
+# urlopen followed redirects, so a 30x from a venue to another host
+# serving a plausible BTC/USD shape attested as that venue
+# (reproduced: a redirected Coinbase fetch accepted $1.00), and a
+# single read() under a per-recv socket timeout let a slow-drip
+# body hold the producer open far past the nominal timeout. The
+# fetch now refuses redirects, requires the final URL to be exactly
+# the pinned venue URL, and reads in chunks under one total
+# deadline and the byte cap. None of the four venues redirects
+# today (live-checked 2026-12-14: spot and candle answers are 200
+# at the requested URL, at most ~57 KB), so a redirect is a missing
+# source, never a followed one.
 _MAX_HTTP_BYTES = 5_000_000
+_HTTP_CHUNK_BYTES = 65_536
 _PRICE_TEXT = re.compile(
     r"(?:[0-9]+(?:\.[0-9]*)?|\.[0-9]+)(?:[eE][+-]?[0-9]+)?\Z")
 _TIMESTAMP_TEXT = re.compile(r"[0-9]+\Z")
@@ -103,14 +117,72 @@ def _strict_json_loads(text):
         parse_float=_finite_json_float)
 
 
+class _NoRedirectHandler(urllib.request.HTTPRedirectHandler):
+    """Refuse every redirect: a venue that 30x-es elsewhere is a
+    missing source, not a price from the redirect target."""
+
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        return None
+
+
+def _open_venue(req, timeout):
+    opener = urllib.request.build_opener(_NoRedirectHandler())
+    return opener.open(req, timeout=timeout)
+
+
 def _http_get_json(url, timeout=15):
+    if isinstance(timeout, bool) \
+            or not isinstance(timeout, (int, float)) \
+            or not math.isfinite(timeout) or timeout <= 0:
+        raise ValueError(f"exchange fetch timeout {timeout!r} is invalid")
+    if not url.startswith("https://"):
+        raise ValueError(f"exchange URL {url!r} is not HTTPS")
     req = urllib.request.Request(url, headers={"User-Agent": "satd-oracle/0.1"})
-    with urllib.request.urlopen(req, timeout=timeout) as resp:
-        body = resp.read(_MAX_HTTP_BYTES + 1)
-    if len(body) > _MAX_HTTP_BYTES:
-        raise ValueError(
-            f"exchange payload exceeds {_MAX_HTTP_BYTES} bytes")
-    return _strict_json_loads(body.decode("utf-8"))
+    deadline = time.monotonic() + timeout
+    with _open_venue(req, timeout) as resp:
+        if resp.geturl() != url:
+            raise ValueError(
+                f"exchange answer came from {resp.geturl()!r}, "
+                f"not the pinned venue URL {url!r}")
+        status = getattr(resp, "status", None)
+        if status != 200:
+            raise ValueError(
+                f"exchange answer status {status!r} is not 200")
+        headers = getattr(resp, "headers", None)
+        content_type = (headers.get_content_type()
+                        if headers is not None else None)
+        if content_type != "application/json":
+            raise ValueError(
+                f"exchange answer content type {content_type!r} "
+                "is not application/json")
+        chunks = []
+        total = 0
+        read_chunk = getattr(resp, "read1", None) or resp.read
+        while True:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                raise ValueError(
+                    f"exchange payload did not finish within "
+                    f"{timeout} seconds")
+            # Bound this chunk's socket wait by the same deadline,
+            # so one slow recv cannot overrun it by a full timeout.
+            try:
+                resp.fp.raw._sock.settimeout(remaining)
+            except (AttributeError, OSError):
+                pass
+            chunk = read_chunk(_HTTP_CHUNK_BYTES)
+            if not chunk:
+                break
+            total += len(chunk)
+            if total > _MAX_HTTP_BYTES:
+                raise ValueError(
+                    f"exchange payload exceeds {_MAX_HTTP_BYTES} bytes")
+            chunks.append(chunk)
+    try:
+        text = b"".join(chunks).decode("utf-8")
+    except UnicodeDecodeError:
+        raise ValueError("exchange payload is not valid UTF-8") from None
+    return _strict_json_loads(text)
 
 
 def _require_dict(value, what):

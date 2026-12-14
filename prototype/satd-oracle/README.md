@@ -8,7 +8,7 @@ real funds.
 ## Quick start
 
 ```sh
-python3 -m unittest discover -s tests   # 52 tests
+python3 -m unittest discover -s tests   # 53 tests
 python3 attest.py keygen                 # once only (re-runs refused, never
                                          # an overwrite); test key, outside repo
 python3 attest.py bootstrap --minutes 60 # rebuild the last hour from candles
@@ -29,7 +29,11 @@ python3 attest.py verify-outcome --file runs/<outcome>.json \
   median and flags the round (spec §5.2). Exchange payloads parse
   strictly (no duplicated keys, no NaN/Infinity, no coerced prices or
   timestamps, one candle close per timestamp): a malformed source is a
-  missing source under the 3-of-4 rule, never a coerced price.
+  missing source under the 3-of-4 rule, never a coerced price. The
+  transport is bound too: redirects are refused, the final URL must
+  be exactly the pinned venue URL (200, JSON content type), and the
+  body is read in chunks under one total deadline and the byte cap
+  — a redirecting or slow-drip venue is a missing source.
 - Computes the 1-hour TWAP from per-minute medians (trapezoid rule) and
   logs the 15-minute TWAP alongside for the Phase 2 staleness decision
   (spec §11.6 candidate (a)).
