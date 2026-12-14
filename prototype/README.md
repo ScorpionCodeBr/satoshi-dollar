@@ -802,11 +802,27 @@ prototype/
   request. Both WP5 wallets re-checked 0/0; WP5 itself
   still needs faucet coins.
 
+- **CET signer relay-fee gate: done 2026-12-14**
+  (`satd-vault/src/tx.rs` `sign_cet_tx_adaptor_two_inputs`,
+  72 Rust tests). The minimum-relay gate covered the CET grid
+  presign and completion, but the two-input signer itself --
+  the path the WP5 builder (`regtest_cet cet`) broadcasts from
+  directly, with no completion step behind it -- still signed
+  a 0-sat and a 1-sat CET for the 212 vB shape (both
+  reproduced), while the refund builders refused the same
+  fees. The signer now refuses an effective fee (request plus
+  any dust HP remainder the waterfall folds in) below
+  1 sat/vB for the signed size; the unsigned builder stays
+  fee-agnostic so the section 8 rows remain reproducible.
+  The pinned public Signet API timed out this round, so the
+  WP5 wallets were not re-checked; WP5 itself still needs
+  faucet coins.
+
 ## Build and test
 
 ```bash
 cd prototype
-cargo test --offline   # 71 tests; dependencies are in the local cargo cache
+cargo test --offline   # 72 tests; dependencies are in the local cargo cache
 cargo clippy --offline --all-targets
 cargo fmt --check
 ```

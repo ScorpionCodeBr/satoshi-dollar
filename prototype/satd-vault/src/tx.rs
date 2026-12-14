@@ -1321,6 +1321,19 @@ pub fn sign_cet_tx_adaptor(
 /// different messages — so identical seeds anywhere in the four are
 /// rejected, not merely discouraged. Production seeds must be fresh
 /// OS randomness per signing session (see `crate::adaptor`).
+///
+/// The effective fee (the request plus any dust HP remainder the
+/// waterfall folds in) must clear the minimum relay fee for the
+/// signed size, as in `complete_presigned_cet`. Premise check
+/// 2026-12-14: the grid presign and completion gates enforced
+/// this, but this signer — the path the WP5 builder
+/// (`regtest_cet cet`) broadcasts from directly, with no
+/// completion step behind it — signed a 0-sat and a 1-sat CET
+/// for the 212 vB two-input shape, while the refund builders
+/// refused the same fees. A signed exit no default-policy node
+/// relays is a dead exit; refuse it at signing, not at broadcast.
+/// The unsigned `cet_tx_two_inputs` builder stays fee-agnostic so
+/// the section 8 rows and sighash vectors remain reproducible.
 #[allow(clippy::too_many_arguments)]
 pub fn sign_cet_tx_adaptor_two_inputs(
     user_sk: &SecretKey,
@@ -1360,6 +1373,11 @@ pub fn sign_cet_tx_adaptor_two_inputs(
         &terms.user_pubkey,
         &terms.hp_pubkey,
         fee_sats,
+    )?;
+    require_min_relay_fee(
+        "CET",
+        cet_fee_sats(payout, fee_sats),
+        estimated_signed_vsize(&tx, &[66, 66]),
     )?;
     let mut sigs = Vec::with_capacity(2);
     for input_index in 0..2 {
@@ -4994,7 +5012,7 @@ mod tests {
             funding_outpoint(),
             hp_funding_outpoint(),
             [&user_funding, &hp_funding],
-            0,
+            212,
             [[0x11; 32], [0x12; 32]],
             [[0x22; 32], [0x23; 32]],
         )
@@ -5032,6 +5050,37 @@ mod tests {
         // 137/154 vB figures do not describe it.
         assert_eq!(unsigned_vsize, 178, "unsigned two-input CET vsize");
         assert_eq!(tx.vsize(), 212, "signed two-input CET vsize");
+    }
+
+    #[test]
+    fn two_input_signer_refuses_below_relay_fee() {
+        // The WP5 builder broadcasts what this signer returns with
+        // no completion gate behind it, so a fee the grid presign
+        // would refuse must refuse here too: 211 sats on the
+        // 212 vB two-output CET, and 0 at the floor (169 vB,
+        // HP share already 0, so the waterfall folds in nothing).
+        let terms = canonical_terms();
+        let (user_funding, hp_funding) = side_fundings();
+        for (step, fee) in [(120, 0), (120, 211), (0, 0), (0, 168)] {
+            let payout = cet_payout(&terms, step).expect("step exists");
+            assert!(
+                sign_cet_tx_adaptor_two_inputs(
+                    &secret(1),
+                    &secret(2),
+                    &outcome_point(&terms, &payout),
+                    &terms,
+                    &payout,
+                    funding_outpoint(),
+                    hp_funding_outpoint(),
+                    [&user_funding, &hp_funding],
+                    fee,
+                    [[0x11; 32], [0x12; 32]],
+                    [[0x22; 32], [0x23; 32]],
+                )
+                .is_err(),
+                "step {step} fee {fee} must refuse"
+            );
+        }
     }
 
     #[test]
@@ -6225,25 +6274,23 @@ mod tests {
         assert_eq!(floor_tx.output[0].value.to_sat(), 22_222_222 - 212);
         assert_eq!(floor_tx.vsize(), 169);
         // A zero-fee CET still refuses at completion: the setup
-        // gates now refuse to pre-sign one, so build it through the
-        // low-level signer to prove completion stays fail-closed
-        // against a set that somehow exists. The waterfall cannot
-        // invent a fee nobody agreed to.
+        // gates and the two-input signer now refuse to sign one,
+        // so assemble it from the unsigned builder to prove
+        // completion stays fail-closed against a set that somehow
+        // exists (its fee gate runs before signature checks). The
+        // waterfall cannot invent a fee nobody agreed to.
         let free_point = outcome_point(&terms, &cet.payout);
-        let (free_tx, free_sigs) = sign_cet_tx_adaptor_two_inputs(
-            &secret(1),
-            &secret(2),
-            &free_point,
-            &terms,
-            &cet.payout,
+        let free_tx = cet_tx_two_inputs(
             funding_outpoint(),
             hp_funding_outpoint(),
             [&user_funding, &hp_funding],
+            &cet.payout,
+            &terms.user_pubkey,
+            &terms.hp_pubkey,
             0,
-            [[0x91; 32], [0x92; 32]],
-            [[0xa1; 32], [0xa2; 32]],
         )
-        .expect("low-level signer builds the zero-fee CET");
+        .expect("unsigned builder still reproduces the zero-fee CET");
+        let free_sigs = cet.adaptor_sigs;
         let free = PresignedCet {
             payout: cet.payout,
             tx: free_tx,
