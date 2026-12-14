@@ -3359,5 +3359,178 @@ class TestBroadcastGate(unittest.TestCase):
             satd_mod._bitcoin_cli = saved
 
 
+class TestSignetBalance(unittest.TestCase):
+    """Premise check 2026-12-14: WP5 step 1 -- confirm both
+    wallets actually hold Signet coins, verified on-chain, not
+    assumed -- had no tool, only a manual curl whose answer
+    nothing checked; a mistyped or mainnet address would read
+    back a plausible zero and the run would start, or stall, on
+    that. signet-balance reads the pinned public API under the
+    same gates as the evidence reads, cross-checks the UTXO
+    list against the reported balance, and judges readiness on
+    confirmed unspent sats only. Live-checked the same day:
+    both WP5 wallets 0/0, a mempool-spent funded address
+    cross-checking exactly."""
+
+    USER = "tb1q67kkpw78au6636408pckl7zyw03326t4z9xyx7"
+    HP = "tb1qenu33gghr3pmh604kdmq9xgmqhczpvmal5d9jr"
+
+    def stats(self, funded, spent):
+        return {"funded_txo_count": 0, "funded_txo_sum": funded,
+                "spent_txo_count": 0, "spent_txo_sum": spent,
+                "tx_count": 0}
+
+    def serve(self, answers):
+        """answers: address -> (address_json, utxo_list)."""
+        saved = (satd_mod._public_api_get_json,
+                 satd_mod._public_api_get_json_list)
+
+        def get_json(path):
+            address = path.rsplit("/", 1)[1]
+            return answers[address][0]
+
+        def get_list(path):
+            address = path.split("/")[-2]
+            return answers[address][1]
+
+        satd_mod._public_api_get_json = get_json
+        satd_mod._public_api_get_json_list = get_list
+
+        def restore():
+            satd_mod._public_api_get_json = saved[0]
+            satd_mod._public_api_get_json_list = saved[1]
+        return restore
+
+    def zero(self, address):
+        return ({"address": address,
+                 "chain_stats": self.stats(0, 0),
+                 "mempool_stats": self.stats(0, 0)}, [])
+
+    def test_zero_and_funded_balances_cross_check(self):
+        funded = (
+            {"address": self.HP,
+             # 11,111,111 confirmed in, 212 spent in mempool,
+             # 500,000 arriving unconfirmed.
+             "chain_stats": self.stats(11_111_111, 0),
+             "mempool_stats": self.stats(500_000, 212)},
+            [{"txid": "ab" * 32, "vout": 0, "value": 11_110_899,
+              "status": {"confirmed": True}},
+             {"txid": "cd" * 32, "vout": 1, "value": 500_000,
+              "status": {"confirmed": False}}])
+        restore = self.serve({self.USER: self.zero(self.USER),
+                              self.HP: funded})
+        try:
+            user = satd_mod._signet_balance(self.USER)
+            self.assertEqual(user["total_sats"], 0)
+            self.assertEqual(user["confirmed_utxo_sats"], 0)
+            hp = satd_mod._signet_balance(self.HP)
+            self.assertEqual(hp["chain_sats"], 11_111_111)
+            self.assertEqual(hp["mempool_sats"], 499_788)
+            self.assertEqual(hp["total_sats"], 11_610_899)
+            # Readiness counts confirmed unspent only: the
+            # unconfirmed 500,000 and the mempool-spent 212
+            # are not lockable collateral.
+            self.assertEqual(hp["confirmed_utxo_sats"], 11_110_899)
+        finally:
+            restore()
+
+    def test_inconsistent_answers_refuse(self):
+        cases = [
+            # Answer names another address.
+            ({"address": self.HP,
+              "chain_stats": self.stats(0, 0),
+              "mempool_stats": self.stats(0, 0)}, []),
+            # Negative confirmed balance.
+            ({"address": self.USER,
+              "chain_stats": self.stats(0, 5),
+              "mempool_stats": self.stats(0, 0)}, []),
+            # UTXOs do not sum to the reported balance.
+            ({"address": self.USER,
+              "chain_stats": self.stats(1_000, 0),
+              "mempool_stats": self.stats(0, 0)},
+             [{"txid": "ab" * 32, "vout": 0, "value": 999,
+               "status": {"confirmed": True}}]),
+            # Same outpoint listed twice.
+            ({"address": self.USER,
+              "chain_stats": self.stats(1_000, 0),
+              "mempool_stats": self.stats(0, 0)},
+             [{"txid": "ab" * 32, "vout": 0, "value": 500,
+               "status": {"confirmed": True}},
+              {"txid": "ab" * 32, "vout": 0, "value": 500,
+               "status": {"confirmed": True}}]),
+            # Bool / float sats never pass as integers.
+            ({"address": self.USER,
+              "chain_stats": self.stats(True, 0),
+              "mempool_stats": self.stats(0, 0)}, []),
+            ({"address": self.USER,
+              "chain_stats": self.stats(1_000, 0),
+              "mempool_stats": self.stats(0, 0)},
+             [{"txid": "ab" * 32, "vout": 0, "value": 1000.0,
+               "status": {"confirmed": True}}]),
+        ]
+        for answer in cases:
+            restore = self.serve({self.USER: answer})
+            try:
+                with self.assertRaises(ledger_mod.LedgerError,
+                                       msg=repr(answer)):
+                    satd_mod._signet_balance(self.USER)
+            finally:
+                restore()
+
+    def test_address_gate_refuses_other_networks(self):
+        # BIP 173 mainnet example, regtest hrp, a corrupted
+        # checksum, and mixed case all refuse before any request.
+        for address in (
+                "bc1qw508d6qejxtdg4y5r3zarvary0c5xw7kv8f3t4",
+                "bcrt1qw508d6qejxtdg4y5r3zarvary0c5xw7kygt080",
+                self.USER[:-1] + "8",
+                self.USER.upper(),
+                "tb1q67kkpw78au6636408pckl7zyw03326t4z9xyx"):
+            with self.assertRaises(ledger_mod.LedgerError,
+                                   msg=address):
+                satd_mod._require_signet_address(address)
+        # Both WP5 wallets and a derived P2TR payout address pass.
+        self.assertEqual(
+            satd_mod._require_signet_address(self.USER), self.USER)
+        self.assertEqual(
+            satd_mod._require_signet_address(self.HP), self.HP)
+        payout = vault_address.payout_address(USER_PK)
+        self.assertEqual(
+            satd_mod._require_signet_address(payout), payout)
+
+    def test_cli_require_sats_and_source_gate(self):
+        restore = self.serve({self.USER: self.zero(self.USER),
+                              self.HP: self.zero(self.HP)})
+        try:
+            out = io.StringIO()
+            with contextlib.redirect_stdout(out):
+                rc = satd_mod.main(
+                    ["--signet-source", "public-api",
+                     "signet-balance", self.USER, self.HP])
+            self.assertEqual(rc, 0)
+            balances = json.loads(out.getvalue())
+            self.assertEqual(
+                [b["total_sats"] for b in balances], [0, 0])
+            # Readiness floor unmet: balances still print, then
+            # a clean refusal naming both shortfalls.
+            out = io.StringIO()
+            with contextlib.redirect_stdout(out):
+                with self.assertRaises(SystemExit) as ctx:
+                    satd_mod.main(
+                        ["--signet-source", "public-api",
+                         "signet-balance", "--require-sats",
+                         "11111323", self.USER, self.HP])
+            self.assertIn("WP5 readiness not met", str(ctx.exception))
+            self.assertEqual(
+                len(json.loads(out.getvalue())), 2)
+            # Node source refuses: never a silent substitution,
+            # never a stale-chain zero.
+            with self.assertRaises(SystemExit) as ctx:
+                satd_mod.main(["signet-balance", self.USER])
+            self.assertIn("public-api", str(ctx.exception))
+        finally:
+            restore()
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -270,8 +270,18 @@ first run, clearly labelled as such with vectors recomputed.
 
 Once coins exist, in order:
 
-1. Confirm both wallet balances and one plain user → HP test payment
-   confirming on Signet (WP1 acceptance). Record the txid below.
+1. Confirm both wallet balances with the gated readiness read
+   (never a manual curl -- a mistyped or mainnet address reads
+   back a plausible zero):
+   `python3 prototype/cli/satd.py --signet-source public-api
+   signet-balance --require-sats <collateral + funding fee>
+   tb1q67kkpw78au6636408pckl7zyw03326t4z9xyx7
+   tb1qenu33gghr3pmh604kdmq9xgmqhczpvmal5d9jr`
+   (canonical vault: 11,111,111 sats collateral per side plus the
+   funding fee; readiness counts confirmed unspent sats only,
+   and the UTXO list must sum exactly to the reported balance).
+   Then one plain user → HP test payment confirming on Signet
+   (WP1 acceptance). Record the txid below.
 2. Propose the vault at the live TWAP entry price (or the canonical
    $90,000 with vectors recomputed from the actual entry price);
    build the P2TR funding output to the Taproot-tweaked MuSig2

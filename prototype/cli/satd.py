@@ -2,7 +2,14 @@
 """SATD Phase 1 CLI lifecycle driver (PHASE1_PLAN.md WP4).
 
 Commands: propose, fund, activate, accrue-stability-fee, settle,
-roll, redeem, seed-fund, gap-default, cancel, status, broadcast.
+roll, redeem, seed-fund, gap-default, cancel, status, broadcast,
+signet-balance. signet-balance is the WP5 readiness read: both
+wallets' confirmed spendable balance and UTXOs from the pinned
+public Signet API (explicit --signet-source public-api only; the
+local node cannot sync, so a node balance would read a stale
+chain as empty), gated like every other public-API read, with an
+optional --require-sats floor per address. It moves no ledger
+state.
 broadcast is the one command that touches the network as a writer
 (WP5): it submits an already-signed raw Signet transaction through
 the operator's explicit --signet-source, only when the raw hex
@@ -369,8 +376,27 @@ def _public_api_get_json(path, allow_not_found=False):
         allow_not_found=allow_not_found)
     if text is None:
         return None
+    data = _parse_public_json(text, path)
+    if not isinstance(data, dict):
+        raise LedgerError(
+            f"public Signet API returned a non-object answer "
+            f"for {path}")
+    return data
+
+
+def _public_api_get_json_list(path):
+    text = _public_api_request(path, "application/json")
+    data = _parse_public_json(text, path)
+    if not isinstance(data, list):
+        raise LedgerError(
+            f"public Signet API returned a non-list answer "
+            f"for {path}")
+    return data
+
+
+def _parse_public_json(text, path):
     try:
-        data = json.loads(
+        return json.loads(
             text,
             object_pairs_hook=_strict_json_object,
             parse_constant=_reject_json_constant)
@@ -380,11 +406,6 @@ def _public_api_get_json(path, allow_not_found=False):
         raise LedgerError(
             f"public Signet API returned malformed JSON for "
             f"{path}: {exc}") from None
-    if not isinstance(data, dict):
-        raise LedgerError(
-            f"public Signet API returned a non-object answer "
-            f"for {path}")
-    return data
 
 
 def _public_tip_height():
@@ -501,6 +522,182 @@ def _public_tx_out(txid, vout):
     if vout >= len(outputs):
         return None
     return outputs[vout]
+
+
+_BECH32_CHARSET = "qpzry9x8gf2tvdw0s3jn54khce6mua7l"
+
+
+def _require_signet_address(address):
+    """A Signet segwit address (tb1q.../tb1p...), checksum-verified,
+    before it reaches a URL path. Premise check 2026-12-14: WP5
+    step 1 -- confirm both wallets actually hold Signet coins,
+    verified on-chain, not assumed -- had no tool, only a manual
+    curl in WP1_ENVIRONMENT.md whose answer nothing checked; a
+    mistyped or mainnet address would read back a plausible zero
+    (or a stranger's balance) and the run would start, or stall,
+    on that. Mainnet (bc), regtest (bcrt) and every other hrp
+    refuse here, as do a bad checksum, mixed case, a witness
+    version/encoding mismatch (v0 is bech32, v1 is bech32m), and
+    a program length no Phase 1 wallet uses."""
+    if not isinstance(address, str) or address != address.lower() \
+            or len(address) > 90:
+        raise LedgerError(
+            f"signet address must be lowercase bech32, "
+            f"not {address!r}")
+    hrp, sep, data_text = address.rpartition("1")
+    if not sep or not hrp or len(data_text) < 6:
+        raise LedgerError(f"malformed signet address {address!r}")
+    if hrp != "tb":
+        raise LedgerError(
+            f"address hrp {hrp!r} refused: Phase 1 reads Signet "
+            f"('tb') only, never mainnet or regtest")
+    try:
+        data = [_BECH32_CHARSET.index(c) for c in data_text]
+    except ValueError:
+        raise LedgerError(
+            f"malformed signet address {address!r}") from None
+    hrp_expanded = [ord(c) >> 5 for c in hrp] + [0] + \
+        [ord(c) & 31 for c in hrp]
+    polymod = vault_address._bech32_polymod(hrp_expanded + data)
+    version = data[0]
+    if version == 0:
+        encoding_ok = polymod == 1
+    elif version == 1:
+        encoding_ok = polymod == 0x2BC830A3
+    else:
+        encoding_ok = False
+    if not encoding_ok:
+        raise LedgerError(
+            f"signet address {address!r} fails its checksum or "
+            f"witness-version encoding (v0 bech32, v1 bech32m)")
+    # Strict 5->8 bit conversion: leftover bits must be fewer
+    # than 5 and zero, or the program is not the one checksummed.
+    program = []
+    acc = bits = 0
+    for value in data[1:-6]:
+        acc = (acc << 5) | value
+        bits += 5
+        while bits >= 8:
+            bits -= 8
+            program.append((acc >> bits) & 0xFF)
+    if bits >= 5 or (acc << (8 - bits)) & 0xFF:
+        raise LedgerError(
+            f"signet address {address!r} has non-canonical "
+            f"witness-program padding")
+    if (version == 0 and len(program) not in (20, 32)) or \
+            (version == 1 and len(program) != 32):
+        raise LedgerError(
+            f"signet address {address!r} witness program is "
+            f"{len(program)} bytes; Phase 1 wallets are P2WPKH "
+            f"(20), P2WSH (32) or P2TR (32)")
+    return address
+
+
+def _address_stats(data, field, address):
+    stats = data.get(field)
+    if not isinstance(stats, dict):
+        raise LedgerError(
+            f"public Signet API reported malformed {field} "
+            f"for address {address}")
+    sums = {}
+    for key in ("funded_txo_sum", "spent_txo_sum"):
+        value = stats.get(key)
+        if type(value) is not int or value < 0 \
+                or value > _MAX_MONEY_SATS:
+            raise LedgerError(
+                f"public Signet API reported malformed {field} "
+                f"{key} for address {address}: {value!r}")
+        sums[key] = value
+    return sums["funded_txo_sum"] - sums["spent_txo_sum"]
+
+
+def _signet_balance(address):
+    """One Signet address's balance and UTXOs from the pinned
+    public API, cross-checked, or a clean refusal.
+
+    The address answer must name the requested address; the chain
+    net cannot be negative; the UTXO list must sum exactly to
+    chain + mempool net (a source answering one without the
+    other is inconsistent evidence, not a balance); duplicate
+    outpoints refuse. confirmed_utxo_sats -- confirmed UTXOs not
+    already spent in the mempool -- is the spendable figure WP5
+    readiness is judged on, since a funding transaction built
+    on a mempool-spent or unconfirmed output is not the lock
+    the exit set was co-signed against. Live-checked
+    2026-12-14: both WP5 wallets read 0/0, and a funded Signet
+    address whose whole balance was spent in the mempool
+    cross-checked exactly (chain net positive, mempool net its
+    negation, no UTXOs). The API refuses an address with over
+    500 UTXOs (HTTP 400, live-checked); that is a clean refusal
+    here, never a partial balance -- a Phase 1 wallet holding
+    faucet coins is nowhere near it."""
+    _require_signet_address(address)
+    data = _public_api_get_json(f"/address/{address}")
+    if data.get("address") != address:
+        raise LedgerError(
+            f"public Signet API answered address "
+            f"{data.get('address')!r} for requested address "
+            f"{address}")
+    chain_sats = _address_stats(data, "chain_stats", address)
+    if chain_sats < 0:
+        raise LedgerError(
+            f"public Signet API reports a negative confirmed "
+            f"balance ({chain_sats} sats) for {address}; "
+            f"refusing inconsistent evidence")
+    mempool_sats = _address_stats(data, "mempool_stats", address)
+    total_sats = chain_sats + mempool_sats
+    if total_sats < 0:
+        raise LedgerError(
+            f"public Signet API reports a negative total "
+            f"balance ({total_sats} sats) for {address}; "
+            f"refusing inconsistent evidence")
+    raw_utxos = _public_api_get_json_list(
+        f"/address/{address}/utxo")
+    utxos = []
+    seen = set()
+    for entry in raw_utxos:
+        if not isinstance(entry, dict):
+            raise LedgerError(
+                f"public Signet API reported a malformed UTXO "
+                f"for address {address}: {entry!r}")
+        txid = entry.get("txid")
+        vout = entry.get("vout")
+        sats = entry.get("value")
+        status = entry.get("status")
+        if not isinstance(txid, str) \
+                or not _TXID_TEXT.fullmatch(txid) \
+                or type(vout) is not int or vout < 0 \
+                or type(sats) is not int or sats < 0 \
+                or sats > _MAX_MONEY_SATS \
+                or not isinstance(status, dict) \
+                or not isinstance(status.get("confirmed"), bool):
+            raise LedgerError(
+                f"public Signet API reported a malformed UTXO "
+                f"for address {address}: {entry!r}")
+        if (txid, vout) in seen:
+            raise LedgerError(
+                f"public Signet API listed UTXO {txid}:{vout} "
+                f"twice for address {address}; refusing "
+                f"inconsistent evidence")
+        seen.add((txid, vout))
+        utxos.append({"txid": txid, "vout": vout, "sats": sats,
+                      "confirmed": status["confirmed"]})
+    utxo_sats = sum(u["sats"] for u in utxos)
+    if utxo_sats != total_sats:
+        raise LedgerError(
+            f"public Signet API UTXOs for {address} sum to "
+            f"{utxo_sats} sats, not the reported balance "
+            f"{total_sats} sats; refusing inconsistent evidence")
+    return {
+        "address": address,
+        "chain_sats": chain_sats,
+        "mempool_sats": mempool_sats,
+        "total_sats": total_sats,
+        "confirmed_utxo_sats": sum(
+            u["sats"] for u in utxos if u["confirmed"]),
+        "utxos": utxos,
+        "source": "public-api",
+    }
 
 
 def _signet_tx(txid, source="node"):
@@ -1124,6 +1321,18 @@ def main(argv=None):
                         "this hex; broadcast refuses unless the "
                         "hex computes exactly this txid")
 
+    p = sub.add_parser("signet-balance")
+    p.add_argument("addresses", nargs="+",
+                   help="Signet wallet address(es) to read "
+                        "(tb1q.../tb1p...); WP5 readiness is "
+                        "both wallets in one call")
+    p.add_argument("--require-sats", type=int,
+                   help="refuse (after printing every balance) "
+                        "unless each address holds at least this "
+                        "many confirmed, unspent satoshis -- the "
+                        "collateral plus funding fee each side "
+                        "must lock")
+
     args = parser.parse_args(argv)
     try:
         if args.cmd == "broadcast":
@@ -1133,6 +1342,42 @@ def main(argv=None):
             # still happens only via fund/settle read-back.
             _print(_broadcast(args.raw_hex, args.expect_txid,
                               args.signet_source))
+            return 0
+        if args.cmd == "signet-balance":
+            # No ledger either: a readiness read. Public API
+            # only, chosen explicitly -- the local node cannot
+            # sync (WP1_ENVIRONMENT.md section 5), so a node
+            # balance would read a stale chain as empty and
+            # stall WP5 on a false zero; never substituted
+            # silently in either direction.
+            if args.signet_source != "public-api":
+                raise LedgerError(
+                    "signet-balance reads the pinned public "
+                    "Signet API only; pass --signet-source "
+                    "public-api before the subcommand (the local "
+                    "node cannot sync, so its balance would be "
+                    "a stale zero)")
+            if args.require_sats is not None \
+                    and args.require_sats <= 0:
+                raise LedgerError(
+                    "--require-sats must be a positive number "
+                    "of satoshis")
+            balances = [_signet_balance(a)
+                        for a in args.addresses]
+            _print(balances)
+            if args.require_sats is not None:
+                short = [
+                    f"{b['address']} holds "
+                    f"{b['confirmed_utxo_sats']} confirmed sats, "
+                    f"{args.require_sats - b['confirmed_utxo_sats']}"
+                    f" short of the required "
+                    f"{args.require_sats}"
+                    for b in balances
+                    if b["confirmed_utxo_sats"] < args.require_sats]
+                if short:
+                    raise LedgerError(
+                        "WP5 readiness not met: "
+                        + "; ".join(short))
             return 0
         # Inside the try: a refused ledger file is a clean
         # "rejected:" exit, not a traceback.

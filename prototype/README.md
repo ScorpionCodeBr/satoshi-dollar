@@ -711,6 +711,23 @@ prototype/
   transport failure is an uncertain outcome to check by txid.
   No ledger is loaded or mutated. WP5 itself still needs
   faucet coins; no broadcast has been made.
+- **Signet-balance readiness gate: done 2026-12-14**
+  (`cli/satd.py signet-balance`, 119 CLI tests). WP5 step 1 --
+  confirm both wallets actually hold Signet coins, verified
+  on-chain, not assumed -- was a manual curl whose answer
+  nothing checked; a mistyped or mainnet address would read
+  back a plausible zero. The command checksum-verifies each
+  address as Signet segwit (mainnet/regtest refuse before any
+  request), reads balance + UTXOs from the pinned public API
+  under the evidence transport gates, refuses unless the UTXOs
+  sum exactly to the reported balance and the answer names the
+  requested address, and judges readiness on confirmed unspent
+  sats (`--require-sats` per address, collateral plus funding
+  fee). Public API only, explicit: a node balance here would be
+  a stale-chain zero. Live-checked: both WP5 wallets 0/0 with
+  the readiness refusal naming both shortfalls, and a funded
+  address spent entirely in the mempool cross-checking exactly.
+  WP5 itself still needs faucet coins.
 
 ## Build and test
 

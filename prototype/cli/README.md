@@ -34,6 +34,8 @@ python3 satd.py cancel <vault_id> [--refund-txid <txid>] \
 python3 satd.py status [vault_id]
 python3 satd.py --signet-source public-api broadcast \
     --raw-hex <signed raw tx hex> --expect-txid <verified txid>
+python3 satd.py --signet-source public-api signet-balance \
+    [--require-sats N] <tb1... address> [<tb1... address> ...]
 ```
 
 `broadcast` is the one network-writing command (WP5): it submits
@@ -49,6 +51,19 @@ the source's answer must name the same txid, and a transport
 failure after submission is an uncertain outcome to check by
 txid, not a clean failure to retry. It loads and mutates no
 ledger; `fund`/`settle` still book only from read-back evidence.
+
+`signet-balance` is the WP5 readiness read (RUNBOOK section 5
+step 1): each address's chain/mempool balance and UTXO list from
+the pinned public Signet API, cross-checked (the UTXOs must sum
+exactly to the reported balance; the answer must name the
+requested address), with `confirmed_utxo_sats` -- confirmed and
+not mempool-spent -- as the spendable figure. Addresses are
+checksum-verified Signet segwit (`tb1q`/`tb1p`) before any
+request; mainnet/regtest refuse. `--require-sats N` prints every
+balance, then refuses unless each address holds at least N
+confirmed sats (collateral plus funding fee per side). Public
+API only, chosen explicitly: the local node cannot sync, so a
+node balance would be a stale zero. No ledger is loaded.
 
 States are exactly the spec section 2 machine
 (`PROPOSED -> FUNDED -> ACTIVE -> SETTLING -> SETTLED`, with
