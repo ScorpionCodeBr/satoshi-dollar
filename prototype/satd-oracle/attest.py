@@ -90,14 +90,19 @@ def _load_key():
     passed, and a malformed file crashed with a traceback instead
     of a refusal. A signing key is never coerced or guessed: one
     JSON object, exactly the `secret_hex` field, 64 hex digits,
-    in secp256k1 range. The refusal never echoes the secret."""
+    in secp256k1 range. The refusal never echoes the secret.
+
+    Premise check 2026-12-14: the read itself was unbounded and
+    followed symlinks, and the mode was never checked — a key
+    file replaced by a symlink to a world-readable copy loaded
+    and signed (reproduced), silently swapping the oracle
+    identity vaults pinned. The key is now read boundedly,
+    never through a symlink, and refused while group/other
+    can read it (see `_read_json_bounded`)."""
     if not os.path.lexists(KEY_FILE):
         sys.exit("no oracle key: run `python3 attest.py keygen` first")
     try:
-        with open(KEY_FILE) as f:
-            data = json.load(
-                f, object_pairs_hook=_strict_json_object,
-                parse_constant=_reject_json_constant)
+        data = _read_json_bounded(KEY_FILE, secret=True)
     except (OSError, ValueError) as exc:
         sys.exit(f"REFUSE TO SIGN: cannot read oracle key file "
                  f"{KEY_FILE}: {exc}")
@@ -132,6 +137,78 @@ def _strict_json_object(pairs):
     return obj
 
 
+# An honest key, event state, attestation, announcement or
+# outcome file is ~1 KB of JSON. The cap is three orders of
+# magnitude above that, so no honest file is refused, and a
+# hostile or corrupted one cannot make the oracle read
+# unbounded input into memory before refusing it (the same
+# bound the SATD CLI applies to evidence files).
+_MAX_JSON_BYTES = 1_000_000
+# One sample row is ~200 bytes; the per-line cap is far above
+# that, and the whole-file cap still holds ~200 days of
+# per-minute samples. Past it the operator rebuilds with
+# `bootstrap` instead of the signer reading without bound.
+_MAX_SAMPLE_LINE_BYTES = 65_536
+_MAX_SAMPLES_BYTES = 64_000_000
+
+
+def _read_json_bounded(path, secret=False):
+    """One JSON file, read strictly and boundedly.
+
+    Premise check 2026-12-14: every oracle loader used plain
+    `json.load` on the open file, so a deeply nested document
+    crashed with RecursionError (not a ValueError, so it
+    escaped the refusal handlers as a traceback — reproduced
+    on `verify`), an arbitrarily large file was read whole
+    into memory before any check ran, and the secret files
+    (oracle key, event nonce state) were followed through
+    symlinks and accepted world-readable. With `secret=True`
+    the file must be a regular file reached without a
+    symlink (`O_NOFOLLOW`) with no group/other permission
+    bits — exactly how `keygen`/`announce` write it; anything
+    else refuses before a byte of secret is parsed. Raises
+    OSError/ValueError with an operator-readable reason;
+    callers turn it into their REFUSE/INVALID line."""
+    flags = os.O_RDONLY
+    if secret:
+        if os.path.islink(path):
+            raise ValueError(
+                "secret file is a symlink; refusing to follow it")
+        flags |= getattr(os, "O_NOFOLLOW", 0)
+    fd = os.open(path, flags)
+    try:
+        info = os.fstat(fd)
+        if not stat.S_ISREG(info.st_mode):
+            raise ValueError("not a regular file")
+        if secret and stat.S_IMODE(info.st_mode) & 0o077:
+            raise ValueError(
+                f"secret file mode "
+                f"{stat.S_IMODE(info.st_mode):04o} grants "
+                f"group/other access; chmod 600 it first")
+        chunks = []
+        remaining = _MAX_JSON_BYTES + 1
+        while remaining > 0:
+            chunk = os.read(fd, min(65_536, remaining))
+            if not chunk:
+                break
+            chunks.append(chunk)
+            remaining -= len(chunk)
+    finally:
+        os.close(fd)
+    raw = b"".join(chunks)
+    if len(raw) > _MAX_JSON_BYTES:
+        raise ValueError(
+            f"file exceeds {_MAX_JSON_BYTES} bytes; "
+            f"refusing to read it")
+    try:
+        return json.loads(
+            raw.decode("utf-8"),
+            object_pairs_hook=_strict_json_object,
+            parse_constant=_reject_json_constant)
+    except RecursionError:
+        raise ValueError("JSON nesting too deep") from None
+
+
 def _load_json_file(path, what):
     """A public attestation/announcement file, strictly.
 
@@ -140,12 +217,11 @@ def _load_json_file(path, what):
     announcement nonce) twice verified at whichever value came
     last -- the file a reader inspected was not necessarily the
     file that verified -- and a malformed file crashed with a
-    traceback instead of an INVALID verdict."""
+    traceback instead of an INVALID verdict. Premise check
+    2026-12-14: the read is also bounded and deep nesting
+    refuses cleanly (see `_read_json_bounded`)."""
     try:
-        with open(path) as f:
-            return json.load(
-                f, object_pairs_hook=_strict_json_object,
-                parse_constant=_reject_json_constant)
+        return _read_json_bounded(path)
     except (OSError, ValueError) as exc:
         print(f"INVALID: cannot read {what} file {path}: {exc}")
         sys.exit(1)
@@ -258,13 +334,43 @@ def _load_samples_with_sources():
     2026-12-14: each row must also carry its source provenance
     (see `_row_present_sources`); returns (ts, price, present)
     triples so the signed source list can be derived from the
-    window instead of hardcoded."""
+    window instead of hardcoded.
+
+    Premise check 2026-12-14: the read was unbounded and
+    text-mode, so invalid UTF-8 raised UnicodeDecodeError
+    during iteration and a deeply nested row raised
+    RecursionError — both tracebacks, not refusals (both
+    reproduced). Rows are now read as bounded binary lines
+    (per-line and whole-file caps), decoded strictly, and
+    every parse failure refuses with its line number."""
     samples = []
     seen = set()
     if os.path.exists(SAMPLES_FILE):
-        with open(SAMPLES_FILE) as f:
-            for lineno, line in enumerate(f, 1):
-                line = line.strip()
+        total = 0
+        with open(SAMPLES_FILE, "rb") as f:
+            lineno = 0
+            while True:
+                raw_line = f.readline(_MAX_SAMPLE_LINE_BYTES + 2)
+                if not raw_line:
+                    break
+                lineno += 1
+                total += len(raw_line)
+                if len(raw_line) > _MAX_SAMPLE_LINE_BYTES + 1:
+                    sys.exit(
+                        f"REFUSE TO SIGN: {SAMPLES_FILE} line "
+                        f"{lineno}: row exceeds "
+                        f"{_MAX_SAMPLE_LINE_BYTES} bytes")
+                if total > _MAX_SAMPLES_BYTES:
+                    sys.exit(
+                        f"REFUSE TO SIGN: {SAMPLES_FILE} exceeds "
+                        f"{_MAX_SAMPLES_BYTES} bytes; rebuild it "
+                        f"with `bootstrap`")
+                try:
+                    line = raw_line.decode("utf-8").strip()
+                except UnicodeDecodeError as exc:
+                    sys.exit(
+                        f"REFUSE TO SIGN: {SAMPLES_FILE} line "
+                        f"{lineno}: not valid UTF-8 ({exc})")
                 if not line:
                     continue
                 try:
@@ -272,6 +378,10 @@ def _load_samples_with_sources():
                         line,
                         object_pairs_hook=_strict_json_object,
                         parse_constant=_reject_json_constant)
+                except RecursionError:
+                    sys.exit(
+                        f"REFUSE TO SIGN: {SAMPLES_FILE} line "
+                        f"{lineno}: JSON nesting too deep")
                 except ValueError as exc:
                     sys.exit(
                         f"REFUSE TO SIGN: {SAMPLES_FILE} line "
@@ -725,13 +835,13 @@ def _load_event(path, vault_id_hex, oracle_pub, action="ATTEST"):
         sys.exit(f"REFUSE TO {action}: {why}")
 
     try:
-        with open(path) as f:
-            state = json.load(
-                f, object_pairs_hook=_strict_json_object,
-                parse_constant=_reject_json_constant)
+        # The state carries the nonce secret: bounded read,
+        # never through a symlink, never group/other-readable
+        # (premise check 2026-12-14, `_read_json_bounded`).
+        state = _read_json_bounded(path, secret=True)
     except (OSError, ValueError) as exc:
         refuse(f"cannot read event state "
-                 f"{path}: {exc}")
+               f"{path}: {exc}")
     if not isinstance(state, dict):
         refuse("event state is not a JSON object")
     status = state.get("status")

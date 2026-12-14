@@ -1345,6 +1345,31 @@ restarted, Signet block 0, `satd-user` / `satd-hp` loaded,
 balances 0 sats both sides locally and via the public Signet
 API at tip 335091).
 
+**Oracle boundary gate DONE 2026-12-14**
+(`prototype/satd-oracle/attest.py` `_read_json_bounded` /
+`_load_key` / `_load_event` / `_load_json_file` /
+`_load_samples_with_sources`): premise finding — the SATD CLI
+boundary was hardened last round, but the oracle's was not:
+every loader used plain `json.load` on the open file, so a
+deeply nested attestation crashed `verify` with
+`RecursionError`, an arbitrarily large evidence file was read
+whole into memory before any check, invalid UTF-8 and deep
+rows in `samples.jsonl` tracebacked instead of refusing, and
+the secret files (oracle key, event nonce state) loaded
+through symlinks and world-readable — a symlinked key
+silently swapped the oracle identity vaults pinned (all
+reproduced). JSON reads are now bounded (1 MB, ~1000x the
+honest size) with deep nesting refused cleanly; secret files
+must be regular files reached without a symlink
+(`O_NOFOLLOW`) with no group/other permission bits, exactly
+as `keygen`/`announce` write them; sample rows are read as
+bounded binary lines (64 KB per row, 64 MB whole file, ~200
+days of per-minute samples) decoded strictly, every failure
+refusing with its line number. 57 oracle tests (was 56). WP5
+itself still needs faucet coins (environment check green
+2026-12-14; node at Signet block 0, `satd-user` / `satd-hp`
+loaded, balances 0 sats both sides).
+
 ### WP6 — Gap-crash and insurance-fund draw demonstration
 
 Demonstrate the failure path that the fund exists for, on the local ledger

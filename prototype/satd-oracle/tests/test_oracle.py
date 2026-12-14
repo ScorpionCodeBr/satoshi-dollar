@@ -1424,5 +1424,118 @@ class TestSamplesWriteGate(unittest.TestCase):
                 oracle.latest_full_window = original_window
 
 
+class TestOracleBoundaryGate(unittest.TestCase):
+    def test_oracle_inputs_refuse_cleanly_never_traceback(self):
+        # Premise check 2026-12-14: every oracle loader used
+        # plain json.load on the open file, so a deeply nested
+        # attestation crashed `verify` with RecursionError, a
+        # huge file was read whole before any check, invalid
+        # UTF-8 / deep rows in samples.jsonl tracebacked, and
+        # the secret files (oracle key, event nonce state)
+        # loaded through symlinks and world-readable — a
+        # symlinked key silently swapped the pinned oracle
+        # identity (all reproduced). Reads are now bounded,
+        # deep nesting and bad UTF-8 refuse with the file/line
+        # named, and secret files refuse symlinks and
+        # group/other permission bits.
+        import subprocess
+        import tempfile
+
+        import attest
+        here = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+        with tempfile.TemporaryDirectory() as tmp:
+            env = dict(os.environ, HOME=tmp,
+                       SATD_ORACLE_RUNS_DIR=os.path.join(tmp, "runs"))
+
+            def run(*argv):
+                return subprocess.run(
+                    [sys.executable, os.path.join(here, "attest.py"),
+                     *argv], capture_output=True, text=True, env=env)
+
+            # Deep nesting and oversize evidence: INVALID, no
+            # traceback, on the public verify path.
+            for name, raw in (
+                    ("deep.json", "[" * 20000 + "]" * 20000),
+                    ("huge.json",
+                     '{"x": "' + "A" * 1_100_000 + '"}')):
+                path = os.path.join(tmp, name)
+                with open(path, "w") as f:
+                    f.write(raw)
+                refused = run("verify", "--file", path,
+                              "--oracle-pubkey", "02" + "11" * 32,
+                              "--p0-cents", "9000000")
+                self.assertNotEqual(refused.returncode, 0, name)
+                self.assertIn("INVALID",
+                              refused.stdout + refused.stderr)
+                self.assertNotIn("Traceback",
+                                 refused.stdout + refused.stderr)
+
+            # The oracle key: world-readable refuses, a symlink
+            # refuses even to a 0600 target, the honest 0600
+            # regular file still announces.
+            self.assertEqual(run("keygen").returncode, 0)
+            key_file = os.path.join(
+                tmp, ".config", "satd-oracle", "oracle_key.json")
+            vid = "ab" * 32
+            os.chmod(key_file, 0o644)
+            refused = run("announce", "--vault-id", vid)
+            self.assertNotEqual(refused.returncode, 0)
+            self.assertIn("chmod 600",
+                          refused.stdout + refused.stderr)
+            self.assertNotIn("Traceback",
+                             refused.stdout + refused.stderr)
+            os.chmod(key_file, 0o600)
+            moved = os.path.join(tmp, "moved_key.json")
+            os.rename(key_file, moved)
+            os.symlink(moved, key_file)
+            refused = run("announce", "--vault-id", vid)
+            self.assertNotEqual(refused.returncode, 0)
+            self.assertIn("symlink", refused.stdout + refused.stderr)
+            os.unlink(key_file)
+            os.rename(moved, key_file)
+            self.assertEqual(
+                run("announce", "--vault-id", vid).returncode, 0)
+
+            # The event nonce state: loosening its mode refuses
+            # attestation; restoring 0600 attests exactly once.
+            event_file = os.path.join(
+                tmp, ".config", "satd-oracle", "events",
+                vid + ".json")
+            os.chmod(event_file, 0o640)
+            refused = run("attest-outcome", "--vault-id", vid,
+                          "--p0-cents", "9000000",
+                          "--price-cents", "9900000")
+            self.assertNotEqual(refused.returncode, 0)
+            self.assertIn("REFUSE TO ATTEST",
+                          refused.stdout + refused.stderr)
+            self.assertNotIn("Traceback",
+                             refused.stdout + refused.stderr)
+            os.chmod(event_file, 0o600)
+            self.assertEqual(run(
+                "attest-outcome", "--vault-id", vid,
+                "--p0-cents", "9000000",
+                "--price-cents", "9900000").returncode, 0)
+
+            # Samples: bad UTF-8, deep nesting and an oversize
+            # row refuse with the line named, never traceback.
+            samples = os.path.join(tmp, "samples.jsonl")
+            original_file = attest.SAMPLES_FILE
+            attest.SAMPLES_FILE = samples
+            try:
+                for raw in (b"\xff\xfe\n",
+                            ("[" * 20000 + "]" * 20000 + "\n")
+                            .encode(),
+                            b'{"ts": 1, "median_usd": 90000, "x": "'
+                            + b"A" * 70_000 + b'"}\n'):
+                    with open(samples, "wb") as f:
+                        f.write(raw)
+                    with self.assertRaises(SystemExit) as ctx:
+                        attest._load_samples_with_sources()
+                    self.assertIn("REFUSE TO SIGN", str(ctx.exception))
+                    self.assertIn("line 1", str(ctx.exception))
+            finally:
+                attest.SAMPLES_FILE = original_file
+
+
 if __name__ == "__main__":
     unittest.main()

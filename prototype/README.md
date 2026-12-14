@@ -636,6 +636,20 @@ prototype/
   before any transition runs. WP5 itself still needs
   faucet coins.
 
+- **Oracle boundary gate: done 2026-12-14**
+  (`satd-oracle/attest.py` loaders, 57 oracle tests). The CLI
+  boundary was hardened, the oracle's was not: deeply nested
+  or arbitrarily large evidence files crashed `verify` with
+  `RecursionError` / unbounded reads, invalid UTF-8 and deep
+  sample rows tracebacked, and the secret files (oracle key,
+  event nonce state) loaded through symlinks and
+  world-readable — a symlinked key silently swapped the
+  pinned oracle identity (all reproduced). JSON reads are
+  bounded (1 MB) and refuse deep nesting; secret files must
+  be regular, non-symlink, mode-0600 files; sample rows are
+  bounded binary lines decoded strictly. WP5 itself still
+  needs faucet coins.
+
 ## Build and test
 
 ```bash
