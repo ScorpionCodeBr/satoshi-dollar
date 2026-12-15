@@ -71,6 +71,41 @@ burns the full remaining gross `M` while activation issued the user
 `M - mint_fee`, so the presenter may need SATD acquired elsewhere;
 the bridge never fabricates the difference.
 
+## Persistence
+
+`engine_store.py` makes the integrated bridge + engine state durable
+across restarts. `EngineStore.open(path)` starts fresh (empty bridge,
+generation 0, no state file yet) when the file is absent, and loads
+fail-closed when it is present. The on-disk format is one JSON
+envelope -- `format`, `version`, `generation`, `payload`
+(`VaultBridge.to_dict()`), and a `sha256` checksum over the canonical
+serialization of generation + payload. Loading validates the exact
+shape and types, verifies the checksum, and restores through
+`VaultBridge.from_dict`, whose event-log audit must reproduce the
+payload exactly. Any corruption, truncation, tampering, or wrong
+version raises `StoreError` and leaves the file untouched: the store
+never silently starts empty and never falls back to an older state,
+because silently rolling back a money ledger is the failure mode to
+prevent.
+
+`transact(fn)` is the only supported mutation path. If `fn` raises,
+in-memory state is restored byte-identical and nothing is persisted.
+If `fn` changes nothing, nothing is written and the generation does
+not move (an idempotent re-sync after a restart is exactly this). If
+state changed, the new envelope is written to a temp file in the same
+directory, fsynced, atomically renamed over the state path, and the
+directory fsynced -- all before `transact` returns, so a transaction
+is acknowledged only once it is durable; the generation increments by
+one per persisted change and the file mode is 0600. A failed save
+restores the in-memory snapshot, leaves the previous generation on
+disk, and raises instead of acknowledging. The store holds an
+exclusive non-blocking `flock` on `<path>.lock` for its lifetime (a
+second opener fails immediately; `close()` releases it) and refuses
+a symlink at the state path before loading and before saving.
+Mutations that bypass the bridge registry -- for example activating
+a vault directly on `bridge.ledger` -- are rejected at the transact
+boundary, because they could never be reloaded.
+
 ## Run the tests
 
 ```bash
@@ -97,3 +132,20 @@ python3 -m unittest discover -s prototype/engine/tests -v
 - No admin functions exist by design: no mint without activation, no
   balance editing, and the breaker enters only as an attested input
   event that pauses minting, never redemption.
+- The persistence checksum is integrity protection against corruption
+  and tamper detection, not authentication: anyone with write access
+  can recompute it. `VaultBridge.from_dict` still constrains a forged
+  file to states the event log derives, but a different
+  self-consistent history could be substituted by someone who can
+  write the file; preventing that needs signed state or an external
+  anchor.
+- Rollback to an older valid state file (for example restoring a
+  backup) is undetectable from the file alone. The generation counter
+  only helps a caller who remembers the last generation it saw.
+- Persisted state is not encrypted. It holds no secrets (account ids
+  are public keys), but it is readable by anyone the 0600 file mode
+  admits.
+- Persistence is single-host, single-writer emulation: not Citrea or
+  rollup persistence, no data availability, no forced exit, no L1
+  anchoring. Authentication/signatures, emulated forced exit, and
+  fee-sink distribution remain separate milestones.
