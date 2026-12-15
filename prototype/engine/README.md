@@ -106,6 +106,30 @@ Mutations that bypass the bridge registry -- for example activating
 a vault directly on `bridge.ledger` -- are rejected at the transact
 boundary, because they could never be reloaded.
 
+## Signed user intents
+
+`signed_intents.py` is the authentication layer for user-initiated
+actions. An acting account must be named `"pk:" + compressed
+secp256k1 pubkey hex` (the naming the bridge already derives), and
+`transfer_satd`, `transfer_bull2`, `redeem`, and `close_vault` arrive
+as intents — `{version, domain, account, nonce, action, params}` in
+canonical JSON — signed ECDSA/secp256k1 (low-s; high-s rejected) over
+the sha256 of that encoding. The actor field in params must equal the
+signing account, so a valid signature can never move someone else's
+balance; the per-account nonce must match the next expected value and
+increments only on success, so replays fail and a rejected intent
+consumes nothing. Shape validation is exact: no extra fields, no
+floats, bool is not an int. Activation, roll, stability-fee accrual,
+haircut/insurance draw, and the breaker are deliberately not
+user-signed — they are sequencer/bridge/oracle-attested inputs, and a
+user signature would prove nothing about the L1 lock or the oracle.
+Nonce state serializes bound to a fingerprint of the ledger state;
+restoring it against a different ledger is rejected. It is not yet
+integrated into `engine_store.py`: a caller who persists only the
+ledger and resets nonces re-opens replay, stated rather than hidden.
+The crypto is pure-Python prototype code (no side-channel hardening);
+test keys only.
+
 ## Run the tests
 
 ```bash
@@ -116,8 +140,10 @@ python3 -m unittest discover -s prototype/engine/tests -v
 
 - Emulation only: no Citrea deployment, no contract, no token, no
   real funds, no audit.
-- Accounts are bare string ids. There are no signatures or
-  authentication; the caller is a trusted sequencer.
+- User actions require signed intents (above), but sequencer-side
+  operations (activation, roll, stability fee, haircut, breaker)
+  are still trusted-sequencer calls, and nonce state is not yet
+  persisted atomically with the ledger by `engine_store.py`.
 - A `lock_proof_id` is an opaque attestation id, not a verified L1
   lock proof. Nothing here checks that BTC was actually locked. The
   bridge derives it from the Phase 1 funding record and trusts that
@@ -147,5 +173,5 @@ python3 -m unittest discover -s prototype/engine/tests -v
   admits.
 - Persistence is single-host, single-writer emulation: not Citrea or
   rollup persistence, no data availability, no forced exit, no L1
-  anchoring. Authentication/signatures, emulated forced exit, and
-  fee-sink distribution remain separate milestones.
+  anchoring. Emulated forced exit and fee-sink distribution remain
+  separate milestones.
