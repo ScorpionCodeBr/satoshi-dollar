@@ -35,6 +35,42 @@ reproduce every balance and vault record exactly, and
 `to_dict`/`from_dict` reject tampered state through the same check.
 Rejected operations are atomic: state is byte-identical afterwards.
 
+## Phase 1 bridge
+
+`vault_bridge.py` is the integration seam between the Phase 1 vault
+ledger (`prototype/cli/ledger.py`, which books DLC vaults and mints
+no token) and this engine. It consumes vault records exactly as
+`Ledger.status(vault_id)` returns them -- audit verdict included; a
+flagged record is never synced -- and drives the matching engine
+operation: `sync_activation`, `sync_roll` (a still-PROPOSED successor
+reports `pending_successor_funding` and changes nothing),
+`sync_stability_fees` (delta only, cumulative formula checked before
+anything moves), `sync_settlement` (redeem, maturity/manual close,
+joint-refund cancellation), `sync_gap_default`, and a read-only
+`reconcile`. Syncs are idempotent: the bridge registry fingerprints
+each vault (mint, party pubkeys, funding mode and txids,
+`rolled_from`), re-syncing the same record is a no-op, and a
+divergent record for a known vault id is rejected atomically.
+`to_dict`/`from_dict` round-trip registry + engine and reject
+tampering.
+
+Account ids are `"pk:" + compressed pubkey hex` -- deterministic
+naming, not authentication; nothing proves key control. The
+`lock_proof_id` handed to the engine is `"lock:" + sha256` of a
+canonical string binding vault id, funding mode, both funding txids,
+funding address, and collateral per side: an attestation id over the
+Phase 1 record, not a verified L1 proof, and `offline-fixture`
+records are labelled as such in every result (no lock exists behind
+them; they must never pass as Signet). Divergences between the two
+ledgers are reported, not hidden: a Phase 1 roll successor books a
+mint fee in Phase 1 accounting while the engine roll charges none
+(roll fee open, spec section 11.7), and a Phase 1 gap default's BTC
+insurance draw in satoshis is not mirrored into the engine's
+SATD-cent fund (unit mismatch, no invented conversion). Redeem/close
+burns the full remaining gross `M` while activation issued the user
+`M - mint_fee`, so the presenter may need SATD acquired elsewhere;
+the bridge never fabricates the difference.
+
 ## Run the tests
 
 ```bash
@@ -48,7 +84,10 @@ python3 -m unittest discover -s prototype/engine/tests -v
 - Accounts are bare string ids. There are no signatures or
   authentication; the caller is a trusted sequencer.
 - A `lock_proof_id` is an opaque attestation id, not a verified L1
-  lock proof. Nothing here checks that BTC was actually locked.
+  lock proof. Nothing here checks that BTC was actually locked. The
+  bridge derives it from the Phase 1 funding record and trusts that
+  record's audit verdict; it reads no chain, and offline-fixture
+  records have no lock behind them at all.
 - The insurance fund here is a SATD-denominated accounting balance;
   spec section 7 holds the real fund in BTC and converts fee income
   through the redeem path. That conversion is not modeled.
