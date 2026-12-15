@@ -1,0 +1,40 @@
+{
+  "announcement": {
+    "nonce_point": "81e99c54a8e0bf2a87c4bda409547b60a1e16736c06128712a77da39871d874d",
+    "oracle_pubkey": "bcddff77e7c33fb69748df4ebd617a550ec6dba242bf587a8fbbfd6b47d1d43a",
+    "vault_id": "4e07cb6b1b3c4390a53258f41e27254e077803f7aca1c6cef8151817a18cde09",
+    "version": 1
+  },
+  "note": "The outcome signature scalar adapts exactly the cet_step CET; the oracle secret is not revealed. This event nonce is burned and must never attest again.",
+  "outcome_attestation": {
+    "adaptation_secret": "1f9f1f840b06c3447f6f2205796992dddd9545ac55a0ae3c203c1ed308bc6559",
+    "attested_price_usd_cents": 4475553,
+    "cet_step": 97,
+    "grid_price_usd_cents": 4465369,
+    "nonce_point": "81e99c54a8e0bf2a87c4bda409547b60a1e16736c06128712a77da39871d874d",
+    "oracle_pubkey": "bcddff77e7c33fb69748df4ebd617a550ec6dba242bf587a8fbbfd6b47d1d43a",
+    "outcome_message": "71efce09e39ce94e756b5343a4adf8df63f9364a81fc67b8fc5866ac0988c0cf",
+    "p0_usd_cents": 4533370,
+    "price_bps": 9850,
+    "signature": "81e99c54a8e0bf2a87c4bda409547b60a1e16736c06128712a77da39871d874d1f9f1f840b06c3447f6f2205796992dddd9545ac55a0ae3c203c1ed308bc6559",
+    "vault_id": "4e07cb6b1b3c4390a53258f41e27254e077803f7aca1c6cef8151817a18cde09",
+    "version": 1
+  },
+  "price_attestation": {
+    "attestation_type": "settlement",
+    "oracle_set_id": "58816da078a63f7ab5aecb1e96d8ce78bf0153edbf746be7e802ffabc6e82ee7",
+    "price_usd_cents": 4475553,
+    "signature": "cc50d52ad26c997d65ecd492e273a360720d6ee97f70afa7d0dd97598d77a0461e6f31160f94a05612018b7a313cce17b7dc08757e627acac40774535775dac8",
+    "sources": [
+      "bitstamp",
+      "coinbase",
+      "kraken"
+    ],
+    "twap_end": 1797311040,
+    "twap_start": 1797307440,
+    "twap_window_seconds": 3600,
+    "vault_id": "4e07cb6b1b3c4390a53258f41e27254e077803f7aca1c6cef8151817a18cde09",
+    "version": 1
+  },
+  "price_source": "1-hour TWAP from samples.jsonl"
+}

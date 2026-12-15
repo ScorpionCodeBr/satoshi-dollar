@@ -2019,6 +2019,38 @@ taken from the completed CET itself). Check the arithmetic
 before attesting. Funding confirmation, booking and
 activation remain the next on-chain steps.
 
+**WP5 manual roll on Signet 2026-12-15** (sequential variant,
+labelled manual): both funding transactions confirmed in block
+335229, the ledger booked them (`fund --mode signet`, outputs
+verified unspent) and `activate` minted 500 cents, vault ACTIVE.
+Fresh candle bootstrap (61 medians, coinbase/kraken/bitstamp)
+gave a 1-hour TWAP of $44,755.53; the `roll_check` attestation
+(−1.28% from P0 $45,333.70, below the 30% trigger) and the
+outcome attestation for CET step 97 (grid $44,653.69) were
+signed under the announcement recorded before funding. The CET
+(`f1100b84f231e389ed2f5aff08fd9da2aa2c91b13e8b5575b5c832df66567567`,
+212 vB, 212-sat fee from the HP share) paid the user 11,197
+sats and the HP 10,649 sats and confirmed in block 335239.
+Successor terms were agreed at the attestation moment
+(created_at 1797311215, P0_new $44,755.53, mint 500 cents,
+C = 11,171 sats/side, vault
+`9f247260d5d95e625b5fc48dd3bcc712f818ea8b422fe6e845616a2c28bdf3ce`);
+the oracle announced the successor event and its exit set was
+pre-signed and gate-verified (joint refund locktime 337255)
+before successor funding was broadcast. Each successor funding
+transaction spends the confirmed CET payout plus the wallet
+change (400-sat fee, 210 vB): user
+`80e242f01f40453d4e6713a04a8b296096d26acdef868205ba91861512026da0`,
+HP `b56f5fa17c56c7cc515e56796ed4f2a5c2f36f50097fb70ef2aea79229729a95`.
+At the last gated read both were in the mempool with 0
+confirmations (tip 335239); booking with
+`roll --manual --cet-txid … --new-user-txid … --new-hp-txid …
+--successor-created-at 1797311215` is the next step once both
+confirm, inside the successor's 24 h proposal window. The
+unhedged gap between CET confirmation and successor funding
+confirmation is recorded as such, never presented as an atomic
+roll. Signet test coins only; no token, no real funds.
+
 ### WP6 — Gap-crash and insurance-fund draw demonstration
 
 Demonstrate the failure path that the fund exists for, on the local ledger
