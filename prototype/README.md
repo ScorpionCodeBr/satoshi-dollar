@@ -995,14 +995,23 @@ prototype/
   the one it attested, and the WP5 builder broadcasts what the
   two-input signer returns with no completion gate behind it.
   All three signers now require the payout to re-derive from the
-  terms at its own step (`cet::payout_is_grid_step`). 79 Rust
-  tests.
+  terms at its own step (`cet::payout_is_grid_step`).
+
+- Single-input CET signer relay-fee gate (premise check
+  2026-12-15): the two-input signer refused a below-relay fee
+  since 2026-12-14, but `sign_cet_tx_adaptor` still signed a
+  0-sat CET for the 154 vB signed shape — a signed exit no
+  default-policy node relays, whichever input shape carries it.
+  It now requires the effective fee (request plus any dust HP
+  remainder folded in) to clear 1 sat/vB for the signed size;
+  the unsigned `cet_tx` builder stays fee-agnostic so the §8
+  rows remain reproducible. 80 Rust tests.
 
 ## Build and test
 
 ```bash
 cd prototype
-cargo test --offline   # 79 tests; dependencies are in the local cargo cache
+cargo test --offline   # 80 tests; dependencies are in the local cargo cache
 cargo clippy --offline --all-targets
 cargo fmt --check
 ```

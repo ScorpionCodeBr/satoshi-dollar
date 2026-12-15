@@ -1283,6 +1283,16 @@ fn tweaked_key_agg_context(
 /// scalar for that outcome yields a valid Schnorr signature over the
 /// sighash under the tweaked aggregate key — a valid key-path witness
 /// for the CET. No oracle secret reaches the signers.
+///
+/// The effective fee (the request plus any dust HP remainder the
+/// waterfall folds in) must clear the minimum relay fee for the
+/// signed size, as in `sign_cet_tx_adaptor_two_inputs`. Premise
+/// check 2026-12-15: the two-input signer gained that gate on
+/// 2026-12-14, but this signer still signed a 0-sat CET for the
+/// 154 vB signed shape — a signed exit no default-policy node
+/// relays is a dead exit, whichever input shape carries it. The
+/// unsigned `cet_tx` builder stays fee-agnostic so the section 8
+/// rows and sighash vectors remain reproducible.
 #[allow(clippy::too_many_arguments)]
 pub fn sign_cet_tx_adaptor(
     user_sk: &SecretKey,
@@ -1305,6 +1315,11 @@ pub fn sign_cet_tx_adaptor(
         &terms.user_pubkey,
         &terms.hp_pubkey,
         fee_sats,
+    )?;
+    require_min_relay_fee(
+        "CET",
+        cet_fee_sats(payout, fee_sats),
+        estimated_signed_vsize(&tx, &[66]),
     )?;
     let sighash = cet_sighash(&tx, funding_txout)?;
     let sig = sign_sighash_adaptor(
@@ -4711,13 +4726,13 @@ mod tests {
             &payout,
             funding_outpoint(),
             &funding,
-            0,
+            154,
             [0x11; 32],
             [0x22; 32],
         )
         .expect("adaptor signing works");
         assert_eq!(tx.output[0].value.to_sat(), 10_101_010);
-        assert_eq!(tx.output[1].value.to_sat(), 12_121_212);
+        assert_eq!(tx.output[1].value.to_sat(), 12_121_212 - 154);
 
         let sighash = cet_sighash(&tx, &funding).expect("sighash works");
         let tweaked_bytes =
@@ -4763,7 +4778,7 @@ mod tests {
             &payout,
             funding_outpoint(),
             &funding,
-            0,
+            154,
             [0x11; 32],
             [0x22; 32],
         )
@@ -4804,7 +4819,7 @@ mod tests {
             &payout,
             funding_outpoint(),
             &funding,
-            0,
+            154,
             [0x11; 32],
             [0x22; 32],
         )
@@ -5259,6 +5274,37 @@ mod tests {
                     fee,
                     [[0x11; 32], [0x12; 32]],
                     [[0x22; 32], [0x23; 32]],
+                )
+                .is_err(),
+                "step {step} fee {fee} must refuse"
+            );
+        }
+    }
+
+    #[test]
+    fn single_input_signer_refuses_below_relay_fee() {
+        // Mirror of the two-input gate: this signer returns a CET
+        // a caller can adapt and broadcast with no completion step
+        // behind it, so a fee below 1 sat/vB for the signed shape
+        // must refuse here too — 153 sats on the 154 vB two-output
+        // CET, and 0/110 at the floor (111 vB, HP share already 0,
+        // so the waterfall folds in nothing).
+        let terms = canonical_terms();
+        let funding = funding_txout(&terms).expect("funding works");
+        for (step, fee) in [(120, 0), (120, 153), (0, 0), (0, 110)] {
+            let payout = cet_payout(&terms, step).expect("step exists");
+            assert!(
+                sign_cet_tx_adaptor(
+                    &secret(1),
+                    &secret(2),
+                    &outcome_point(&terms, &payout),
+                    &terms,
+                    &payout,
+                    funding_outpoint(),
+                    &funding,
+                    fee,
+                    [0x11; 32],
+                    [0x22; 32],
                 )
                 .is_err(),
                 "step {step} fee {fee} must refuse"
