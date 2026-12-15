@@ -162,8 +162,18 @@ def schnorr_verify(pubkey: bytes, msg: bytes, sig: bytes) -> bool:
 
 
 def compressed_pubkey(secret: bytes) -> bytes:
-    """33-byte compressed public key for a 32-byte secret (test fixtures)."""
+    """33-byte compressed public key for a 32-byte secret (test fixtures).
+
+    Validates like `pubkey_from_secret`: premise check 2026-12-15
+    found this helper accepted a short secret and aliased an
+    out-of-range one (`n + 1` derived the same key as `1`), and
+    crashed with a bare TypeError on zero instead of refusing.
+    """
+    if len(secret) != 32:
+        raise ValueError("secret key must be 32 bytes")
     d = _int_from_bytes(secret)
+    if not 1 <= d <= _N - 1:
+        raise ValueError("secret key out of range")
     point = _point_mul(d)
     prefix = b"\x02" if point[1] % 2 == 0 else b"\x03"
     return prefix + _bytes_from_int(point[0])
@@ -206,7 +216,22 @@ def schnorr_sign_with_nonce(secret: bytes, nonce_secret: bytes,
     k = _effective_secret(nonce_secret)
     pub = pubkey_from_secret(secret)
     r = pubkey_from_secret(nonce_secret)
+    # Premise check 2026-12-15: the oracle layer above refuses
+    # R == P and the Rust `attest` refuses it in the primitive,
+    # but this function still signed under it for a direct
+    # caller. With R == P the published scalar is s = d'*(1+e),
+    # so anyone recovers the oracle secret as s/(1+e). Comparing
+    # x-only points also catches the negated secret n-d. A zero
+    # challenge is refused for the same parity reason: the Rust
+    # `challenge` rejects it as a degenerate scalar, while here
+    # it published s = k, the nonce secret itself.
+    if r == pub:
+        raise ValueError(
+            "event nonce point equals the oracle key; attesting "
+            "under it would leak the oracle secret")
     e = _int_from_bytes(_tagged_hash("BIP0340/challenge", r + pub + msg)) % _N
+    if e == 0:
+        raise RuntimeError("challenge is zero (degenerate nonce)")
     s = (k + e * d) % _N
     if s == 0:
         raise RuntimeError("attestation scalar is zero (degenerate nonce)")
@@ -226,6 +251,14 @@ def adaptor_point(oracle_pubkey: bytes, nonce_xonly: bytes,
     """
     if len(oracle_pubkey) != 32 or len(nonce_xonly) != 32 or len(msg) != 32:
         raise ValueError("pubkey, nonce and message must be 32 bytes each")
+    # Degenerate announcements yield no adaptor point, matching
+    # the Rust `OracleAnnouncement::adaptor_point`: R == P would
+    # let the attestation scalar leak the oracle secret (see
+    # `schnorr_sign_with_nonce`), so no CET is pre-signed under it.
+    if nonce_xonly == oracle_pubkey:
+        raise ValueError(
+            "announced nonce point equals the oracle key; "
+            "attesting under it would leak the oracle secret")
     r_point = _lift_x(_int_from_bytes(nonce_xonly))
     p_point = _lift_x(_int_from_bytes(oracle_pubkey))
     if r_point is None:
@@ -235,6 +268,11 @@ def adaptor_point(oracle_pubkey: bytes, nonce_xonly: bytes,
     e = _int_from_bytes(
         _tagged_hash("BIP0340/challenge", nonce_xonly + oracle_pubkey + msg)
     ) % _N
+    if e == 0:
+        # T would collapse to R itself, whose discrete log the
+        # attestation would publish as s = k; the Rust challenge
+        # refuses a zero scalar the same way.
+        raise ValueError("adaptor challenge is zero (degenerate nonce)")
     t_point = _point_add(r_point, _point_mul(e, p_point))
     if t_point is None:
         raise ValueError("adaptor point is the point at infinity")

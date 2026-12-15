@@ -1184,7 +1184,15 @@ class TestOutcomeAttestation(unittest.TestCase):
             "nonce_point": pub.hex(),
         }
         message = oracle.outcome_message(self.VAULT_ID, 120)
-        sig = bip340.schnorr_sign_with_nonce(SECRET_3, SECRET_3, message)
+        # Hand-built, because the signing primitive itself now
+        # refuses R == P (see the next test): s = d'*(1+e) is
+        # exactly the scalar such an attestation would publish.
+        e = int.from_bytes(
+            bip340._tagged_hash(
+                "BIP0340/challenge", pub + pub + message),
+            "big") % curve_order
+        s = bip340._effective_secret(SECRET_3) * (1 + e) % curve_order
+        sig = pub + s.to_bytes(32, "big")
         outcome = {
             "version": oracle.ATTESTATION_VERSION,
             "vault_id": self.VAULT_ID.hex(),
@@ -1219,6 +1227,57 @@ class TestOutcomeAttestation(unittest.TestCase):
             os.chmod(path, 0o600)
             with self.assertRaises(SystemExit):
                 attest._load_event(path, self.VAULT_ID.hex(), pub)
+
+    def test_bip340_primitives_refuse_degenerate_inputs(self):
+        # Premise check 2026-12-15: the oracle layer and the Rust
+        # primitive refuse R == P, but the Python primitives
+        # underneath still signed under it and derived an adaptor
+        # point for it, so a direct caller bypassed every gate
+        # above. A zero challenge published s = k (the nonce
+        # secret) and collapsed the adaptor point to R, where the
+        # Rust challenge refuses a zero scalar. And
+        # compressed_pubkey aliased out-of-range secrets (n + 1
+        # derived the key of 1) instead of validating like
+        # pubkey_from_secret.
+        curve_order = int(
+            "FFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFEBAAEDCE6AF48A03BBFD25E8CD0364141",
+            16)
+        negated = (curve_order - 3).to_bytes(32, "big")
+        message = oracle.outcome_message(self.VAULT_ID, 120)
+        pub = bip340.pubkey_from_secret(SECRET_3)
+        for bad_nonce in (SECRET_3, negated):
+            with self.assertRaises(ValueError):
+                bip340.schnorr_sign_with_nonce(
+                    SECRET_3, bad_nonce, message)
+        with self.assertRaises(ValueError):
+            bip340.adaptor_point(pub, pub, message)
+        # Zero challenge, forced through the tagged hash.
+        nonce_pub = bip340.pubkey_from_secret(SECRET_4)
+        original = bip340._tagged_hash
+        bip340._tagged_hash = lambda tag, msg: bytes(32)
+        try:
+            with self.assertRaises(RuntimeError):
+                bip340.schnorr_sign_with_nonce(
+                    SECRET_3, SECRET_4, message)
+            with self.assertRaises(ValueError):
+                bip340.adaptor_point(pub, nonce_pub, message)
+        finally:
+            bip340._tagged_hash = original
+        for bad_secret in (bytes(32),
+                           curve_order.to_bytes(32, "big"),
+                           (curve_order + 1).to_bytes(32, "big"),
+                           b"\x01", bytes(33)):
+            with self.assertRaises(ValueError):
+                bip340.compressed_pubkey(bad_secret)
+        # Fresh inputs still work.
+        self.assertEqual(
+            len(bip340.schnorr_sign_with_nonce(
+                SECRET_3, SECRET_4, message)), 64)
+        self.assertEqual(
+            len(bip340.adaptor_point(pub, nonce_pub, message)), 33)
+        self.assertEqual(
+            bip340.compressed_pubkey(SECRET_1)[1:],
+            bip340.pubkey_from_secret(SECRET_1))
 
     def test_verify_outcome_never_raises_on_malformed_input(self):
         announcement = oracle.announce_event(SECRET_3, self.VAULT_ID,
