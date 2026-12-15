@@ -458,6 +458,22 @@ witnesses; that the oracle attested the CET's step remains the
   already-funded vault: requiring the stress tier is a booking/policy
   requirement for honest operation, whose hard effects are the mint
   pause and rollup booking rejection plus audit evidence (§5.4).
+- **Per-outcome FROST sessions (recorded 2026-12-15, from the local
+  prototype below).** FROST binding factors depend on the message, so
+  the group nonce `R` differs per message: a threshold outcome
+  attestation needs a fresh nonce pair per signer per outcome step,
+  and the pre-funding announcement must therefore commit to the
+  per-step group nonce `R_m` (or to the per-signer commitment sets
+  from which each `R_m` derives), not to a single event nonce as in
+  Phase 1. A nonce pair must never sign two outcomes — two partials
+  under one pair leak the signer's share, the same burn rule as
+  Phase 1 (§5.3) — and §5.3 price-evidence signing must use separate
+  fresh nonce pairs, never ones committed for an outcome step.
+  Phase 1 rules are unchanged. `prototype/frost/` is the local proof
+  of this threshold math and its BIP340 compatibility (aggregate
+  signatures verify under the tier group key and their scalar adapts
+  a CET like Phase 1); it uses a trusted dealer for share generation
+  and is not the production DKG this section requires.
 - **Key rotation:** a new oracle set means a new `oracle_set_id` (new
   tier keys included) and new vaults only. Existing vaults keep the set
   they were created with. Rotation is a material change and requires a

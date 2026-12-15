@@ -39,6 +39,10 @@ functions a keeper, oracle, or rollup contract would call.
   floor/cap routing, crash/pump examples, tier/fallback boundaries,
   strict-schema rejections, determinism).
 
+The threshold signing math itself (FROST aggregate signatures under
+the three tier group keys) is prototyped in `../frost/`; this package
+only judges policy and names the tier key that must verify.
+
 Run: `python3 -m unittest discover -s prototype/keeper/tests -v`
 
 Undecided on purpose (open question, not settled here): roll fee (§11.7).
