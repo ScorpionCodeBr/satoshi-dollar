@@ -14,8 +14,12 @@ is under way at a smaller notional sized to those balances: a $5
 vault at P0 $45,333.70 (C = 11,029 sats/side) was proposed, the
 oracle announced its event, the refund exit set was pre-signed,
 and both funding transactions were broadcast on 2026-12-15 (see
-§5 table); confirmation, booking, activation, settlement and the
-manual roll follow in that order. Table rows are filled only from
+§5 table); both funding transactions confirmed in block 335229
+(6 confirmations at tip 335234, gated `signet-tx` read), the
+ledger booked them (`fund --mode signet`, both outputs verified
+unspent) and `activate` minted 500 cents of SATD on the ledger
+(mint fee rounds to 0 cents at this notional), so the vault is
+ACTIVE on Signet; settlement and the manual roll follow. Table rows are filled only from
 the real Signet run.
 
 Signet only. No mainnet transaction, no real BTC, no token, no real
@@ -558,8 +562,8 @@ Once coins exist, in order:
 | Step | Expected | Actual txid | Actual split / notes |
 |---|---|---|---|
 | WP1 test payment user → HP | confirms, ≥1 conf | `6a84bdc18b88b28e4413b23c501fa074c7b2227ba8620bb8bacc80814ee856fe` | broadcast 2026-12-15, confirmed in block 335217 (5 confirmations at tip 335221, gated `signet-tx --expect-payment` read); 1,000 sats user → HP, 18,700 change, 300-sat fee, 141 vB. Balances after: user 18,700, HP 21,000 confirmed sats |
-| Funding (user side) | 11,111,111 sats to P2TR vault output (canonical) | `c7bedcd651264ccf6bd97bea3d515002522911fa27c42802f0a1aed8be60055c` | smaller-notional run: $5 mint at P0 $45,333.70 (1h TWAP), C = 11,029 sats to `tb1p405nwnnqu3gcl77xrxcde0vw26jc5ffae540a50cm6cffcxxstkqnrc39g`, 7,271 change, 400-sat fee, 153 vB; broadcast 2026-12-15, in mempool at tip 335228, confirmation pending. Vault `4e07cb6b1b3c4390a53258f41e27254e077803f7aca1c6cef8151817a18cde09`, created_at 1797305867; oracle announcement recorded before funding; joint refund `fc7a6806…5aabd1` (locktime 337243) and both partial refunds pre-signed and gate-verified before broadcast |
-| Funding (HP side) | 11,111,111 sats to P2TR vault output (canonical) | `27f600e9e7da1d9a35efd56c651b4e378ca40eba06dff0d3a42659709ed5968f` | same vault: 11,029 sats to the vault output, 8,571 change, 400-sat fee, 153 vB; broadcast 2026-12-15, in mempool at tip 335228, confirmation pending |
+| Funding (user side) | 11,111,111 sats to P2TR vault output (canonical) | `c7bedcd651264ccf6bd97bea3d515002522911fa27c42802f0a1aed8be60055c` | smaller-notional run: $5 mint at P0 $45,333.70 (1h TWAP), C = 11,029 sats to `tb1p405nwnnqu3gcl77xrxcde0vw26jc5ffae540a50cm6cffcxxstkqnrc39g`, 7,271 change, 400-sat fee, 153 vB; broadcast 2026-12-15, confirmed in block 335229 (block_time 1797307691; 6 confirmations at tip 335234); booked and activated 2026-12-15, vault ACTIVE, 500 cents minted. Vault `4e07cb6b1b3c4390a53258f41e27254e077803f7aca1c6cef8151817a18cde09`, created_at 1797305867; oracle announcement recorded before funding; joint refund `fc7a6806…5aabd1` (locktime 337243) and both partial refunds pre-signed and gate-verified before broadcast |
+| Funding (HP side) | 11,111,111 sats to P2TR vault output (canonical) | `27f600e9e7da1d9a35efd56c651b4e378ca40eba06dff0d3a42659709ed5968f` | same vault: 11,029 sats to the vault output, 8,571 change, 400-sat fee, 153 vB; broadcast 2026-12-15, confirmed in block 335229 (6 confirmations at tip 335234) |
 | Settlement CET | §8 row for attested P1, within 1 sat | — | |
 | Roll: new funding + HP top-up/withdrawal | M / P1 per side; HP diff per §4 | — | |
 | Roll-chain second leg | HP net P&L ≈ −$188.19 at 1 sat/vB (quantized; exact-price −$153.85) | — | |

@@ -23,10 +23,14 @@ so WP5 (the on-chain acceptance run) is next once coins arrive. WP6
 except the WP5 txids. WP5 started 2026-12-14/15: both wallets hold
 20,000 confirmed Signet sats each (distribution block 335210) and
 the WP1 test payment confirmed in block 335217; the vault leg
-follows at a smaller notional sized to those balances, with the
-CET built under the real oracle's announcement/attestation
-(`regtest_cet cet --oracle-xonly/--oracle-nonce-xonly/
---attestation`, 2026-12-15). Signet test coins only; no token, no
+runs at a smaller notional sized to those balances ($5 mint at
+P0 $45,333.70, C = 11,029 sats/side), both funding transactions
+confirmed in block 335229, the ledger booked them and activated
+the vault (500 cents minted, mint fee rounds to 0 at this
+notional), with the CET to be built under the real oracle's
+announcement/attestation (`regtest_cet cet
+--oracle-xonly/--oracle-nonce-xonly/--attestation`, 2026-12-15);
+settlement and the manual roll are next. Signet test coins only; no token, no
 real funds.
 **Companion docs:** [WHITEPAPER.md](WHITEPAPER.md) (design), [DLC_ORACLE_SPEC.md](DLC_ORACLE_SPEC.md) (interfaces, Phase 1 subset in §10), [simulate.py](simulate.py) (verified math).
 **Language:** American English.
