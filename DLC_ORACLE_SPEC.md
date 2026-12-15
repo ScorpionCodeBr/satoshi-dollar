@@ -499,10 +499,41 @@ witnesses; that the oracle attested the CET's step remains the
   contributions abort naming the participant, and no party ever
   holds the group secret; each tier runs a separate DKG. It is
   still not the production DKG: messages are exchanged in-process
-  (no authenticated transport or coordinator), there is no
+  (no authenticated DKG transport; the signing-session coordinator
+  below does not carry DKG messages), there is no
   complaint/disqualification round to adjudicate a false bad-share
   claim, and production requires an audited FROST implementation
   (RFC 9591 ciphersuite) with its DKG and real transport.
+- **Signing-session coordination (recorded 2026-12-15, from the
+  local prototype).** `prototype/frost/coordinator.py` prototypes
+  the session layer between the signing math and a transport: a
+  strict canonical wire format (commitment, round-2 request,
+  partial, result; each message binds session id, tier, group
+  pubkey, and the 32-byte message hash; duplicate keys, unknown
+  fields, floats, bad hex, and trailing data fail closed), a
+  coordinator state machine for one fixed selected signer set
+  (collecting commitments, then partials, then complete, aborted,
+  or expired), a domain-separated commitment-list digest computed
+  identically by coordinator and participants, and a participant
+  endpoint that validates the round-2 request -- binding, digest,
+  and its own published commitment -- before signing, so a forged
+  request is refused without burning the nonce pair. Policy:
+  replayed, misbound, misattributed, or malformed messages are
+  rejected without disturbing the session (unauthenticated junk
+  must not abort an honest session), while an authenticated
+  selected signer equivocating inside the session, or submitting a
+  partial that fails verification, aborts it naming the signer
+  (identifiable abort); exact duplicates are idempotent; a deadline
+  expires the session naming missing signers, and recovery is a
+  fresh session with fresh nonce pairs. The coordinator holds only
+  public data and partials, never shares or nonce secrets: it is a
+  single point for liveness, not safety -- it cannot forge, but it
+  can stall or censor a session, which is why participants verify
+  the round-2 digest themselves. Honest limit: this is coordination
+  over an abstract authenticated transport, not a network protocol
+  -- sender authentication (mTLS/Noise binding signer ids to
+  transport identities), DKG transport, and durable session state
+  remain deployment work, and the code is custom and unaudited.
 - **Key rotation:** a new oracle set means a new `oracle_set_id` (new
   tier keys included) and new vaults only. Existing vaults keep the set
   they were created with. Rotation is a material change and requires a
@@ -725,9 +756,10 @@ with another tier's setup — and the verifier runs the policy, checks
 the price domain against `P0` when supplied), then BIP340-verifies
 under only the declared tier's pinned key, failing closed with a
 named reason on malformed attestations. It is still an in-process
-prototype — collected shares, no transport or coordinator, price
-evidence only (the outcome attestation above remains separate) —
-and it is not wired into Phase 1 signing.
+prototype — collected shares, price evidence only (the outcome
+attestation above remains separate), not wired into Phase 1
+signing; the §5.1 session coordinator can carry its FROST signing
+round over wire bytes, but no authenticated transport exists yet.
 
 **Outcome attestation v2 (Phase 2 threshold form; recorded
 2026-12-15, from the local prototype below).** Each tier announces
@@ -785,9 +817,11 @@ CET's `nLockTime`, not by the signature; the stress tier remains a
 booking/policy rule, not an L1 gate (§5.1). It is still an
 in-process prototype — collected shares and nonce pairs, in-memory
 burns (a deployment persists burns durably before releasing
-partials, as Phase 1 fsyncs its burn record), no transport or
-coordinator, custom unaudited crypto — and it is not wired into
-Phase 1 signing.
+partials, as Phase 1 fsyncs its burn record), custom unaudited
+crypto — and it is not wired into Phase 1 signing. (The §5.1
+session coordinator coordinates a generic FROST signing session
+over wire bytes; the outcome announcement/burn state above is not
+yet carried by it, and no authenticated transport exists.)
 
 ### 5.4 Circuit breaker (automatic, no human in the loop)
 

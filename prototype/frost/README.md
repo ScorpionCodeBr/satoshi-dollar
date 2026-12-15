@@ -56,6 +56,27 @@ attestation: `s*G == R + e*P == T(m)` (spec §4.2/§5.3, tested).
   derivation uses Jacobian coordinates for public point arithmetic
   (cross-checked against `bip340.py`); signing still runs through
   `frost.Signer`/`frost.aggregate`.
+- `coordinator.py` — transport-agnostic signing-session coordination:
+  a strict canonical wire codec (sorted-key JSON bytes; duplicate
+  keys, unknown fields, floats, bad hex, trailing data, and any
+  non-canonical encoding fail closed) for the four session messages
+  (commitment, round-2 request, partial, result), each binding
+  version, session id, tier, group pubkey, and the 32-byte message
+  hash; a `SigningCoordinator` state machine
+  (collecting commitments → collecting partials → complete /
+  aborted / expired) for one fixed selected signer set, with a
+  domain-separated commitment-list digest, per-partial verification
+  on receipt, identifiable abort on equivocation or an invalid
+  partial, idempotent exact duplicates, rejection without disturbing
+  the session for replayed/misbound/unauthenticated junk, and
+  deadline expiry naming missing signers; and a
+  `SigningParticipant` endpoint wrapping one `frost.Signer` that
+  validates the round-2 request (binding, digest, its own published
+  commitment) before signing, so a forged request is refused without
+  burning the nonce pair. The transport-authenticated sender id is
+  an explicit parameter on every receive call — authentication
+  itself (mTLS/Noise in production) is the transport's job, not
+  implemented here.
 - `tests/test_frost.py` — unittest suite (thresholds and subsets,
   tier separation, forged 4-of-5 aggregate, tampered partial/share,
   swapped commitment, nonce-reuse refusal, deterministic vector,
@@ -70,6 +91,15 @@ attestation: `s*G == R + e*P == T(m)` (spec §4.2/§5.3, tested).
   tier-relabel rejection, breaker/fallback/900-second rules at sign
   and verify, malformed input failing closed, odd-cent `P0` price
   domain).
+- `tests/test_coordinator.py` — coordinator suite (happy path
+  normal 5-of-7, a different 5-subset, and stress 6-of-7 driven only
+  through wire bytes; replay/wrong-binding/sender-mismatch/
+  non-selected/early-partial/off-curve rejection without disturbing
+  the session; equivocating commitment and partial and invalid
+  partial aborting naming the signer; exact duplicates idempotent;
+  dropout past the deadline expiring naming the missing signers;
+  forged round-2 requests refused without nonce burn, then the
+  honest request signs; malformed wire bytes failing closed).
 - `tests/test_outcome_v2.py` — outcome v2 suite (grid math
   cross-checked against the Phase 1 oracle module, Jacobian public
   arithmetic cross-checked against `bip340.py`, announcement
@@ -144,8 +174,9 @@ tests; the defaults are secure randomness.
 - **DKG prototype, in-process only.** `dkg.py` removes the trusted
   dealer — no party holds the group secret — but round messages are
   exchanged in one process as data structures. There is no
-  authenticated/encrypted transport for share messages, no
-  coordinator, and no complaint/disqualification round: identifiable
+  authenticated/encrypted transport for share messages (the
+  signing-session coordinator in `coordinator.py` does not carry DKG
+  messages), and no complaint/disqualification round: identifiable
   abort names the faulty contribution assuming the reporting
   participant is honest, which the simulation guarantees and a real
   deployment must not (a recipient falsely claiming a bad share
@@ -159,10 +190,24 @@ tests; the defaults are secure randomness.
   ciphersuite) with its DKG, real transport, constant-time
   arithmetic, and reviewed nonce generation. The affine pure-Python
   arithmetic here is neither constant-time nor fast.
-- **No transport or coordinator.** One process plays every role;
-  there is no network protocol, no signer authentication, no
-  commitment-list distribution, and no handling of a signer dropping
-  out mid-session beyond aborting and starting a fresh session.
+- **Session coordinator, but no network or authenticated
+  transport.** `coordinator.py` coordinates one signing session
+  over wire bytes and handles dropout by deadline expiry naming the
+  missing signers, but nothing here moves bytes between machines or
+  authenticates a sender: the coordinator trusts the
+  transport-authenticated sender id it is handed and only checks it
+  against the claimed signer id, so a deployment must bind signer
+  ids to real transport identities (mTLS/Noise) or equivocation
+  attribution is meaningless. There is likewise no DKG transport.
+  The coordinator is a single point for liveness, not safety: it
+  holds only public data and partials, never shares or nonce
+  secrets, so it cannot forge a signature, but it can stall or
+  censor a session; participants must verify the round-2 digest and
+  their own published commitment before signing (the participant
+  endpoint does), and recovery from a stalled/aborted/expired
+  session is a fresh session with fresh nonce pairs, never reuse of
+  a published commitment. Coordinator and participant state is
+  in-memory only.
 - **Attestation v2 is price evidence, in-process.** The
   `attestation_v2.py` signer takes a collected setup holding every
   share in one process, and a verified v2 attestation unlocks no CET

@@ -2288,10 +2288,21 @@ designated signer set with per-step nonce commitments, group nonces
 outcome signing only on verified same-tier price evidence, never
 for `default`; per-step nonce burn plus per-announcement release
 burn with identical re-release; fail-closed verification including
-`s*G == T(m)`). Spec: DLC_ORACLE_SPEC.md §5.1/§5.3. Honest limits
+`s*G == T(m)`), and a transport-agnostic signing-session coordinator
+(`prototype/frost/coordinator.py`: strict canonical wire codec
+binding session/tier/group/message hash, coordinator state machine
+with commitment-list digest, identifiable abort on equivocation or
+invalid partial, rejection of replayed/misbound junk without
+disturbing the session, deadline expiry naming missing signers, and
+a participant endpoint that refuses a forged round-2 request
+without burning its nonce pair). Spec: DLC_ORACLE_SPEC.md
+§5.1/§5.3. Honest limits
 recorded there and in `prototype/frost/README.md`: designated-set
 outcome liveness (only the announced `t` signers can sign a tier's
-outcome), in-memory burns, no transport/coordinator, custom
+outcome), in-memory burns and session state, no network or
+authenticated transport itself and no DKG transport (the
+coordinator is a single point for liveness, not safety — it cannot
+forge, but can stall or censor a session), custom
 unaudited crypto, stress tier as booking/policy rule, fallback
 locktime enforced by the CET `nLockTime`. Nothing is deployed, no
 token exists, and no real funds are involved; the canonical-notional
