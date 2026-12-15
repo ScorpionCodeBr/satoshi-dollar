@@ -1663,7 +1663,7 @@ class Ledger:
                         and maturity_at is not None \
                         and event_ts >= maturity_at
                 elif trigger == "manual":
-                    trigger_ok = atype == "settlement"
+                    trigger_ok = atype in ("roll_check", "settlement")
                 else:
                     trigger_ok = False
                 new_lock = collateral_sats(mint, price)
@@ -2133,10 +2133,15 @@ class Ledger:
         Phase 1 exception, explicit and recorded: `manual=True`
         labels a WP5 acceptance settle/roll at a smaller move
         (PHASE1_PLAN.md WP5 step 3) instead of letting it pass
-        silently as a trigger exit. It still needs a `settlement`
-        attestation; the label lands in the settlement record and
-        the transition detail, so a manual exit can never be
-        mistaken for a trigger exit after the fact."""
+        silently as a trigger exit. A manual settle still needs a
+        `settlement` attestation; a manual roll takes either type
+        a roll already takes (`roll_check` or `settlement`) — the
+        live WP5 roll attested `roll_check`, the natural type for
+        a roll, and requiring `settlement` there stranded the
+        confirmed CET and successor funding unbookable (premise
+        check 2026-12-15). The label lands in the settlement
+        record and the transition detail, so a manual exit can
+        never be mistaken for a trigger exit after the fact."""
         now_ts = int(time.time()) if now is None else int(now)
         atype = attestation.get("attestation_type")
         matured = now_ts >= vault["maturity_at"]
@@ -2160,7 +2165,7 @@ class Ledger:
                 return "roll_trigger"
             if matured and atype in ("maturity", "settlement"):
                 return "maturity"
-            if manual and atype == "settlement":
+            if manual and atype in ("roll_check", "settlement"):
                 return "manual"
             raise LedgerError(
                 "roll needs the +/-30% trigger or maturity "

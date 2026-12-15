@@ -25,10 +25,18 @@ $44,755.53 (−1.28% from P0) unlocked CET step 97, the CET
 broadcast and confirmed in block 335239 paying 11,197 sats to
 the user and 10,649 to the HP (212-sat fee), and successor
 funding built from those confirmed payouts plus wallet change
-was broadcast after the successor exit set was pre-signed;
-booking the roll on the ledger waits for both successor
-funding transactions to confirm. Table rows are filled only from
-the real Signet run.
+was broadcast after the successor exit set was pre-signed and
+confirmed in block 335239 (5 confirmations at tip 335243, gated
+`signet-tx` read); the ledger then booked the roll
+(`roll --manual`, trigger `manual`, verification clock
+`confirmed-cet`): the old vault is SETTLED and the successor
+(`9f247260…df3ce`, P0 $44,755.53, C = 11,171 sats/side) is
+ACTIVE with 500 cents minted, HP top-up 522 sats recorded.
+Booking first exposed a gate bug: a manual roll required a
+`settlement` attestation, but the live roll attested
+`roll_check`, so the confirmed CET was unbookable; a manual
+roll now takes either type a roll already takes. Table rows
+are filled only from the real Signet run.
 
 Signet only. No mainnet transaction, no real BTC, no token, no real
 funds at any step. Human-readable text in American English. Every
@@ -573,7 +581,7 @@ Once coins exist, in order:
 | Funding (user side) | 11,111,111 sats to P2TR vault output (canonical) | `c7bedcd651264ccf6bd97bea3d515002522911fa27c42802f0a1aed8be60055c` | smaller-notional run: $5 mint at P0 $45,333.70 (1h TWAP), C = 11,029 sats to `tb1p405nwnnqu3gcl77xrxcde0vw26jc5ffae540a50cm6cffcxxstkqnrc39g`, 7,271 change, 400-sat fee, 153 vB; broadcast 2026-12-15, confirmed in block 335229 (block_time 1797307691; 6 confirmations at tip 335234); booked and activated 2026-12-15, vault ACTIVE, 500 cents minted. Vault `4e07cb6b1b3c4390a53258f41e27254e077803f7aca1c6cef8151817a18cde09`, created_at 1797305867; oracle announcement recorded before funding; joint refund `fc7a6806…5aabd1` (locktime 337243) and both partial refunds pre-signed and gate-verified before broadcast |
 | Funding (HP side) | 11,111,111 sats to P2TR vault output (canonical) | `27f600e9e7da1d9a35efd56c651b4e378ca40eba06dff0d3a42659709ed5968f` | same vault: 11,029 sats to the vault output, 8,571 change, 400-sat fee, 153 vB; broadcast 2026-12-15, confirmed in block 335229 (6 confirmations at tip 335234) |
 | Settlement CET | §8 row for attested P1, within 1 sat | `f1100b84f231e389ed2f5aff08fd9da2aa2c91b13e8b5575b5c832df66567567` | manual-roll CET, sequential variant (§5 step 5a): fresh samples bootstrap (61 medians, coinbase/kraken/bitstamp), `roll_check` TWAP $44,755.53 vs P0 $45,333.70 (−1.28%, below the 30% trigger, labelled manual), outcome attestation for CET step 97 (grid $44,653.69, 9,850 bps) under the pre-funding announcement; CET built with the external-oracle gate, 212 vB, 212-sat fee from the HP share, user 11,197 sats / HP 10,649 sats (total 22,058 = 2C); broadcast 2026-12-15 inside the 10-minute freshness bound, confirmed in block 335239 (block_time 1797311243, gated `signet-tx` read) |
-| Roll: new funding + HP top-up/withdrawal | M / P1 per side; HP diff per §4 | user `80e242f01f40453d4e6713a04a8b296096d26acdef868205ba91861512026da0`, HP `b56f5fa17c56c7cc515e56796ed4f2a5c2f36f50097fb70ef2aea79229729a95` | successor vault `9f247260d5d95e625b5fc48dd3bcc712f818ea8b422fe6e845616a2c28bdf3ce`, P0_new $44,755.53, mint 500 cents, created_at 1797311215 (agreed at attestation, for `--successor-created-at`), C = 11,171 sats/side; oracle announced before successor funding; exit set pre-signed and gate-verified before broadcast (joint refund `d0548216f676c373f6317f0b636e68e8963cd62fa7519b57cb0c87913af22637`, locktime 337255, 11,065/side; partials `fb82e102…2a920` / `8980b77a…5715`, 11,060 each); each funding tx spends the confirmed CET payout plus the wallet change (user 11,197+7,271, change back 6,897; HP 10,649+8,571, change back 7,649; 400-sat fee, 210 vB each), broadcast 2026-12-15, 0 confirmations at tip 335239 at last gated read; ledger `roll --manual` booking is the next step once both confirm, inside the successor's 24 h proposal window |
+| Roll: new funding + HP top-up/withdrawal | M / P1 per side; HP diff per §4 | user `80e242f01f40453d4e6713a04a8b296096d26acdef868205ba91861512026da0`, HP `b56f5fa17c56c7cc515e56796ed4f2a5c2f36f50097fb70ef2aea79229729a95` | successor vault `9f247260d5d95e625b5fc48dd3bcc712f818ea8b422fe6e845616a2c28bdf3ce`, P0_new $44,755.53, mint 500 cents, created_at 1797311215 (agreed at attestation, for `--successor-created-at`), C = 11,171 sats/side; oracle announced before successor funding; exit set pre-signed and gate-verified before broadcast (joint refund `d0548216f676c373f6317f0b636e68e8963cd62fa7519b57cb0c87913af22637`, locktime 337255, 11,065/side; partials `fb82e102…2a920` / `8980b77a…5715`, 11,060 each); each funding tx spends the confirmed CET payout plus the wallet change (user 11,197+7,271, change back 6,897; HP 10,649+8,571, change back 7,649; 400-sat fee, 210 vB each), broadcast 2026-12-15, both confirmed in block 335239 (block_time 1797311243; 5 confirmations at tip 335243, gated `signet-tx` read); ledger `roll --manual --successor-created-at 1797311215` booked 2026-12-15 inside the successor's 24 h proposal window — old vault SETTLED (trigger `manual`, clock `confirmed-cet`), successor ACTIVE, 500 cents minted, HP top-up 522 sats (11,171 − 10,649) recorded, status re-derivation clean (no mismatch vaults) |
 | Roll-chain second leg | HP net P&L ≈ −$188.19 at 1 sat/vB (quantized; exact-price −$153.85) | — | |
 
 ## 6. Known limitations (Phase 1, by design)

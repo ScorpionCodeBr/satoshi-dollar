@@ -861,6 +861,25 @@ class TestTriggerGate(unittest.TestCase):
                                   now=CREATED + 3600)
         self.assertEqual(detail2["trigger"], "roll_trigger")
 
+        # A manual roll under a roll_check attestation: the type
+        # the live WP5 roll attested. Requiring settlement there
+        # stranded its confirmed CET unbookable (2026-12-15).
+        led4 = ledger_mod.Ledger()
+        vault4 = active_vault(led4)
+        vid4 = vault4["vault_id"]
+        small_check = attestation(vid4, 9_090_000,
+                                  attestation_type="roll_check")
+        with self.assertRaises(ledger_mod.LedgerError):
+            led4.roll(vid4, small_check, ORACLE_PK,
+                      now=CREATED + 3600)
+        old4, new4, detail4 = led4.roll(
+            vid4, small_check, ORACLE_PK,
+            now=CREATED + 3600, manual=True)
+        self.assertEqual(detail4["trigger"], "manual")
+        self.assertIsNotNone(new4)
+        self.assertEqual(
+            led4.status()["settlement_mismatch_vaults"], [])
+
         led3 = ledger_mod.Ledger()
         vault3 = active_vault(led3)
         vid3 = vault3["vault_id"]

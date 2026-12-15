@@ -730,9 +730,12 @@ or `settlement` attestation at `|P1/P0 − 1| ≥ 0.30`) or maturity;
 its trigger (`maturity`, `roll_trigger`, `user_redeem`, or `manual`).
 Phase 1 exception, explicit and recorded: a WP5 acceptance settle or
 roll at a smaller move must be labelled `manual` (CLI `--manual`) —
-it still needs a `settlement` attestation, and the label lands in the
-settlement record so a manual exit can never pass as a trigger exit
-after the fact.
+a manual settle still needs a `settlement` attestation, a manual roll
+takes either type a roll already takes (`roll_check` or `settlement`;
+requiring `settlement` stranded the live WP5 roll, which attested
+`roll_check`, with its CET confirmed but unbookable, 2026-12-15), and
+the label lands in the settlement record so a manual exit can never
+pass as a trigger exit after the fact.
 
 ### 6.2 Roll execution (atomic where the rollup allows it)
 

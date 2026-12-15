@@ -2042,14 +2042,25 @@ transaction spends the confirmed CET payout plus the wallet
 change (400-sat fee, 210 vB): user
 `80e242f01f40453d4e6713a04a8b296096d26acdef868205ba91861512026da0`,
 HP `b56f5fa17c56c7cc515e56796ed4f2a5c2f36f50097fb70ef2aea79229729a95`.
-At the last gated read both were in the mempool with 0
-confirmations (tip 335239); booking with
-`roll --manual --cet-txid … --new-user-txid … --new-hp-txid …
---successor-created-at 1797311215` is the next step once both
-confirm, inside the successor's 24 h proposal window. The
-unhedged gap between CET confirmation and successor funding
-confirmation is recorded as such, never presented as an atomic
-roll. Signet test coins only; no token, no real funds.
+Both successor funding transactions confirmed in block 335239
+(5 confirmations at tip 335243, gated `signet-tx` read), and
+the roll was booked with `roll --manual --cet-txid …
+--new-user-txid … --new-hp-txid … --successor-created-at
+1797311215` inside the successor's 24 h proposal window: old
+vault SETTLED (trigger `manual`, verification clock
+`confirmed-cet`), successor ACTIVE at P0 $44,755.53 with 500
+cents minted and an HP top-up of 522 sats recorded; ledger
+status re-derivation is clean. Booking exposed a gate bug —
+a manual roll required a `settlement` attestation while the
+live roll attested `roll_check`, stranding the confirmed CET
+unbookable — fixed so a manual roll takes either type a roll
+already takes (`roll_check` or `settlement`), pinned by test.
+The unhedged gap between CET confirmation and successor
+funding confirmation is recorded as such, never presented as
+an atomic roll. Signet test coins only; no token, no real
+funds. WP5's manual-roll leg is complete; what remains of
+WP5 is the roll-chain second leg / settle-or-redeem exit of
+the successor vault.
 
 ### WP6 — Gap-crash and insurance-fund draw demonstration
 
