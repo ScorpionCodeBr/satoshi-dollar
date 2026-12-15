@@ -26,7 +26,7 @@ prototype/
     satd.py                  # propose / fund / activate / settle / roll / redeem / status
     ledger.py                # spec section 2 state machine + fee/fund accounting
     vault_address.py         # MuSig2/Taproot funding + payout address derivation (WP4/WP5 binding)
-    tests/test_cli.py        # 162 tests
+    tests/test_cli.py        # 163 tests
   satd-oracle/               # WP3: single-oracle attestation service (Python)
     bip340.py                # pure-Python BIP340 Schnorr sign/verify
     oracle.py                # fetchers, median/discard, TWAP, price + outcome attestation, breaker
@@ -1019,6 +1019,18 @@ prototype/
   partial signature leaks the signer's secret key. All direct
   signers now require nonzero, distinct seeds
   (`tx::require_nonce_seeds`). 81 Rust tests.
+
+- Cap-grid entry-price gate in the ledger (premise check
+  2026-12-15): Rust `VaultTerms` refuses an entry price past
+  `u64::MAX / 2`, whose 2.0x cap grid price overflows u64 cents,
+  but the Python ledger judged only the u64 terms encoding —
+  mint and `P0` both at `u64::MAX` proposed and audited clean at
+  1e8 sats/side, a vault whose terms and 301-CET grid the Rust
+  signer can never build whole. `Ledger.propose` now refuses
+  `P0 > u64::MAX / 2` (`MAX_P0_CENTS`, boundary `P0 =
+  u64::MAX / 2` still proposes at 2e8 sats/side) and
+  `_terms_mismatches` flags a hand-edited record past the bound.
+  163 CLI tests.
 
 ## Build and test
 

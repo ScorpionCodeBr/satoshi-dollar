@@ -165,9 +165,16 @@ settling, rolling, or drawing the insurance fund: an edited
 `C_sats` a tenth of the true value otherwise funds and mints the
 full `M` against a tenth of the lock, with every downstream check
 (funding amount, CET split, refund amount) comparing against the
-edited record and passing. Collateral at or below the P2TR dust
-limit (330 sats) is refused at proposal, since its funding output
-could never relay. (Prototype: `VaultTerms::validate` in
+edited record and passing. Collateral below 661 sats per side is
+refused at proposal, since the cap CET's user share (about `C / 2`)
+would sit at or below the 330-sat P2TR dust limit and could never
+relay; an entry price past `u64::MAX / 2` is refused too, since
+its 2.0x cap grid price would overflow u64 cents and the 301-CET
+grid could not be built whole (premise check 2026-12-15: the Rust
+terms refused that price, but the Python ledger judged only the
+u64 encoding, so mint and `P0` both at `u64::MAX` proposed and
+audited clean at 1e8 sats per side — a vault no signer could
+build). (Prototype: `VaultTerms::validate` in
 `prototype/satd-vault/src/terms.rs`, enforced by every transaction
 builder and verification gate in `tx.rs`; `Ledger._terms_mismatches`
 in `prototype/cli/ledger.py`, enforced before

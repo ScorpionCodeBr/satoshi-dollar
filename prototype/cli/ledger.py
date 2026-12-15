@@ -116,6 +116,14 @@ MAX_COLLATERAL_SATS = 21_000_000 * SATS_PER_BTC // 2
 # encoding either side can sign, and created_at must leave room
 # for maturity (created_at + 604800) inside u64 as in Rust.
 MAX_U64 = 2**64 - 1
+# The cap CET sits at 2.0x the entry price, so P0 itself must
+# leave that grid price inside u64 cents (mirrors satd-vault
+# VaultTerms::new/validate). Premise check 2026-12-15: the Rust
+# terms refused P0 > u64::MAX / 2, but propose() judged only the
+# u64 encoding, so mint and P0 both at u64::MAX proposed and
+# audited clean (collateral 1e8 sats/side) while the Rust signer
+# could never build the vault's terms or its 301-CET grid whole.
+MAX_P0_CENTS = MAX_U64 // 2
 
 
 def _cet_waterfall(user_sats, hp_sats, fee_sats):
@@ -788,9 +796,13 @@ class Ledger:
         mint = vault.get("mint_cents")
         p0 = vault.get("p0_cents")
         created = vault.get("created_at")
-        for field, value in (("mint_cents", mint), ("p0_cents", p0)):
-            if not is_int(value) or value <= 0 or value > MAX_U64:
-                mismatches.append(field)
+        if not is_int(mint) or mint <= 0 or mint > MAX_U64:
+            mismatches.append("mint_cents")
+        # P0 is bounded tighter than the u64 encoding: its 2.0x
+        # cap grid price must stay inside u64 cents (MAX_P0_CENTS),
+        # or the Rust signer refuses the terms this record books.
+        if not is_int(p0) or p0 <= 0 or p0 > MAX_P0_CENTS:
+            mismatches.append("p0_cents")
         if not is_int(created) or created < 0 \
                 or created > MAX_U64 - MATURITY_SECONDS:
             mismatches.append("created_at")
@@ -2542,6 +2554,16 @@ class Ledger:
                 raise LedgerError(
                     f"{field} {value} does not fit the u64 vault-"
                     "terms encoding (spec section 3)")
+        if p0_cents > MAX_P0_CENTS:
+            # Cap-grid gate (premise check 2026-12-15): P0 fits
+            # the u64 terms encoding up to 2**64 - 1, but past
+            # MAX_P0_CENTS its 2.0x cap CET price leaves u64
+            # cents and the Rust VaultTerms refuses the vault --
+            # propose must not book a grid no signer can build.
+            raise LedgerError(
+                f"p0_cents {p0_cents} is too large: the 2.0x cap "
+                f"grid price overflows u64 cents (entry price "
+                f"must be at most {MAX_P0_CENTS})")
         if created_at is not None \
                 and created_at > MAX_U64 - MATURITY_SECONDS:
             raise LedgerError(

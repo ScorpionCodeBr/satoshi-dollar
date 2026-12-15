@@ -3224,6 +3224,39 @@ class TestProposalWindowGate(unittest.TestCase):
             record[field] = original
         self.assertEqual(led.status()["terms_mismatch_vaults"], [])
 
+    def test_cap_grid_entry_price_gate_refuses_and_flags(self):
+        # Premise check 2026-12-15: Rust VaultTerms refuses an
+        # entry price past u64::MAX / 2 (its 2.0x cap grid price
+        # overflows u64 cents), but propose() judged only the u64
+        # encoding -- mint and P0 both at u64::MAX proposed and
+        # audited clean at 1e8 sats/side, a vault whose terms and
+        # 301-CET grid the Rust signer can never build whole.
+        led = ledger_mod.Ledger()
+        max_u64 = 2**64 - 1
+        for p0 in (max_u64 // 2 + 1, max_u64):
+            with self.assertRaises(ledger_mod.LedgerError):
+                led.propose(user_pubkey33=USER_PK, hp_pubkey33=HP_PK,
+                            oracle_pubkey32=ORACLE_PK,
+                            mint_cents=max_u64, p0_cents=p0,
+                            created_at=CREATED)
+        self.assertEqual(led.status()["vaults"], [])
+        # The boundary itself still proposes: cap price is
+        # max_u64 - 1 cents, collateral 2e8 sats/side.
+        vault = led.propose(user_pubkey33=USER_PK, hp_pubkey33=HP_PK,
+                            oracle_pubkey32=ORACLE_PK,
+                            mint_cents=max_u64,
+                            p0_cents=max_u64 // 2,
+                            created_at=CREATED)
+        self.assertEqual(vault["collateral_sats_per_side"],
+                         200_000_000)
+        self.assertEqual(led.status()["terms_mismatch_vaults"], [])
+        # A hand-edited record past the bound is flagged, not
+        # trusted, even though P0 still fits the u64 encoding.
+        record = led.data["vaults"][vault["vault_id"]]
+        record["p0_cents"] = max_u64 // 2 + 1
+        self.assertEqual(led.status()["terms_mismatch_vaults"],
+                         [vault["vault_id"]])
+
 
 class TestWriterBoundaryStrictness(unittest.TestCase):
     """Premise check 2026-12-13: the evidence/seed writers booked
