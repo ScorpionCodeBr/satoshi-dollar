@@ -1911,6 +1911,25 @@ one spelling and one value. 160 CLI tests (was 159), 63
 oracle tests (was 62); Signet tip height 335196 via the
 pinned public API. WP5 itself still needs faucet coins.
 
+**Smaller-notional builder gate DONE 2026-12-14**
+(`satd-vault/examples/regtest_cet.rs`, regtest rehearsal):
+premise finding — the builder hard-coded the canonical terms
+($10,000 mint, created_at 1_700_000_000), so the only vault it
+could build locks 11,111,111 sats/side (far above one faucet
+drip per side) and funds years after its 24 h proposal window,
+which the ledger refuses as stale-P0: WP5 could never book even
+with coins in both wallets. Every command now takes
+`--mint-cents`/`--created-at` (defaults stay the canonical
+rehearsal terms), `address` prints the vault_id/mint/created_at
+the ledger `propose` must match (verified identical for an $8
+mint at $90,000: C = 8,888 sats/side), and arguments take the
+canonical spelling the Python CLIs already enforce — Rust
+`parse::<u64>()` accepted `+9000000`/`09000000`, `Txid` accepted
+uppercase hex, and a repeated sizing option would last-win
+(all reproduced, now refused). Rehearsal checks the small terms
+and the three refusals. WP5 itself still needs the faucet coins
+in both wallets (re-checked 0/0 this round).
+
 ### WP6 — Gap-crash and insurance-fund draw demonstration
 
 Demonstrate the failure path that the fund exists for, on the local ledger

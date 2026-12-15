@@ -5,6 +5,17 @@
 //! chain ($90,000 -> $117,000 -> $81,000) before any Signet faucet
 //! coins exist.
 //!
+//! Every command also takes `--mint-cents <cents>` and
+//! `--created-at <unix>` (each at most once, canonical spelling
+//! only): the defaults are the canonical $10,000 mint at
+//! 1_700_000_000 the regtest rehearsal pins, but a real Signet
+//! run is smaller-notional (one faucet drip per side cannot lock
+//! 11,111,111 sats) and created now — with the defaults hard-coded
+//! the helper could only build a vault whose funding block lands
+//! years after its 24 h proposal window, which the ledger refuses
+//! as stale-P0, so WP5 could never book. `address` prints the
+//! vault_id/mint/created_at the ledger `propose` must match.
+//!
 //! TEST KEYS ONLY: user secret 1, HP secret 2, oracle secret 3 —
 //! the same public, worthless keys as the unit tests. The oracle
 //! event nonce secret is derived deterministically from the vault
@@ -79,21 +90,119 @@ fn pubkey_of(sk: &SecretKey) -> PublicKey {
     PublicKey::from_secret_key(&Secp256k1::new(), sk)
 }
 
-/// Canonical mint ($10,000) at the chosen entry price.
-fn terms_at(p0_cents: u64) -> Result<VaultTerms, String> {
+/// Vault terms the operator may size/clock for the actual run.
+/// Defaults are the canonical rehearsal terms ($10,000 mint,
+/// created 1_700_000_000); a Signet run passes its smaller mint
+/// and its real creation time, and the same pair must go to the
+/// ledger `propose` or the vault ids differ.
+#[derive(Clone, Copy)]
+struct TermsOptions {
+    mint_cents: u64,
+    created_at: u64,
+}
+
+impl Default for TermsOptions {
+    fn default() -> Self {
+        TermsOptions {
+            mint_cents: 1_000_000,
+            created_at: 1_700_000_000,
+        }
+    }
+}
+
+fn terms_at(p0_cents: u64, opts: TermsOptions) -> Result<VaultTerms, String> {
     VaultTerms::new(
         pubkey_of(&secret(1)).serialize(),
         pubkey_of(&secret(2)).serialize(),
         p0_cents,
-        1_000_000,
-        1_700_000_000,
+        opts.mint_cents,
+        opts.created_at,
     )
     .map_err(|e| e.to_string())
 }
 
+/// One spelling per integer, matching the Python CLIs' canonical
+/// gate: Rust `parse::<u64>()` accepts `+9000000` and `09000000`,
+/// so the command a reviewer reads could name one price, fee or
+/// vout and silently build for another spelling of it (both
+/// reproduced). Digits only, no sign, no leading zero unless the
+/// value is exactly `0`.
+fn parse_canonical<T>(s: &str, what: &str) -> Result<T, String>
+where
+    T: std::str::FromStr,
+    T::Err: std::fmt::Display,
+{
+    if s.is_empty() || !s.bytes().all(|b| b.is_ascii_digit()) || (s.len() > 1 && s.starts_with('0')) {
+        return Err(format!(
+            "bad {what} {s:?}: canonical decimal only (no sign, no leading zeros)"
+        ));
+    }
+    s.parse::<T>().map_err(|e| format!("bad {what} {s:?}: {e}"))
+}
+
 fn parse_cents(s: &str, what: &str) -> Result<u64, String> {
-    s.parse::<u64>()
-        .map_err(|e| format!("bad {what} {s:?}: {e}"))
+    parse_canonical(s, what)
+}
+
+/// Split trailing `--mint-cents`/`--created-at`/`--wrong-outcome`
+/// options from the positional arguments. Each option at most
+/// once (a repeat would silently override the first sizing, the
+/// same last-wins ambiguity the Python CLIs refuse), an unknown
+/// `--` token refuses instead of being read as a positional, and
+/// option values take the canonical spelling. Returns the
+/// positionals, the terms options, and the wrong-outcome flag
+/// (only `cet` accepts it; other commands refuse it).
+fn split_options(
+    args: &[String],
+    allow_wrong_outcome: bool,
+) -> Result<(Vec<String>, TermsOptions, bool), String> {
+    let mut positional = Vec::new();
+    let mut opts = TermsOptions::default();
+    let mut seen_mint = false;
+    let mut seen_created = false;
+    let mut wrong_outcome = false;
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--mint-cents" | "--created-at" => {
+                let name = args[i].clone();
+                let seen = if name == "--mint-cents" {
+                    &mut seen_mint
+                } else {
+                    &mut seen_created
+                };
+                if *seen {
+                    return Err(format!("{name} may be given only once"));
+                }
+                *seen = true;
+                let value = args
+                    .get(i + 1)
+                    .ok_or_else(|| format!("{name} needs a value"))?;
+                let parsed: u64 = parse_canonical(value, &name)?;
+                if name == "--mint-cents" {
+                    opts.mint_cents = parsed;
+                } else {
+                    opts.created_at = parsed;
+                }
+                i += 2;
+            }
+            "--wrong-outcome" if allow_wrong_outcome => {
+                if wrong_outcome {
+                    return Err("--wrong-outcome may be given only once".into());
+                }
+                wrong_outcome = true;
+                i += 1;
+            }
+            other if other.starts_with("--") => {
+                return Err(format!("unknown option {other:?}"));
+            }
+            _ => {
+                positional.push(args[i].clone());
+                i += 1;
+            }
+        }
+    }
+    Ok((positional, opts, wrong_outcome))
 }
 
 /// Test-only oracle event nonce secret, derived from the vault id
@@ -137,8 +246,11 @@ fn paid_sats(tx: &bitcoin::Transaction, secret_byte: u8) -> Result<u64, String> 
 }
 
 fn cmd_address(args: &[String]) -> Result<(), String> {
+    let (args, opts, _) = split_options(args, false)?;
     if args.len() != 3 {
-        return Err("usage: address <regtest|signet> <p0_cents> <p1_cents>".into());
+        return Err("usage: address <regtest|signet> <p0_cents> <p1_cents> \
+             [--mint-cents <cents>] [--created-at <unix>]"
+            .into());
     }
     let network = match args[0].as_str() {
         "regtest" => Network::Regtest,
@@ -151,7 +263,7 @@ fn cmd_address(args: &[String]) -> Result<(), String> {
     };
     let p0_cents = parse_cents(&args[1], "p0_cents")?;
     let p1_cents = parse_cents(&args[2], "p1_cents")?;
-    let terms = terms_at(p0_cents)?;
+    let terms = terms_at(p0_cents, opts)?;
     let address = vault_funding_address(&terms, network).map_err(|e| e.to_string())?;
     // The CET that settles the attested price is the nearest grid
     // step, which is not always the attested price itself: at
@@ -168,6 +280,9 @@ fn cmd_address(args: &[String]) -> Result<(), String> {
         network,
     )
     .map_err(|e| e.to_string())?;
+    println!("vault_id={}", hex(&terms.vault_id));
+    println!("mint_cents={}", terms.mint_cents);
+    println!("created_at={}", terms.created_at);
     println!("vault_address={address}");
     println!("collateral_sats={}", terms.collateral_sats);
     println!("cet_step={}", payout.step);
@@ -180,14 +295,27 @@ fn cmd_address(args: &[String]) -> Result<(), String> {
 }
 
 fn parse_outpoint(txid: &str, vout: &str) -> Result<OutPoint, String> {
+    // One spelling per txid too: `Txid::from_str` accepts uppercase
+    // hex, so the same funding outpoint could be named two ways in
+    // the transcript while building the identical CET (reproduced).
+    // The ledger and the public API name txids in lowercase hex.
+    if txid.len() != 64
+        || !txid
+            .bytes()
+            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+    {
+        return Err(format!(
+            "bad txid {txid:?}: 64 lowercase hex characters only"
+        ));
+    }
     Ok(OutPoint::new(
         Txid::from_str(txid).map_err(|e| format!("bad txid {txid:?}: {e}"))?,
-        vout.parse::<u32>()
-            .map_err(|e| format!("bad vout {vout:?}: {e}"))?,
+        parse_canonical(vout, "vout")?,
     ))
 }
 
 fn cmd_refund(args: &[String]) -> Result<(), String> {
+    let (args, opts, _) = split_options(args, false)?;
     if args.len() != 9 {
         return Err("usage: refund <p0_cents> <user_txid> <user_vout> \
              <hp_txid> <hp_vout> <locktime_height> <fee_per_side_sats> \
@@ -197,20 +325,12 @@ fn cmd_refund(args: &[String]) -> Result<(), String> {
     let p0_cents = parse_cents(&args[0], "p0_cents")?;
     let user_outpoint = parse_outpoint(&args[1], &args[2])?;
     let hp_outpoint = parse_outpoint(&args[3], &args[4])?;
-    let locktime: u32 = args[5]
-        .parse()
-        .map_err(|e| format!("bad locktime_height {:?}: {e}", args[5]))?;
-    let fee_per_side: u64 = args[6]
-        .parse()
-        .map_err(|e| format!("bad fee_per_side_sats {:?}: {e}", args[6]))?;
-    let current_height: u32 = args[7]
-        .parse()
-        .map_err(|e| format!("bad current_height {:?}: {e}", args[7]))?;
-    let now: u64 = args[8]
-        .parse()
-        .map_err(|e| format!("bad now {:?}: {e}", args[8]))?;
+    let locktime: u32 = parse_canonical(&args[5], "locktime_height")?;
+    let fee_per_side: u64 = parse_canonical(&args[6], "fee_per_side_sats")?;
+    let current_height: u32 = parse_canonical(&args[7], "current_height")?;
+    let now: u64 = parse_canonical(&args[8], "now")?;
 
-    let terms = terms_at(p0_cents)?;
+    let terms = terms_at(p0_cents, opts)?;
     let side = side_funding_txout(&terms).map_err(|e| e.to_string())?;
 
     let refund = sign_refund_tx_two_inputs(
@@ -262,6 +382,7 @@ fn cmd_refund(args: &[String]) -> Result<(), String> {
 }
 
 fn cmd_partial_refund(args: &[String]) -> Result<(), String> {
+    let (args, opts, _) = split_options(args, false)?;
     if args.len() != 8 {
         return Err("usage: partial-refund <p0_cents> <user|hp> <txid> <vout> \
              <locktime_height> <fee_sats> <current_height> <now>"
@@ -274,20 +395,12 @@ fn cmd_partial_refund(args: &[String]) -> Result<(), String> {
         other => return Err(format!("bad side {other:?}: user or hp")),
     };
     let outpoint = parse_outpoint(&args[2], &args[3])?;
-    let locktime: u32 = args[4]
-        .parse()
-        .map_err(|e| format!("bad locktime_height {:?}: {e}", args[4]))?;
-    let fee_sats: u64 = args[5]
-        .parse()
-        .map_err(|e| format!("bad fee_sats {:?}: {e}", args[5]))?;
-    let current_height: u32 = args[6]
-        .parse()
-        .map_err(|e| format!("bad current_height {:?}: {e}", args[6]))?;
-    let now: u64 = args[7]
-        .parse()
-        .map_err(|e| format!("bad now {:?}: {e}", args[7]))?;
+    let locktime: u32 = parse_canonical(&args[4], "locktime_height")?;
+    let fee_sats: u64 = parse_canonical(&args[5], "fee_sats")?;
+    let current_height: u32 = parse_canonical(&args[6], "current_height")?;
+    let now: u64 = parse_canonical(&args[7], "now")?;
 
-    let terms = terms_at(p0_cents)?;
+    let terms = terms_at(p0_cents, opts)?;
     let funding = side_funding_txout(&terms).map_err(|e| e.to_string())?;
     let refund = sign_partial_refund_tx(
         &secret(1),
@@ -341,24 +454,20 @@ fn cmd_cet(args: &[String]) -> Result<(), String> {
     // Exact arity: a mistyped --wrong-outcome (or any extra argument)
     // must refuse, not silently build the good CET the operator
     // believes is the negative control.
-    let wrong_outcome = match args.len() {
-        7 => false,
-        8 if args[7] == "--wrong-outcome" => true,
-        _ => {
-            return Err("usage: cet <p0_cents> <p1_cents> <user_txid> <user_vout> \
-                 <hp_txid> <hp_vout> <fee_sats>  [--wrong-outcome]"
-                .into())
-        }
-    };
+    let (args, opts, wrong_outcome) = split_options(args, true)?;
+    if args.len() != 7 {
+        return Err("usage: cet <p0_cents> <p1_cents> <user_txid> <user_vout> \
+             <hp_txid> <hp_vout> <fee_sats>  [--wrong-outcome] \
+             [--mint-cents <cents>] [--created-at <unix>]"
+            .into());
+    }
     let p0_cents = parse_cents(&args[0], "p0_cents")?;
     let p1_cents = parse_cents(&args[1], "p1_cents")?;
     let user_outpoint = parse_outpoint(&args[2], &args[3])?;
     let hp_outpoint = parse_outpoint(&args[4], &args[5])?;
-    let fee_sats: u64 = args[6]
-        .parse()
-        .map_err(|e| format!("bad fee_sats {:?}: {e}", args[6]))?;
+    let fee_sats: u64 = parse_canonical(&args[6], "fee_sats")?;
 
-    let terms = terms_at(p0_cents)?;
+    let terms = terms_at(p0_cents, opts)?;
     let side = side_funding_txout(&terms).map_err(|e| e.to_string())?;
     let payout = cet_for_price(&terms, p1_cents)
         .ok_or_else(|| format!("no CET exists for price {p1_cents} cents"))?;

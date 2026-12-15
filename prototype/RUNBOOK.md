@@ -281,6 +281,26 @@ vault needs 0.111111 BTC per side (0.222222 BTC total), far above one
 faucet request — expect several requests/days or a smaller-notional
 first run, clearly labelled as such with vectors recomputed.
 
+Smaller-notional first run (the expected shape): size the mint to
+the confirmed balance, never the other way round. Collateral per
+side is `C = floor(mint_cents * 1e8 / p0_cents)` sats; pick
+`mint_cents` at the live entry price so `C` plus the funding fee
+(and, on the user side, the WP1 test payment) stays inside the
+confirmed balance — e.g. an $8 mint (800 cents) at $90,000 locks
+8,888 sats/side. Pass the same sizing to both tools and check
+they name the same vault before broadcasting anything:
+`regtest_cet address signet <p0> <p1> --mint-cents <mint>
+--created-at <now>` prints `vault_id`/`mint_cents`/`created_at`,
+and the ledger `propose` with those exact `--mint-cents`,
+`--p0-cents`, `--created-at` values must print the identical
+`vault_id` and `collateral_sats_per_side`. The builder defaults
+($10,000 mint, created_at 1_700_000_000) are the regtest
+rehearsal terms only — a Signet vault built on them funds years
+after its 24 h proposal window and the ledger refuses it as
+stale-P0. Every later builder command (`cet`, `refund`,
+`partial-refund`) takes the same `--mint-cents`/`--created-at`
+pair; omitting it rebuilds the canonical vault, not yours.
+
 Once coins exist, in order:
 
 1. Confirm both wallet balances with the gated readiness read

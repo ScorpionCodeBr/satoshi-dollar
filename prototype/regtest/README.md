@@ -71,6 +71,14 @@ effective fee (requested 219,800, effective 220,022, HP 0), and a
 mistyped `--wrong-outcome` refusing instead of building the good
 CET. Printed splits are read from the built transaction's outputs;
 re-doing `hp_sats - fee` beside it panicked at the floor.
+Plus smaller-notional builder checks 2026-12-14: 59/59 checks —
+an $8 mint at $90,000 sizes to 8,888 sats/side with the ledger's
+vault_id for those terms, and a signed price spelling, an
+uppercase txid, and a repeated `--mint-cents` each refuse
+instead of building. The builder's canonical defaults ($10,000,
+created 1_700_000_000) could never book on Signet: 11,111,111
+sats/side is far above one faucet drip, and funding lands years
+after the 24 h proposal window (stale-P0 refusal).
 
 What this does not prove: anything about Signet. Different chain,
 test keys, no faucet, no public broadcast, no oracle attestation

@@ -323,6 +323,52 @@ def main():
               typo.returncode != 0 and "cet_hex=" not in typo.stdout,
               typo.stderr.strip().splitlines()[-1] if typo.stderr else "")
 
+        # Smaller-notional, current-clock terms: one faucet drip
+        # per side cannot lock the canonical 11,111,111 sats, and
+        # terms created at the rehearsal clock (1_700_000_000) fund
+        # years after their 24 h proposal window, which the ledger
+        # refuses as stale-P0. The builder must size/clock the vault
+        # the operator actually proposes: $8 mint at $90,000 locks
+        # 8,888 sats/side, and its vault_id is the ledger's.
+        small = cargo_example("address", "signet", 9_000_000, 9_900_000,
+                              "--mint-cents", 800,
+                              "--created-at", 1796000000)
+        check("smaller-notional terms size to the faucet drip",
+              int(small["collateral_sats"]) == 8_888
+              and int(small["mint_cents"]) == 800
+              and int(small["created_at"]) == 1796000000
+              and small["vault_id"] ==
+              "123a7c8122c237f7b7873699fb5ba8bd04f5c3dc344544020f787aca1eec1229"
+              and int(small["cet_user_sats"]) + int(small["cet_hp_sats"])
+              == 2 * 8_888,
+              f"C {small['collateral_sats']} sats/side, "
+              f"vault {small['vault_id'][:12]}...")
+        # One spelling per argument, as in the Python CLIs: Rust
+        # parse::<u64>() accepts +9000000 / 09000000 and Txid
+        # accepts uppercase hex, so a transcript could name one
+        # price/outpoint and build for another spelling of it; a
+        # repeated sizing option must not last-win either.
+        for label, argv in (
+            ("signed price spelling refuses",
+             ["address", "signet", "+9000000", "9900000"]),
+            ("uppercase txid spelling refuses",
+             ["cet", "9000000", "9900000", "AA" * 32, "0",
+              "22" * 32, "0", str(CET_FEE_SATS)]),
+            ("repeated --mint-cents refuses, never last-wins",
+             ["address", "signet", "9000000", "9900000",
+              "--mint-cents", "800", "--mint-cents", "900"]),
+        ):
+            refused = subprocess.run(
+                [CARGO, "run", "--quiet", "--example", "regtest_cet",
+                 "--", *argv],
+                capture_output=True, text=True, cwd=PROTOTYPE)
+            check(label,
+                  refused.returncode != 0
+                  and "vault_address=" not in refused.stdout
+                  and "cet_hex=" not in refused.stdout,
+                  refused.stderr.strip().splitlines()[-1]
+                  if refused.stderr else "")
+
         run(
             [
                 BITCOIND,
