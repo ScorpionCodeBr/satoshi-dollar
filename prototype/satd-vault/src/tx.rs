@@ -1257,6 +1257,13 @@ fn tweaked_key_agg_context(
     user_pk: &PublicKey,
     hp_pk: &PublicKey,
 ) -> Result<KeyAggContext, TxError> {
+    // Same shared-x refusal as `keys::aggregate_keys`: this context
+    // is built directly, so without it a duplicate or negation
+    // pair handed to `tweaked_aggregate_pubkey` aggregated into a
+    // 1-of-1 spending key for the funding output (premise check
+    // 2026-12-15).
+    crate::keys::check_no_shared_x(&[*user_pk, *hp_pk])
+        .map_err(|e| TxError::InvalidKeys(e.to_string()))?;
     let mut sorted = [*user_pk, *hp_pk];
     sorted.sort_by_key(|k| k.serialize());
     let ctx = KeyAggContext::new(sorted)
@@ -4203,6 +4210,32 @@ mod tests {
         PublicKey::from_secret_key(&Secp256k1::new(), sk)
     }
 
+    #[test]
+    fn shared_x_party_keys_refuse_at_every_aggregate_entry_point() {
+        // Premise check 2026-12-15: terms-based paths already
+        // refused a shared x-coordinate, but the raw-key entry
+        // points did not — `aggregate_internal_key` aggregated a
+        // duplicate/negation pair through `aggregate_keys`, and
+        // `tweaked_aggregate_pubkey` built its context directly,
+        // so one secret held the funding output's spending key.
+        let user_pk = pubkey_of(&secret(1));
+        let neg_user_pk = PublicKey::from_slice(&{
+            let mut b = user_pk.serialize();
+            b[0] ^= 1;
+            b
+        })
+        .expect("negated key is a point");
+        for hp_pk in [user_pk, neg_user_pk] {
+            assert!(aggregate_internal_key(&user_pk, &hp_pk).is_err());
+            assert!(tweaked_aggregate_pubkey(&user_pk, &hp_pk).is_err());
+            assert!(expected_funding_script(&user_pk, &hp_pk).is_err());
+        }
+        // The canonical distinct pair still derives.
+        let hp_pk = pubkey_of(&secret(2));
+        assert!(aggregate_internal_key(&user_pk, &hp_pk).is_ok());
+        assert!(tweaked_aggregate_pubkey(&user_pk, &hp_pk).is_ok());
+    }
+
     fn xonly_from_hex(s: &str) -> XOnlyPublicKey {
         let bytes: [u8; 32] = hex::decode(s)
             .expect("fixed hex")
@@ -4950,11 +4983,13 @@ mod tests {
         edited.vault_id[0] ^= 1;
         assert!(vault_funding_address(&edited, Network::Signet).is_err());
 
-        // Two prevouts at one foreign script (secret 9 alone):
+        // Two prevouts at one foreign script (secrets 9 and 10):
         // mutually consistent, not this vault — CET and refund
-        // builders both refuse.
+        // builders both refuse. (Secret 9 in both roles was the
+        // old fixture; that aggregate itself now refuses as a
+        // shared x-coordinate, premise check 2026-12-15.)
         let foreign_internal =
-            aggregate_internal_key(&pubkey_of(&secret(9)), &pubkey_of(&secret(9)))
+            aggregate_internal_key(&pubkey_of(&secret(9)), &pubkey_of(&secret(10)))
                 .expect("foreign aggregate works");
         let mut foreign = user_funding.clone();
         foreign.script_pubkey =

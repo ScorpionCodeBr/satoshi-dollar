@@ -969,12 +969,26 @@ prototype/
   zipping (a short grid would leave the tail of a received set
   unverified), and the Python helpers refuse degenerate inputs.
   75 Rust / 162 CLI tests.
+- **Shared-x key aggregation refusal: done 2026-12-15.** Premise
+  finding: `VaultTerms` and the Python `aggregate_pubkey` refuse
+  party keys sharing an x-coordinate (identical or a negation
+  pair — one secret controls both halves of the 2-of-2), but the
+  Rust primitives underneath did not: `aggregate_keys` aggregated
+  a key with itself (a test pinned that as acceptable) and with
+  its negation, `tweaked_aggregate_pubkey` built its MuSig2
+  context directly, and `sign_cet_adaptor` signed the vault's CET
+  message under whatever secrets it was handed — one secret in
+  both roles, role-swapped, or foreign. `aggregate_keys` now
+  refuses any shared x-coordinate, the tweaked context runs the
+  same check, and `sign_cet_adaptor` requires valid terms and
+  the terms' own party secrets in role order, matching
+  `tx::check_signers`. 77 Rust tests.
 
 ## Build and test
 
 ```bash
 cd prototype
-cargo test --offline   # 75 tests; dependencies are in the local cargo cache
+cargo test --offline   # 77 tests; dependencies are in the local cargo cache
 cargo clippy --offline --all-targets
 cargo fmt --check
 ```

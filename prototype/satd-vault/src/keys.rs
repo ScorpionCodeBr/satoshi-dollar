@@ -11,6 +11,13 @@
 //! 2. The crate PANICS on an empty key set (`assert!` in
 //!    `KeyAggContext::new`). This wrapper rejects an empty set with an
 //!    error instead.
+//! 3. The crate happily aggregates a key with itself or with its
+//!    negation. Either way one secret controls every share of the
+//!    aggregate — a 2-of-2 in name only (premise check 2026-12-15:
+//!    `VaultTerms` and the Python `aggregate_pubkey` already refuse
+//!    a shared x-coordinate, but a direct caller of this wrapper,
+//!    of `tx::aggregate_internal_key`, or of the raw CET builders
+//!    bypassed both). This wrapper refuses any shared x-coordinate.
 //!
 //! The aggregated key is the Taproot internal key; the Taproot tweak
 //! (BIP 341) is a later WP2 step and is not applied here.
@@ -23,6 +30,9 @@ use secp256k1::PublicKey;
 pub enum KeyAggError {
     /// No keys were supplied.
     EmptyKeySet,
+    /// Two keys share an x-coordinate (identical or a negation
+    /// pair): one secret controls both shares of the aggregate.
+    SharedXCoordinate,
     /// The underlying crate rejected the keys.
     InvalidKeys(String),
 }
@@ -31,6 +41,11 @@ impl std::fmt::Display for KeyAggError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             KeyAggError::EmptyKeySet => write!(f, "cannot aggregate an empty key set"),
+            KeyAggError::SharedXCoordinate => write!(
+                f,
+                "keys share an x-coordinate (identical or negation pair); \
+                 one secret controls both shares of the aggregate"
+            ),
             KeyAggError::InvalidKeys(e) => write!(f, "key aggregation failed: {e}"),
         }
     }
@@ -43,10 +58,34 @@ impl std::error::Error for KeyAggError {}
 /// The keys are sorted by compressed bytes before aggregation, so
 /// `aggregate_keys([A, B]) == aggregate_keys([B, A])`. Returns the
 /// 33-byte compressed aggregated public key.
+/// Refuse a key set in which two keys share an x-coordinate —
+/// identical keys or a negation pair (same x, opposite parity).
+/// The secrets are then `d` and `d` or `d` and `n - d`, so whoever
+/// holds one holds every share and the aggregate is a 1-of-1
+/// wearing a 2-of-2's clothes. Every `KeyAggContext` construction
+/// in this crate runs this first (`aggregate_keys` here, the
+/// adaptor signer, and the tweaked context in `tx.rs`).
+pub(crate) fn check_no_shared_x(pubkeys: &[PublicKey]) -> Result<(), KeyAggError> {
+    let mut xs: Vec<[u8; 32]> = pubkeys
+        .iter()
+        .map(|k| {
+            k.serialize()[1..]
+                .try_into()
+                .expect("33-byte key minus prefix")
+        })
+        .collect();
+    xs.sort();
+    if xs.windows(2).any(|w| w[0] == w[1]) {
+        return Err(KeyAggError::SharedXCoordinate);
+    }
+    Ok(())
+}
+
 pub fn aggregate_keys(pubkeys: &[PublicKey]) -> Result<[u8; 33], KeyAggError> {
     if pubkeys.is_empty() {
         return Err(KeyAggError::EmptyKeySet);
     }
+    check_no_shared_x(pubkeys)?;
     let mut sorted: Vec<PublicKey> = pubkeys.to_vec();
     sorted.sort_by_key(|k| k.serialize());
     let ctx = KeyAggContext::new(sorted)
@@ -90,12 +129,38 @@ mod tests {
     }
 
     #[test]
-    fn duplicate_keys_aggregate_without_panicking() {
-        // Two copies of the same key: the crate accepts them (both signers
-        // must then contribute). The wrapper only guarantees no panic and
-        // determinism here.
+    fn shared_x_coordinate_is_refused() {
+        // Premise check 2026-12-15: the crate aggregates a key with
+        // itself (this test previously pinned that as acceptable)
+        // and with its negation. Both are one secret holding every
+        // share of the aggregate — the vault is a 2-of-2 of two
+        // parties, so both refuse, in any position of a larger set.
         let a = pubkey_of(1);
-        let agg = aggregate_keys(&[a, a]).expect("duplicates aggregate");
-        assert_eq!(agg, aggregate_keys(&[a, a]).expect("deterministic"));
+        assert_eq!(
+            aggregate_keys(&[a, a]),
+            Err(KeyAggError::SharedXCoordinate),
+            "identical keys"
+        );
+        // Negation of secret 1 is secret n - 1: same x, odd parity.
+        let neg_a = PublicKey::from_slice(&{
+            let mut b = a.serialize();
+            b[0] ^= 1;
+            b
+        })
+        .expect("negated key is a point");
+        assert_ne!(a.serialize(), neg_a.serialize());
+        assert_eq!(a.serialize()[1..], neg_a.serialize()[1..]);
+        assert_eq!(
+            aggregate_keys(&[a, neg_a]),
+            Err(KeyAggError::SharedXCoordinate),
+            "negation pair"
+        );
+        assert_eq!(
+            aggregate_keys(&[pubkey_of(2), a, neg_a]),
+            Err(KeyAggError::SharedXCoordinate),
+            "negation pair inside a larger set"
+        );
+        // Distinct keys still aggregate.
+        assert!(aggregate_keys(&[a, pubkey_of(2)]).is_ok());
     }
 }

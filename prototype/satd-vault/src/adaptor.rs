@@ -113,9 +113,26 @@ pub fn sign_cet_adaptor(
     user_nonce_seed: [u8; 32],
     hp_nonce_seed: [u8; 32],
 ) -> Result<AdaptorSignature, AdaptorError> {
+    // The signers must be the terms' two parties, in role order —
+    // the same gate `tx::check_signers` applies to the real CET
+    // signer (premise check 2026-12-15: this entry point built its
+    // own KeyAggContext from whatever secrets it was handed, so
+    // one secret in both roles, a negation pair, or two foreign
+    // secrets produced a perfectly formed adaptor signature over
+    // the vault's CET message under an aggregate the vault does
+    // not have). `terms.validate()` also refuses edited terms and
+    // party keys sharing an x-coordinate.
+    terms
+        .validate()
+        .map_err(|e| AdaptorError::InvalidKeys(format!("vault terms do not re-derive: {e}")))?;
     let secp = secp256k1::Secp256k1::new();
     let user_pk = PublicKey::from_secret_key(&secp, user_sk);
     let hp_pk = PublicKey::from_secret_key(&secp, hp_sk);
+    if user_pk.serialize() != terms.user_pubkey || hp_pk.serialize() != terms.hp_pubkey {
+        return Err(AdaptorError::InvalidKeys(
+            "signer keys do not match the vault terms' party keys".into(),
+        ));
+    }
     let message = cet_message(terms, payout);
     let adaptor_point = Point::from_slice(adaptor_point)
         .map_err(|e| AdaptorError::InvalidKeys(format!("adaptor point: {e:?}")))?;
@@ -520,6 +537,49 @@ mod tests {
         )
         .expect("valid terms");
         assert_ne!(m0, cet_message(&other_terms, &base));
+    }
+
+    #[test]
+    fn signers_must_be_the_terms_parties() {
+        // Premise check 2026-12-15: this signer built its context
+        // from whatever secrets it was handed, so one secret in
+        // both roles (or two foreign secrets) signed the vault's
+        // CET message under an aggregate the vault does not have.
+        let terms = canonical_terms();
+        let payout = cet_payout(&terms, 120).expect("step 120 exists");
+        let point = outcome_point(&terms, &payout);
+        for (user_sk, hp_sk, why) in [
+            (secret(1), secret(1), "one secret in both roles"),
+            (secret(2), secret(1), "role-swapped secrets"),
+            (secret(7), secret(8), "foreign secrets"),
+        ] {
+            assert!(
+                sign_cet_adaptor(
+                    &user_sk,
+                    &hp_sk,
+                    &point,
+                    &terms,
+                    &payout,
+                    [0x11; 32],
+                    [0x22; 32],
+                )
+                .is_err(),
+                "{why}"
+            );
+        }
+        // Edited terms refuse even with the right signers.
+        let mut edited = terms.clone();
+        edited.collateral_sats /= 10;
+        assert!(sign_cet_adaptor(
+            &secret(1),
+            &secret(2),
+            &point,
+            &edited,
+            &payout,
+            [0x11; 32],
+            [0x22; 32],
+        )
+        .is_err());
     }
 
     #[test]
