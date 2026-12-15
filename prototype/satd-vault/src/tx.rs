@@ -2392,7 +2392,20 @@ pub fn verify_presigned_cets(
     }
     let tweaked_pk = PublicKey::from_slice(&tweaked_aggregate_pubkey(user_pk, hp_pk)?)
         .map_err(|e| TxError::InvalidKeys(format!("bad tweaked aggregate key: {e}")))?;
-    for (expected, cet) in all_cets(terms).iter().zip(presigned.iter()) {
+    // The grid itself must be whole before zipping: edited terms
+    // whose grid prices are unrepresentable yield fewer than 301
+    // payouts, and `zip` would silently leave the tail of a
+    // 301-long received set unverified (premise check
+    // 2026-12-15). Validated terms always build all 301.
+    let grid = all_cets(terms);
+    if grid.len() != CET_COUNT {
+        return Err(TxError::InvalidTransaction(format!(
+            "terms build {} grid CETs, the grid has {CET_COUNT}; \
+             the entry price does not admit a whole grid",
+            grid.len()
+        )));
+    }
+    for (expected, cet) in grid.iter().zip(presigned.iter()) {
         if cet.payout != *expected {
             return Err(TxError::InvalidTransaction(format!(
                 "pre-signed CET step {} is not grid step {}",

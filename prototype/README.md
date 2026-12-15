@@ -26,7 +26,7 @@ prototype/
     satd.py                  # propose / fund / activate / settle / roll / redeem / status
     ledger.py                # spec section 2 state machine + fee/fund accounting
     vault_address.py         # MuSig2/Taproot funding + payout address derivation (WP4/WP5 binding)
-    tests/test_cli.py        # 161 tests
+    tests/test_cli.py        # 162 tests
   satd-oracle/               # WP3: single-oracle attestation service (Python)
     bip340.py                # pure-Python BIP340 Schnorr sign/verify
     oracle.py                # fetchers, median/discard, TWAP, price + outcome attestation, breaker
@@ -952,11 +952,29 @@ prototype/
   instead of validating like `pubkey_from_secret`. All three
   now refuse, including the negated secret n-d. 67 oracle tests.
 
+- **Payout-math degenerate-price refusal: done 2026-12-15.**
+  Premise finding: the split primitives underneath every gate
+  still mishandled degenerate prices for a direct caller — Rust
+  `settle_sats` divided by a zero price (panic), `cet_for_price`
+  on edited terms with a zero entry price divided by `p0_cents`,
+  and an entry price past `u64::MAX / 2` truncated the 2.0x cap
+  grid price through an `as u64` cast into a plausible wrong
+  price; the Python ledger helpers divided by zero the same way
+  and a negative price/notional produced a negative user share
+  with the HP share above the vault total (conservation held, so
+  nothing flagged it). `settle_sats` now returns `None` at price
+  0, unrepresentable grid prices yield no CET, `VaultTerms`
+  refuses an entry price whose cap grid price overflows u64
+  cents, `verify_presigned_cets` checks the grid is whole before
+  zipping (a short grid would leave the tail of a received set
+  unverified), and the Python helpers refuse degenerate inputs.
+  75 Rust / 162 CLI tests.
+
 ## Build and test
 
 ```bash
 cd prototype
-cargo test --offline   # 74 tests; dependencies are in the local cargo cache
+cargo test --offline   # 75 tests; dependencies are in the local cargo cache
 cargo clippy --offline --all-targets
 cargo fmt --check
 ```

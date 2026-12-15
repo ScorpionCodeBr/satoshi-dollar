@@ -40,17 +40,37 @@ pub struct CetPayout {
 /// `[0, total_sats]`; `hp = total_sats - user`. Matches `simulate.py`
 /// `settle()` within 1 satoshi on every price in the range (verified
 /// in the tests against the five section 8 rows).
-pub fn settle_sats(terms: &VaultTerms, p1_cents: u64) -> (u64, u64) {
+///
+/// Returns `None` at a zero price (premise check 2026-12-15): the
+/// split there is undefined — `M / 0` — and the previous form
+/// panicked on the division for a direct caller. A zero attested
+/// price must never settle a CET; it is below the DLC floor, so
+/// the gap-default path owns it, and silently returning the floor
+/// split `(total, 0)` would make a buggy zero look like a valid
+/// floor settlement. The Python mirror
+/// (`prototype/cli/ledger.py::settle_sats`) refuses the same input.
+pub fn settle_sats(terms: &VaultTerms, p1_cents: u64) -> Option<(u64, u64)> {
+    if p1_cents == 0 {
+        return None;
+    }
     let total = terms.total_sats() as u128;
-    // round-half-up of (M * 1e8) / P1, in u128 (no overflow: M < 2^63,
-    // P1 > 0, numerator < 2^127 for any realistic mint).
+    // round-half-up of (M * 1e8) / P1, in u128 (no overflow: M is a
+    // u64, so the numerator stays below 2^91).
     let num = terms.mint_cents as u128 * crate::terms::SATS_PER_BTC as u128;
     let user = (2 * num + p1_cents as u128) / (2 * p1_cents as u128);
     let user = user.min(total) as u64;
-    (user, (total as u64) - user)
+    Some((user, (total as u64) - user))
 }
 
-/// The payout of CET `step` (0..=300). Returns `None` outside the grid.
+/// The payout of CET `step` (0..=300). Returns `None` outside the
+/// grid, and for terms whose grid price is not a representable
+/// price: a zero entry price (edited terms that skipped
+/// `VaultTerms::validate`) puts step 0 at price 0, and an entry
+/// price above `u64::MAX / 2` puts the cap step's price past
+/// `u64` cents, where the previous `as u64` cast truncated it
+/// into a plausible-looking wrong price (premise check
+/// 2026-12-15). Valid terms never hit either: `validate` refuses
+/// both entry prices, so a validated vault always has all 301.
 pub fn cet_payout(terms: &VaultTerms, step: u32) -> Option<CetPayout> {
     if step as usize >= CET_COUNT {
         return None;
@@ -58,8 +78,9 @@ pub fn cet_payout(terms: &VaultTerms, step: u32) -> Option<CetPayout> {
     let price_bps = RANGE_MIN_BPS + step * CET_STEP_BPS;
     // Grid price, rounded to the nearest cent (exact for the canonical
     // $90,000 entry: P0_cents is a multiple of 10,000).
-    let price_cents = ((terms.p0_cents as u128 * price_bps as u128 + 5_000) / 10_000) as u64;
-    let (user_sats, hp_sats) = settle_sats(terms, price_cents);
+    let price_cents = (terms.p0_cents as u128 * price_bps as u128 + 5_000) / 10_000;
+    let price_cents = u64::try_from(price_cents).ok()?;
+    let (user_sats, hp_sats) = settle_sats(terms, price_cents)?;
     Some(CetPayout {
         step,
         price_bps,
@@ -80,14 +101,22 @@ pub fn all_cets(terms: &VaultTerms) -> Vec<CetPayout> {
 /// the price is outside `[0.5x, 2.0x]` of `P0` (spec section 4.2: no
 /// CET exists outside the range; an attestation there is rejected).
 pub fn cet_for_price(terms: &VaultTerms, p1_cents: u64) -> Option<CetPayout> {
+    // A zero entry or settlement price has no CET. Without this,
+    // edited terms with `p0_cents == 0` put both grid ends at 0, a
+    // zero price passed the range check below, and the bps
+    // division by `p0_cents` panicked (premise check 2026-12-15).
+    if terms.p0_cents == 0 || p1_cents == 0 {
+        return None;
+    }
     // Reject prices strictly outside the grid's own end prices: the
     // floor CET sits at exactly 0.5x and the cap CET at exactly 2.0x,
     // so a price one cent below the floor (or above the cap) has no CET
-    // even though it rounds to the boundary step in bps.
-    let floor = cet_payout(terms, 0).expect("step 0 exists").price_cents;
-    let cap = cet_payout(terms, CET_COUNT as u32 - 1)
-        .expect("last step exists")
-        .price_cents;
+    // even though it rounds to the boundary step in bps. An
+    // unrepresentable grid end (entry price past `u64::MAX / 2` in
+    // edited terms) likewise has no CET here rather than a
+    // truncated one.
+    let floor = cet_payout(terms, 0)?.price_cents;
+    let cap = cet_payout(terms, CET_COUNT as u32 - 1)?.price_cents;
     if p1_cents < floor || p1_cents > cap {
         return None;
     }
@@ -119,7 +148,7 @@ mod tests {
     fn section_8_rows_reproduce_within_one_satoshi() {
         let t = canonical_terms();
         for (p1, user, hp) in SECTION_8_ROWS {
-            let (u, h) = settle_sats(&t, p1);
+            let (u, h) = settle_sats(&t, p1).expect("nonzero price settles");
             assert_eq!((u, h), (user, hp), "P1 = {p1}");
             // Cross-check against the float reference: |int - float| < 1 sat.
             let float_user = 10_000f64 / (p1 as f64 / 100.0) * 1e8;
@@ -144,7 +173,7 @@ mod tests {
         let t = canonical_terms();
         let displays = ["0.123457", "0.101010", "0.222222", "0.055556", "0.085470"];
         for ((p1, _, _), display) in SECTION_8_ROWS.iter().zip(displays) {
-            let (u, _) = settle_sats(&t, *p1);
+            let (u, _) = settle_sats(&t, *p1).expect("nonzero price settles");
             assert_eq!(format!("{:.6}", u as f64 / 1e8), display, "P1 = {p1}");
         }
     }
@@ -188,6 +217,43 @@ mod tests {
         assert!(cet_for_price(&t, 18_000_001).is_none()); // just above the cap
         assert!(cet_for_price(&t, 4_500_000).is_some()); // exactly the floor
         assert!(cet_for_price(&t, 18_000_000).is_some()); // exactly the cap
+    }
+
+    #[test]
+    fn degenerate_prices_have_no_split_and_no_cet() {
+        // Premise check 2026-12-15: `settle_sats` at price 0
+        // divided by zero, `cet_for_price` on edited terms with a
+        // zero entry price divided by `p0_cents`, and an entry
+        // price past `u64::MAX / 2` truncated the cap grid price
+        // through the `as u64` cast into a wrong price. All three
+        // now refuse instead of panicking or inventing a split.
+        let t = canonical_terms();
+        assert_eq!(settle_sats(&t, 0), None);
+        assert_eq!(cet_for_price(&t, 0), None);
+        // A one-cent price is below the floor but still splits:
+        // the user is owed far more than the vault and clamps to
+        // the whole total (the gap-default shortfall is the
+        // ledger's accounting, not this split's).
+        assert_eq!(settle_sats(&t, 1), Some((t.total_sats(), 0)));
+
+        let mut zero_entry = t.clone();
+        zero_entry.p0_cents = 0;
+        assert_eq!(cet_payout(&zero_entry, 0), None);
+        assert_eq!(cet_for_price(&zero_entry, 0), None);
+        assert_eq!(cet_for_price(&zero_entry, 9_000_000), None);
+        assert!(all_cets(&zero_entry).is_empty());
+
+        // Entry price at the u64 ceiling: the floor grid price
+        // (0.5x) is representable, the cap (2.0x) is not, so the
+        // grid is incomplete and no price maps to a CET here.
+        // `VaultTerms::validate` refuses such terms outright, so
+        // a validated vault never reaches this.
+        let mut huge_entry = t.clone();
+        huge_entry.p0_cents = u64::MAX;
+        assert!(cet_payout(&huge_entry, 0).is_some());
+        assert_eq!(cet_payout(&huge_entry, CET_COUNT as u32 - 1), None);
+        assert!(all_cets(&huge_entry).len() < CET_COUNT);
+        assert_eq!(cet_for_price(&huge_entry, u64::MAX), None);
     }
 
     #[test]

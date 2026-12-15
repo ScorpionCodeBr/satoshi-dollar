@@ -336,8 +336,24 @@ def _load_ledger_file(path):
     return data, hashlib.sha256(raw).hexdigest()
 
 
+def _require_math_int(name, value, minimum):
+    """Refuse a degenerate payout-math input (premise check
+    2026-12-15): the helpers below divided by a zero price and,
+    worse, a negative price or notional produced a split with a
+    negative user share and an HP share above the vault total —
+    conservation held arithmetically, so nothing downstream
+    flagged it. Internal callers already validate positivity;
+    this keeps a direct caller from minting a nonsense split.
+    Mirrors satd-vault cet.rs, which returns None at price 0."""
+    if type(value) is not int or value < minimum:
+        raise ValueError(
+            f"{name} must be an integer >= {minimum}, not {value!r}")
+
+
 def collateral_sats(mint_cents, p0_cents):
     """C_sats per side: floor(M_cents / P0_cents * 1e8), spec section 3."""
+    _require_math_int("mint_cents", mint_cents, 0)
+    _require_math_int("p0_cents", p0_cents, 1)
     return mint_cents * SATS_PER_BTC // p0_cents
 
 
@@ -345,6 +361,8 @@ def owed_sats(mint_cents, p1_cents):
     """Satoshis the user is owed at a price: round_half_up(M / P1),
     unclamped. Below the DLC floor this exceeds the vault total —
     the excess is the gap-crash shortfall (spec section 7)."""
+    _require_math_int("mint_cents", mint_cents, 0)
+    _require_math_int("p1_cents", p1_cents, 1)
     num = mint_cents * SATS_PER_BTC
     return (2 * num + p1_cents) // (2 * p1_cents)
 
@@ -354,7 +372,10 @@ def settle_sats(mint_cents, total_sats, p1_cents):
 
     user = round_half_up(M_cents * 1e8 / p1_cents), clamped to
     [0, total]; hp = total - user, so user + hp == total always.
+    A zero or negative price refuses (ValueError): the split is
+    undefined there and must not masquerade as the floor split.
     """
+    _require_math_int("total_sats", total_sats, 0)
     user = min(owed_sats(mint_cents, p1_cents), total_sats)
     return user, total_sats - user
 
@@ -366,6 +387,9 @@ def fund_target_sats(supply_cents, p0_cents, fund_bps=FUND_TARGET_BPS):
     is 1,166,667 sats; of $10,000,000 supply, 11.67 BTC). The fund is
     held in BTC, so at a crash price P1 it pays fund_sats marked at
     P1, not its entry-price value (adversarial review C2)."""
+    _require_math_int("supply_cents", supply_cents, 0)
+    _require_math_int("p0_cents", p0_cents, 1)
+    _require_math_int("fund_bps", fund_bps, 0)
     num = supply_cents * fund_bps * SATS_PER_BTC
     den = 10_000 * p0_cents
     return (2 * num + den) // (2 * den)
@@ -375,7 +399,13 @@ def cet_for_price(mint_cents, p0_cents, total_sats, p1_cents):
     """The CET that settles a price: nearest 0.5% grid step, or None
     outside [0.5x, 2.0x] of P0 (spec section 4.2). Mirrors
     satd-vault cet.rs::cet_for_price, including the boundary rule: a
-    price one cent outside the floor/cap grid price has no CET."""
+    price one cent outside the floor/cap grid price has no CET. A
+    zero/negative entry or settlement price likewise has no CET
+    (it previously divided by p0_cents when both were zero)."""
+    if type(p0_cents) is not int or type(p1_cents) is not int \
+            or p0_cents <= 0 or p1_cents <= 0:
+        return None
+
     def grid_price(step):
         bps = RANGE_MIN_BPS + step * CET_STEP_BPS
         return (p0_cents * bps + 5_000) // 10_000, bps

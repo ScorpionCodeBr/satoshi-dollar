@@ -613,6 +613,41 @@ class TestSettlement(unittest.TestCase):
         user, hp = ledger_mod.settle_sats(MINT_CENTS, 22_222_222, 9_990_000)
         self.assertEqual((cet["user_sats"], cet["hp_sats"]), (user, hp))
 
+    def test_payout_math_primitives_refuse_degenerate_inputs(self):
+        # Premise check 2026-12-15: the ledger math helpers
+        # divided by a zero price, and a negative price/notional
+        # produced a split with a negative user share and an HP
+        # share above the vault total (conservation held, so no
+        # downstream check flagged it). They now refuse, mirroring
+        # satd-vault cet.rs returning None at price 0.
+        total = 22_222_222
+        for fn in (
+                lambda: ledger_mod.collateral_sats(MINT_CENTS, 0),
+                lambda: ledger_mod.collateral_sats(-MINT_CENTS, P0_CENTS),
+                lambda: ledger_mod.owed_sats(MINT_CENTS, 0),
+                lambda: ledger_mod.settle_sats(MINT_CENTS, total, 0),
+                lambda: ledger_mod.settle_sats(MINT_CENTS, total, -P0_CENTS),
+                lambda: ledger_mod.settle_sats(-MINT_CENTS, total, P0_CENTS),
+                lambda: ledger_mod.settle_sats(MINT_CENTS, -total, P0_CENTS),
+                lambda: ledger_mod.fund_target_sats(MINT_CENTS, 0),
+                lambda: ledger_mod.settle_sats(MINT_CENTS, total, True),
+        ):
+            with self.assertRaises(ValueError):
+                fn()
+        # No CET at a zero entry/settlement price (previously a
+        # division by p0_cents when both were zero).
+        self.assertIsNone(
+            ledger_mod.cet_for_price(MINT_CENTS, 0, total, 0))
+        self.assertIsNone(
+            ledger_mod.cet_for_price(MINT_CENTS, P0_CENTS, total, 0))
+        # Valid inputs are unchanged: the peg split and a one-cent
+        # price clamping to the whole vault.
+        self.assertEqual(
+            ledger_mod.settle_sats(MINT_CENTS, total, P0_CENTS),
+            (11_111_111, 11_111_111))
+        self.assertEqual(
+            ledger_mod.settle_sats(MINT_CENTS, total, 1), (total, 0))
+
     def test_bad_attestations_rejected_state_unchanged(self):
         led = ledger_mod.Ledger()
         vault = active_vault(led)

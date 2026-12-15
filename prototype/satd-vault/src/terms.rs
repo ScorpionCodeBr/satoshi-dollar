@@ -121,6 +121,13 @@ impl VaultTerms {
         if p0_cents == 0 {
             return Err("entry price must be non-zero");
         }
+        if p0_cents > u64::MAX / 2 {
+            // The cap CET sits at 2.0x the entry price; past this
+            // bound its grid price is not a u64 number of cents
+            // and the grid cannot be built whole (premise check
+            // 2026-12-15). No real BTC price is near $9e16.
+            return Err("entry price is too large: the 2.0x cap grid price overflows u64 cents");
+        }
         if mint_cents == 0 {
             return Err("notional must be non-zero");
         }
@@ -163,6 +170,9 @@ impl VaultTerms {
     pub fn validate(&self) -> Result<(), &'static str> {
         if self.p0_cents == 0 {
             return Err("entry price must be non-zero");
+        }
+        if self.p0_cents > u64::MAX / 2 {
+            return Err("entry price is too large: the 2.0x cap grid price overflows u64 cents");
         }
         if self.mint_cents == 0 {
             return Err("notional must be non-zero");
@@ -409,6 +419,15 @@ pub(crate) mod tests {
         // must not truncate through the u128 -> u64 cast into a
         // plausible-looking lock.
         assert!(VaultTerms::new(USER_PK, HP_PK, 1, u64::MAX, 1_700_000_000).is_err());
+        // An entry price past u64::MAX / 2 has a representable
+        // collateral (mint and price both at the ceiling lock
+        // 1e8 sats a side) but its 2.0x cap grid price overflows
+        // u64 cents, so the 301-CET grid cannot be built whole
+        // (premise check 2026-12-15).
+        assert!(VaultTerms::new(USER_PK, HP_PK, u64::MAX, u64::MAX, 1_700_000_000).is_err());
+        let mut edited = canonical_terms();
+        edited.p0_cents = u64::MAX;
+        assert!(edited.validate().is_err(), "cap-overflow entry price");
         assert!(
             VaultTerms::new(USER_PK, HP_PK, 9_000_000, 1_000_000, 1_700_000_000)
                 .expect("canonical")
