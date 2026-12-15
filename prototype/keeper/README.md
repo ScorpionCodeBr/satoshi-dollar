@@ -19,9 +19,25 @@ functions a keeper, oracle, or rollup contract would call.
   the v0.1 attestation still signs the plain 1-hour TWAP with
   `twap_window_seconds` fixed at 3600, and the signed-window-length format
   change arrives with the Phase 2 threshold oracle.
-- `tests/test_auto_roll.py`, `tests/test_stress_twap.py` — unittest suites
-  (boundaries, breaker interaction, staleness, wrong types, non-ACTIVE
-  states, floor/cap routing, crash/pump examples, determinism).
+- `threshold_policy.py` — `validate_attestation_v2(attestation,
+  breaker_active=..., maturity_at=..., quorum_reached_within_24h=...,
+  now=...) -> Verdict` (spec §5.1 threshold tiers, §5.3 attestation v2,
+  §5.4 stress-tier booking rule, §5.5 fallback): three tiers, each its
+  own FROST group key (normal 5-of-7, stress 6-of-7, fallback 4-of-7),
+  because an aggregate signature cannot prove a signer count — the tier
+  is proven by which key verifies, and v2 carries no trusted
+  `signer_count`. Strict v2 schema (signed `threshold_tier`, signed
+  window 3600/900 with 900 only for settlement/roll_check per
+  DECISIONS.md §3, no v1 `fallback` boolean), breaker requires stress
+  to book, fallback opens only at `maturity_at + 72h` with no quorum in
+  the first 24h and settles only. No signature verification: the
+  verdict names the tier key the caller must verify under. Not wired
+  into Phase 1 signing; v1 is unchanged.
+- `tests/test_auto_roll.py`, `tests/test_stress_twap.py`,
+  `tests/test_threshold_policy.py` — unittest suites (boundaries,
+  breaker interaction, staleness, wrong types, non-ACTIVE states,
+  floor/cap routing, crash/pump examples, tier/fallback boundaries,
+  strict-schema rejections, determinism).
 
 Run: `python3 -m unittest discover -s prototype/keeper/tests -v`
 

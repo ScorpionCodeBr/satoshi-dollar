@@ -110,7 +110,7 @@ transaction. Both sides sign the terms before either locks funds.
 | `roll_trigger_bps` | uint16 | `3000` (±30%) |
 | `range_low_bps` | uint16 | `5000` (0.5x floor) |
 | `range_high_bps` | uint16 | `20000` (2.0x cap) |
-| `oracle_set_id` | 32-byte hash | Identifies the 7-oracle set and its aggregate key |
+| `oracle_set_id` | 32-byte hash | Identifies the 7-oracle set; in Phase 2 it commits to the three tier aggregate keys (normal/stress/fallback, §5.1), in Phase 1 to the single oracle key |
 | `refund_locktime` | uint32 | Block height estimating `maturity_at + 7 days` (§4.3 timeout); one height shared by the joint refund and both partial-funding refunds, derived and validated as below |
 | `stability_fee_bps_annual` | uint16 | Default `300` (3% APY); 100–800 allowed |
 | `mint_fee_bps` | uint16 | `10` (0.10%) |
@@ -425,13 +425,43 @@ witnesses; that the oracle attested the CET's step remains the
 
 - **7 independent oracles**, different organizations, infrastructure, and
   jurisdictions. Public identities and public keys.
-- **Threshold:** 5-of-7 FROST Schnorr signatures for a normal attestation;
-  6-of-7 in stress (§5.4). One aggregate public key per set; the DLC checks a
-  single aggregate signature, not seven individual ones.
-- **Key rotation:** a new oracle set means a new `oracle_set_id` and new
-  vaults only. Existing vaults keep the set they were created with. Rotation
-  is a material change and requires a fresh audit note (whitepaper §12,
-  Phase 5).
+- **Threshold tiers (Phase 2 design, recorded 2026-12-15; reversible
+  before Phase 2 deployment).** Three tiers, each its **own FROST group
+  key** from a separate DKG over the same 7 oracles: **normal 5-of-7**,
+  **stress 6-of-7** (§5.4), **fallback 4-of-7** (§5.5). The vault terms
+  pin all three tier public keys via the `oracle_set_id` commitment
+  (§3), so a vault's exits are bound to exactly these keys at funding.
+  Each tier has its own pre-signed CET grid (3 × 301 CETs per vault;
+  setup cost triples, still only one CET touches the chain) and its own
+  outcome nonce announcement per vault (§5.3): an outcome nonce is
+  never reused across tiers, and one nonce attests at most once ever.
+  Fallback-grid CETs carry `nLockTime = maturity_at + 72h` (§5.5), so
+  the fallback tier cannot confirm early even if 4 oracles collude.
+- **Why one key per tier.** A FROST aggregate signature verifies under
+  one group key and reveals nothing about how many signers produced it:
+  with a single aggregate key nobody can prove an attestation met
+  5-of-7 rather than 4-of-7, or 6-of-7 rather than 5-of-7, so a
+  reported required threshold would be unverifiable and the fallback
+  unenforceable. The tier is therefore proven by **which group key
+  verifies the signature**, never by a claimed signer count: the v2
+  attestation (§5.3) carries no trusted `signer_count` field.
+  Rejected alternatives: a single key at t=4 with published partial
+  signatures (4 colluding oracles bypass every tier, since the
+  aggregate alone unlocks the CET); dropping the normal grid so every
+  exit needs 6-of-7 (a liveness regression — two unavailable oracles
+  strand every vault).
+- **Honest enforceability limit.** The fallback locktime is
+  cryptographic; the stress tier is not symmetric. The normal 5-of-7
+  grid exists for every funded vault, so 5 colluding oracles could
+  still confirm a normal-grid CET on L1 during a circuit breaker. The
+  breaker cryptographically cannot raise the L1 threshold of an
+  already-funded vault: requiring the stress tier is a booking/policy
+  requirement for honest operation, whose hard effects are the mint
+  pause and rollup booking rejection plus audit evidence (§5.4).
+- **Key rotation:** a new oracle set means a new `oracle_set_id` (new
+  tier keys included) and new vaults only. Existing vaults keep the set
+  they were created with. Rotation is a material change and requires a
+  fresh audit note (whitepaper §12, Phase 5).
 
 ### 5.2 Price computation (each oracle, independently)
 
@@ -599,6 +629,50 @@ signature, and a substituted recorded signature refuses. (Fail
 closed where it matters: a leaked oracle secret is unrecoverable;
 a lost evidence file no longer strands the vault on its refund.)
 
+**Attestation v2 (Phase 2 threshold oracle; v1 above is Phase 1 and
+unchanged).** V2 adds the signed threshold tier and the signed TWAP
+window length the stress rule needs (`DECISIONS.md` §3, §11.6), and
+removes the v1 fallback marking. Same canonical JSON and signing rule.
+
+```json
+{
+  "version": 2,
+  "oracle_set_id": "<hex 32 bytes>",
+  "vault_id": "<hex 32 bytes>",
+  "attestation_type": "settlement | roll_check | maturity | default",
+  "threshold_tier": "normal | stress | fallback",
+  "price_usd_cents": 9000000,
+  "twap_window_seconds": 3600,
+  "twap_start": 1796000000,
+  "twap_end": 1796003600,
+  "sources": ["binance", "coinbase", "kraken", "bitstamp"],
+  "signature": "<hex FROST aggregate Schnorr signature>"
+}
+```
+
+| Field | Rule (v2; v1 rules carry over unless stated) |
+|---|---|
+| `version` | `2`. A v2 verifier rejects v1 and vice versa; Phase 1 keeps signing v1. |
+| `threshold_tier` | `normal` (5-of-7), `stress` (6-of-7), or `fallback` (4-of-7), each its own FROST group key (§5.1). The tier is proven by which pinned tier key verifies `signature`; there is no `signer_count` field and one present is rejected — a claimed count proves nothing under an aggregate signature. |
+| `fallback` | Removed. The v1 `"fallback": true` boolean (§5.5) does not exist in v2; `threshold_tier: "fallback"` carries it, and a `fallback` field in v2 is rejected. |
+| `twap_window_seconds` | `3600` or `900`. The 900-second stress window is allowed only for `settlement` and `roll_check` (`DECISIONS.md` §3 read literally); `maturity` and `default` stay at 3600. Whether a maturity exit in a stress hour should also shorten is an open note (§11.6), not silently extended. Fallback tier is always 3600 (§5.5). |
+| `twap_start` / `twap_end` | Span exactly the declared window; `twap_end` not in the future and no more than 600 seconds before verification. |
+| `price_usd_cents` | Positive integer cents (bool is not int); price domains as v1. |
+| `sources` | At least 3 distinct known of the 4, no duplicates, no unknown names. |
+| schema | Strict: unknown fields rejected, ids 64-hex, `signature` 128-hex. |
+
+**V2 verification** selects the key by tier: recompute the message hash
+and verify the aggregate signature under the pinned public key of the
+declared `threshold_tier` — a signature verifying under any other tier
+key does not meet the attestation's tier. The tier/state policy (breaker
+requires stress to book, §5.4; fallback opens only at
+`maturity_at + 72h` with no quorum in the first 24h and settles only,
+§5.5; stress accepted with or without a breaker so a stronger
+attestation never strands a vault) is implemented as a pure module,
+`prototype/keeper/threshold_policy.py`, with tests; it does no
+signature verification and returns which tier key must verify. It is
+not wired into Phase 1 signing.
+
 ### 5.4 Circuit breaker (automatic, no human in the loop)
 
 | Condition | Action |
@@ -628,15 +702,39 @@ reading it implements in its runbook so the two are never confused in
 an incident. The rule itself is unchanged in v0.1. See whitepaper
 §5.6.
 
+**Stress-tier booking rule (Phase 2, §5.1/§5.3).** While the breaker is
+active, `settlement`, `roll_check`, `maturity`, and `default`
+attestations must carry the stress tier (6-of-7 group key) to book on
+the rollup; a normal-tier attestation is rejected for booking, and the
+fallback tier books only when §5.5 has opened and only for settlement.
+Without a breaker, normal or stress both book — stress is stronger and
+must never strand a vault. This is a booking/policy requirement, not an
+L1 guarantee: the normal grid of an already-funded vault remains
+spendable by 5 colluding oracles during a breaker, and the breaker's
+hard effects are the mint pause and booking rejection plus audit
+evidence (§5.1 enforceability limit). The rule is implemented in
+`prototype/keeper/threshold_policy.py`.
+
 ### 5.5 Fallback settlement
 
 If fewer than 5 oracles sign within 24 h after maturity:
 
 1. A 48-hour timelock starts (publicly visible on the rollup).
-2. After the timelock, a **4-of-7** attestation is accepted — for settlement
-   only, never to mint new vaults.
-3. The fallback attestation is marked `attestation_type: settlement` with an
-   added field `"fallback": true`, and the reason is published.
+2. After the timelock — at `maturity_at + 72h`, and only if no quorum
+   signed within the first 24 h; a quorum in that window means the
+   fallback never opens for the vault — a **4-of-7** attestation under
+   the fallback tier key (§5.1) is accepted. Settlement only: never to
+   mint new vaults, and never `roll_check`, `maturity`, or `default`.
+   The fallback attestation attests the plain 1-hour TWAP (3600-second
+   window); the 900-second stress window does not apply.
+3. In v2 the fallback attestation is marked
+   `attestation_type: settlement` with `threshold_tier: "fallback"`
+   (§5.3; the v1 `"fallback": true` marking is Phase 1 only), and the
+   reason is published.
+4. Fallback-grid CETs carry `nLockTime = maturity_at + 72h` (24-hour
+   quorum wait + 48-hour timelock), so the fallback tier cannot confirm
+   on L1 before the timelock expires even if 4 oracles collude — unlike
+   the stress tier, this bound is cryptographic, not policy (§5.1).
 
 ### 5.6 TWAP lag and staleness (quantified, whitepaper §5.3)
 
@@ -1081,9 +1179,17 @@ draw path is demonstrated on a simulated gap crash.
    the plain 1-hour TWAP with `twap_window_seconds` fixed at 3600
    (§5.3), and the Phase 1 attestation service (PHASE1_PLAN.md WP3)
    must still log the 15-minute TWAP alongside the 1-hour TWAP. The
-   attestation-format change the rule needs — the signed window length
-   (3600 or 900) becoming part of what verifiers check — is still
-   pending and arrives with the Phase 2 threshold oracle.
+   attestation-format change the rule needs is now specified as
+   attestation v2 (§5.3): the signed window length (3600 or 900) and
+   the signed `threshold_tier` (normal/stress/fallback, one FROST group
+   key per tier, §5.1) become part of what verifiers check, and the
+   tier/state policy is implemented as a pure module,
+   `prototype/keeper/threshold_policy.py`, with tests. It is not wired
+   into Phase 1 signing. Open note: `DECISIONS.md` §3 grants the
+   900-second window to settlement and roll-check attestations; a
+   maturity exit during a stress hour therefore still attests the
+   1-hour TWAP under the literal reading — whether maturity should
+   shorten too is undecided and must not be extended silently.
 7. **Roll fees — reading and payer** — the spec never says whether a
    roll charges the mint fee, the redeem fee, both, or neither, and
    the whitepaper §7.4 table (one mint + one redeem per 30 days) is
@@ -1104,7 +1210,7 @@ draw path is demonstrated on a simulated gap crash.
 ## Appendix — message size and cost notes (estimates, not guarantees)
 
 - One §5.3 attestation: ~500 bytes JSON, one FROST aggregate signature.
-- One vault setup: 301 CETs pre-signed off-chain; only the funding tx and
+- One vault setup: 301 CETs pre-signed off-chain in Phase 1 (3 × 301 in Phase 2, one grid per threshold tier, §5.1); only the funding tx and
   the one executed CET touch the chain.
 - On-chain footprint per vault: 2 funding outputs (one `C_sats` per
   side, §3) + 1 CET spend with 2 inputs. Measured on the Phase 1
