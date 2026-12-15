@@ -76,7 +76,7 @@ use crate::adaptor::{
     adapt_cet_signature, sign_adaptor_with_context, sign_plain_with_context, verify_cet_adaptor,
     verify_cet_signature, AdaptorError,
 };
-use crate::cet::{all_cets, CetPayout, CET_COUNT};
+use crate::cet::{all_cets, payout_is_grid_step, CetPayout, CET_COUNT};
 use crate::oracle::{outcome_message, OracleAnnouncement};
 use crate::terms::{
     VaultTerms, BLOCK_TARGET_SECONDS, P2TR_DUST_SATS, REFUND_LOCKTIME_MAX_DELAY_SECONDS,
@@ -1297,6 +1297,7 @@ pub fn sign_cet_tx_adaptor(
     hp_nonce_seed: [u8; 32],
 ) -> Result<(Transaction, AdaptorSignature), TxError> {
     check_signers(terms, user_sk, hp_sk, &[funding_txout])?;
+    check_grid_payout(terms, payout)?;
     let tx = cet_tx(
         funding_outpoint,
         funding_txout,
@@ -1372,6 +1373,7 @@ pub fn sign_cet_tx_adaptor_two_inputs(
         }
     }
     check_signers(terms, user_sk, hp_sk, &funding_txouts)?;
+    check_grid_payout(terms, payout)?;
     let tx = cet_tx_two_inputs(
         user_funding_outpoint,
         hp_funding_outpoint,
@@ -2172,6 +2174,27 @@ fn check_party_keys(
 /// foreign or role-swapped secret otherwise produced a perfectly
 /// formed adaptor signature under the wrong aggregate, over
 /// prevouts that aggregate cannot spend (reproduced 2026-12-13).
+/// The payout a CET signer is asked to sign must be exactly the
+/// grid step of the terms it claims to be. Premise check
+/// 2026-12-15: the verify/complete gates already refused a
+/// non-grid payout, but the direct signers only required the
+/// split to conserve against the funding value, so step 120's
+/// outcome point over a floor split (user takes the whole
+/// vault) signed fine — that step's attestation would release
+/// a different split than the one it attested, and the WP5
+/// builder broadcasts what the two-input signer returns with
+/// no completion gate behind it.
+fn check_grid_payout(terms: &VaultTerms, payout: &CetPayout) -> Result<(), TxError> {
+    if payout_is_grid_step(terms, payout) {
+        Ok(())
+    } else {
+        Err(TxError::InvalidTransaction(format!(
+            "step {} payout is not a grid step of these terms",
+            payout.step
+        )))
+    }
+}
+
 fn check_signers(
     terms: &VaultTerms,
     user_sk: &SecretKey,
@@ -5147,6 +5170,69 @@ mod tests {
         // 137/154 vB figures do not describe it.
         assert_eq!(unsigned_vsize, 178, "unsigned two-input CET vsize");
         assert_eq!(tx.vsize(), 212, "signed two-input CET vsize");
+    }
+
+    #[test]
+    fn cet_signers_refuse_a_non_grid_payout() {
+        // Premise check 2026-12-15: verify_presigned_cets,
+        // complete_presigned_cet and verify_completed_cet all
+        // refuse a payout that is not exactly a grid step of the
+        // terms, but the direct signers took any payout struct
+        // that conserved against the funding value — step 120's
+        // outcome point over a floor split (user takes the whole
+        // vault, HP nothing) signed fine in both shapes, so an
+        // oracle attestation of +10% would release the -50%
+        // split, and the WP5 builder broadcasts what the
+        // two-input signer returns with no completion gate
+        // behind it. Both signers now require the payout to
+        // re-derive from the terms at its own step.
+        let terms = canonical_terms();
+        let (user_funding, hp_funding) = side_fundings();
+        let payout = cet_payout(&terms, 120).expect("step 120 exists");
+        let point = outcome_point(&terms, &payout);
+        let mut floor_split = payout;
+        floor_split.user_sats = terms.total_sats();
+        floor_split.hp_sats = 0;
+        let mut moved = payout;
+        moved.user_sats += 1;
+        moved.hp_sats -= 1;
+        let mut off_grid = payout;
+        off_grid.step = 301;
+        for bad in [floor_split, moved, off_grid] {
+            assert!(
+                sign_cet_tx_adaptor_two_inputs(
+                    &secret(1),
+                    &secret(2),
+                    &point,
+                    &terms,
+                    &bad,
+                    funding_outpoint(),
+                    hp_funding_outpoint(),
+                    [&user_funding, &hp_funding],
+                    212,
+                    [[0x11; 32], [0x12; 32]],
+                    [[0x22; 32], [0x23; 32]],
+                )
+                .is_err(),
+                "two-input signer must refuse non-grid payout {bad:?}"
+            );
+            assert!(
+                sign_cet_tx_adaptor(
+                    &secret(1),
+                    &secret(2),
+                    &point,
+                    &terms,
+                    &bad,
+                    funding_outpoint(),
+                    &funding_txout(&terms).expect("joint funding works"),
+                    212,
+                    [0x11; 32],
+                    [0x22; 32],
+                )
+                .is_err(),
+                "single-input signer must refuse non-grid payout {bad:?}"
+            );
+        }
     }
 
     #[test]

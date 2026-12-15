@@ -90,6 +90,18 @@ pub fn cet_payout(terms: &VaultTerms, step: u32) -> Option<CetPayout> {
     })
 }
 
+/// Whether `payout` is exactly the grid step of `terms` it claims
+/// to be — step, price, and both shares re-derive from the terms.
+/// `CetPayout`'s fields are public, so a payout received from a
+/// counterparty can carry any split under any step label; every
+/// CET signer and verification gate runs this before trusting it
+/// (premise check 2026-12-15: the verify/complete gates already
+/// did, the direct signers did not, so step 120's outcome point
+/// over a floor split signed fine).
+pub(crate) fn payout_is_grid_step(terms: &VaultTerms, payout: &CetPayout) -> bool {
+    cet_payout(terms, payout.step) == Some(*payout)
+}
+
 /// All 301 CET payouts, in grid order.
 pub fn all_cets(terms: &VaultTerms) -> Vec<CetPayout> {
     (0..CET_COUNT as u32)

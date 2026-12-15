@@ -45,7 +45,7 @@ use musig2::{
 use secp256k1::{PublicKey, SecretKey};
 use sha2::{Digest, Sha256};
 
-use crate::cet::CetPayout;
+use crate::cet::{payout_is_grid_step, CetPayout};
 use crate::terms::VaultTerms;
 
 /// Error signing or verifying a CET adaptor signature.
@@ -132,6 +132,16 @@ pub fn sign_cet_adaptor(
         return Err(AdaptorError::InvalidKeys(
             "signer keys do not match the vault terms' party keys".into(),
         ));
+    }
+    // The payout must be exactly the grid step it claims
+    // (premise check 2026-12-15): the adaptor point binds the
+    // step, so signing an edited split under it would let that
+    // step's attestation release a different split.
+    if !payout_is_grid_step(terms, payout) {
+        return Err(AdaptorError::InvalidKeys(format!(
+            "step {} payout is not a grid step of these terms",
+            payout.step
+        )));
     }
     let message = cet_message(terms, payout);
     let adaptor_point = Point::from_slice(adaptor_point)
@@ -580,6 +590,45 @@ mod tests {
             [0x22; 32],
         )
         .is_err());
+    }
+
+    #[test]
+    fn payout_must_be_a_grid_step_of_the_terms() {
+        // Premise check 2026-12-15: the verify/complete gates
+        // refuse a payout that is not exactly a grid step of the
+        // terms, but this signer took any payout struct — step
+        // 120's outcome point over a floor split (user takes the
+        // whole vault) signed fine, so an oracle attestation of
+        // +10% would release the -50% split. The payout must
+        // re-derive from the terms at its own step.
+        let terms = canonical_terms();
+        let payout = cet_payout(&terms, 120).expect("step 120 exists");
+        let point = outcome_point(&terms, &payout);
+        let mut floor_split = payout;
+        floor_split.user_sats = terms.total_sats();
+        floor_split.hp_sats = 0;
+        let mut moved = payout;
+        moved.user_sats += 1;
+        moved.hp_sats -= 1;
+        let mut relabelled = payout;
+        relabelled.price_bps = 5_000;
+        let mut off_grid = payout;
+        off_grid.step = 301;
+        for bad in [floor_split, moved, relabelled, off_grid] {
+            assert!(
+                sign_cet_adaptor(
+                    &secret(1),
+                    &secret(2),
+                    &point,
+                    &terms,
+                    &bad,
+                    [0x11; 32],
+                    [0x22; 32],
+                )
+                .is_err(),
+                "non-grid payout {bad:?} must refuse"
+            );
+        }
     }
 
     #[test]

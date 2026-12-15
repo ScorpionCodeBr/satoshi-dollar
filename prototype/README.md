@@ -983,12 +983,26 @@ prototype/
   same check, and `sign_cet_adaptor` requires valid terms and
   the terms' own party secrets in role order, matching
   `tx::check_signers`. 77 Rust tests.
+- **Non-grid payout signer refusal: done 2026-12-15.** Premise
+  finding: `verify_presigned_cets`, `complete_presigned_cet` and
+  `verify_completed_cet` refuse a payout that is not exactly a
+  grid step of the terms, but the direct CET signers
+  (`sign_cet_adaptor`, `sign_cet_tx_adaptor`,
+  `sign_cet_tx_adaptor_two_inputs`) took any payout struct that
+  conserved against the funding value — step 120's outcome point
+  over a floor split (user takes the whole vault) signed fine, so
+  that step's attestation would release a different split than
+  the one it attested, and the WP5 builder broadcasts what the
+  two-input signer returns with no completion gate behind it.
+  All three signers now require the payout to re-derive from the
+  terms at its own step (`cet::payout_is_grid_step`). 79 Rust
+  tests.
 
 ## Build and test
 
 ```bash
 cd prototype
-cargo test --offline   # 77 tests; dependencies are in the local cargo cache
+cargo test --offline   # 79 tests; dependencies are in the local cargo cache
 cargo clippy --offline --all-targets
 cargo fmt --check
 ```
