@@ -53,7 +53,16 @@ attestation: `s*G == R + e*P == T(m)` (spec §4.2/§5.3, tested).
   equations are Phase 1's unchanged. Burns: a step's nonce pairs sign
   at most once ever in the state object, and once an outcome is
   released a different outcome for that tier/vault is refused while
-  the identical outcome re-releases byte-identically. Announcement
+  the identical outcome re-releases byte-identically. With the
+  opt-in durable burn store (`burn_store_path` at announcement,
+  `restore_outcome_v2_state` after a restart) both burns persist in
+  a per-announcement, checksum-enveloped, mode-0600 store file
+  (announcement fingerprint, burned steps, released outcome — never
+  nonce pairs or shares): the nonce burn is fsynced before any
+  partial exists, the release record is fsynced before the outcome
+  is returned, signing runs under an advisory file lock with the
+  store re-read under it, and corrupt/foreign/missing stores fail
+  closed. Announcement
   derivation uses Jacobian coordinates for public point arithmetic
   (cross-checked against `bip340.py`); signing still runs through
   `frost.Signer`/`frost.aggregate`.
@@ -194,6 +203,19 @@ attestation: `s*G == R + e*P == T(m)` (spec §4.2/§5.3, tested).
   relabel, wrong vault/`P0`/oracle set, `default` evidence,
   below-threshold and non-designated signer sets, tampered
   signature/`R`/announcement).
+- `tests/test_outcome_v2_durable.py` — durable outcome burn suite
+  (opt-in per-announcement burn store: release persists and
+  re-releases byte-identically after a simulated restart without
+  nonce pairs, conflicting outcomes refused after restart, a step
+  burned without a release stays burned while other steps still
+  sign, corrupt/truncated/checksum-tampered/foreign/missing/
+  symlinked stores refused, semantically tampered payloads with a
+  recomputed checksum refused, burn/release persist failures hand
+  out no partials or outcome and heal on re-request, rollback
+  healed by a live state's memory, concurrent conflicting signers
+  produce exactly one outcome and concurrent identical signers sign
+  exactly once, store/lock mode 0600, no nonce or share material
+  in the store file).
 - `tests/test_auth_transport.py` — authenticated transport suite
   (roster digest/validation, honest handshake both directions,
   impersonation by unpinned key / another participant's key / wrong
@@ -361,22 +383,37 @@ tests; the defaults are secure randomness.
   freshness/breaker/maturity/quorum against caller-supplied state
   and checks the price domain only when `P0` is supplied; it does
   not fetch prices or recompute the TWAP.
-- **Outcome v2: designated signer set, in-memory burns.** Because
-  FROST binding factors commit to the exact commitment list, `R_m`
-  is only derivable pre-funding for a fixed signer set, so each
+- **Outcome v2: designated signer set, durable burns opt-in.**
+  Because FROST binding factors commit to the exact commitment list,
+  `R_m` is only derivable pre-funding for a fixed signer set, so each
   tier announcement designates exactly `t` signers and only that
   set can sign the outcome — price evidence keeps any-`t`-of-7
   flexibility, outcome signing does not, and an unavailable
   designated signer strands that tier's grid (another tier's grid
   or the refund path remains). Production must choose between this
   liveness trade, subset-indexed announcements/CET grids, or another
-  threshold-DLC construction. The state object holds every
-  designated signer's nonce pairs in one process and its burns are
-  in-memory only (Phase 1 fsyncs its burn record; a deployment must
-  persist burns durably before releasing partials). The fallback
-  outcome records `cet_locktime = maturity_at + 72h`, enforced by
-  the fallback CET's `nLockTime`, not by the signature; the stress
-  tier remains a booking/policy rule, not an L1 gate.
+  threshold-DLC construction. The state object still holds every
+  designated signer's nonce pairs in one process (a deployment keeps
+  each pair with its own oracle). Burns are durable only when the
+  caller opts into the per-announcement burn store
+  (`burn_store_path` / `restore_outcome_v2_state`): then the nonce
+  burn is fsynced before any partial exists, the release record is
+  fsynced before the outcome is returned, racing signers serialize
+  on an advisory lock, and a restart re-releases byte-identically,
+  refuses conflicting outcomes, and keeps a step burned without a
+  release burned. Without the store, burns are in-memory only and a
+  restart forgets them. Remaining honest limits of the store: its
+  checksum is tamper detection, not authentication — a writer who
+  recomputes it, or restores an older valid store file, can roll
+  burns back undetectably from the file alone (the generation
+  counter and a live state's monotonic merge only help callers who
+  remember/compare; the store directory's write access is part of
+  the security boundary, as in Phase 1) — and a crash between the
+  burn write and the release write strands that step burned with
+  no outcome to re-release (deliberate fail-closed liveness cost).
+  The fallback outcome records `cet_locktime = maturity_at + 72h`,
+  enforced by the fallback CET's `nLockTime`, not by the signature;
+  the stress tier remains a booking/policy rule, not an L1 gate.
 - **Nonce freshness is load-bearing.** Two partial signatures under
   one nonce pair leak the signer's share, the same burn rule as
   Phase 1. Because binding factors depend on the message, `R`
@@ -384,6 +421,8 @@ tests; the defaults are secure randomness.
   nonce pair per signer per outcome step, and price-evidence signing
   (§5.3) needs its own fresh pairs, never shared with an outcome
   session (spec §5.1 note). The API enforces single use per `Signer`
-  object; a deployment must enforce it across restarts too.
+  object and, with the durable burn store, across restarts of the
+  outcome signer; price-evidence nonce freshness across restarts
+  remains the deployment's duty.
 
 Signet/test design only — no mainnet, no real funds, no token.

@@ -2287,7 +2287,13 @@ designated signer set with per-step nonce commitments, group nonces
 `R_m`, and adaptor points `T(m)` for the full 301-step grid;
 outcome signing only on verified same-tier price evidence, never
 for `default`; per-step nonce burn plus per-announcement release
-burn with identical re-release; fail-closed verification including
+burn with identical re-release, both persistable in an opt-in
+per-announcement durable burn store (checksum envelope, mode 0600,
+fsynced burn before partials and release record before return,
+advisory lock across load-check-burn-sign-release, fail-closed
+load; checksum-not-authentication/rollback and the stranded
+burned-step crash window recorded as honest limits in
+`prototype/frost/README.md`); fail-closed verification including
 `s*G == T(m)`), and a transport-agnostic signing-session coordinator
 (`prototype/frost/coordinator.py`: strict canonical wire codec
 binding session/tier/group/message hash, coordinator state machine
@@ -2322,7 +2328,8 @@ handshake-derived, never wire-claimed or coordinator-vouched).
 Spec: DLC_ORACLE_SPEC.md §5.1/§5.3. Honest limits
 recorded there and in `prototype/frost/README.md`: designated-set
 outcome liveness (only the announced `t` signers can sign a tier's
-outcome), in-memory burns and session state, authenticated transport
+outcome), durable outcome burns only via the opt-in burn store
+(in-memory otherwise) and in-memory session state, authenticated transport
 only over an emulated in-memory relay — no real network deployment
 (no sockets/TLS/Noise), identity-key provisioning/rotation/revocation
 is deployment work (both coordinators are single

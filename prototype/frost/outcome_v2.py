@@ -92,6 +92,67 @@ Burn rules (two distinct burns, do not conflate them):
   outcome byte-identically without re-signing, so a lost evidence
   file does not strand the vault -- the Phase 1 rule.
 
+Durable burns (opt-in). Passing ``burn_store_path`` to
+``create_outcome_announcement`` (or restoring with
+``restore_outcome_v2_state`` after a restart) persists both burns
+in a per-announcement store file, mirroring the Phase 1 burn
+record (``prototype/satd-oracle/attest.py``) and the engine store
+envelope (``prototype/engine/engine_store.py``): one JSON envelope
+``{format, version, generation, payload, sha256}`` whose payload is
+exactly ``{announcement_fingerprint, burned_steps,
+released_outcome}`` -- public/derived data only, never nonce pairs
+or shares -- under a SHA-256 checksum over the canonical
+serialization of ``{generation, payload}``. The fingerprint binds
+the store to the exact announcement (oracle set, tier, vault,
+``P0``, designated set, every step's commitments/``R_m``/``T(m)``),
+so a store belonging to another announcement is refused. Writes
+are atomic and durable before they are acknowledged: temp file in
+the same directory (mode 0600 from creation), fsync, atomic rename
+(or an exclusive link for the initial file, so a racing announce
+cannot overwrite), directory fsync; the store file stays mode 0600
+and a symlink at the store or lock path is refused. Signing holds
+an advisory ``flock`` on ``<path>.lock`` across the whole
+load-check-burn-sign-release sequence and re-reads the store under
+the lock, so two processes or objects racing the same step cannot
+both produce partials: the second waits, then re-releases the
+identical outcome or refuses. The nonce burn is fsynced before any
+partial exists and the release record (the exact outcome dict) is
+fsynced before the outcome is returned, so a restart re-releases
+byte-identically without nonce pairs, refuses a conflicting
+outcome, and keeps a step burned without a release burned (the
+stranded step is honest: recovery is another tier's grid, the
+refund path, or a fresh announcement/vault, never a retry).
+Restoring requires the store file to exist -- a missing burn
+record is an operator problem to surface, never a silent fresh
+start that would un-burn every step. Without ``burn_store_path``
+the state is in-memory only and a restart forgets both burns;
+that path remains for tests and emulation, and a deployment must
+opt in (and keep one store per announcement, in a directory only
+the oracle can write).
+
+Load-time verification, precisely. Loading a store proves: the
+envelope shape/format/version, the checksum over the canonical
+payload, the announcement fingerprint, a canonical burned-step
+set (sorted, unique, every step announced), and -- when a release
+is recorded -- that the released outcome is structurally exact,
+binds this announcement (oracle set/tier/vault/``P0``/designated
+set), sits on the nearest grid step of its attested price, carries
+the announced ``R_m``/``T(m)`` and the recomputed outcome message,
+has its released step in the burned set, and satisfies
+``s*G == T(m)`` for its recorded scalar. When the tier key is
+known at load (always at announcement time; at restore when
+``tier_pubkeys`` is supplied; and again on every signing call,
+which re-reads the store under the lock), loading also proves the
+announced ``R_m``/``T(m)`` recompute from the step's commitments
+and the recorded signature verifies under the tier key. Loading
+does NOT prove the price evidence was valid or fresh (evidence is
+not stored; it is freshly verified on every signing/re-release
+call, which also full-verifies the recorded outcome with
+``verify_outcome_v2`` before re-releasing it), nor that a fallback
+``cet_locktime`` equals ``maturity_at + 72h`` (maturity is caller
+state, checked on the signing path), nor that the file is the
+newest one ever written (see the rollback limit below).
+
 Signing refuses before any partial exists when: the price evidence
 does not pass ``verify_attestation_v2`` against the pinned tier
 keys, this vault, and this ``P0``; the evidence tier differs from
@@ -111,13 +172,39 @@ Honest limits:
 - **In-process prototype, no transport or coordinator.** The state
   object holds every designated signer's nonce pairs for every
   announced step in one process, and signing takes a collected
-  setup holding every share, exactly like ``attestation_v2.py``. A
-  deployment has each oracle hold only its own pairs/shares,
-  exchange round messages over authenticated channels, persist the
-  burn durably *before* releasing partials (Phase 1 fsyncs its
-  burn record; this in-memory state does not survive a restart),
-  and collect partials through a coordinator. None of that exists
-  here, and the burn is only as strong as this process's memory.
+  setup holding every share, exactly like ``attestation_v2.py``.
+  The burns can now be persisted durably (opt-in ``burn_store_path``,
+  above), but a deployment still has each oracle hold only its own
+  pairs/shares, exchange round messages over authenticated
+  channels, persist each signer's burn durably *before* releasing
+  its partial, and collect partials through a coordinator. None of
+  that exists here; without the opt-in store the burn is only as
+  strong as this process's memory.
+- **The burn-store checksum is not authentication, and rollback is
+  undetectable locally.** The checksum catches corruption and
+  hand-edits that do not recompute it (an un-burn that just deletes
+  a burned step or clears the release refuses on load), but anyone
+  who can rewrite the file and recompute the checksum can roll the
+  burns back, and restoring an older valid store file (for example
+  from a backup) is indistinguishable from the current one from
+  the file alone -- the same honest limit as ``engine_store.py``.
+  The generation counter only helps a caller who remembers the
+  last generation it saw; a live state object also never lets the
+  disk shrink its in-memory burns (it merges monotonically and
+  heals the file under the lock), but a fresh process after a
+  rollback cannot tell. Preventing rollback needs signed state or
+  an external anchor, which this emulation does not have. The
+  store directory's write access is therefore part of the security
+  boundary, exactly as in Phase 1.
+- **Crash window between burn and release.** The nonce burn and
+  the release are two durable writes with signing in between; a
+  crash (or a failed release write whose caller then dies) after
+  the burn but before the release record leaves the step burned
+  with no outcome to re-release, stranding that tier's grid on
+  another tier or the refund path. That is deliberate fail-closed
+  behaviour -- the alternative, re-signing under burned pairs, can
+  leak a share -- but it is a real liveness cost a deployment must
+  price in.
 - **Locktime and stress rules are not enforced by the signature.**
   The fallback ``cet_locktime`` is enforced by the fallback CET
   transaction's ``nLockTime`` on L1, not by the outcome signature;
@@ -154,11 +241,21 @@ from __future__ import annotations
 
 import copy
 import hashlib
+import hmac
+import json
+import os
 import secrets
+import stat
 import sys
+import tempfile
 from collections.abc import Mapping
 from dataclasses import dataclass
 from pathlib import Path
+
+try:
+    import fcntl
+except ImportError:  # non-POSIX: durable signing refuses unlocked
+    fcntl = None
 
 # Sibling modules, imported the same way attestation_v2.py imports
 # them: this directory for frost/attestation_v2, ../keeper for
@@ -187,12 +284,16 @@ __all__ = [
     "adaptor_point_v2",
     "create_outcome_announcement",
     "outcome_announcement_from_dict",
+    "outcome_announcement_fingerprint",
+    "restore_outcome_v2_state",
     "sign_outcome_v2",
     "verify_outcome_v2",
     "CET_COUNT",
     "CET_STEP_BPS",
     "RANGE_MIN_BPS",
     "OUTCOME_MESSAGE_TAG",
+    "BURN_STORE_FORMAT",
+    "BURN_STORE_VERSION",
 ]
 
 #: CET grid shape (spec section 4.2), mirroring the Phase 1 oracle.
@@ -204,7 +305,12 @@ RANGE_MAX_BPS = 20000
 #: Domain-separation tag of the v2 outcome message.
 OUTCOME_MESSAGE_TAG = "SATD-DLC-OUTCOME-v2"
 
+#: Durable burn store envelope (see the module docstring).
+BURN_STORE_FORMAT = "satd-outcome-v2-burn-store"
+BURN_STORE_VERSION = 1
+
 _HEX = frozenset("0123456789abcdefABCDEF")
+_HEX_LOWER = frozenset("0123456789abcdef")
 _P = _bip340._P
 _N = _bip340._N
 _G = _bip340._G
@@ -594,15 +700,22 @@ class OutcomeV2State:
     every designated signer's outcome nonce secrets for the vault;
     a deployment keeps each pair with its own oracle and persists
     burns durably before releasing partials (see module docstring).
-    The repr never shows nonce material.
+    With a durable burn store attached (``burn_store_path`` at
+    announcement or restore time) the burn/release records survive
+    a restart; the nonce pairs never enter the store. The repr
+    never shows nonce material.
     """
 
     def __init__(self, announcement: OutcomeAnnouncement, nonce_pairs):
         self._announcement = announcement
-        # {step: {signer_id: (hiding, binding)}} -- secret.
+        # {step: {signer_id: (hiding, binding)}} -- secret. A
+        # restored state may hold no pairs (re-release only) or a
+        # subset of steps; signing checks coverage before burning.
         self._nonce_pairs = nonce_pairs
         self._burned_steps = set()
         self._released = None  # recorded outcome dict, once released
+        self._burn_store_path = None  # absolute path, once attached
+        self._burn_store_generation = None  # last generation on disk
 
     @property
     def announcement(self) -> OutcomeAnnouncement:
@@ -618,14 +731,754 @@ class OutcomeV2State:
         """Copy of the released outcome, or None if none released."""
         return copy.deepcopy(self._released)
 
+    @property
+    def burn_store_path(self) -> str | None:
+        """Durable burn store path, or None for in-memory burns."""
+        return self._burn_store_path
+
+    @property
+    def burn_store_generation(self) -> int | None:
+        """Last burn-store generation this state saw or wrote.
+
+        None without a store. A caller who remembers the generation
+        across restarts can detect a rollback to an older store
+        file by comparing; the file alone cannot (module docstring).
+        """
+        return self._burn_store_generation
+
     def __repr__(self) -> str:
         return (
             f"OutcomeV2State(tier={self._announcement.threshold_tier!r}, "
             f"vault_id={self._announcement.vault_id[:16]!r}..., "
             f"steps={len(self._announcement.steps)}, "
             f"burned={sorted(self._burned_steps)}, "
-            f"released={self._released is not None})"
+            f"released={self._released is not None}, "
+            f"durable_burns={self._burn_store_path is not None})"
         )
+
+    # -- durable burn store (see the module docstring) --
+
+    def _attach_burn_store(self, path, *, create_if_absent, tier_pubkey):
+        """Bind this state to the burn store at ``path``.
+
+        Under the store lock: an existing store is loaded
+        fail-closed and its burns/release adopted; a missing store
+        is initialized (generation 1, nothing burned) only when
+        ``create_if_absent`` -- announcement time, before anything
+        is funded under the announcement -- and refused otherwise,
+        so a lost burn record never silently un-burns every step.
+        """
+        self._burn_store_path = _normalize_burn_store_path(path)
+        with _burn_store_lock(self._burn_store_path):
+            if _burn_store_exists(self._burn_store_path):
+                generation, burned, released = _load_burn_store(
+                    self._burn_store_path, self._announcement, tier_pubkey
+                )
+                self._burn_store_generation = generation
+                self._merge_burns_locked(burned, released)
+            elif create_if_absent:
+                self._burn_store_generation = 0
+                self._persist_burn_store_locked(exclusive=True)
+            else:
+                raise OutcomeV2Error(
+                    f"burn store {self._burn_store_path!r} does not "
+                    "exist; refusing to restore outcome state "
+                    "without its burn record -- starting empty would "
+                    "un-burn every step and could re-sign under a "
+                    "burned nonce pair. Recover the store file or "
+                    "treat the announcement as stranded."
+                )
+
+    def _merge_burns_locked(self, burned, released):
+        """Merge disk burns into memory monotonically (lock held).
+
+        Memory never shrinks: a rolled-back or stale disk state
+        cannot un-burn a step or un-release an outcome this process
+        already knows, and two different recorded releases are a
+        conflict that refuses. Returns True when memory now holds
+        more than the disk state that was merged in.
+        """
+        if (
+            released is not None
+            and self._released is not None
+            and released != self._released
+        ):
+            raise OutcomeV2Error(
+                "burn store records a different released outcome "
+                "than this state already released; refusing to sign "
+                "or re-release until an operator reconciles the "
+                "conflicting burn records (spec section 5.4)."
+            )
+        merged_burned = self._burned_steps | set(burned)
+        merged_released = (
+            self._released if self._released is not None else released
+        )
+        changed = (
+            merged_burned != set(burned)
+            or merged_released != released
+        )
+        self._burned_steps = merged_burned
+        self._released = copy.deepcopy(merged_released)
+        return changed
+
+    def _sync_burn_store_locked(self, tier_pubkey):
+        """Re-read the store under the lock and merge (lock held).
+
+        Every durable signing call starts here, so a burn or release
+        recorded by another process/object after this state was
+        created is seen before any check. If memory knows burns the
+        disk does not (a rollback, or a burn whose persist failed
+        in this process), the merged state is healed back to disk
+        before proceeding. A vanished or corrupt store refuses:
+        signing never proceeds on memory alone once a store is
+        attached.
+        """
+        if not _burn_store_exists(self._burn_store_path):
+            raise OutcomeV2Error(
+                f"burn store {self._burn_store_path!r} vanished "
+                "after this state attached to it; refusing to sign "
+                "without the burn record."
+            )
+        generation, burned, released = _load_burn_store(
+            self._burn_store_path, self._announcement, tier_pubkey
+        )
+        self._burn_store_generation = generation
+        if self._merge_burns_locked(burned, released):
+            self._persist_burn_store_locked()
+
+    def _persist_burn_store_locked(self, *, exclusive=False):
+        """Fsync the current burns/release to disk (lock held).
+
+        On failure the in-memory burn/release stands (fail closed:
+        a step this process burned is never signed again here) and
+        ``OutcomeV2Error`` is raised; the caller must not produce
+        partials or return an outcome on the back of a burn that
+        is not durable.
+        """
+        generation = (self._burn_store_generation or 0) + 1
+        if generation > _MAX_BURN_STORE_GENERATION:
+            raise OutcomeV2Error(
+                "burn store generation exhausted; refusing to sign."
+            )
+        payload = {
+            "announcement_fingerprint": outcome_announcement_fingerprint(
+                self._announcement
+            ),
+            "burned_steps": sorted(self._burned_steps),
+            "released_outcome": copy.deepcopy(self._released),
+        }
+        try:
+            _write_burn_store(
+                self._burn_store_path, generation, payload,
+                exclusive=exclusive,
+            )
+        except _BurnStoreWriteError as exc:
+            if exc.after_replace:
+                # The new generation may already be the file's
+                # contents; the next sync re-reads and corrects
+                # this either way.
+                self._burn_store_generation = generation
+            raise OutcomeV2Error(str(exc)) from exc
+        self._burn_store_generation = generation
+
+
+# --- Durable burn store (opt-in; see the module docstring) ---
+#
+# Envelope and write discipline mirror prototype/engine/
+# engine_store.py; the advisory lock and the burn-before-partials /
+# release-record-before-return ordering mirror the Phase 1 event
+# burn in prototype/satd-oracle/attest.py. The payload carries only
+# public/derived data: the announcement fingerprint, the burned
+# step set, and the released outcome (public once released). Nonce
+# pairs and shares are never persisted.
+
+_BURN_ENVELOPE_FIELDS = frozenset(
+    {"format", "version", "generation", "payload", "sha256"}
+)
+_BURN_PAYLOAD_FIELDS = frozenset(
+    {"announcement_fingerprint", "burned_steps", "released_outcome"}
+)
+_MAX_BURN_STORE_GENERATION = 2**63 - 1
+# An honest store is ~1 KB (fingerprint, step list, one outcome).
+# The cap keeps a hostile or corrupted file from being read
+# unboundedly before it is refused, as in attest.py.
+_MAX_BURN_STORE_BYTES = 1_000_000
+
+
+class _BurnStoreWriteError(OutcomeV2Error):
+    """A store write failure; ``after_replace`` marks ambiguity."""
+
+    def __init__(self, message, *, after_replace=False):
+        super().__init__(message)
+        self.after_replace = after_replace
+
+
+def _canonical_bytes(value) -> bytes:
+    """Canonical JSON bytes: sorted keys, compact, ASCII-escaped."""
+    return json.dumps(
+        value, sort_keys=True, separators=(",", ":"),
+        ensure_ascii=True, allow_nan=False,
+    ).encode("ascii")
+
+
+def outcome_announcement_fingerprint(announcement) -> str:
+    """SHA-256 fingerprint of the exact announcement (hex).
+
+    Over the canonical JSON of ``announcement.to_dict()`` -- oracle
+    set, tier, vault, ``P0``, designated set, and every step's
+    commitments, ``R_m``, and ``T(m)`` -- so two announcements that
+    differ anywhere (another vault, tier, step grid, or nonce
+    material) have different fingerprints and cannot share a burn
+    store. Accepts an ``OutcomeAnnouncement`` or its dict form
+    (parsed strictly first).
+    """
+    if isinstance(announcement, dict):
+        announcement = outcome_announcement_from_dict(announcement)
+    if not isinstance(announcement, OutcomeAnnouncement):
+        raise OutcomeV2Error(
+            "announcement must be an OutcomeAnnouncement or its dict."
+        )
+    return hashlib.sha256(
+        _canonical_bytes(announcement.to_dict())
+    ).hexdigest()
+
+
+def _burn_store_checksum(generation, payload) -> str:
+    return hashlib.sha256(_canonical_bytes(
+        {"generation": generation, "payload": payload}
+    )).hexdigest()
+
+
+def _normalize_burn_store_path(path) -> str:
+    if isinstance(path, bytes):
+        raise OutcomeV2Error(
+            f"burn_store_path must be str or PathLike, not {path!r}."
+        )
+    try:
+        normalized = os.fspath(path)
+    except TypeError as exc:
+        raise OutcomeV2Error(
+            f"burn_store_path must be str or PathLike, not {path!r}."
+        ) from exc
+    if not isinstance(normalized, str) or not normalized:
+        raise OutcomeV2Error(
+            f"burn_store_path must be a non-empty string, not {path!r}."
+        )
+    return os.path.abspath(normalized)
+
+
+class _BurnStoreLock:
+    """Exclusive advisory lock on ``<store>.lock`` (Phase 1 style).
+
+    Blocking ``flock``: a racing signer waits, then re-reads the
+    store and sees the winner's burn/release. The lock file is
+    created mode 0600, never followed through a symlink, and never
+    unlinked (unlinking would let a waiter and a newcomer hold
+    locks on different inodes); an empty ``.lock`` file beside the
+    store is expected. Each acquisition opens its own descriptor,
+    so threads and objects in one process serialize too. Without
+    ``fcntl`` (non-POSIX) durable signing refuses rather than
+    running unlocked.
+    """
+
+    def __init__(self, store_path):
+        self._store_path = store_path
+        self._lock_path = store_path + ".lock"
+        self._fd = None
+
+    def __enter__(self):
+        if fcntl is None:
+            raise OutcomeV2Error(
+                "no fcntl on this platform, so the burn-store lock "
+                "cannot be held; refusing durable outcome signing "
+                "unlocked (run the oracle on a POSIX machine)."
+            )
+        parent = os.path.dirname(self._store_path)
+        if not os.path.isdir(parent):
+            raise OutcomeV2Error(
+                f"burn store directory {parent!r} does not exist; "
+                "create it (mode 0700 recommended) before attaching "
+                "a burn store -- the store does not create "
+                "directories implicitly."
+            )
+        if os.path.islink(self._lock_path):
+            raise OutcomeV2Error(
+                f"burn store lock path {self._lock_path!r} is a "
+                "symlink; refusing."
+            )
+        flags = os.O_RDWR | os.O_CREAT | getattr(os, "O_NOFOLLOW", 0)
+        try:
+            fd = os.open(self._lock_path, flags, 0o600)
+        except OSError as exc:
+            raise OutcomeV2Error(
+                f"cannot open burn store lock {self._lock_path!r}: "
+                f"{exc}"
+            ) from exc
+        try:
+            if not stat.S_ISREG(os.fstat(fd).st_mode):
+                raise OutcomeV2Error(
+                    f"burn store lock {self._lock_path!r} is not a "
+                    "regular file; refusing."
+                )
+            os.fchmod(fd, 0o600)
+            fcntl.flock(fd, fcntl.LOCK_EX)
+        except BaseException:
+            os.close(fd)
+            raise
+        self._fd = fd
+        return self
+
+    def __exit__(self, exc_type, exc, tb):
+        if self._fd is not None:
+            fd, self._fd = self._fd, None
+            try:
+                fcntl.flock(fd, fcntl.LOCK_UN)
+            except OSError:
+                pass
+            os.close(fd)
+        return False
+
+
+def _burn_store_lock(store_path):
+    return _BurnStoreLock(store_path)
+
+
+def _check_burn_store_path(store_path, action) -> bool:
+    """Refuse a symlink/non-regular store; return whether it exists."""
+    if os.path.islink(store_path):
+        raise OutcomeV2Error(
+            f"burn store path {store_path!r} is a symlink; "
+            f"refusing to {action} through it."
+        )
+    try:
+        info = os.lstat(store_path)
+    except FileNotFoundError:
+        return False
+    except OSError as exc:
+        raise OutcomeV2Error(
+            f"cannot stat burn store {store_path!r}: {exc}"
+        ) from exc
+    if not stat.S_ISREG(info.st_mode):
+        raise OutcomeV2Error(
+            f"burn store path {store_path!r} is not a regular "
+            f"file; refusing to {action}."
+        )
+    return True
+
+
+def _burn_store_exists(store_path) -> bool:
+    return _check_burn_store_path(store_path, "use")
+
+
+def _require_json_value(value, what, depth=0):
+    """Reject anything JSON cannot round-trip exactly (floats etc.).
+
+    ``1.0 == 1`` in Python, so a float step/price could otherwise
+    slip past equality checks and serialize differently from the
+    state the signer derives; engine_store.py rejects the same.
+    """
+    if depth > 64:
+        raise OutcomeV2Error(f"{what} is nested too deeply.")
+    if value is None or isinstance(value, (str, bool)):
+        return
+    if _is_int(value):
+        return
+    if isinstance(value, list):
+        for item in value:
+            _require_json_value(item, what, depth + 1)
+        return
+    if isinstance(value, dict):
+        for key, item in value.items():
+            if not isinstance(key, str):
+                raise OutcomeV2Error(
+                    f"{what} has a non-string key {key!r}."
+                )
+            _require_json_value(item, what, depth + 1)
+        return
+    raise OutcomeV2Error(
+        f"{what} contains a non-JSON value {value!r} "
+        f"({type(value).__name__}); burn state must be exact "
+        "JSON types."
+    )
+
+
+def _no_duplicate_keys(pairs):
+    result = {}
+    for key, value in pairs:
+        if key in result:
+            raise ValueError(f"duplicate JSON key {key!r}")
+        result[key] = value
+    return result
+
+
+def _reject_json_constant(name):
+    raise ValueError(f"non-JSON constant {name!r}")
+
+
+def _is_lower_hex(value, length) -> bool:
+    return (
+        isinstance(value, str)
+        and len(value) == length
+        and all(char in _HEX_LOWER for char in value)
+    )
+
+
+def _validate_released_outcome(announcement, outcome, tier_pubkey):
+    """Validate a recorded released outcome against its announcement.
+
+    The load-time half of ``verify_outcome_v2`` that needs no price
+    evidence (see the module docstring for exactly what this does
+    and does not prove). Raises ``OutcomeV2Error`` on any
+    malformation; returns a deep copy in canonical form.
+    """
+    def refuse(why):
+        raise OutcomeV2Error(
+            f"recorded released outcome does not validate against "
+            f"the announcement: {why}; refusing to load the burn "
+            "store."
+        )
+
+    if not isinstance(outcome, dict) or set(outcome) != _OUTCOME_FIELDS:
+        refuse("fields are not exactly the attested field set")
+    if not _is_int(outcome["version"]) or outcome["version"] != 2:
+        refuse("version is not 2")
+    # Canonical binding: the writer emits lowercase hex and the
+    # announcement's exact values; anything else is hand-edited.
+    for field, expected in (
+        ("oracle_set_id", announcement.oracle_set_id),
+        ("threshold_tier", announcement.threshold_tier),
+        ("vault_id", announcement.vault_id),
+        ("p0_usd_cents", announcement.p0_usd_cents),
+    ):
+        if outcome[field] != expected or (
+            field == "p0_usd_cents" and not _is_int(outcome[field])
+        ):
+            refuse(f"{field} does not match the announcement")
+    if not isinstance(outcome["signer_ids"], list) or not all(
+        _is_int(signer_id) for signer_id in outcome["signer_ids"]
+    ) or outcome["signer_ids"] != list(announcement.signer_ids):
+        refuse("signer_ids do not match the designated announced set")
+    locktime = outcome["cet_locktime"]
+    if announcement.threshold_tier == "fallback":
+        # Equality with maturity_at + 72h needs caller maturity
+        # state and is checked on the signing path, not at load.
+        if not _is_int(locktime) or locktime <= 0:
+            refuse("fallback cet_locktime must be a positive integer")
+    elif locktime is not None:
+        refuse("cet_locktime must be null outside the fallback tier")
+    price = outcome["attested_price_usd_cents"]
+    step = outcome["cet_step"]
+    if not _is_int(price) or price <= 0:
+        refuse("attested_price_usd_cents must be a positive integer")
+    if not _is_int(step) or not 0 <= step < CET_COUNT:
+        refuse(f"cet_step outside 0..{CET_COUNT - 1}")
+    step_announcement = announcement.step_announcement(step)
+    if step_announcement is None:
+        refuse(f"cet_step {step} was not announced")
+    if outcome["price_bps"] != price_bps_for_step(step) or not _is_int(
+        outcome["price_bps"]
+    ):
+        refuse("price_bps does not match cet_step")
+    if outcome["grid_price_usd_cents"] != cet_grid_price_cents(
+        announcement.p0_usd_cents, step
+    ) or not _is_int(outcome["grid_price_usd_cents"]):
+        refuse("grid_price_usd_cents does not match cet_step/P0")
+    if nearest_cet_step(price, announcement.p0_usd_cents) != step:
+        refuse("cet_step is not the nearest grid step of the price")
+    message = outcome_message_v2(
+        oracle_set_id=bytes.fromhex(announcement.oracle_set_id),
+        tier=announcement.threshold_tier,
+        vault_id=bytes.fromhex(announcement.vault_id),
+        p0_cents=announcement.p0_usd_cents,
+        step=step,
+    )
+    if outcome["outcome_message"] != message.hex():
+        refuse("outcome_message does not recompute from the announcement")
+    if outcome["group_nonce"] != step_announcement.group_nonce:
+        refuse("group_nonce is not the announced R_m for the step")
+    if outcome["adaptor_point"] != step_announcement.adaptor_point:
+        refuse("adaptor_point is not the announced T(m) for the step")
+    if not _is_lower_hex(outcome["signature"], 128):
+        refuse("signature must be 128 lowercase hex chars")
+    signature = bytes.fromhex(outcome["signature"])
+    if signature[:32].hex() != step_announcement.group_nonce:
+        refuse("signature R is not the announced group nonce R_m")
+    if outcome["adaptation_secret"] != signature[32:].hex():
+        refuse("adaptation_secret is not the signature scalar")
+    scalar = _bip340._int_from_bytes(signature[32:])
+    if not 1 <= scalar <= _N - 1:
+        refuse("signature scalar out of range")
+    if _encode_point(_jac_mul(scalar, _G)) != bytes.fromhex(
+        step_announcement.adaptor_point
+    ):
+        refuse("s*G is not the announced adaptor point T(m)")
+    if tier_pubkey is not None:
+        # With the tier key known, also prove the announced R_m/T(m)
+        # derive from the step's commitments and the recorded
+        # signature is the tier's -- the parts load cannot prove
+        # from the announcement alone.
+        try:
+            recomputed_r = _group_nonce_x(
+                _TierPublicShell(
+                    announcement.threshold_tier, tier_pubkey
+                ),
+                message,
+                step_announcement.commitments(),
+            )
+            recomputed_t = adaptor_point_v2(
+                tier_pubkey, recomputed_r, message
+            )
+        except (OutcomeV2Error, frost.FrostError) as exc:
+            refuse(str(exc))
+        if recomputed_r.hex() != step_announcement.group_nonce:
+            refuse("announced group_nonce does not derive from the "
+                   "step's nonce commitments")
+        if recomputed_t.hex() != step_announcement.adaptor_point:
+            refuse("announced adaptor_point does not recompute as "
+                   "R_m + e*P_tier")
+        if not _bip340.schnorr_verify(tier_pubkey, message, signature):
+            refuse("signature does not verify under the tier key")
+    return copy.deepcopy(outcome)
+
+
+def _load_burn_store(store_path, announcement, tier_pubkey):
+    """Load and validate the store; return (generation, burned, released).
+
+    Fail closed on every doubt -- corruption, truncation, checksum
+    mismatch, unknown format/version, announcement mismatch,
+    malformed burned set, or a released outcome that does not
+    validate -- and never fall back to empty burns. The caller
+    holds the store lock and has checked the file exists.
+    """
+    def corrupt(reason):
+        return OutcomeV2Error(
+            f"burn store {store_path!r} is not a valid "
+            f"{BURN_STORE_FORMAT} envelope: {reason}; refusing to "
+            "sign or start from empty burns -- a burn record that "
+            "cannot be proven intact is an operator problem, not a "
+            "state to guess around."
+        )
+
+    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0)
+    try:
+        fd = os.open(store_path, flags)
+    except OSError as exc:
+        raise corrupt(f"cannot open ({exc})") from exc
+    try:
+        info = os.fstat(fd)
+        if not stat.S_ISREG(info.st_mode):
+            raise corrupt("not a regular file")
+        if info.st_mode & 0o077:
+            raise corrupt(
+                "mode grants group/other access; the burn record "
+                "is written mode 0600 and a wider mode means the "
+                "file was replaced or copied carelessly (chmod "
+                "0600 after verifying it is the genuine record)"
+            )
+        chunks = []
+        total = 0
+        while True:
+            chunk = os.read(fd, 65536)
+            if not chunk:
+                break
+            total += len(chunk)
+            if total > _MAX_BURN_STORE_BYTES:
+                raise corrupt(
+                    f"larger than {_MAX_BURN_STORE_BYTES} bytes; an "
+                    "honest burn store is about 1 KB"
+                )
+            chunks.append(chunk)
+        raw = b"".join(chunks)
+    except OSError as exc:
+        raise corrupt(f"cannot read ({exc})") from exc
+    finally:
+        os.close(fd)
+    try:
+        text = raw.decode("utf-8")
+    except UnicodeDecodeError as exc:
+        raise corrupt(f"not UTF-8 ({exc})") from exc
+    try:
+        envelope = json.loads(
+            text, object_pairs_hook=_no_duplicate_keys,
+            parse_constant=_reject_json_constant,
+        )
+    except (ValueError, RecursionError) as exc:
+        raise corrupt(f"not valid JSON ({exc})") from exc
+    if not isinstance(envelope, dict) or set(envelope) != (
+        _BURN_ENVELOPE_FIELDS
+    ):
+        raise corrupt(
+            f"envelope keys must be exactly "
+            f"{sorted(_BURN_ENVELOPE_FIELDS)}"
+        )
+    if envelope["format"] != BURN_STORE_FORMAT:
+        raise corrupt(f"format is {envelope['format']!r}")
+    version = envelope["version"]
+    if not _is_int(version) or version != BURN_STORE_VERSION:
+        raise corrupt(f"unsupported version {version!r}")
+    generation = envelope["generation"]
+    if not _is_int(generation) or not (
+        1 <= generation <= _MAX_BURN_STORE_GENERATION
+    ):
+        raise corrupt(
+            f"generation must be an integer in "
+            f"[1, {_MAX_BURN_STORE_GENERATION}], not {generation!r}"
+        )
+    payload = envelope["payload"]
+    if not isinstance(payload, dict) or set(payload) != (
+        _BURN_PAYLOAD_FIELDS
+    ):
+        raise corrupt(
+            f"payload keys must be exactly "
+            f"{sorted(_BURN_PAYLOAD_FIELDS)}"
+        )
+    checksum = envelope["sha256"]
+    if not _is_lower_hex(checksum, 64):
+        raise corrupt("sha256 must be 64 lowercase hex characters")
+    try:
+        _require_json_value(payload, "burn store payload")
+    except OutcomeV2Error as exc:
+        raise corrupt(str(exc)) from exc
+    if not hmac.compare_digest(
+        _burn_store_checksum(generation, payload), checksum
+    ):
+        raise corrupt(
+            "sha256 checksum mismatch (corruption or tampering; a "
+            "hand-edited un-burn that does not recompute the "
+            "checksum refuses here)"
+        )
+    fingerprint = payload["announcement_fingerprint"]
+    if not _is_lower_hex(fingerprint, 64):
+        raise corrupt(
+            "announcement_fingerprint must be 64 lowercase hex chars"
+        )
+    if fingerprint != outcome_announcement_fingerprint(announcement):
+        raise OutcomeV2Error(
+            f"burn store {store_path!r} belongs to a different "
+            "announcement (fingerprint mismatch: another oracle "
+            "set, tier, vault, P0, designated set, or step grid); "
+            "refusing to apply its burns to this announcement or "
+            "to overwrite it. Use one burn store per announcement."
+        )
+    burned = payload["burned_steps"]
+    if not isinstance(burned, list) or not all(
+        _is_int(step) for step in burned
+    ):
+        raise corrupt("burned_steps must be a list of integers")
+    if burned != sorted(set(burned)):
+        raise corrupt("burned_steps must be sorted and unique")
+    announced = {entry.cet_step for entry in announcement.steps}
+    if not set(burned) <= announced:
+        raise corrupt(
+            "burned_steps names a step that was not announced"
+        )
+    released = payload["released_outcome"]
+    if released is not None:
+        released = _validate_released_outcome(
+            announcement, released, tier_pubkey
+        )
+        if released["cet_step"] not in burned:
+            raise corrupt(
+                "released outcome's step is not in burned_steps; a "
+                "release without its nonce burn is not a state the "
+                "signer produces"
+            )
+    return generation, tuple(burned), released
+
+
+def _write_burn_store(store_path, generation, payload, *, exclusive):
+    """Write one envelope durably (caller holds the store lock).
+
+    Temp file in the same directory, mode 0600 from creation
+    (``mkstemp``), fsynced before it takes the store's name, then
+    the directory is fsynced. The initial write takes the name via
+    ``os.link`` with ``exclusive=True`` so it can never overwrite a
+    store that appeared after the existence check; later writes
+    atomically replace. A symlink swapped in at the store path is
+    refused before the rename and its target left untouched.
+    """
+    envelope = {
+        "format": BURN_STORE_FORMAT,
+        "version": BURN_STORE_VERSION,
+        "generation": generation,
+        "payload": payload,
+        "sha256": _burn_store_checksum(generation, payload),
+    }
+    data = (
+        json.dumps(
+            envelope, sort_keys=True, indent=2, ensure_ascii=True,
+            allow_nan=False,
+        ) + "\n"
+    ).encode("ascii")
+    parent = os.path.dirname(store_path)
+    tmp_path = None
+    replaced = False
+    try:
+        exists = _check_burn_store_path(store_path, "save")
+        if exclusive and exists:
+            raise _BurnStoreWriteError(
+                f"burn store {store_path!r} already exists; "
+                "refusing to overwrite a burn record at "
+                "announcement time."
+            )
+        if not exclusive and not exists:
+            raise _BurnStoreWriteError(
+                f"burn store {store_path!r} vanished before the "
+                "burn could be persisted; refusing to recreate it "
+                "silently."
+            )
+        fd, tmp_path = tempfile.mkstemp(
+            dir=parent,
+            prefix="." + os.path.basename(store_path) + ".tmp-",
+        )
+        with os.fdopen(fd, "wb") as tmp:
+            os.fchmod(tmp.fileno(), 0o600)
+            tmp.write(data)
+            tmp.flush()
+            os.fsync(tmp.fileno())
+        _check_burn_store_path(store_path, "save")
+        if exclusive:
+            try:
+                os.link(tmp_path, store_path)
+            except FileExistsError as exc:
+                raise _BurnStoreWriteError(
+                    f"burn store {store_path!r} was created "
+                    "concurrently; it was not overwritten."
+                ) from exc
+            replaced = True
+            os.unlink(tmp_path)
+            tmp_path = None
+        else:
+            os.replace(tmp_path, store_path)
+            tmp_path = None
+            replaced = True
+        dir_fd = os.open(
+            parent, os.O_RDONLY | getattr(os, "O_DIRECTORY", 0)
+        )
+        try:
+            os.fsync(dir_fd)
+        finally:
+            os.close(dir_fd)
+    except _BurnStoreWriteError:
+        raise
+    except OutcomeV2Error as exc:
+        raise _BurnStoreWriteError(
+            str(exc), after_replace=replaced
+        ) from exc
+    except OSError as exc:
+        raise _BurnStoreWriteError(
+            f"cannot persist burn store generation {generation} "
+            f"to {store_path!r}: {exc}; the burn/release stands "
+            "in this process and nothing may be signed or returned "
+            "on the back of it until it is durable",
+            after_replace=replaced,
+        ) from exc
+    finally:
+        if tmp_path is not None:
+            try:
+                os.unlink(tmp_path)
+            except OSError:
+                pass
 
 
 def _check_setup_matches_tier(setup, tier: str, tier_pubkeys) -> None:
@@ -716,6 +1569,7 @@ def create_outcome_announcement(
     p0_cents,
     steps=None,
     nonce_pairs_by_step=None,
+    burn_store_path=None,
 ) -> OutcomeV2State:
     """Announce one tier's outcome sessions for a vault (pre-funding).
 
@@ -729,6 +1583,15 @@ def create_outcome_announcement(
     by default every pair is drawn fresh from ``secrets``. Injected
     values must be distinct across every signer and step: a reused
     nonce value across two sessions leaks the signer's share.
+
+    ``burn_store_path`` opts into durable burns (module docstring):
+    a missing store is initialized empty before the state is
+    returned -- so no CET is ever funded under an announcement
+    whose burn record does not exist yet -- and an existing store
+    must belong to this exact announcement (re-announcing the
+    identical deterministic announcement reloads its burns; a
+    fresh announcement reusing another announcement's store path
+    refuses). Without it, burns are in-memory only.
 
     Returns the secret ``OutcomeV2State``; publish
     ``state.announcement`` (or its ``to_dict()``) before funding and
@@ -857,7 +1720,14 @@ def create_outcome_announcement(
         signer_ids=designated,
         steps=tuple(step_announcements),
     )
-    return OutcomeV2State(announcement, nonce_pairs)
+    state = OutcomeV2State(announcement, nonce_pairs)
+    if burn_store_path is not None:
+        state._attach_burn_store(
+            burn_store_path,
+            create_if_absent=True,
+            tier_pubkey=tier_pubkeys[tier],
+        )
+    return state
 
 
 _ANNOUNCEMENT_FIELDS = frozenset({
@@ -1015,6 +1885,119 @@ def outcome_announcement_from_dict(record) -> OutcomeAnnouncement:
     )
 
 
+def restore_outcome_v2_state(
+    announcement,
+    *,
+    burn_store_path,
+    nonce_pairs_by_step=None,
+    tier_pubkeys=None,
+) -> OutcomeV2State:
+    """Restore outcome state after a restart from its burn store.
+
+    ``announcement`` is the public ``OutcomeAnnouncement`` or its
+    dict; it is re-validated strictly either way. The store at
+    ``burn_store_path`` must exist and belong to this exact
+    announcement (fingerprint): a missing, corrupt, or foreign
+    burn record refuses, never a silent fresh start. The restored
+    state carries the recorded burned steps and released outcome,
+    so a burned step stays burned, a conflicting outcome refuses,
+    and the identical outcome re-releases byte-identically.
+
+    ``nonce_pairs_by_step`` optionally re-supplies secret pairs
+    (``{step: {signer_id: (hiding, binding)}}`` for a subset of the
+    announced steps, each covering exactly the designated set) so
+    an unburned step can still sign; pairs are checked against the
+    announced commitments at signing time, before any burn, and
+    supplied values must be distinct across the supplied set.
+    Without pairs the state can only re-release/refuse -- signing
+    a fresh step refuses cleanly instead of guessing. In a
+    deployment each oracle re-supplies only its own pairs from its
+    own secret storage; this in-process prototype takes the whole
+    designated set's, like ``create_outcome_announcement``.
+
+    ``tier_pubkeys``, when supplied, must commit to the
+    announcement's ``oracle_set_id`` and lets load additionally
+    prove the recorded signature under the tier key (module
+    docstring); without it, that proof happens on the first
+    signing call, which re-reads the store under the lock with
+    the pinned keys.
+    """
+    if isinstance(announcement, dict):
+        announcement = outcome_announcement_from_dict(announcement)
+    elif isinstance(announcement, OutcomeAnnouncement):
+        # A hand-constructed instance gets the same strict
+        # structural validation as the dict form.
+        announcement = outcome_announcement_from_dict(
+            announcement.to_dict()
+        )
+    else:
+        raise OutcomeV2Error(
+            "announcement must be an OutcomeAnnouncement or its dict."
+        )
+    if burn_store_path is None:
+        raise OutcomeV2Error(
+            "restore_outcome_v2_state requires burn_store_path; "
+            "without the durable burn record there is nothing to "
+            "restore burns from."
+        )
+    tier_pubkey = None
+    if tier_pubkeys is not None:
+        oracle_set_id = attestation_v2.tier_oracle_set_id(tier_pubkeys)
+        if announcement.oracle_set_id != oracle_set_id.hex():
+            raise OutcomeV2Error(
+                "announcement oracle_set_id does not commit to the "
+                "pinned tier keys (spec section 5.1); refusing to "
+                "restore outcome state for another oracle set."
+            )
+        tier_pubkey = tier_pubkeys[announcement.threshold_tier]
+
+    nonce_pairs = {}
+    if nonce_pairs_by_step is not None:
+        if not isinstance(nonce_pairs_by_step, Mapping):
+            raise OutcomeV2Error(
+                "nonce_pairs_by_step must map step -> signer id -> pair."
+            )
+        announced = {entry.cet_step for entry in announcement.steps}
+        seen_values = set()
+        for step, injected in nonce_pairs_by_step.items():
+            if not _is_int(step) or step not in announced:
+                raise OutcomeV2Error(
+                    f"nonce pairs supplied for step {step!r}, which "
+                    "was not announced for this tier/vault."
+                )
+            if not isinstance(injected, Mapping) or (
+                set(injected) != set(announcement.signer_ids)
+            ):
+                raise OutcomeV2Error(
+                    f"nonce pairs for step {step} must cover exactly "
+                    "the designated signer set."
+                )
+            step_pairs = {}
+            for signer_id in announcement.signer_ids:
+                pair = _check_nonce_pair(
+                    injected[signer_id],
+                    f"nonce pair of signer {signer_id} at step {step}",
+                )
+                for value in pair:
+                    if value in seen_values:
+                        raise OutcomeV2Error(
+                            "nonce values must be distinct across "
+                            "every signer and step; a reused nonce "
+                            "pair leaks the signer's share."
+                        )
+                    seen_values.add(value)
+                step_pairs[signer_id] = pair
+            nonce_pairs[step] = step_pairs
+
+    state = OutcomeV2State(announcement, nonce_pairs)
+    state._attach_burn_store(
+        burn_store_path,
+        create_if_absent=False,
+        tier_pubkey=tier_pubkey,
+    )
+    return state
+
+
 # --- Signing ---
 
 
@@ -1106,12 +2089,20 @@ def sign_outcome_v2(
 
     The step's nonce pairs burn before partials are produced and
     the announcement release-burns on success; see the module
-    docstring. Re-requesting the identical outcome on freshly
-    verified evidence returns the recorded outcome byte-identically
-    without re-signing (signer/setup checks are skipped on that
-    path: nothing is signed). Returns the outcome dict; its
-    ``signature`` scalar is the adaptation secret for the step's
-    CET in this tier's grid.
+    docstring. With a durable burn store attached, the whole
+    load-check-burn-sign-release sequence runs under the store's
+    advisory lock, the store is re-read under the lock, the nonce
+    burn is fsynced before any partial exists, and the release
+    record is fsynced before the outcome is returned -- a persist
+    failure raises with the burn/release standing in this process
+    and no partial or outcome handed out. Re-requesting the
+    identical outcome on freshly verified evidence returns the
+    recorded outcome byte-identically without re-signing, after
+    full ``verify_outcome_v2`` re-verification of the record
+    (signer/setup checks are skipped on that path: nothing is
+    signed). Returns the outcome dict; its ``signature`` scalar
+    is the adaptation secret for the step's CET in this tier's
+    grid.
     """
     if not isinstance(state, OutcomeV2State):
         raise OutcomeV2Error("state must be an OutcomeV2State.")
@@ -1126,6 +2117,34 @@ def sign_outcome_v2(
             "tier keys (spec section 5.1); refusing to sign an "
             "outcome for another oracle set."
         )
+    kwargs = dict(
+        setup=setup,
+        signer_ids=signer_ids,
+        evidence=evidence,
+        tier_pubkeys=tier_pubkeys,
+        breaker_active=breaker_active,
+        maturity_at=maturity_at,
+        quorum_reached_within_24h=quorum_reached_within_24h,
+        now=now,
+        nonce_pairs=nonce_pairs,
+    )
+    if state._burn_store_path is None:
+        return _sign_outcome_v2_locked(state, oracle_set_id, **kwargs)
+    with _burn_store_lock(state._burn_store_path):
+        # Re-read under the lock: a burn/release recorded by a
+        # racing process/object is seen before any check, so two
+        # signers can never both produce partials for one step.
+        state._sync_burn_store_locked(tier_pubkeys[tier])
+        return _sign_outcome_v2_locked(state, oracle_set_id, **kwargs)
+
+
+def _sign_outcome_v2_locked(state, oracle_set_id, *, setup, signer_ids,
+                            evidence, tier_pubkeys, breaker_active,
+                            maturity_at, quorum_reached_within_24h,
+                            now, nonce_pairs):
+    """``sign_outcome_v2`` body; durable callers hold the store lock."""
+    announcement = state.announcement
+    tier = announcement.threshold_tier
     price, step = _verified_evidence_or_refuse(
         announcement, evidence, tier_pubkeys,
         breaker_active=breaker_active, maturity_at=maturity_at,
@@ -1139,6 +2158,23 @@ def sign_outcome_v2(
             released["cet_step"] == step
             and released["attested_price_usd_cents"] == price
         ):
+            # Never re-release a record that does not full-verify
+            # against the freshly verified evidence and pinned
+            # keys (a hand-edited store or corrupted memory must
+            # not adapt a CET the oracle did not attest).
+            verdict = verify_outcome_v2(
+                announcement, released, evidence, tier_pubkeys,
+                breaker_active=breaker_active,
+                maturity_at=maturity_at,
+                quorum_reached_within_24h=quorum_reached_within_24h,
+                now=now,
+            )
+            if not verdict.accepted:
+                raise OutcomeV2Error(
+                    "recorded released outcome does not verify "
+                    f"({verdict.reason}): {verdict.detail} Refusing "
+                    "to re-release it; nothing was signed."
+                )
             return copy.deepcopy(released)
         raise OutcomeV2Error(
             "an outcome was already released for this tier/vault "
@@ -1187,8 +2223,17 @@ def sign_outcome_v2(
             )
             for signer_id in announcement.signer_ids
         }
-    else:
+    elif step in state._nonce_pairs:
         pairs = dict(state._nonce_pairs[step])
+    else:
+        raise OutcomeV2Error(
+            f"this state does not hold nonce pairs for step {step} "
+            "(for example a state restored after a restart without "
+            "re-supplying them); refusing to sign without the "
+            "announced pairs. Re-supply the pairs or recover via a "
+            "fresh announcement/vault -- the step is not burned "
+            "by this refusal."
+        )
 
     # Build the FROST session and check every commitment against
     # the announcement before burning: a mismatched pair (injected,
@@ -1214,8 +2259,12 @@ def sign_outcome_v2(
         step=step,
     )
     # Burn before any partial exists: from here the step can never
-    # sign again in this state, whatever happens next.
+    # sign again in this state, whatever happens next. With a
+    # durable store the burn is fsynced first; if persisting
+    # fails, the burn stands in memory and no partial is produced.
     state._burned_steps.add(step)
+    if state._burn_store_path is not None:
+        state._persist_burn_store_locked()
     partials = [signer.sign(message, commitments) for signer in signers]
     signature = frost.aggregate(setup.public, message, commitments, partials)
     if signature[:32].hex() != step_announcement.group_nonce:
@@ -1262,6 +2311,13 @@ def sign_outcome_v2(
             f"{verdict.detail} The step stays burned; nothing released."
         )
     state._released = copy.deepcopy(outcome)
+    if state._burn_store_path is not None:
+        # The release record is durable before the outcome is
+        # handed out, so a restart re-releases byte-identically
+        # instead of re-signing. If persisting fails, the outcome
+        # is not returned; the release stands in memory and an
+        # identical re-request heals the store and re-releases.
+        state._persist_burn_store_locked()
     return outcome
 
 

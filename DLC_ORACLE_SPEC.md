@@ -869,19 +869,43 @@ produced; a failed aggregation leaves the step burned without a
 release), and once an outcome is released for a tier/vault a
 different outcome is refused as conflicting (§5.4) while the
 identical outcome re-releases byte-identically without re-signing.
-Verification re-verifies the evidence, binds oracle set/tier/vault/
-`P0`/designated set, checks the step is the nearest grid step of
-the attested price, recomputes the announced `R_m`/`T(m)` from the
-step's commitments, BIP340-verifies under only the tier key, and
-checks `s*G == T(m)`; a relabelled tier, wrong step, or tampered
-`R`/`s` rejects. The fallback outcome records
-`cet_locktime = maturity_at + 72h` (§5.5), enforced by the fallback
-CET's `nLockTime`, not by the signature; the stress tier remains a
-booking/policy rule, not an L1 gate (§5.1). It is still an
-in-process prototype — collected shares and nonce pairs, in-memory
-burns (a deployment persists burns durably before releasing
-partials, as Phase 1 fsyncs its burn record), custom unaudited
-crypto — and it is not wired into Phase 1 signing. (The §5.1
+Both burns persist durably when the caller opts into the prototype's
+per-announcement burn store (`burn_store_path` at announcement,
+restore after restart): a checksum-enveloped, mode-0600 file holding
+only the announcement fingerprint, the burned steps, and the
+released outcome (never nonce pairs or shares), written atomically
+and fsynced — the nonce burn before any partial exists, the release
+record before the outcome is returned — with the whole
+load-check-burn-sign-release sequence under an advisory file lock
+and the store re-read under it, so racing signers cannot both
+produce partials and a restart re-releases byte-identically without
+nonce pairs, refuses conflicting outcomes, and keeps a step burned
+without a release burned. Corrupt, truncated, checksum-mismatched,
+foreign-announcement, or missing stores fail closed; a recorded
+release is re-validated against the announcement on load
+(structure, binding, nearest step, announced `R_m`/`T(m)`,
+`s*G == T(m)`, and the tier signature when the tier key is known)
+and full-verified against freshly verified evidence before any
+re-release. Honest limits: the checksum is tamper detection, not
+authentication — a writer who recomputes it or restores an older
+valid store can roll burns back undetectably from the file alone
+(no signed state or external anchor in this emulation; store
+directory write access is part of the security boundary, as in
+Phase 1) — a crash between the burn and release writes strands
+that step burned with no outcome to re-release, and without the
+opt-in store burns remain in-memory only, so a deployment must opt
+in per announcement. Verification re-verifies the evidence, binds
+oracle set/tier/vault/`P0`/designated set, checks the step is the
+nearest grid step of the attested price, recomputes the announced
+`R_m`/`T(m)` from the step's commitments, BIP340-verifies under
+only the tier key, and checks `s*G == T(m)`; a relabelled tier,
+wrong step, or tampered `R`/`s` rejects. The fallback outcome
+records `cet_locktime = maturity_at + 72h` (§5.5), enforced by the
+fallback CET's `nLockTime`, not by the signature; the stress tier
+remains a booking/policy rule, not an L1 gate (§5.1). It is still
+an in-process prototype — collected shares and nonce pairs in one
+process, durable burns only via the opt-in store above, custom
+unaudited crypto — and it is not wired into Phase 1 signing. (The §5.1
 session coordinator coordinates a generic FROST signing session
 over wire bytes; the outcome announcement/burn state above is not
 yet carried by it; the authenticated transport of §5.1 is
