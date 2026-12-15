@@ -55,14 +55,22 @@ them with a user key would prove nothing about the L1 lock or the
 oracle. They remain trusted-sequencer calls in this emulation, stated
 rather than hidden.
 
-Persistence: ``to_dict``/``from_dict`` serialize the nonce map bound
-to a fingerprint (sha256 of the canonical ledger state). Restoring
-nonce state against a different ledger state is rejected, so an old
-nonce map cannot be paired with a newer ledger to resurrect spent
-intents. The pair still has to be stored atomically with the ledger
-by the caller; integrating this into ``engine_store.py`` is a
-separate step, and until then a caller who persists only the ledger
-and resets nonces re-opens replay -- documented, not hidden.
+Persistence: ``to_dict``/``restore_nonces`` serialize the nonce map
+bound to a fingerprint (sha256 of the canonical ledger state).
+Restoring nonce state against a different ledger state is rejected,
+so an old nonce map cannot be paired with a newer ledger to
+resurrect spent intents. ``engine_store.py`` stores this state in
+the same envelope, under the same checksum, by the same atomic
+rename as the bridge/ledger state, and ``EngineStore.submit_intent``
+persists a successful intent's ledger change and nonce increment
+in one generation -- so replay protection survives a restart and
+ledger and nonces can never be persisted separately. A caller who
+bypasses the store and persists only the ledger, resetting nonces,
+still re-opens replay; the store path exists so nobody has to.
+Nonce entries are canonical: an account appears only after its
+first successful intent, so every stored value is an integer in
+[1, 2**63 - 1] (absent means zero); ``restore_nonces`` rejects
+zero, negative, bool, or larger values as non-canonical.
 
 Crypto: pure-Python secp256k1 ECDSA, standard library only, same
 curve constants as ``prototype/satd-oracle/bip340.py``. ECDSA over
@@ -89,6 +97,10 @@ except ImportError:  # imported as part of a package
 
 INTENT_VERSION = 1
 INTENT_DOMAIN = "satd-engine-emulation-v1"
+# Largest canonical stored next-nonce. An account enters the nonce
+# map only after a successful intent, so stored values start at 1;
+# the cap keeps persisted state in signed-64-bit range.
+MAX_NONCE = 2 ** 63 - 1
 
 # Exact param keys per user-signed action. The actor field in each is
 # pinned to the signing account.
@@ -370,7 +382,10 @@ class AuthenticatedEngine:
 
         Rejects state bound to a different ledger fingerprint, so an
         old nonce map cannot resurrect spent intents against a newer
-        ledger. Atomic: a rejected restore changes nothing.
+        ledger. Nonce values must be canonical -- integers in
+        [1, MAX_NONCE]; a zero entry is rejected because
+        ``to_dict`` never produces one (absent means zero). Atomic:
+        a rejected restore changes nothing.
         """
         if not isinstance(data, dict) or set(data) != {
                 "format", "ledger_fingerprint", "nonces"}:
@@ -389,8 +404,11 @@ class AuthenticatedEngine:
         for account, nonce in nonces.items():
             _parse_account(account)
             if not isinstance(nonce, int) or isinstance(nonce, bool) \
-                    or nonce < 0:
-                raise IntentError(f"bad nonce for {account!r}: {nonce!r}")
+                    or not 1 <= nonce <= MAX_NONCE:
+                raise IntentError(
+                    f"bad nonce for {account!r}: {nonce!r} (canonical "
+                    f"stored nonces are integers in [1, {MAX_NONCE}]; "
+                    "absent means zero)")
             restored[account] = nonce
         self._nonces = restored
         return copy.deepcopy(restored)

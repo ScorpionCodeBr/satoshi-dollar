@@ -309,14 +309,14 @@ class FailClosedLoadTest(StoreTestCase):
 
         cases = {
             "tampered payload, stale checksum": mutated(
-                lambda env: env["payload"]["engine"]
+                lambda env: env["payload"]["bridge"]["engine"]
                 ["satd_balances"].__setitem__(USER_ACCOUNT, 1)),
             "tampered checksum": mutated(
                 lambda env: env.__setitem__("sha256", "0" * 64)),
             "tampered generation, stale checksum": mutated(
                 lambda env: env.__setitem__("generation", 99)),
             "wrong version": mutated(
-                lambda env: env.__setitem__("version", 2)),
+                lambda env: env.__setitem__("version", 3)),
             "bool version": mutated(
                 lambda env: env.__setitem__("version", True)),
             "wrong format": mutated(
@@ -331,7 +331,7 @@ class FailClosedLoadTest(StoreTestCase):
                 lambda env: env.__setitem__("generation", 0),
                 recompute=True),
             "float balance, recomputed checksum": mutated(
-                lambda env: env["payload"]["engine"]
+                lambda env: env["payload"]["bridge"]["engine"]
                 ["satd_balances"].__setitem__(
                     USER_ACCOUNT, 999000.0),
                 recompute=True),
@@ -339,7 +339,7 @@ class FailClosedLoadTest(StoreTestCase):
             # it, but the bridge event-log audit still rejects a
             # balance the log does not derive.
             "forged balance, recomputed checksum": mutated(
-                lambda env: env["payload"]["engine"]
+                lambda env: env["payload"]["bridge"]["engine"]
                 ["satd_balances"].__setitem__(USER_ACCOUNT, 1),
                 recompute=True),
             "truncated": good_bytes[:len(good_bytes) // 2],

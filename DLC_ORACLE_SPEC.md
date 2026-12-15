@@ -1282,7 +1282,7 @@ verified L1 lock proof. These are enforced by making the contract immutable
 at deployment — no admin key, no upgrade proxy (whitepaper §2, principle 4).
 
 **Phase 2 emulated engine status (2026-12-15).** The accounting above now
-exists as an emulation in `prototype/engine/` (114 tests): SATD balances,
+exists as an emulation in `prototype/engine/` (128 tests): SATD balances,
 per-vault BULL2 series issued 1:1 against funded vaults and burned with
 the vault lifecycle (transfer never moves `hp_of_record` or its
 obligations, per DECISIONS.md), mint/redeem/stability fee splitting into
@@ -1297,10 +1297,13 @@ during it clears the request as moot; a roll transfers it to the
 successor with the same deadline), and execution after the deadline
 has exactly the economics of a full redeem of the remaining gross, so
 it is a censorship escape, never a fee dodge. A bridge syncs Phase 1
-vault records into the engine, a durable single-writer store persists
-the integrated state fail-closed, and user actions (transfers, redeem,
+vault records into the engine, user actions (transfers, redeem,
 close, forced exit) require signed intents with per-account nonce
-replay protection. An append-only event log re-derives the full state
+replay protection, and a durable single-writer store persists the
+integrated state -- bridge, ledger, and nonce state in one atomic
+envelope -- fail-closed, so a spent intent cannot be replayed after
+a restart (a version-1 store file, which never persisted nonces, is
+refused rather than loaded with reset nonces). An append-only event log re-derives the full state
 under `audit()`, and rejected operations leave state unchanged. Limits,
 stated plainly: this is emulation, not a Citrea deployment;
 sequencer-side inputs (activation, roll, stability fee, haircut,
@@ -1309,7 +1312,7 @@ attestation id, not a verified L1 proof; forced-exit timestamps are
 attested values under a monotonic clock, not L1 block time, and the BTC
 payout still needs the oracle attestation and L1 DLC settlement; the
 fund balance is SATD-denominated accounting, not the BTC reserve of
-§7; nonce state is not yet persisted atomically with the ledger; and
+§7; fee-sink distribution to the hedge provider is not modeled; and
 the roll fee reading (§11.7) remains open, so the engine charges no
 roll fee and records that rather than assuming one.
 

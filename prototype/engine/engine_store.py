@@ -1,44 +1,79 @@
 """Durable persistence for the Phase 2 emulated rollup engine.
 
 ``EngineStore`` wraps a ``VaultBridge`` (bridge registry + token
-engine: the integrated state) in a single on-disk file so the
-emulated rollup survives a process restart. It is the persistence
-milestone of the Phase 2 emulation; it deploys nothing, creates no
-token, and touches no real funds.
+engine: the integrated state) together with the signed-intent
+nonce state (``signed_intents.AuthenticatedEngine``) in a single
+on-disk file so the emulated rollup survives a process restart.
+Ledger and nonces live in the same envelope, under the same
+checksum, written by the same atomic rename: they can never be
+persisted separately, so a restart can never resurrect a spent
+signed intent by pairing a current ledger with reset nonces. It
+deploys nothing, creates no token, and touches no real funds.
 
 On-disk format: one JSON envelope with exactly five keys --
 
 - ``format``: the string ``"satd-engine-store"``;
-- ``version``: the integer ``1``;
+- ``version``: the integer ``2``;
 - ``generation``: a positive integer, incremented by exactly one on
   every persisted change (a fresh, never-persisted store is
   generation 0 and has no state file yet);
-- ``payload``: ``VaultBridge.to_dict()``;
+- ``payload``: exactly ``{"bridge": VaultBridge.to_dict(),
+  "signed_intents": AuthenticatedEngine.to_dict()}`` -- the nonce
+  state is bound to the ledger by the fingerprint inside
+  ``signed_intents`` and must match the restored bridge ledger;
 - ``sha256``: hex SHA-256 over the canonical JSON serialization
   (sorted keys, compact separators, ASCII-escaped) of
   ``{"generation": ..., "payload": ...}``.
 
+Version 1 files are refused, not migrated. A v1 payload carried
+only the bridge and never persisted nonce state, so loading one
+would have to invent (reset) the nonces -- exactly the
+replay-after-restart hole v2 exists to close. There is no silent
+migration path: a v1 file raises ``StoreError`` and stays
+untouched; recovering from one is an explicit operator decision
+outside this store, made knowing replay protection restarts.
+
 Fail closed, never fall back. Loading validates the exact envelope
-shape and field types (a bool is not an int), rejects duplicate JSON
-keys and non-JSON values such as floats anywhere in the payload,
-verifies the checksum, and only then restores through
-``VaultBridge.from_dict``, whose event-log audit must reproduce the
-payload exactly. Any corruption, truncation, tampering, wrong
-format/version, or audit failure raises ``StoreError`` and leaves
-the file untouched. The store NEVER silently starts empty and
-NEVER falls back to an older state: silently rolling back a money
-ledger -- resurrecting spent balances, un-minting vaults, forgetting
-settlements -- is exactly the failure mode this design exists to
-prevent. A state file that cannot be proven intact is an operator
-problem to surface, not a state to guess around.
+and payload shapes and field types (a bool is not an int), rejects
+duplicate JSON keys and non-JSON values such as floats anywhere in
+the payload, verifies the checksum, and only then restores through
+``VaultBridge.from_dict`` (whose event-log audit must reproduce the
+bridge payload exactly) and ``AuthenticatedEngine.restore_nonces``
+(whose ledger fingerprint must match the restored ledger, whose
+nonce accounts must be valid ``pk:`` accounts, and whose nonce
+values must be canonical: integers in [1, 2**63 - 1], because a
+zero entry is a state ``AuthenticatedEngine`` never produces --
+absent means zero). The re-serialized payload must equal the
+loaded payload exactly. Any corruption, truncation, tampering,
+wrong format/version, or audit failure raises ``StoreError`` and
+leaves the file untouched. The store NEVER silently starts empty
+and NEVER falls back to an older state: silently rolling back a
+money ledger -- resurrecting spent balances, un-minting vaults,
+forgetting settlements, resetting intent nonces -- is exactly the
+failure mode this design exists to prevent. A state file that
+cannot be proven intact is an operator problem to surface, not a
+state to guess around.
 
 Writes are atomic and durable before they are acknowledged.
-``transact(fn)`` is the only supported mutation path: ``fn`` runs
-against the bridge, and if it raises, the in-memory state is
-restored byte-identical from a pre-transaction snapshot and nothing
-is persisted. If ``fn`` succeeds without changing state, nothing is
-written and the generation does not move. If state changed, the new
-envelope is written to a temporary file in the same directory,
+``transact(fn)`` is the only supported mutation path, and
+``submit_intent(intent, signature_hex)`` is the supported path for
+signed user intents: it runs the submission inside ``transact``,
+so a successful intent persists its ledger change and its nonce
+increment in one generation, and a rejected intent (bad signature,
+wrong nonce, ledger rejection) persists nothing, leaves the
+generation and the file untouched, and leaves in-memory state
+byte-identical. Signed submission is also allowed inside
+``transact(fn)`` via ``store.intents.submit(...)`` or a nested
+``store.submit_intent(...)`` call, which then persists (or rolls
+back) with the outer transaction; calling ``store.intents.submit``
+outside a transaction is refused, because it would move the ledger
+and consume a nonce without persisting either. ``fn`` runs against
+the bridge, and if it raises, the in-memory state -- bridge and
+nonces -- is restored byte-identical from a pre-transaction
+snapshot and nothing is persisted. If ``fn`` succeeds without
+changing state (bridge and nonces both compared), nothing is
+written and the generation does not move. If state changed, the
+new envelope is written to a temporary file in the same directory,
 fsynced, atomically renamed over the state path with
 ``os.replace``, and the directory is fsynced; only then does
 ``transact`` return. The state file mode is 0600. If persisting
@@ -63,23 +98,32 @@ Honest limits:
 - The checksum is integrity protection against corruption and
   tamper *detection*, NOT authentication. Anyone with write access
   to the file can recompute it. What still constrains a forged file
-  is ``VaultBridge.from_dict``: the payload must be a state the
-  event log actually derives, with a registry matching the engine
-  vaults. A forger who can write the file can still substitute a
-  different self-consistent history; preventing that needs signed
-  state or an external anchor, which this emulation does not have.
+  is ``VaultBridge.from_dict`` plus the nonce fingerprint: the
+  bridge payload must be a state the event log actually derives,
+  with a registry matching the engine vaults, and the nonce state
+  must be bound to that exact ledger. Lowering a nonce while
+  leaving the ledger (or its fingerprint) inconsistent is caught;
+  but a forger who recomputes the checksum AND the fingerprint can
+  still pair the genuine ledger with lowered nonces, or substitute
+  a different self-consistent history wholesale. Preventing that
+  needs signed state or an external anchor, which this emulation
+  does not have.
 - Rollback to an older valid file (for example restoring a backup)
-  is undetectable from the file alone. The generation counter only
-  helps a caller who remembers the last generation it saw and
-  compares; there is no external anchor here.
+  is undetectable from the file alone -- and an older file also
+  carries older nonces, so intents spent after that generation
+  would replay against it. The generation counter only helps a
+  caller who remembers the last generation it saw and compares;
+  there is no external anchor here.
 - No encryption. The state contains no secrets -- account ids are
-  public keys, vault records and balances are accounting data -- but
-  it is not confidential against anyone who can read the file beyond
-  the 0600 mode.
+  public keys, vault records, balances, and nonces are accounting
+  data -- but it is not confidential against anyone who can read
+  the file beyond the 0600 mode.
 - Single-host, single-writer emulation only. This is not Citrea or
   rollup persistence: no data availability, no sequencer, no forced
-  exit, no L1 anchoring. Authentication/signatures, emulated forced
-  exit, and fee-sink distribution remain separate milestones.
+  exit, no L1 anchoring. Fee-sink distribution remains a separate
+  milestone; signed intents and emulated forced exit are
+  authenticated and persisted, but their timestamps are still
+  attested values, not L1 time.
 """
 
 from __future__ import annotations
@@ -94,16 +138,19 @@ import stat
 import tempfile
 
 try:
+    from signed_intents import AuthenticatedEngine, IntentError
     from vault_bridge import BridgeError, VaultBridge
 except ImportError:  # imported as part of a package
+    from .signed_intents import AuthenticatedEngine, IntentError  # type: ignore
     from .vault_bridge import BridgeError, VaultBridge  # type: ignore
 
 FORMAT = "satd-engine-store"
-VERSION = 1
+VERSION = 2
 MAX_GENERATION = 2 ** 63 - 1
 
 _ENVELOPE_KEYS = frozenset(
     {"format", "version", "generation", "payload", "sha256"})
+_PAYLOAD_KEYS = frozenset({"bridge", "signed_intents"})
 _HEX = frozenset("0123456789abcdef")
 _MAX_JSON_DEPTH = 64
 
@@ -179,21 +226,66 @@ def _reject_constant(name):
     raise ValueError(f"non-JSON constant {name!r}")
 
 
+class _StoreIntents(AuthenticatedEngine):
+    """The store's authenticated engine, gated to the store's paths.
+
+    The store keeps one instance for its whole lifetime and rebinds
+    its ``ledger`` whenever the bridge object is swapped (load,
+    rollback restore, no-op swap, success swap), so a retained
+    reference always reads the store's current state -- unlike a
+    retained ``bridge`` reference, which detaches. Mutation is
+    gated: ``submit`` is allowed only inside ``transact`` (which is
+    where ``EngineStore.submit_intent`` runs it), and
+    ``restore_nonces`` is never allowed on a store-backed engine,
+    because resetting nonces outside the atomic envelope would
+    re-open replay. The store itself restores nonce state through
+    ``AuthenticatedEngine.restore_nonces`` directly, bypassing this
+    gate, on load and on rollback.
+    """
+
+    def __init__(self, ledger, store):
+        super().__init__(ledger)
+        self._store = store
+
+    def submit(self, intent, signature_hex):
+        if not self._store._in_transact:
+            raise IntentError(
+                "signed intents on a store-backed engine must go "
+                "through EngineStore.submit_intent(...) or inside "
+                "EngineStore.transact(...); a direct submit would "
+                "change the ledger and consume the nonce without "
+                "persisting either atomically")
+        return super().submit(intent, signature_hex)
+
+    def restore_nonces(self, data):
+        raise IntentError(
+            "nonce state of a store-backed engine is managed by "
+            "EngineStore and persisted atomically with the ledger; "
+            "restore_nonces would reset replay protection outside "
+            "that envelope and is refused")
+
+
 class EngineStore:
     """Durable single-writer store around a ``VaultBridge``.
 
     Open with ``EngineStore.open(path)`` (or the constructor, which
     does the same work). A missing state file starts fresh: empty
-    bridge, generation 0, nothing persisted until the first
-    state-changing ``transact``. An existing file is loaded
-    fail-closed as described in the module docstring.
+    bridge, empty nonce state, generation 0, nothing persisted
+    until the first state-changing ``transact``. An existing file
+    is loaded fail-closed as described in the module docstring.
 
-    Mutate only through ``transact``. The ``bridge`` property exposes
-    the live bridge for reads; mutating it directly bypasses
-    durability and rollback, and a reference retained across a
-    ``transact`` is detached from the store (each transaction swaps
-    in a freshly restored bridge object), so retained references
-    must not be treated as the store's state.
+    Mutate only through ``transact`` (or ``submit_intent`` for
+    signed user intents). The ``bridge`` property exposes the live
+    bridge for reads; mutating it directly bypasses durability and
+    rollback, and a reference retained across a ``transact`` is
+    detached from the store (each transaction swaps in a freshly
+    restored bridge object), so retained references must not be
+    treated as the store's state. The ``intents`` property exposes
+    the authenticated engine bound to the current bridge ledger;
+    the store keeps that one object and rebinds its ledger on every
+    bridge swap, so a retained ``intents`` reference always reads
+    current state -- but submitting through it outside ``transact``
+    is refused (see ``_StoreIntents``).
     """
 
     def __init__(self, path):
@@ -213,10 +305,11 @@ class EngineStore:
         self._in_transact = False
         self._lock_fd = None
         self._bridge = None
+        self._intents = None
         self._generation = 0
         try:
             self._acquire_lock()
-            self._bridge, self._generation = self._load()
+            self._bridge, self._intents, self._generation = self._load()
         except BaseException:
             self._release_lock()
             self._closed = True
@@ -243,6 +336,18 @@ class EngineStore:
         """The live bridge, for reads. Mutate only via ``transact``."""
         self._require_usable()
         return self._bridge
+
+    @property
+    def intents(self):
+        """Authenticated engine bound to the current bridge ledger.
+
+        For reads (``next_nonce``) and for ``submit`` inside
+        ``transact``; outside a transaction, submit signed intents
+        through ``submit_intent`` so ledger and nonce persist
+        atomically.
+        """
+        self._require_usable()
+        return self._intents
 
     def _require_usable(self):
         if self._closed:
@@ -346,7 +451,8 @@ class EngineStore:
 
     def _load(self):
         if not self._check_state_path("load"):
-            return VaultBridge(), 0
+            bridge = VaultBridge()
+            return bridge, _StoreIntents(bridge.ledger, self), 0
         flags = os.O_RDONLY
         if hasattr(os, "O_NOFOLLOW"):
             flags |= os.O_NOFOLLOW
@@ -407,6 +513,12 @@ class EngineStore:
         if envelope["format"] != FORMAT:
             raise corrupt(f"format is {envelope['format']!r}")
         version = envelope["version"]
+        if _is_int(version) and version == 1:
+            raise corrupt(
+                "version 1 did not persist signed-intent nonce "
+                "state; loading it would reset nonces and re-open "
+                "replay of already-spent signed intents, so it is "
+                "refused rather than silently migrated")
         if not _is_int(version) or version != VERSION:
             raise corrupt(f"unsupported version {version!r}")
         generation = envelope["generation"]
@@ -416,8 +528,14 @@ class EngineStore:
                 f"generation must be an integer in "
                 f"[1, {MAX_GENERATION}], not {generation!r}")
         payload = envelope["payload"]
-        if not isinstance(payload, dict):
-            raise corrupt("payload must be an object")
+        if not isinstance(payload, dict) \
+                or set(payload) != _PAYLOAD_KEYS:
+            raise corrupt(
+                f"payload keys must be exactly "
+                f"{sorted(_PAYLOAD_KEYS)} (bridge state and "
+                f"signed-intent nonce state, persisted together), "
+                f"not "
+                f"{sorted(payload) if isinstance(payload, dict) else type(payload).__name__}")
         checksum = envelope["sha256"]
         if not isinstance(checksum, str) or len(checksum) != 64 \
                 or any(ch not in _HEX for ch in checksum):
@@ -431,16 +549,29 @@ class EngineStore:
             raise corrupt(
                 "sha256 checksum mismatch (corruption or tampering)")
         try:
-            bridge = VaultBridge.from_dict(payload)
+            bridge = VaultBridge.from_dict(payload["bridge"])
         except BridgeError as exc:
             raise corrupt(
-                f"payload does not restore through the bridge "
-                f"audit: {exc}") from exc
-        if bridge.to_dict() != payload:
+                f"bridge payload does not restore through the "
+                f"bridge audit: {exc}") from exc
+        intents = _StoreIntents(bridge.ledger, self)
+        try:
+            # Bypass the _StoreIntents gate: this is the store
+            # restoring its own persisted nonce state, bound by
+            # fingerprint to the ledger just restored above.
+            AuthenticatedEngine.restore_nonces(
+                intents, payload["signed_intents"])
+        except IntentError as exc:
             raise corrupt(
-                "payload is not exactly the state the bridge "
-                "derives from it (non-canonical or inconsistent)")
-        return bridge, generation
+                f"signed-intent nonce state does not restore "
+                f"against the bridge ledger: {exc}") from exc
+        if {"bridge": bridge.to_dict(),
+                "signed_intents": intents.to_dict()} != payload:
+            raise corrupt(
+                "payload is not exactly the state the bridge and "
+                "nonce state derive from it (non-canonical or "
+                "inconsistent)")
+        return bridge, intents, generation
 
     # -- saving ---------------------------------------------------------
 
@@ -504,8 +635,31 @@ class EngineStore:
 
     # -- transactions ---------------------------------------------------
 
+    def _snapshot(self):
+        """Current payload: bridge state + nonce state, as persisted."""
+        return {"bridge": self._bridge.to_dict(),
+                "signed_intents": self._intents.to_dict()}
+
+    def _swap_bridge(self, bridge):
+        """Install ``bridge`` and rebind intents to its ledger.
+
+        Every bridge swap (load, rollback restore, no-op swap,
+        success swap) goes through here or ``_load``, so
+        ``self._intents.ledger`` is always the current bridge's
+        ledger and a retained ``intents`` reference never operates
+        on detached state.
+        """
+        self._bridge = bridge
+        self._intents.ledger = bridge.ledger
+
     def _restore(self, snapshot):
-        self._bridge = VaultBridge.from_dict(snapshot)
+        bridge = VaultBridge.from_dict(snapshot["bridge"])
+        self._swap_bridge(bridge)
+        # The snapshot fingerprint was taken over this same ledger
+        # state, so this restore cannot legitimately fail; bypass
+        # the _StoreIntents gate as on load.
+        AuthenticatedEngine.restore_nonces(
+            self._intents, snapshot["signed_intents"])
 
     def transact(self, fn):
         """Run ``fn(bridge)`` and persist its effect before returning.
@@ -523,17 +677,22 @@ class EngineStore:
           raised instead of acknowledging the transaction.
 
         The resulting state must restore through
-        ``VaultBridge.from_dict``: mutations that bypass the bridge
-        registry (for example activating a vault directly on
-        ``bridge.ledger``) are rejected at this boundary and rolled
-        back, because they could never be reloaded.
+        ``VaultBridge.from_dict`` with the nonce state bound to its
+        ledger: mutations that bypass the bridge registry (for
+        example activating a vault directly on ``bridge.ledger``),
+        or that leave nonces inconsistent with the ledger, are
+        rejected at this boundary and rolled back, because they
+        could never be reloaded. Signed intents may be submitted
+        inside ``fn`` via ``store.intents.submit(...)`` or
+        ``store.submit_intent(...)``; they persist or roll back
+        with this transaction.
         """
         self._require_usable()
         if self._in_transact:
             raise StoreError("nested transact is not supported")
         if not callable(fn):
             raise StoreError(f"transact requires a callable, not {fn!r}")
-        snapshot = self._bridge.to_dict()
+        snapshot = self._snapshot()
         self._in_transact = True
         try:
             result = fn(self._bridge)
@@ -543,22 +702,35 @@ class EngineStore:
         finally:
             self._in_transact = False
         try:
-            new_dict = self._bridge.to_dict()
-            _require_json_value(new_dict, "bridge state")
-            validated = VaultBridge.from_dict(new_dict)
-            validated_dict = validated.to_dict()
+            new_payload = self._snapshot()
+            _require_json_value(new_payload, "engine state")
+            validated = VaultBridge.from_dict(new_payload["bridge"])
+            validated_intents = AuthenticatedEngine(validated.ledger)
+            validated_intents.restore_nonces(
+                new_payload["signed_intents"])
+            validated_payload = {
+                "bridge": validated.to_dict(),
+                "signed_intents": validated_intents.to_dict(),
+            }
+            if validated_payload != new_payload:
+                raise StoreError(
+                    "state is not exactly what the bridge and nonce "
+                    "state derive from it (non-canonical)")
         except BaseException as exc:
             self._restore(snapshot)
             if not isinstance(exc, Exception):
                 raise
             raise StoreError(
                 "transaction produced state that does not restore "
-                f"through the bridge audit; rolled back: {exc}"
+                f"through the bridge audit with its nonce state; "
+                f"rolled back: {exc}"
             ) from exc
-        if validated_dict == snapshot:
+        if validated_payload == snapshot:
             # Swap in the freshly restored bridge even on a no-op so
-            # references retained by fn are detached from the store.
-            self._bridge = validated
+            # references retained by fn are detached from the store;
+            # intents rebind to the swapped ledger (nonces are
+            # unchanged by definition of the no-op comparison).
+            self._swap_bridge(validated)
             return result
         new_generation = self._generation + 1
         if new_generation > MAX_GENERATION:
@@ -567,7 +739,7 @@ class EngineStore:
                 f"generation would exceed {MAX_GENERATION}; "
                 "refusing to persist")
         try:
-            self._persist(new_generation, validated_dict)
+            self._persist(new_generation, validated_payload)
         except BaseException as exc:
             self._restore(snapshot)
             after_replace = isinstance(exc, _PersistError) \
@@ -584,6 +756,25 @@ class EngineStore:
                    else "; on-disk state remains generation "
                         f"{self._generation}")
             ) from exc
-        self._bridge = validated
+        self._swap_bridge(validated)
         self._generation = new_generation
         return result
+
+    def submit_intent(self, intent, signature_hex):
+        """Submit one signed intent, persisted atomically.
+
+        Success persists the ledger change and the nonce increment
+        in one generation before returning the result. Rejection
+        (``IntentError``: bad shape, signature, or nonce, or the
+        ledger operation itself) persists nothing: generation and
+        file are untouched and in-memory state is byte-identical,
+        so the same signed intent may be retried and a replay after
+        a restart fails the nonce check. Called inside
+        ``transact(fn)``, the submission joins the outer transaction
+        instead of opening a nested one.
+        """
+        self._require_usable()
+        if self._in_transact:
+            return self._intents.submit(intent, signature_hex)
+        return self.transact(
+            lambda bridge: self._intents.submit(intent, signature_hex))

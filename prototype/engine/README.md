@@ -74,34 +74,58 @@ the bridge never fabricates the difference.
 ## Persistence
 
 `engine_store.py` makes the integrated bridge + engine state durable
-across restarts. `EngineStore.open(path)` starts fresh (empty bridge,
-generation 0, no state file yet) when the file is absent, and loads
-fail-closed when it is present. The on-disk format is one JSON
-envelope -- `format`, `version`, `generation`, `payload`
-(`VaultBridge.to_dict()`), and a `sha256` checksum over the canonical
-serialization of generation + payload. Loading validates the exact
-shape and types, verifies the checksum, and restores through
-`VaultBridge.from_dict`, whose event-log audit must reproduce the
-payload exactly. Any corruption, truncation, tampering, or wrong
-version raises `StoreError` and leaves the file untouched: the store
-never silently starts empty and never falls back to an older state,
-because silently rolling back a money ledger is the failure mode to
-prevent.
+across restarts, together with the signed-intent nonce state below:
+ledger and nonces live in the same envelope, under the same
+checksum, written by the same atomic rename, so they can never be
+persisted separately and a restart can never resurrect a spent
+signed intent by pairing a current ledger with reset nonces.
+`EngineStore.open(path)` starts fresh (empty bridge, empty nonce
+state, generation 0, no state file yet) when the file is absent, and
+loads fail-closed when it is present. The on-disk format is one JSON
+envelope -- `format`, `version` (2), `generation`, `payload`
+(exactly `{"bridge": VaultBridge.to_dict(), "signed_intents":
+AuthenticatedEngine.to_dict()}`), and a `sha256` checksum over the
+canonical serialization of generation + payload. Loading validates
+the exact shape and types, verifies the checksum, and restores
+through `VaultBridge.from_dict`, whose event-log audit must
+reproduce the bridge payload exactly, and through
+`restore_nonces`, whose ledger fingerprint must match the restored
+ledger and whose nonce values must be canonical (integers in
+[1, 2**63 - 1]; absent means zero). Any corruption, truncation,
+tampering, or wrong version raises `StoreError` and leaves the file
+untouched: the store never silently starts empty and never falls
+back to an older state, because silently rolling back a money
+ledger is the failure mode to prevent. Version 1 files, which
+carried only the bridge and never persisted nonces, are refused
+rather than silently migrated -- loading one would reset nonces and
+re-open replay.
 
-`transact(fn)` is the only supported mutation path. If `fn` raises,
-in-memory state is restored byte-identical and nothing is persisted.
-If `fn` changes nothing, nothing is written and the generation does
-not move (an idempotent re-sync after a restart is exactly this). If
-state changed, the new envelope is written to a temp file in the same
-directory, fsynced, atomically renamed over the state path, and the
-directory fsynced -- all before `transact` returns, so a transaction
-is acknowledged only once it is durable; the generation increments by
-one per persisted change and the file mode is 0600. A failed save
-restores the in-memory snapshot, leaves the previous generation on
-disk, and raises instead of acknowledging. The store holds an
-exclusive non-blocking `flock` on `<path>.lock` for its lifetime (a
-second opener fails immediately; `close()` releases it) and refuses
-a symlink at the state path before loading and before saving.
+`transact(fn)` is the only supported mutation path, and
+`store.submit_intent(intent, signature_hex)` is the supported path
+for signed user intents: it runs the submission inside `transact`,
+so success persists the ledger change and the nonce increment in
+one generation, while a rejected intent persists nothing, leaves
+the generation and file untouched, and may be retried. Signed
+submission inside `transact(fn)` (via `store.intents.submit(...)` or
+a nested `store.submit_intent(...)`) persists or rolls back with
+the outer transaction; calling `store.intents.submit` outside a
+transaction is refused, because it would move the ledger and
+consume a nonce without persisting either, and `restore_nonces` on
+the store-backed engine is refused outright. If `fn` raises,
+in-memory state (bridge and nonces) is restored byte-identical and
+nothing is persisted. If `fn` changes nothing, nothing is written
+and the generation does not move (an idempotent re-sync after a
+restart is exactly this). If state changed, the new envelope is
+written to a temp file in the same directory, fsynced, atomically
+renamed over the state path, and the directory fsynced -- all
+before `transact` returns, so a transaction is acknowledged only
+once it is durable; the generation increments by one per persisted
+change and the file mode is 0600. A failed save restores the
+in-memory snapshot, leaves the previous generation on disk, and
+raises instead of acknowledging. The store holds an exclusive
+non-blocking `flock` on `<path>.lock` for its lifetime (a second
+opener fails immediately; `close()` releases it) and refuses a
+symlink at the state path before loading and before saving.
 Mutations that bypass the bridge registry -- for example activating
 a vault directly on `bridge.ledger` -- are rejected at the transact
 boundary, because they could never be reloaded.
@@ -125,11 +149,14 @@ haircut/insurance draw, and the breaker are deliberately not
 user-signed — they are sequencer/bridge/oracle-attested inputs, and a
 user signature would prove nothing about the L1 lock or the oracle.
 Nonce state serializes bound to a fingerprint of the ledger state;
-restoring it against a different ledger is rejected. It is not yet
-integrated into `engine_store.py`: a caller who persists only the
-ledger and resets nonces re-opens replay, stated rather than hidden.
-The crypto is pure-Python prototype code (no side-channel hardening);
-test keys only.
+restoring it against a different ledger is rejected.
+`engine_store.py` persists that state atomically with the ledger
+(above), and `store.submit_intent(...)` is the submission path that
+keeps the two together across restarts, so replay protection
+survives a restart. A caller who bypasses the store and persists
+only the ledger, resetting nonces, still re-opens replay -- the
+store path exists so nobody has to. The crypto is pure-Python
+prototype code (no side-channel hardening); test keys only.
 
 ## Forced exit (emulated)
 
@@ -167,10 +194,10 @@ python3 -m unittest discover -s prototype/engine/tests -v
 
 - Emulation only: no Citrea deployment, no contract, no token, no
   real funds, no audit.
-- User actions require signed intents (above), but sequencer-side
-  operations (activation, roll, stability fee, haircut, breaker)
-  are still trusted-sequencer calls, and nonce state is not yet
-  persisted atomically with the ledger by `engine_store.py`.
+- User actions require signed intents (above) and nonce state is
+  persisted atomically with the ledger by `engine_store.py`, but
+  sequencer-side operations (activation, roll, stability fee,
+  haircut, breaker) are still trusted-sequencer calls.
 - A `lock_proof_id` is an opaque attestation id, not a verified L1
   lock proof. Nothing here checks that BTC was actually locked. The
   bridge derives it from the Phase 1 funding record and trusts that
@@ -187,19 +214,23 @@ python3 -m unittest discover -s prototype/engine/tests -v
   event that pauses minting, never redemption.
 - The persistence checksum is integrity protection against corruption
   and tamper detection, not authentication: anyone with write access
-  can recompute it. `VaultBridge.from_dict` still constrains a forged
-  file to states the event log derives, but a different
-  self-consistent history could be substituted by someone who can
-  write the file; preventing that needs signed state or an external
-  anchor.
+  can recompute it. `VaultBridge.from_dict` plus the nonce ledger
+  fingerprint still constrain a forged file to states the event log
+  derives with nonce state bound to that ledger, so pairing an old
+  nonce map with a newer ledger is caught; but a forger who
+  recomputes checksum and fingerprint can still lower a nonce
+  against the genuine ledger, or substitute a different
+  self-consistent history. Preventing that needs signed state or an
+  external anchor.
 - Rollback to an older valid state file (for example restoring a
-  backup) is undetectable from the file alone. The generation counter
-  only helps a caller who remembers the last generation it saw.
+  backup) is undetectable from the file alone -- and the older file
+  carries older nonces, so intents spent after that generation
+  would replay against it. The generation counter only helps a
+  caller who remembers the last generation it saw.
 - Persisted state is not encrypted. It holds no secrets (account ids
   are public keys), but it is readable by anyone the 0600 file mode
   admits.
 - Persistence is single-host, single-writer emulation: not Citrea or
   rollup persistence, no data availability, no L1 anchoring. The
   forced-exit window runs on attested timestamps, not L1 time (see
-  above). Fee-sink distribution and persisting nonce state atomically
-  with the ledger in `engine_store.py` remain separate milestones.
+  above). Fee-sink distribution remains a separate milestone.
