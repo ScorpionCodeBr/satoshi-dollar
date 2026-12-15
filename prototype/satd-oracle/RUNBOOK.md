@@ -37,6 +37,12 @@ never holds funds and cannot move them.
   rows without provenance or with fewer than 3 sources present —
   rebuild a legacy `samples.jsonl` with `bootstrap`/`sample`
   rather than editing provenance in by hand (2026-12-14).
+  The loader also re-derives each row's arithmetic: a live row's
+  `median_usd` must equal the median of the kept source prices
+  recorded beside it, kept prices cannot spread wider than the
+  1% discard rule allows, and `fallback: true` requires all four
+  sources present with none kept — a row whose median contradicts
+  its own recorded prices refuses instead of signing (2026-12-14).
 - The TWAP is the trapezoid rule over the per-minute medians, so a
   linear move's TWAP is its midpoint — the §8 vector reproduces
   exactly ($90,000 → $63,000 attests $76,500; 15-minute TWAP $66,375).

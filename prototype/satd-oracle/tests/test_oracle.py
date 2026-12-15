@@ -610,7 +610,9 @@ class TestTwap(unittest.TestCase):
         import tempfile
         import attest
         base = 1796000000
-        live = {"ts": base, "median_usd": 90000,
+        # median_usd is the median of the kept prices (90005),
+        # the only value `sample` can write for this row.
+        live = {"ts": base, "median_usd": 90005,
                 "sources": {"coinbase": 90000, "kraken": 90010},
                 "discarded": ["bitstamp"], "fallback": False}
         bad_rows = [
@@ -632,6 +634,42 @@ class TestTwap(unittest.TestCase):
             {"ts": base + 60, "median_usd": 90000,
              "sources": {"coinbase": "90000", "kraken": 90000,
                          "bitstamp": 90000}},
+            # Premise check 2026-12-14: provenance shape was
+            # judged, never its arithmetic -- every recorded
+            # source at $90,000 with median_usd $50,000 loaded
+            # and would sign a $50,000 TWAP. The loader now
+            # re-derives the row the writers produce.
+            {"ts": base + 60, "median_usd": 50000,
+             "sources": {"coinbase": 90000, "kraken": 90000,
+                         "bitstamp": 90000},
+             "discarded": [], "fallback": False},
+            # Median matches, but kept prices spread wider
+            # than 1% discard survivors can spread.
+            {"ts": base + 60, "median_usd": 90000,
+             "sources": {"coinbase": 50000, "kraken": 90000,
+                         "bitstamp": 130000},
+             "discarded": [], "fallback": False},
+            # Fallback with sources kept, and fallback with
+            # only three present (the discard cannot empty a
+            # three-source kept set), are shapes no writer
+            # produces.
+            {"ts": base + 60, "median_usd": 90000,
+             "sources": {"coinbase": 90000, "kraken": 90000,
+                         "bitstamp": 90000},
+             "discarded": ["binance"], "fallback": True},
+            {"ts": base + 60, "median_usd": 76500,
+             "sources": {},
+             "discarded": ["coinbase", "kraken", "bitstamp"],
+             "fallback": True},
+            {"ts": base + 60, "median_usd": 76500,
+             "sources": ["coinbase", "kraken", "bitstamp"],
+             "discarded": ["coinbase", "kraken", "bitstamp"],
+             "fallback": True},
+            # Non-fallback row keeping nothing.
+            {"ts": base + 60, "median_usd": 90000,
+             "sources": {},
+             "discarded": ["coinbase", "kraken", "bitstamp"],
+             "fallback": False},
         ]
         original = attest.SAMPLES_FILE
         try:
@@ -643,7 +681,7 @@ class TestTwap(unittest.TestCase):
                 rows = attest._load_samples_with_sources()
                 # Present = kept + discarded.
                 self.assertEqual(
-                    rows, [(base, 90000.0,
+                    rows, [(base, 90005.0,
                             frozenset({"coinbase", "kraken",
                                        "bitstamp"}))])
                 for bad in bad_rows:
@@ -652,6 +690,22 @@ class TestTwap(unittest.TestCase):
                         f.write(json.dumps(bad) + "\n")
                     with self.assertRaises(SystemExit, msg=repr(bad)):
                         attest._load_samples_with_sources()
+                # The one fallback shape a writer produces --
+                # four present, none kept -- still loads (its
+                # median is unverifiable: discarded prices are
+                # not recorded).
+                fallback_row = {
+                    "ts": base, "median_usd": 76500, "sources": {},
+                    "discarded": ["binance", "bitstamp",
+                                  "coinbase", "kraken"],
+                    "fallback": True}
+                with open(path, "w") as f:
+                    f.write(json.dumps(fallback_row) + "\n")
+                self.assertEqual(
+                    attest._load_samples_with_sources(),
+                    [(base, 76500.0,
+                      frozenset({"binance", "bitstamp",
+                                 "coinbase", "kraken"}))])
         finally:
             attest.SAMPLES_FILE = original
         # Intersection over the window: binance present for only

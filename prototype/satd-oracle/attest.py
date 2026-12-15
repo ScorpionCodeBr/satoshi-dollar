@@ -73,6 +73,7 @@ import math
 import os
 import re
 import stat
+import statistics
 import sys
 import tempfile
 import time
@@ -337,7 +338,7 @@ def _load_json_file(path, what):
         sys.exit(1)
 
 
-def _row_present_sources(row, lineno):
+def _row_present_sources(row, lineno, price):
     """The set of sources present for one sample row, or refused.
 
     Premise check 2026-12-14: the attestation signed a hardcoded
@@ -396,6 +397,53 @@ def _row_present_sources(row, lineno):
         refuse(f"only {len(present)} source(s) present "
                f"{sorted(present)}, need at least "
                f"{oracle.MIN_SOURCES} of {len(oracle.SOURCES)}")
+    # Premise check 2026-12-14: provenance shape was judged but
+    # never its arithmetic -- a live row whose every recorded
+    # source price was $90,000 with median_usd $50,000 loaded,
+    # and the signer would attest a $50,000 TWAP (inside the
+    # vault range, so no downstream gate catches it) from
+    # evidence that contradicts it (reproduced: a bad merge or
+    # column mix-up signs a near-floor CET instead of the at-P0
+    # step). The writers produce exactly one shape per row, so
+    # the loader re-derives it: fallback means the discard
+    # emptied the kept set, which needs all four sources present
+    # (with three, the median source is within tolerance of
+    # itself and always survives); otherwise the kept set is
+    # non-empty and, on a live row, median_usd is the median of
+    # the kept prices recorded in the same row -- exact float
+    # equality, since the writer stores the computed float
+    # through a JSON round-trip. Kept prices also all survived
+    # the 1% discard against the all-source median, so their
+    # spread cannot exceed 1.01/0.99. A fallback row's median
+    # stays unverifiable (discarded prices are not recorded)
+    # and a bootstrap row records names only; those are format
+    # limits, not internal contradictions.
+    kept = set(sources) if isinstance(sources, dict) \
+        else present - set(discarded)
+    if row.get("fallback", False):
+        if kept or len(present) != len(oracle.SOURCES):
+            refuse("fallback row must record all "
+                   f"{len(oracle.SOURCES)} sources present with "
+                   "none kept; the discard can only empty the "
+                   "kept set when four sources are present")
+    else:
+        if not kept:
+            refuse("non-fallback row keeps no source; the "
+                   "median of an empty kept set is not a price")
+        if isinstance(sources, dict):
+            kept_prices = [float(v) for v in sources.values()]
+            recomputed = statistics.median(kept_prices)
+            if recomputed != float(price):
+                refuse(f"median_usd {price!r} is not the median "
+                       f"{recomputed!r} of the kept source "
+                       "prices recorded in the same row")
+            spread_cap = min(kept_prices) \
+                * ((1 + oracle.DISCARD_TOL)
+                   / (1 - oracle.DISCARD_TOL)) * (1 + 1e-12)
+            if max(kept_prices) > spread_cap:
+                refuse("kept source prices spread wider than "
+                       "the 1% discard rule allows survivors "
+                       "to spread")
     return frozenset(present)
 
 
@@ -522,7 +570,7 @@ def _load_samples_with_sources():
                         f"{lineno}: duplicate sample timestamp {ts}")
                 seen.add(ts)
                 samples.append(
-                    (ts, float(price), _row_present_sources(row, lineno)))
+                    (ts, float(price), _row_present_sources(row, lineno, price)))
     return sorted(samples)
 
 

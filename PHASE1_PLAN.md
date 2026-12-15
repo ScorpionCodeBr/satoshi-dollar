@@ -1256,6 +1256,33 @@ refuse: rebuild with `bootstrap` or `sample`, never invent
 provenance. 54 oracle tests (was 53). WP5 itself still needs
 faucet coins.
 
+**Sample-median re-derivation gate DONE 2026-12-14**
+(`prototype/satd-oracle/attest.py`, spec section 5.3): premise
+finding — sample provenance was judged by shape, never by
+arithmetic. A live row whose every recorded source price was
+$90,000 with `median_usd` $50,000 loaded, and the signer would
+attest a $50,000 TWAP — inside the vault range, so no downstream
+gate catches it — from evidence that contradicts it (reproduced:
+61 such rows, TWAP $50,000; a bad merge or column mix-up signs a
+near-floor CET instead of the at-P0 step). The loader now
+re-derives the one shape each writer produces: a non-fallback
+live row's `median_usd` must equal the median of the kept source
+prices recorded in the same row (exact float equality; the
+writer stores the computed float through a JSON round-trip),
+kept prices cannot spread wider than the 1% discard rule lets
+survivors spread (1.01/0.99), a non-fallback row must keep at
+least one source, and a fallback row must record all four
+sources present with none kept (with three present the median
+source always survives, so fallback is impossible). A fallback
+row's median and a bootstrap row's median stay unverifiable —
+discarded prices and bootstrap source prices are not recorded —
+format limits, not internal contradictions. The provenance
+test's live fixture itself carried the inconsistency (kept
+$90,000/$90,010, median written $90,000 instead of $90,005) and
+is corrected. 63 oracle tests (cases added in place), 160 CLI,
+119 root, `simulate.py` exit 0. WP5 itself still needs the
+faucet coins in both wallets.
+
 **Ledger-save gate DONE 2026-12-14**
 (`prototype/cli/ledger.py` `Ledger.save`): premise finding — the
 ledger is the WP5 evidence record, but its save wrote through the
