@@ -921,8 +921,8 @@ prototype/
   sats per side against roughly 18,000 held. Phase 1 exit
   criteria are assessed in `PHASE1_PLAN.md` §8 — criterion 1
   partially met at the smaller notional; Phase 2 waits on the
-  owner's rollup/BULL2 decisions. 161 CLI + 65 oracle + 119 root
-  Python tests and 73 Rust tests pass, `simulate.py` exit 0.
+  owner's rollup/BULL2 decisions. 161 CLI + 66 oracle + 119 root
+  Python tests and 74 Rust tests pass, `simulate.py` exit 0.
 - **Oracle nonce-equals-key refusal: done 2026-12-15.** Premise
   finding: the Python oracle accepted an event nonce point equal
   to the oracle key (R == P) in announce/attest/verify, while the
@@ -932,12 +932,20 @@ prototype/
   CLI redraw loop), `verify_outcome_attestation`, and the event
   state loader now all refuse it, including the negated secret
   n-d with the same x-only key. 66 oracle tests.
+- **Rust oracle nonce-equals-key refusal: done 2026-12-15.**
+  Premise finding: the tx gates refused R == P, but the Rust
+  oracle module's own `attest` still signed under it (and
+  `adaptor_point` still derived a point for a degenerate
+  announcement, reachable directly by the regtest CET builder
+  with an external announcement). `attest` and `adaptor_point`
+  now refuse R == P, including the negated secret n-x, matching
+  the Python oracle. 74 Rust tests.
 
 ## Build and test
 
 ```bash
 cd prototype
-cargo test --offline   # 73 tests; dependencies are in the local cargo cache
+cargo test --offline   # 74 tests; dependencies are in the local cargo cache
 cargo clippy --offline --all-targets
 cargo fmt --check
 ```

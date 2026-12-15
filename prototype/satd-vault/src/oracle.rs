@@ -53,6 +53,10 @@ pub enum OracleError {
     InvalidPoint(String),
     /// The challenge or attestation scalar degenerated (zero).
     DegenerateScalar,
+    /// The event nonce point equals the oracle key (R == P):
+    /// attesting would publish s = x'*(1+e), and anyone could
+    /// recover the oracle's effective secret as s/(1+e).
+    NonceEqualsOracleKey,
 }
 
 impl std::fmt::Display for OracleError {
@@ -60,6 +64,11 @@ impl std::fmt::Display for OracleError {
         match self {
             OracleError::InvalidPoint(e) => write!(f, "invalid oracle point: {e}"),
             OracleError::DegenerateScalar => write!(f, "degenerate oracle scalar"),
+            OracleError::NonceEqualsOracleKey => write!(
+                f,
+                "oracle announcement nonce equals the oracle key; \
+                 attesting under it would leak the oracle secret"
+            ),
         }
     }
 }
@@ -140,6 +149,16 @@ impl OracleAnnouncement {
     /// adaptor-signed under this point; only the oracle's
     /// attestation signature scalar for `m` adapts them.
     pub fn adaptor_point(&self, message: &[u8; 32]) -> Result<[u8; 33], OracleError> {
+        // Premise check 2026-12-15: the tx gates refuse R == P,
+        // but a direct caller (e.g. the regtest CET builder with
+        // an external announcement) reached this point unchecked,
+        // and `attest` below signed under it. A degenerate
+        // announcement yields no adaptor point and no attestation
+        // here either, matching the Python oracle. Comparing
+        // x-only points also catches the negated secret n-x.
+        if self.nonce_xonly == self.oracle_xonly {
+            return Err(OracleError::NonceEqualsOracleKey);
+        }
         let r = Point::lift_x(self.nonce_xonly)
             .map_err(|e| OracleError::InvalidPoint(format!("nonce: {e:?}")))?;
         let p = Point::lift_x(self.oracle_xonly)
@@ -174,6 +193,9 @@ pub fn attest(
     message: &[u8; 32],
 ) -> Result<[u8; 64], OracleError> {
     let announcement = announce(oracle_sk, nonce_sk);
+    if announcement.nonce_xonly == announcement.oracle_xonly {
+        return Err(OracleError::NonceEqualsOracleKey);
+    }
     let e = challenge(&announcement, message)?;
     let k = effective_secret(nonce_sk);
     let x = effective_secret(oracle_sk);
@@ -269,5 +291,33 @@ mod tests {
         )
         .expect("valid terms");
         assert_ne!(m, outcome_message(&other_terms, &payout));
+    }
+
+    #[test]
+    fn attest_refuses_nonce_equal_to_oracle_key() {
+        // Premise check 2026-12-15: the Python oracle and the tx
+        // gates refuse R == P, but this module's own `attest`
+        // signed anyway — the published scalar is then
+        // s = x'*(1+e), so anyone recovers the oracle's effective
+        // secret as s/(1+e). The negated secret n-x has the same
+        // x-only key and must refuse too.
+        let terms = canonical_terms();
+        let payout = cet_payout(&terms, 120).expect("step 120 exists");
+        let message = outcome_message(&terms, &payout);
+        assert!(attest(&secret(3), &secret(3), &message).is_err());
+        let mut negated = ORDER;
+        negated[31] -= 3; // n - 3, no borrow past the last byte
+        let negated = SecretKey::from_byte_array(negated).expect("n-3 is valid");
+        assert!(attest(&secret(3), &negated, &message).is_err());
+        // And a degenerate announcement yields no adaptor point,
+        // so a direct caller cannot pre-sign CETs under it either.
+        assert!(announce(&secret(3), &secret(3))
+            .adaptor_point(&message)
+            .is_err());
+        assert!(announce(&secret(3), &negated)
+            .adaptor_point(&message)
+            .is_err());
+        // A fresh nonce still attests.
+        assert!(attest(&secret(3), &secret(4), &message).is_ok());
     }
 }
