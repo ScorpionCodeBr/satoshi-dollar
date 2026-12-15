@@ -35,7 +35,14 @@ never holds funds and cannot move them.
   with a window no attestation could sign. Likewise `sample` refuses
   when a row already sits at or after the current second, so two runs
   in one second cannot append a duplicate timestamp the loader would
-  refuse forever (2026-12-14).
+  refuse forever (2026-12-14). That gate is locked, not just
+  sequential: `sample`/`bootstrap` hold an advisory flock on
+  `samples.jsonl.lock` (0600, never unlinked; an empty lock file
+  beside the samples is expected) across check-and-write, and the
+  signing commands hold it across their load — two concurrent
+  `sample` runs used to both pass the gate and append the same
+  timestamp, poisoning the file for every later signing
+  (reproduced 2026-12-14).
 - Every sample row carries source provenance (live rows: kept
   prices under `sources` plus `discarded` names; bootstrap rows:
   present names under `sources`). Signing derives the attested

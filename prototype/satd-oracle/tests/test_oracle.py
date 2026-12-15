@@ -1767,6 +1767,81 @@ class TestSampleWriterFreshnessGate(unittest.TestCase):
                 oracle.fetch_minute_medians = original_candles
 
 
+def _concurrent_sample_child(samples, barrier, results):
+    import attest
+    attest.SAMPLES_FILE = samples
+
+    def fetch():
+        # Both processes have fetched before either may write:
+        # the interleaving that used to poison the file.
+        barrier.wait(timeout=30)
+        return ({"coinbase": 90000.0, "kraken": 90010.0,
+                 "bitstamp": 89990.0}, {})
+
+    oracle.fetch_spot_all = fetch
+    try:
+        attest.cmd_sample(None)
+        results.put("appended")
+    except SystemExit as exc:
+        results.put(f"refused: {exc}")
+
+
+class TestSampleWriterLockGate(unittest.TestCase):
+    def test_concurrent_samples_never_poison_the_file(self):
+        # Premise check 2026-12-14: the duplicate-ts gate was
+        # sequential only -- two `sample` processes started
+        # together both loaded the same last row, both passed,
+        # and both appended at the same ts, after which the
+        # loader refused the file forever (reproduced). Writers
+        # now hold the samples flock across check-and-append, so
+        # the second run waits, sees the first row, and refuses
+        # (or, across a second boundary, appends a later ts);
+        # either way the file still loads with unique timestamps.
+        import multiprocessing
+        import tempfile
+        import time as _time
+
+        import attest
+        if attest.fcntl is None:
+            self.skipTest("samples lock needs fcntl")
+        with tempfile.TemporaryDirectory() as tmp:
+            samples = os.path.join(tmp, "samples.jsonl")
+            end = (int(_time.time()) // 60) * 60 - 60
+            with open(samples, "w") as f:
+                for i in range(61):
+                    f.write(json.dumps({
+                        "ts": end - 3600 + i * 60,
+                        "median_usd": 90000.0,
+                        "sources": {"coinbase": 90000.0,
+                                    "kraken": 90000.0,
+                                    "bitstamp": 90000.0},
+                        "discarded": [], "fallback": False}) + "\n")
+            ctx = multiprocessing.get_context("fork")
+            barrier = ctx.Barrier(2)
+            results = ctx.Queue()
+            procs = [ctx.Process(
+                target=_concurrent_sample_child,
+                args=(samples, barrier, results))
+                for _ in range(2)]
+            for proc in procs:
+                proc.start()
+            for proc in procs:
+                proc.join(60)
+                self.assertFalse(proc.is_alive())
+            outcomes = sorted(results.get(timeout=10)
+                              for _ in procs)
+            self.assertIn("appended", outcomes)
+            original_file = attest.SAMPLES_FILE
+            attest.SAMPLES_FILE = samples
+            try:
+                rows = attest._load_samples_with_sources()
+            finally:
+                attest.SAMPLES_FILE = original_file
+            timestamps = [ts for ts, _price, _present in rows]
+            self.assertEqual(timestamps, sorted(set(timestamps)))
+            self.assertIn(len(rows), (62, 63))
+
+
 class TestOracleBoundaryGate(unittest.TestCase):
     def test_oracle_inputs_refuse_cleanly_never_traceback(self):
         # Premise check 2026-12-14: every oracle loader used

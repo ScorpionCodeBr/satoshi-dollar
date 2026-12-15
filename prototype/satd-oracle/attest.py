@@ -628,6 +628,53 @@ def cmd_keygen(_args):
     print(f"secret stored at {KEY_FILE} (mode 0600, outside the repo; test key only)")
 
 
+@contextlib.contextmanager
+def _samples_lock():
+    """Exclusive lock over the samples file's check-and-write.
+
+    Premise check 2026-12-14: the freshness gate in `cmd_sample`
+    refused a duplicate timestamp only sequentially. Two `sample`
+    processes started together (cron plus a manual run) both
+    loaded the same last row, both passed the gate, and both
+    appended at the same `now` -- after which the loader refused
+    the file forever (reproduced: two rows at one ts, every later
+    signing refused until a hand edit). A `bootstrap` replacing
+    the file between a `sample`'s check and its append strands
+    the append the same way. So both writers hold an advisory
+    `flock` on `<samples>.lock` beside the samples file across
+    check-and-write (the network fetch stays outside; the lock
+    is held for milliseconds), and the signing readers hold it
+    across their load so they never read a half-appended row.
+    The lock file is created 0600, never followed through a
+    symlink, and never unlinked (unlinking would let a waiter
+    and a newcomer hold locks on different inodes); an empty
+    `samples.jsonl.lock` beside the samples is expected.
+    Without `fcntl` (non-POSIX) writing refuses rather than
+    running unlocked.
+    """
+    if fcntl is None:
+        sys.exit("REFUSE TO SAMPLE: no fcntl on this platform, so "
+                 "the samples lock cannot be held; run the "
+                 "oracle on a POSIX machine")
+    lock_path = SAMPLES_FILE + ".lock"
+    try:
+        fd = os.open(lock_path,
+                     os.O_RDWR | os.O_CREAT
+                     | getattr(os, "O_NOFOLLOW", 0),
+                     0o600)
+    except OSError as exc:
+        sys.exit(f"REFUSE TO SAMPLE: cannot open samples lock "
+                 f"{lock_path}: {exc}")
+    try:
+        if not stat.S_ISREG(os.fstat(fd).st_mode):
+            sys.exit(f"REFUSE TO SAMPLE: samples lock "
+                     f"{lock_path} is not a regular file")
+        fcntl.flock(fd, fcntl.LOCK_EX)
+        yield
+    finally:
+        os.close(fd)  # closing releases the flock
+
+
 def _append_sample(row):
     """Append one sample row, never through a planted symlink.
 
@@ -719,7 +766,6 @@ def cmd_sample(_args):
     if len(prices) < oracle.MIN_SOURCES:
         sys.exit(f"only {len(prices)} sources answered, need at least 3")
     price, kept, discarded, fallback = oracle.attested_median(prices)
-    now = int(time.time())
     # The writer must not poison its own evidence file (premise
     # check 2026-12-14): two `sample` runs inside one second (cron
     # plus a manual run) appended two rows at the same ts, and the
@@ -728,25 +774,30 @@ def cmd_sample(_args):
     # from a clock step) refuses the append instead. Appending onto
     # a file the loader already refuses is refused too -- rebuild
     # it with `bootstrap`, never pile new evidence on bad rows.
-    try:
-        existing = _load_samples_with_sources()
-    except SystemExit as exc:
-        sys.exit(f"REFUSE TO SAMPLE: existing {SAMPLES_FILE} is "
-                 f"not signable ({exc}); rebuild it with "
-                 f"`bootstrap` first")
-    if existing and existing[-1][0] >= now:
-        sys.exit(f"REFUSE TO SAMPLE: {SAMPLES_FILE} already holds "
-                 f"a sample at ts={existing[-1][0]}, not before "
-                 f"now={now}; one timestamp carries exactly one "
-                 f"median price")
-    row = {
-        "ts": now,
-        "median_usd": price,
-        "sources": {s: prices[s] for s in kept},
-        "discarded": discarded,
-        "fallback": fallback,
-    }
-    _append_sample(row)
+    # The check and the append are one locked sequence: unlocked,
+    # two concurrent runs both passed the check before either
+    # appended and poisoned the file anyway (reproduced).
+    with _samples_lock():
+        now = int(time.time())
+        try:
+            existing = _load_samples_with_sources()
+        except SystemExit as exc:
+            sys.exit(f"REFUSE TO SAMPLE: existing {SAMPLES_FILE} is "
+                     f"not signable ({exc}); rebuild it with "
+                     f"`bootstrap` first")
+        if existing and existing[-1][0] >= now:
+            sys.exit(f"REFUSE TO SAMPLE: {SAMPLES_FILE} already holds "
+                     f"a sample at ts={existing[-1][0]}, not before "
+                     f"now={now}; one timestamp carries exactly one "
+                     f"median price")
+        row = {
+            "ts": now,
+            "median_usd": price,
+            "sources": {s: prices[s] for s in kept},
+            "discarded": discarded,
+            "fallback": fallback,
+        }
+        _append_sample(row)
     print(f"sample ts={now} median=${price:,.2f} kept={kept} "
           f"discarded={discarded} fallback={fallback}")
 
@@ -769,28 +820,34 @@ def cmd_bootstrap(args):
     # ever sign (the verifier's freshness bound is the same
     # 10 minutes, and a future twap_end refuses outright).
     # Refuse before touching the file, leaving samples intact.
-    now = int(time.time())
-    if end > now or now - end > oracle.FRESHNESS_SECONDS:
-        sys.exit(f"REFUSE TO BOOTSTRAP: latest fully covered "
-                 f"window ends at {end}, {now - end}s from now; "
-                 f"a signable window must end within "
-                 f"{oracle.FRESHNESS_SECONDS}s and not in the "
-                 f"future -- existing samples left intact")
-    by_ts = {e["ts"]: e for e in evidence if not e.get("skipped")}
-    rows = []
-    for ts, price in window:
-        # Provenance travels with the row (premise check
-        # 2026-12-14): the signed source list is derived from
-        # these, so a bootstrap row must say which sources were
-        # actually present that minute, and which the discard
-        # rule dropped.
-        minute = by_ts[ts]
-        rows.append({"ts": ts, "median_usd": price,
-                     "source": "candle-bootstrap",
-                     "sources": minute["sources"],
-                     "discarded": minute["discarded"],
-                     "fallback": minute["fallback"]})
-    _replace_samples(rows)
+    # The freshness judgement and the replace hold the samples
+    # lock, so a concurrent `sample` cannot append onto the old
+    # file between them and have its row silently replaced away
+    # (or append a pre-replace timestamp after the new window).
+    with _samples_lock():
+        now = int(time.time())
+        if end > now or now - end > oracle.FRESHNESS_SECONDS:
+            sys.exit(f"REFUSE TO BOOTSTRAP: latest fully covered "
+                     f"window ends at {end}, {now - end}s from now; "
+                     f"a signable window must end within "
+                     f"{oracle.FRESHNESS_SECONDS}s and not in the "
+                     f"future -- existing samples left intact")
+        by_ts = {e["ts"]: e for e in evidence
+                 if not e.get("skipped")}
+        rows = []
+        for ts, price in window:
+            # Provenance travels with the row (premise check
+            # 2026-12-14): the signed source list is derived from
+            # these, so a bootstrap row must say which sources were
+            # actually present that minute, and which the discard
+            # rule dropped.
+            minute = by_ts[ts]
+            rows.append({"ts": ts, "median_usd": price,
+                         "source": "candle-bootstrap",
+                         "sources": minute["sources"],
+                         "discarded": minute["discarded"],
+                         "fallback": minute["fallback"]})
+        _replace_samples(rows)
     skipped = [e for e in evidence if e.get("skipped")]
     print(f"bootstrapped {len(window)} per-minute medians "
           f"({start}..{end}), {len(skipped)} minutes skipped in the fetch")
@@ -801,7 +858,8 @@ def cmd_bootstrap(args):
 def cmd_attest(args):
     secret = _load_key()
     pub = pubkey_from_secret(secret)
-    rows = _load_samples_with_sources()
+    with _samples_lock():
+        rows = _load_samples_with_sources()
     samples = [(ts, price) for ts, price, _present in rows]
     if not samples:
         sys.exit("no samples: run `sample` or `bootstrap` first")
@@ -1391,7 +1449,8 @@ def _attest_outcome(args):
         price_cents = args.price_cents
         price_source = "crafted-rehearsal (no TWAP evidence; WP5/WP6 drills only)"
     else:
-        rows = _load_samples_with_sources()
+        with _samples_lock():
+            rows = _load_samples_with_sources()
         samples = [(ts, price) for ts, price, _present in rows]
         if not samples:
             sys.exit("no samples: run `sample` or `bootstrap` first")
