@@ -106,7 +106,8 @@ attestation: `s*G == R + e*P == T(m)` (spec §4.2/§5.3, tested).
   revealing shares, decrypts shares addressed to it, and finalizes
   through the `dkg` Feldman path. The transport-authenticated
   sender id is an explicit parameter on every receive call, as in
-  `coordinator.py`.
+  `coordinator.py`; `auth_transport.py` below now supplies it from
+  the handshake for every DKG message.
 - `auth_transport.py` — the authenticated transport itself, over an
   emulated in-memory pipe (labelled emulation, not sockets/TLS/
   Noise): long-term BIP340 identity keypairs pinned per participant
@@ -126,10 +127,25 @@ attestation: `s*G == R + e*P == T(m)` (spec §4.2/§5.3, tested).
   disturbing the channel; sender identity derived from the
   handshake (`channel.peer_id`), never from a caller-supplied field
   (frames carry no sender field at all); an adversarial emulated
-  relay that can drop/duplicate/hold/tamper frames; and a signing
+  relay that can drop/duplicate/hold/tamper frames; a signing
   adapter (`AuthenticatedCoordinator`/`AuthenticatedParticipant`)
   that feeds `coordinator.py` the handshake-derived signer id
-  without changing its semantics.
+  without changing its semantics; and a DKG adapter
+  (`AuthenticatedDkgCoordinator`/`AuthenticatedDkgParticipant`)
+  that wires `dkg_transport.py` over the same channels without
+  changing its semantics: each participant holds one channel to the
+  DKG coordinator (round 1 broadcasts and round 2 share submissions
+  in, the round 1 transcript out) and one channel to each fellow
+  participant, share bytes travel sender-to-recipient over the peer
+  channel so the recipient's authenticated sender id is the
+  sender's handshake identity (never the wire-claimed sender id,
+  and never the coordinator vouching for a forwarded share; the
+  coordinator records authenticated submissions for routing,
+  equivocation detection, and completion, retaining only hashes,
+  and a participant's own share is accepted by local loopback), and
+  only DKG participants (1..7) get registered channels — a fully
+  authenticated roster peer outside the participant set is refused
+  a channel it could inject DKG messages on.
 - `tests/test_frost.py` — unittest suite (thresholds and subsets,
   tier separation, forged 4-of-5 aggregate, tampered partial/share,
   swapped commitment, nonce-reuse refusal, deterministic vector,
@@ -191,6 +207,23 @@ attestation: `s*G == R + e*P == T(m)` (spec §4.2/§5.3, tested).
   authenticated non-selected signer claiming a selected id, and
   relay replay/tamper of partials, none of which disturbs the
   session before it completes BIP340-verifiably).
+- `tests/test_auth_dkg_transport.py` — DKG-over-authenticated-
+  channels suite (happy path normal 5-of-7 driven only through
+  authenticated channels over the emulated relay, deriving the same
+  shares/public parameters as the in-process DKG and signing
+  BIP340-verifiably; an impersonator with an unpinned key and one
+  with another participant's roster key claiming a participant id,
+  an authenticated non-participant roster peer, and a forged
+  coordinator all refused without disturbing the session; an
+  authenticated participant claiming another participant's id in a
+  round 1 broadcast, a share submission, and a direct share
+  delivery rejected because sender identity comes from the
+  handshake; relay duplication/tamper/drop/hold/reorder of round 1,
+  transcript, share-submission, and share-delivery frames failing
+  closed with honest retransmission recovering; replay after
+  completion rejected; equivocating round 1 over an authenticated
+  channel aborting naming the participant; adapter constructor and
+  unestablished-channel validation failing closed).
 
 Run: `python3 -m unittest discover -s prototype/frost/tests -v`
 (from the repo root; the pure-Python affine arithmetic is slow, so
@@ -253,19 +286,23 @@ tests; the defaults are secure randomness.
 
 ## Honest limits
 
-- **DKG prototype over an abstract transport.** `dkg.py` removes
-  the trusted dealer — no party holds the group secret — and
-  `dkg_transport.py` carries its round messages over wire bytes:
-  round 2 shares are encrypted to the recipient's transport key and
-  the coordinator routes ciphertext it cannot decrypt (it retains
-  only share wire hashes), so it is a single point for liveness,
-  not safety, and its "complete" means routed, not accepted by
-  recipients. Sender authentication is prototyped in
-  `auth_transport.py` over an emulated in-memory relay (below), but
-  it is not yet wired into the DKG session layer, and nothing here
-  moves bytes between machines: production identity binding is
-  mTLS/Noise or an audited equivalent, the share encryption is a custom
-  unaudited composition (ephemeral ECDH + HKDF-SHA256 +
+- **DKG prototype over an emulated authenticated transport.**
+  `dkg.py` removes the trusted dealer — no party holds the group
+  secret — `dkg_transport.py` carries its round messages over wire
+  bytes, and `auth_transport.py` now wires that session layer over
+  its authenticated channels (below): round 2 shares are encrypted
+  to the recipient's transport key, submitted to the coordinator
+  for routing/equivocation/completion records (it retains only
+  share wire hashes and cannot decrypt them), and delivered
+  sender-to-recipient over peer channels so sender identity is
+  handshake-derived, never wire-claimed or coordinator-vouched.
+  The coordinator is a single point for liveness, not safety, and
+  its "complete" means shares were submitted, not accepted by
+  recipients. But nothing here moves bytes between machines: the
+  network is an emulated in-memory relay, production identity
+  binding is mTLS/Noise or an audited equivalent with provisioned
+  identity keys, the share encryption and the channel composition
+  are custom unaudited compositions (ephemeral ECDH + HKDF-SHA256 +
   encrypt-then-MAC), and there is no complaint/disqualification
   round: a recipient falsely claiming a bad share still cannot be
   adjudicated — the coordinator cannot decrypt the share to check
@@ -286,8 +323,9 @@ tests; the defaults are secure randomness.
   `coordinator.py` assumed: pinned identity roster, mutual
   transcript-signing handshake, and sequenced encrypt-then-MAC
   channels whose sender id comes from the handshake, proven
-  end-to-end on a full signing session through an adversarial
-  emulated relay. But the network is emulated in-memory — no
+  end-to-end on a full signing session and a full normal 5-of-7 DKG
+  through an adversarial emulated relay. But the network is
+  emulated in-memory — no
   sockets, TLS, or Noise, no framing/retransmission/timeout or
   connection management between machines — and the composition is
   custom and unaudited (ephemeral ECDH + HKDF-SHA256 + HMAC
@@ -296,20 +334,25 @@ tests; the defaults are secure randomness.
   key provisioning, rotation, and revocation are deployment work:
   the roster is pinned in code here, and a compromised identity key
   is that participant until the roster changes. The DKG session
-  layer (`dkg_transport.py`) is not yet wired over these channels,
-  though the generic channel carries its bytes the same way.
-  `coordinator.py` itself still trusts the authenticated sender id
-  it is handed — the adapter is what makes that id
-  handshake-derived instead of caller-asserted.
-  The coordinator is a single point for liveness, not safety: it
-  holds only public data and partials, never shares or nonce
-  secrets, so it cannot forge a signature, but it can stall or
-  censor a session; participants must verify the round-2 digest and
-  their own published commitment before signing (the participant
-  endpoint does), and recovery from a stalled/aborted/expired
-  session is a fresh session with fresh nonce pairs, never reuse of
-  a published commitment. Coordinator and participant state is
-  in-memory only.
+  layer (`dkg_transport.py`) is now wired over these channels, but
+  `coordinator.py` and `dkg_transport.py` themselves still trust
+  the authenticated sender id they are handed — the adapters are
+  what make that id handshake-derived instead of caller-asserted.
+  Both coordinators are single points for liveness, not safety: the
+  signing coordinator holds only public data and partials, never
+  shares or nonce secrets, so it cannot forge a signature, and the
+  DKG coordinator holds public round 1 data and share wire hashes,
+  never a transport secret, share, or polynomial, so it cannot
+  decrypt a share or forge a contribution; either can stall or
+  censor a session. Participants must verify the round-2 digest and
+  their own published commitment before signing, and the DKG
+  transcript (including their own published commitment) before
+  producing shares (the participant endpoints do), and recovery
+  from a stalled/aborted/expired session is a fresh session with
+  fresh nonce pairs or fresh DKG polynomials, never reuse of a
+  published commitment. Coordinator and participant state is
+  in-memory only, and there is still no complaint/disqualification
+  round for a false bad-share claim.
 - **Attestation v2 is price evidence, in-process.** The
   `attestation_v2.py` signer takes a collected setup holding every
   share in one process, and a verified v2 attestation unlocks no CET

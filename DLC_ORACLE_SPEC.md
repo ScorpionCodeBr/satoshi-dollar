@@ -513,9 +513,12 @@ witnesses; that the oracle attested the CET's step remains the
   transcript (including its own published commitment) before
   producing shares. It is still not the production DKG: sender
   authentication is prototyped in `prototype/frost/auth_transport.py`
-  over an emulated in-memory relay (below) but not yet wired into
-  this DKG session layer, and production needs mTLS/Noise or an
-  audited equivalent with provisioned identity keys; there is no
+  over an emulated in-memory relay (below) and now wired into this
+  DKG session layer (handshake-derived sender id for every message;
+  share bytes delivered sender-to-recipient over peer channels, the
+  coordinator recording authenticated submissions by hash only), but
+  production needs mTLS/Noise or an audited equivalent with
+  provisioned identity keys; there is no
   complaint/disqualification round to
   adjudicate a false bad-share claim (the coordinator cannot
   decrypt the share to check it), session state is in-memory, and
@@ -571,19 +574,28 @@ witnesses; that the oracle attested the CET's step remains the
   reordering, tampering, truncation, and cross-channel/cross-session
   injection without disturbing the channel; and sender identity
   derived from the handshake (`channel.peer_id`; frames carry no
-  sender field), wired into the signing coordinator by an adapter
-  that leaves its semantics unchanged and proven on a full normal
-  5-of-7 session through an adversarial emulated relay
-  (drop/duplicate/hold/tamper), including an impersonator claiming a
-  selected signer and relay replay/tamper of partials. Honest
-  limits: custom unaudited composition in pure Python (not
-  constant-time), emulated network only -- framing, retransmission,
-  timeouts, and connection management over sockets are deployment
-  work, as are identity-key provisioning, rotation, and revocation
-  (the roster is pinned in code; a compromised identity key is that
-  participant until the roster changes); the DKG session layer is
-  not yet wired over these channels, and the coordinator remains a
-  single point for liveness, not safety.
+  sender field), wired into the signing coordinator and the DKG
+  session layer by adapters that leave their semantics unchanged
+  and proven on a full normal 5-of-7 signing session and a full
+  normal 5-of-7 DKG through an adversarial emulated relay
+  (drop/duplicate/hold/tamper), including impersonators claiming a
+  selected signer or a DKG participant, an authenticated
+  non-participant refused DKG channels, and relay replay/tamper of
+  partials and DKG frames. In the DKG wiring each participant holds
+  a channel to the DKG coordinator (round 1 and share submissions
+  in, transcript out) and a channel to each fellow participant,
+  and share bytes travel sender-to-recipient over the peer channel
+  so the recipient's authenticated sender id is the sender's
+  handshake identity, never the wire-claimed sender id or the
+  coordinator vouching for a forwarded share. Honest limits: custom
+  unaudited composition in pure Python (not constant-time),
+  emulated network only -- framing, retransmission, timeouts, and
+  connection management over sockets are deployment work, as are
+  identity-key provisioning, rotation, and revocation (the roster
+  is pinned in code; a compromised identity key is that participant
+  until the roster changes); both coordinators remain single points
+  for liveness, not safety, and there is still no
+  complaint/disqualification round for a false bad-share claim.
 - **Key rotation:** a new oracle set means a new `oracle_set_id` (new
   tier keys included) and new vaults only. Existing vaults keep the set
   they were created with. Rotation is a material change and requires a

@@ -54,7 +54,14 @@ wire message; it cannot check the identity itself, and the
 transport must also provide integrity, or a tampered retransmission
 is indistinguishable from equivocation. A deployment that passes an
 unauthenticated, sender-claimed id here gets no equivocation
-attribution at all.
+attribution at all. ``auth_transport.py`` now wires this session
+layer over its authenticated channels
+(``AuthenticatedDkgCoordinator``/``AuthenticatedDkgParticipant``),
+supplying the handshake-derived channel peer id as
+``authenticated_sender_id`` for every message -- round 1 and share
+submissions to the coordinator, share bytes sender-to-recipient on
+peer channels -- over an emulated in-memory relay; production
+identity binding remains mTLS/Noise or an audited equivalent.
 
 Abort versus reject policy (deliberate; see also the tests):
 
@@ -104,10 +111,12 @@ participants, and recovery is a fresh session with fresh polynomials
 and fresh ephemeral keys -- contributions from an aborted or expired
 session must be discarded, never reused.
 
-Honest limits: this is session coordination over an abstract
-authenticated transport, not a network protocol. There is no
-transport, no participant authentication (identity binding is the
-transport's job), no persistence of coordinator or endpoint state
+Honest limits: this module is session coordination over an abstract
+authenticated transport, not a network protocol; the authenticated
+transport and DKG adapter in ``auth_transport.py`` run over an
+emulated in-memory relay, not sockets/TLS/Noise, and identity-key
+provisioning/rotation/revocation remain deployment work. There is
+no persistence of coordinator or endpoint state
 across restarts, and no complaint/disqualification adjudication: a
 recipient that falsely claims a bad share still cannot be
 adjudicated here -- the coordinator cannot decrypt the share to

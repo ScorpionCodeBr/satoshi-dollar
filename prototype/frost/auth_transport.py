@@ -62,9 +62,27 @@ instead of assumed:
   as the authenticated signer id. Selecting which connection a frame
   arrived on is routing (like choosing a socket); the identity
   asserted to the coordinator comes only from that connection's
-  handshake. The same generic channels can carry DKG session bytes
-  (``dkg_transport.py``) with ``channel.peer_id`` as the authenticated
-  sender id, but that wiring is not built or tested here.
+  handshake.
+- **DKG-session adapter.** ``AuthenticatedDkgCoordinator`` and
+  ``AuthenticatedDkgParticipant`` wire the same channels to
+  ``dkg_transport.DkgCoordinator`` / ``DkgParticipantEndpoint``
+  without changing their semantics. Participants hold one channel to
+  the DKG coordinator (round 1 broadcasts and round 2 share
+  submissions in, the round 1 transcript out) and one channel to
+  each fellow participant. Share bytes travel sender-to-recipient
+  over the peer channel, so the authenticated sender id handed to
+  the recipient endpoint is that channel's handshake-derived
+  ``peer_id`` -- never the sender id claimed inside the share wire
+  message, and never the coordinator vouching for a share it
+  forwarded (the coordinator records authenticated submissions for
+  routing, equivocation detection, and completion, and retains only
+  share wire hashes, exactly as in ``dkg_transport.py``; it cannot
+  substitute share bytes a recipient will accept, because recipients
+  accept shares only on the sender's own channel, plus their own
+  share by local loopback). Only DKG participants (1..7) get
+  registered channels: a fully authenticated roster peer outside
+  the participant set is refused a channel it could inject DKG
+  messages on.
 
 Honest limits: this is a custom, unaudited crypto composition
 (ephemeral secp256k1 ECDH reusing ``frost.bip340`` point arithmetic,
@@ -78,10 +96,19 @@ rotation, and revocation (the roster is pinned in code here; who
 pins it, and how a compromised identity key is replaced, is an
 operational decision this module cannot make). Endpoint state
 (including the local ephemeral-reuse guard) is in-memory only. The
-coordinator remains a single point for liveness, not safety: it
-holds only public data and partials and now also identity/channel
-keys for its own connections, but no shares or nonce secrets, so it
-still cannot forge a signature; it can stall or censor a session.
+coordinators remain single points for liveness, not safety: the
+signing coordinator holds only public data and partials and now also
+identity/channel keys for its own connections, but no shares or
+nonce secrets, so it still cannot forge a signature; the DKG
+coordinator holds public round 1 data, share wire hashes, and its
+own identity/channel keys, but no transport secret, share, or
+polynomial, so it cannot decrypt a share or forge a contribution,
+and its completion still means shares were submitted, not that
+recipients accepted them. Either can stall or censor a session.
+There is still no complaint/disqualification round: wiring the DKG
+over authenticated channels attributes a bad-share claim to an
+authenticated reporter, but the claim itself remains unadjudicated
+(the coordinator cannot decrypt the share to check it).
 Injected identity secrets, ephemeral secrets, context ids, and
 signature aux randomness are deterministic test fixtures only --
 anyone holding an identity secret *is* that participant.
@@ -96,6 +123,7 @@ import secrets
 from dataclasses import dataclass, field
 
 import coordinator
+import dkg_transport
 import frost
 
 _bip340 = frost.bip340
@@ -116,6 +144,8 @@ __all__ = [
     "EmulatedRelay",
     "AuthenticatedCoordinator",
     "AuthenticatedParticipant",
+    "AuthenticatedDkgCoordinator",
+    "AuthenticatedDkgParticipant",
     "COORDINATOR_ID",
     "MAX_PLAINTEXT_BYTES",
 ]
@@ -1452,3 +1482,521 @@ class AuthenticatedParticipant:
     def receive_result_frame(self, frame):
         """Decrypt a result frame; return the result wire bytes."""
         return self._require_channel().receive(frame)
+
+
+# ---------------------------------------------------------------------------
+# DKG-session adapter (dkg_transport.py semantics unchanged).
+# ---------------------------------------------------------------------------
+
+#: DKG participant ids (spec section 5.1: exactly the 7 oracles).
+_DKG_PARTICIPANT_IDS = tuple(range(1, frost.ORACLE_COUNT + 1))
+
+
+class AuthenticatedDkgCoordinator:
+    """A ``DkgCoordinator`` reached only over authenticated channels.
+
+    The DKG counterpart of ``AuthenticatedCoordinator``. Participants
+    initiate handshakes to the coordinator endpoint;
+    ``begin_handshake``/``finish_handshake`` drive the responder side
+    and register each established channel under its authenticated
+    peer id (one live channel per participant; a second established
+    channel for the same participant refuses, so frames can never be
+    ambiguous about which connection they belong to). A peer that
+    authenticates honestly but is not a DKG participant (for example
+    another roster identity) is refused registration at
+    ``finish_handshake``: it gets no connection on which to inject a
+    round 1 broadcast or a share. An impersonator -- an unpinned key
+    claiming a participant id, or a valid roster key pinned for a
+    different id -- fails the handshake confirm and registers
+    nothing.
+
+    Application frames enter through ``receive_frame(channel,
+    frame)``: choosing the channel object is connection routing, and
+    the sender id handed to the DKG coordinator is
+    ``channel.peer_id`` from the handshake -- there is no parameter
+    by which a caller or a frame could assert a different sender, so
+    a participant sending a wire message that claims another
+    participant's id is rejected by ``dkg_transport.py``'s sender
+    check with the session undisturbed. Returns are exactly
+    ``DkgCoordinator.receive``'s: the round 1 transcript wire bytes
+    once every broadcast is in, a ``ShareDelivery`` routing record
+    for an accepted share submission, else ``None``. The transcript
+    leaves through ``frame_for(participant_id, wire)``, encrypted on
+    that participant's channel; the participant id there selects a
+    destination connection, it asserts nothing about a sender.
+
+    Share submissions are recorded here for routing, equivocation
+    detection, and completion (hashes only, as in
+    ``dkg_transport.py``), but the share bytes themselves are
+    delivered sender-to-recipient over the participants' peer
+    channels (see ``AuthenticatedDkgParticipant``), so a recipient's
+    authenticated sender id is the sender's own handshake identity,
+    never this coordinator vouching for bytes it forwarded.
+
+    Frame-level rejection (tamper/replay/reorder/injection) raises
+    ``FrameRejected`` before the coordinator sees anything, leaving
+    the session undisturbed; coordinator-level rejection/abort
+    semantics are exactly ``dkg_transport.py``'s, including
+    identifiable abort naming an equivocating participant.
+    Retransmission after a dropped frame means resending the exact
+    frame bytes: a fresh frame for the same wire message would
+    arrive past the expected sequence and fail closed.
+    """
+
+    def __init__(self, dkg_coordinator, identity, roster,
+                 coordinator_id=COORDINATOR_ID):
+        if not isinstance(dkg_coordinator, dkg_transport.DkgCoordinator):
+            raise AuthTransportError(
+                "dkg_coordinator must be a dkg_transport.DkgCoordinator"
+            )
+        _check_participant_id(coordinator_id, "coordinator_id")
+        if identity.participant_id != coordinator_id:
+            raise AuthTransportError(
+                "identity participant id must equal the coordinator id"
+            )
+        self._coordinator = dkg_coordinator
+        self._endpoint = AuthEndpoint(identity, roster)
+        self._channels = {}  # authenticated participant_id -> channel
+
+    @property
+    def coordinator(self):
+        return self._coordinator
+
+    @property
+    def endpoint(self):
+        return self._endpoint
+
+    @property
+    def connected_participant_ids(self):
+        return tuple(sorted(self._channels))
+
+    def channel_for(self, participant_id):
+        """Established channel to a participant, or None."""
+        return self._channels.get(participant_id)
+
+    def begin_handshake(self, hello, ephemeral_secret=None, aux_rand=None):
+        """Answer a participant's hello; return (pending, response)."""
+        pending = self._endpoint.respond(
+            hello, ephemeral_secret=ephemeral_secret, aux_rand=aux_rand
+        )
+        return pending, pending.response
+
+    def finish_handshake(self, pending, confirm):
+        """Verify a confirm; return (channel, finished frame).
+
+        Registers the channel under its authenticated peer id. An
+        impersonator's confirm raises ``HandshakeError`` here and
+        registers nothing. A peer that authenticates as an id
+        outside the DKG participant set is refused registration
+        (channel closed, ``AuthTransportError``): authentication
+        alone does not make a roster identity a DKG participant.
+        """
+        if not isinstance(pending, ResponderHandshake):
+            raise AuthTransportError("pending must come from begin_handshake")
+        channel, finished = pending.accept_confirm(confirm)
+        if channel.peer_id not in self._coordinator.participant_ids:
+            channel.close()
+            raise AuthTransportError(
+                f"authenticated peer {channel.peer_id} is not a DKG "
+                "participant; refusing to register a channel it could "
+                "inject DKG messages on"
+            )
+        existing = self._channels.get(channel.peer_id)
+        if existing is not None and not existing.closed:
+            channel.close()
+            raise AuthTransportError(
+                f"participant {channel.peer_id} already has a live "
+                "channel; close it before reconnecting"
+            )
+        self._channels[channel.peer_id] = channel
+        return channel, finished
+
+    def receive_frame(self, channel, frame):
+        """Decrypt one frame and feed the DKG coordinator.
+
+        Returns the transcript wire bytes, a ``ShareDelivery``, or
+        ``None``, exactly as ``DkgCoordinator.receive`` does. The
+        authenticated sender id is the channel's handshake-derived
+        peer id.
+        """
+        if self._channels.get(getattr(channel, "peer_id", None)) is not channel:
+            raise AuthTransportError(
+                "frame arrived on a channel this coordinator did not "
+                "establish; refusing to attribute it to any participant"
+            )
+        wire = channel.receive(frame)
+        return self._coordinator.receive(channel.peer_id, wire)
+
+    def frame_for(self, participant_id, wire):
+        """Encrypt coordinator wire bytes (the transcript) for one
+        participant."""
+        channel = self._channels.get(participant_id)
+        if channel is None:
+            raise AuthTransportError(
+                f"no established channel to participant {participant_id}"
+            )
+        return channel.send(wire)
+
+
+class AuthenticatedDkgParticipant:
+    """A ``DkgParticipantEndpoint`` speaking over authenticated channels.
+
+    The DKG counterpart of ``AuthenticatedParticipant``, with one
+    channel to the DKG coordinator plus one channel to each fellow
+    participant:
+
+    - Coordinator channel: this participant initiates the handshake
+      to the coordinator (participant ``COORDINATOR_ID`` by default)
+      and must complete it -- including verifying the coordinator's
+      identity against the pinned roster -- before any round 1 frame
+      can be produced, so a forged coordinator cannot collect
+      broadcasts or share submissions. Round 1 broadcasts and round 2
+      share submissions leave on this channel; the round 1
+      transcript arrives on it and is validated by the endpoint
+      (binding, digest, proofs, its own published commitment)
+      before any share is produced.
+    - Peer channels: share bytes travel sender-to-recipient over a
+      channel between the two participants, so the authenticated
+      sender id handed to ``DkgParticipantEndpoint.receive_share``
+      is that channel's handshake-derived ``peer_id`` -- never the
+      sender id claimed inside the share wire message, and never
+      the coordinator vouching for a forwarded share. A participant
+      delivering a share wire message that claims another
+      participant's id is therefore rejected by the endpoint's
+      sender check with the endpoint undisturbed, and the
+      coordinator cannot substitute share bytes a recipient will
+      accept. Each pair needs one channel (frames flow both ways);
+      which side initiates is the caller's convention, and a second
+      live channel for the same peer refuses. Only fellow DKG
+      participants get peer channels: an authenticated roster peer
+      outside the participant set (the coordinator included) is
+      refused registration, so it cannot inject shares.
+    - Own share: a participant cannot handshake with itself, so its
+      share to itself is accepted by local loopback
+      (``accept_own_share``), with its own identity as the sender.
+
+    The sender submits every share wire message to the coordinator
+    as well (``share_submission_frames``), which is what lets the
+    coordinator detect equivocation and judge completion from
+    authenticated submissions while retaining only hashes. If a
+    sender delivered different bytes directly to a recipient than
+    it submitted, the recipient's MAC and Feldman checks and the
+    identifiable-abort attribution still name that authenticated
+    sender; the coordinator's hash record is a routing/completion
+    record, not the recipient's acceptance proof.
+
+    Frame-level rejection raises ``FrameRejected`` before the
+    endpoint sees anything; endpoint-level rejection/abort semantics
+    are exactly ``dkg_transport.py``'s. Retransmission after a
+    dropped frame means resending the exact frame bytes.
+    """
+
+    def __init__(self, participant, identity, roster,
+                 coordinator_id=COORDINATOR_ID):
+        if not isinstance(
+            participant, dkg_transport.DkgParticipantEndpoint
+        ):
+            raise AuthTransportError(
+                "participant must be a "
+                "dkg_transport.DkgParticipantEndpoint"
+            )
+        if identity.participant_id != participant.participant_id:
+            raise AuthTransportError(
+                "identity participant id must equal the participant's "
+                "participant id"
+            )
+        _check_participant_id(coordinator_id, "coordinator_id")
+        if coordinator_id == participant.participant_id:
+            raise AuthTransportError(
+                "coordinator id must differ from the participant id"
+            )
+        self._participant = participant
+        self._endpoint = AuthEndpoint(identity, roster)
+        self._coordinator_id = coordinator_id
+        self._pending = None
+        self._channel = None
+        self._peer_pending = {}  # peer_id -> InitiatorHandshake
+        self._peer_channels = {}  # authenticated peer_id -> channel
+
+    @property
+    def participant(self):
+        return self._participant
+
+    @property
+    def endpoint(self):
+        return self._endpoint
+
+    @property
+    def participant_id(self):
+        return self._participant.participant_id
+
+    @property
+    def channel(self):
+        """Established channel to the coordinator, or None."""
+        return self._channel
+
+    @property
+    def connected_peer_ids(self):
+        return tuple(sorted(self._peer_channels))
+
+    def peer_channel_for(self, peer_id):
+        """Established channel to a fellow participant, or None."""
+        return self._peer_channels.get(peer_id)
+
+    # -- coordinator channel ----------------------------------------------
+
+    def begin_handshake(self, context_id=None, ephemeral_secret=None):
+        """Start the handshake to the coordinator; return the hello."""
+        if self._pending is not None or self._channel is not None:
+            raise AuthTransportError("handshake already started")
+        self._pending = self._endpoint.initiate(
+            self._coordinator_id,
+            context_id=context_id,
+            ephemeral_secret=ephemeral_secret,
+        )
+        return self._pending.hello
+
+    def accept_response(self, response, aux_rand=None):
+        """Verify the coordinator flight; return the confirm flight.
+
+        A failed attempt is terminal and cleared, so recovery is a
+        fresh ``begin_handshake`` with a fresh context and ephemeral
+        keys, never a resumed attempt.
+        """
+        if self._pending is None:
+            raise AuthTransportError("begin_handshake first")
+        try:
+            return self._pending.accept_response(
+                response, aux_rand=aux_rand
+            )
+        except HandshakeError:
+            self._pending = None
+            raise
+
+    def accept_finished(self, finished_frame):
+        """Verify the finished frame; the channel is now established."""
+        if self._pending is None:
+            raise AuthTransportError("begin_handshake first")
+        try:
+            self._channel = self._pending.accept_finished(finished_frame)
+        except HandshakeError:
+            self._pending = None
+            raise
+        self._pending = None
+        return self._channel
+
+    def _require_channel(self):
+        if self._channel is None:
+            raise AuthTransportError(
+                "no established channel; complete the handshake first"
+            )
+        return self._channel
+
+    # -- peer channels ------------------------------------------------------
+
+    def _check_peer_id(self, peer_id):
+        if peer_id not in _DKG_PARTICIPANT_IDS:
+            raise AuthTransportError(
+                f"peer {peer_id!r} is not a DKG participant; refusing "
+                "a peer channel it could inject shares on"
+            )
+        if peer_id == self.participant_id:
+            raise AuthTransportError(
+                "a participant has no peer channel to itself; its own "
+                "share is accepted by local loopback"
+            )
+        return peer_id
+
+    def begin_peer_handshake(self, peer_id, context_id=None,
+                             ephemeral_secret=None):
+        """Start a handshake to a fellow participant; return the hello."""
+        self._check_peer_id(peer_id)
+        existing = self._peer_channels.get(peer_id)
+        if peer_id in self._peer_pending or (
+            existing is not None and not existing.closed
+        ):
+            raise AuthTransportError(
+                f"peer handshake/channel to participant {peer_id} "
+                "already started; one live channel per peer"
+            )
+        pending = self._endpoint.initiate(
+            peer_id,
+            context_id=context_id,
+            ephemeral_secret=ephemeral_secret,
+        )
+        self._peer_pending[peer_id] = pending
+        return pending.hello
+
+    def accept_peer_response(self, peer_id, response, aux_rand=None):
+        """Verify a peer's response flight; return the confirm flight."""
+        pending = self._peer_pending.get(peer_id)
+        if pending is None:
+            raise AuthTransportError(
+                f"begin_peer_handshake({peer_id}) first"
+            )
+        try:
+            return pending.accept_response(response, aux_rand=aux_rand)
+        except HandshakeError:
+            del self._peer_pending[peer_id]
+            raise
+
+    def accept_peer_finished(self, peer_id, finished_frame):
+        """Verify a peer's finished frame; register the peer channel."""
+        pending = self._peer_pending.get(peer_id)
+        if pending is None:
+            raise AuthTransportError(
+                f"begin_peer_handshake({peer_id}) first"
+            )
+        try:
+            channel = pending.accept_finished(finished_frame)
+        except HandshakeError:
+            del self._peer_pending[peer_id]
+            raise
+        del self._peer_pending[peer_id]
+        self._register_peer_channel(channel)
+        return channel
+
+    def begin_peer_response(self, hello, ephemeral_secret=None,
+                            aux_rand=None):
+        """Answer a fellow participant's hello; return (pending, response).
+
+        The claimed initiator is not authenticated until
+        ``finish_peer_handshake`` verifies its confirm against the
+        pinned roster key, so nothing is registered here.
+        """
+        pending = self._endpoint.respond(
+            hello, ephemeral_secret=ephemeral_secret, aux_rand=aux_rand
+        )
+        return pending, pending.response
+
+    def finish_peer_handshake(self, pending, confirm):
+        """Verify a peer confirm; return (channel, finished frame).
+
+        Registers the channel under its authenticated peer id. An
+        impersonator's confirm raises ``HandshakeError`` and
+        registers nothing; a peer that authenticates as an id
+        outside the DKG participant set (or as this participant) is
+        refused registration with the channel closed.
+        """
+        if not isinstance(pending, ResponderHandshake):
+            raise AuthTransportError(
+                "pending must come from begin_peer_response"
+            )
+        channel, finished = pending.accept_confirm(confirm)
+        try:
+            self._check_peer_id(channel.peer_id)
+        except AuthTransportError:
+            channel.close()
+            raise
+        self._register_peer_channel(channel)
+        return channel, finished
+
+    def _register_peer_channel(self, channel):
+        existing = self._peer_channels.get(channel.peer_id)
+        if existing is not None and not existing.closed:
+            channel.close()
+            raise AuthTransportError(
+                f"participant {channel.peer_id} already has a live "
+                "peer channel; close it before reconnecting"
+            )
+        self._peer_channels[channel.peer_id] = channel
+
+    def _require_peer_channel(self, peer_id):
+        self._check_peer_id(peer_id)
+        channel = self._peer_channels.get(peer_id)
+        if channel is None:
+            raise AuthTransportError(
+                f"no established peer channel to participant {peer_id}; "
+                "complete the peer handshake first"
+            )
+        return channel
+
+    # -- DKG messages over the channels -------------------------------------
+
+    def round1_frame(self):
+        """Round 1 commitment broadcast wire bytes as a frame to the
+        coordinator."""
+        return self._require_channel().send(self._participant.round1_wire())
+
+    def receive_transcript_frame(self, frame):
+        """Decrypt a transcript frame from the coordinator.
+
+        Returns True if newly accepted, False for an exact
+        retransmission, exactly as the endpoint does. A forged
+        transcript fails either frame authentication or the
+        endpoint's own checks, without burning or revealing shares.
+        """
+        wire = self._require_channel().receive(frame)
+        return self._participant.receive_transcript(wire)
+
+    def share_submission_frames(self, ephemeral_secrets=None):
+        """Round 2 share submissions to the coordinator, by recipient.
+
+        Returns ``{recipient_id: frame}`` covering every participant
+        including this one, in recipient order on the coordinator
+        channel. The coordinator records each authenticated
+        submission's hash for routing, equivocation detection, and
+        completion; the share bytes themselves reach recipients over
+        the peer channels (``share_delivery_frame``).
+        ``ephemeral_secrets`` is passed to the endpoint for
+        deterministic tests only.
+        """
+        channel = self._require_channel()
+        share_wires = self._participant.produce_share_wires(
+            ephemeral_secrets
+        )
+        return {
+            recipient_id: channel.send(share_wires[recipient_id])
+            for recipient_id in _DKG_PARTICIPANT_IDS
+        }
+
+    def share_delivery_frame(self, recipient_id, ephemeral_secrets=None):
+        """This participant's share to ``recipient_id`` as a frame on
+        that recipient's peer channel.
+
+        The recipient attributes the share to this participant
+        because the frame arrives on a channel whose handshake
+        authenticated this participant, not because the wire message
+        claims this sender id.
+        """
+        channel = self._require_peer_channel(recipient_id)
+        share_wires = self._participant.produce_share_wires(
+            ephemeral_secrets
+        )
+        return channel.send(share_wires[recipient_id])
+
+    def accept_own_share(self, ephemeral_secrets=None):
+        """Accept this participant's share to itself by local loopback.
+
+        There is no channel to itself; the sender identity is this
+        participant's own, and the endpoint still runs its binding,
+        sender, MAC, and duplicate checks on the wire bytes.
+        """
+        share_wires = self._participant.produce_share_wires(
+            ephemeral_secrets
+        )
+        return self._participant.receive_share(
+            self.participant_id, share_wires[self.participant_id]
+        )
+
+    def receive_share_frame(self, channel, frame):
+        """Decrypt one share frame from a fellow participant.
+
+        Returns True if newly accepted, False for an exact
+        retransmission, exactly as the endpoint does. The
+        authenticated sender id is the channel's handshake-derived
+        peer id; a share wire message claiming a different sender is
+        rejected by the endpoint with the endpoint undisturbed, and
+        a frame on a channel this participant did not establish as a
+        peer channel is attributed to nobody.
+        """
+        if self._peer_channels.get(
+            getattr(channel, "peer_id", None)
+        ) is not channel:
+            raise AuthTransportError(
+                "frame arrived on a channel this participant did not "
+                "establish as a peer channel; refusing to attribute "
+                "it to any participant"
+            )
+        wire = channel.receive(frame)
+        return self._participant.receive_share(channel.peer_id, wire)

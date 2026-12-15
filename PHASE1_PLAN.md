@@ -2313,17 +2313,19 @@ verified against the pinned key for the claimed id — impersonation
 fails, no unauthenticated fallback — directional HKDF channel keys,
 sequenced encrypt-then-MAC frames failing closed on
 replay/reorder/tamper/truncation/cross-session injection, sender id
-derived from the handshake, and a full normal 5-of-7 signing session
-driven over those channels through an adversarial relay that
-drops/duplicates/holds/tampers frames).
+derived from the handshake, and full normal 5-of-7 signing and DKG
+sessions driven over those channels through an adversarial relay
+that drops/duplicates/holds/tampers frames; the DKG adapter gives
+each participant a coordinator channel plus peer channels, with
+share bytes delivered sender-to-recipient so sender identity is
+handshake-derived, never wire-claimed or coordinator-vouched).
 Spec: DLC_ORACLE_SPEC.md §5.1/§5.3. Honest limits
 recorded there and in `prototype/frost/README.md`: designated-set
 outcome liveness (only the announced `t` signers can sign a tier's
 outcome), in-memory burns and session state, authenticated transport
 only over an emulated in-memory relay — no real network deployment
 (no sockets/TLS/Noise), identity-key provisioning/rotation/revocation
-is deployment work, and the DKG session layer is not yet wired over
-the authenticated channels (both coordinators are single
+is deployment work (both coordinators are single
 points for liveness, not safety — they cannot forge or decrypt,
 but can stall or censor a session; a false bad-share claim in the
 DKG remains unadjudicated), custom
