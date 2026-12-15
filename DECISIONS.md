@@ -1,0 +1,141 @@
+# Decision record — rollup, BULL2, oracle lag
+
+Decided 2026-12-15 by technical delegation from the project owner.
+Every decision below is reversible by the owner at any time before
+Phase 2 deployment; nothing here deploys anything, moves funds, or
+touches mainnet. The same decisions were recorded for the sibling
+SFD design (satoshi-forex-dex) on the same date, so both projects
+share one rollup target and one oracle-lag rule. Phase 1 (Signet
+prototype) is unchanged by all three decisions.
+
+## 1. Rollup: Citrea (Phase 2 target)
+
+**Decision.** Phase 2 targets Citrea, the EVM-equivalent ZK rollup
+settling on Bitcoin, over Alpen Strata and over a custom BitVM2
+rollup. The rollup-agnostic engine interface (DLC_ORACLE_SPEC.md
+§9) is kept, so this choice decides the bridge proof and the
+deployment target, not the DLC math, and switching later remains
+possible before launch.
+
+**Why, by maturity and verifiability (state checked 2026-12-15).**
+
+- Citrea has run on Bitcoin mainnet since 2026-01-27, with its
+  BitVM2 bridge (Clementine, 1-of-N honesty: one honest signer,
+  watchtower, and challenger) operating in production since then —
+  roughly eleven months of live operation by this decision date.
+  Its bridge code is open source and its proving stack was upgraded
+  in production in November 2026 without a network halt, which is
+  evidence the system can be maintained, not only launched.
+- Alpen Strata reached a public Signet testnet (Testnet III) in
+  July 2026 and mainnet support only around November 2026. Its
+  bridge design (garbled-circuit verifier) is newer, has less
+  production history, and had less external review as of this
+  decision. It remains the fallback candidate, not the target.
+- A custom BitVM2 rollup is rejected: it would make this project
+  the author and auditor of its own bridge, the largest possible
+  audit surface for the part of the system that holds no vault BTC.
+
+**Fit with this design.** The rollup holds accounting only — SATD
+balances, vault state, the insurance fund — and never vault BTC,
+which stays in L1 DLCs (spec §9). Two known Citrea constraints are
+therefore acceptable, and are recorded rather than discovered
+later:
+
+- The bridge moves BTC in fixed 10 BTC denominations (as of
+  September 2026 documentation). That would be disqualifying if
+  vault collateral had to bridge; it does not. Bridged BTC is
+  needed only as the rollup gas asset, acquired in bulk by
+  operators, never per vault or per user.
+- Sequencer censorship: the design requires a forced exit to L1
+  within 7 days (whitepaper §2, spec §9 `force_exit`). Before any
+  Phase 2 deployment with value, the forced-exit path on the
+  target rollup must be demonstrated on testnet, not assumed from
+  documentation. If it cannot be demonstrated, this decision
+  reopens and Alpen Strata is re-evaluated first.
+
+**Re-evaluation gates (any one reopens the decision):** a bridge
+incident or halt on the target; forced exit not demonstrable on
+testnet; bridge denomination or operator set changing for the
+worse; the fallback reaching a full year of mainnet operation with
+independent review before this project deploys.
+
+## 2. BULL2: tradable token (Phase 2)
+
+**Decision.** BULL2 is a tradable token, not internal accounting
+only. Phase 1 is unchanged: the hedge provider's position stays an
+accounting entry on Signet (PHASE1_PLAN.md scope); tradability
+starts only with the Phase 2 rollup deployment.
+
+**Why.** The hedge provider's problem is path risk, not expected
+return (whitepaper §7, Finding 4): the mean year is profitable,
+yet 34.9% of hedge providers at some point lose more than their
+entire initial US$ 10,000 lock, gross top-ups average 430% of
+initial capital over 52 rolls, and the median hedge provider needs
+about US$ 6,600 of spare capital ready at the worst point of the
+year. A position only a reserve-backed operator can hold caps
+SATD supply at exactly the moment — a deep bear market — when
+minting needs hedge providers most. The whitepaper already names
+the two escapes: recruit reserve-backed hedge providers, or a
+BULL2 market that spreads the position across many holders. This
+decision takes the second; the first remains welcome but is no
+longer load-bearing.
+
+**Design constraints that come with the decision.**
+
+- BULL2 is a transferable claim on the hedge-provider leg's
+  economics, settled each roll cycle. Transferring the token does
+  not transfer the DLC counterparty keys: the hedge provider of
+  record keeps the top-up and roll obligations toward the vault,
+  so a token transfer can never strand a vault mid-cycle.
+- No redemption promise beyond the vault mechanics themselves:
+  BULL2 value is whatever the hedge leg pays at settlement, minus
+  the fees already in the design. It is a 2x long BTC position
+  with the path risk quantified above, not a yield product, and
+  must never be marketed as one.
+- Issuance is 1:1 against funded vaults only, minted and burned
+  with the vault lifecycle on the rollup; no BULL2 exists without
+  a corresponding funded hedge leg.
+
+## 3. Oracle lag: 15-minute TWAP in stress hours
+
+**Decision.** For Phase 2, the attested price uses the 1-hour TWAP
+normally, and the TWAP of the last 15 minutes of the hour when the
+1-hour move exceeds 20% (strictly greater; exactly -20% does not
+fire it). This is candidate (a) of whitepaper §5.4 / spec §11.6.
+It applies to settlement and roll-check attestations alike, so the
+early-roll trigger (spec §6.1) is also evaluated on the
+shortened-window price in a stress hour. The circuit breaker
+reading is pinned at the same time: "BTC moves >20% in 1 hour"
+(spec §5.4, whitepaper §5.6) means hour-over-hour TWAP against the
+previous hour's TWAP, not within-window — under the within-window
+reading the breaker is a ±40%/h device that stays silent through
+the -30%/h crash hour this design treats as its central stress
+case. Phase 1 keeps the plain 1-hour TWAP (spec §5.6–§5.7 rules
+unchanged); this rule arrives with the Phase 2 threshold oracle,
+together with the attestation-format change it needs (the signed
+window length becomes part of what verifiers check, instead of
+the fixed 3600 seconds of v0.1).
+
+**Why this option, from the quantified candidates** (whitepaper
+§5.4, verified in `simulate.py`, 13 tests). On a -30% crash hour,
+user loss versus peg: 1-hour TWAP baseline 17.65%; 15-minute TWAP
+in stress 5.08% (9.83% even with the maximum 10-minute freshness
+delay, against 21.76% baseline); window-end spot 0.00% if the spot
+is honest; refuse-and-re-attest 17.65% again if the crash
+continues. The spot option (b) is rejected despite the best
+number: its trigger fires exactly during the large moves when
+distorting a spot print is most profitable, and a +21.43%
+distortion makes it worse than the baseline it replaces.
+Re-attestation (c) is a bet on mean reversion, not a fix. The
+15-minute window keeps a TWAP's manipulation resistance — moving
+it still costs sustained capital — while removing most of the lag
+loss. It also mitigates roll-trigger lag (spec §5.7): in a
+sustained fast crash the plain-TWAP roll trigger can only fire
+after spot has passed the 0.50× DLC floor, while the
+shortened-window attestation crosses the ±30% trigger earlier.
+
+**What does not change.** The insurance fund still does not cover
+staleness (spec §5.6) — the decision shrinks the staleness loss,
+it does not insure it. The 10-minute attestation freshness bound
+stays. Settlement still happens at the attested price; no rule
+here lets anyone settle at a price the oracle set did not sign.

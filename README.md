@@ -87,14 +87,16 @@ It prints the settlement table ($81k / $99k / $45k / $180k / $117k), the two-leg
 | [prototype/RUST_DLC_EVALUATION.md](prototype/RUST_DLC_EVALUATION.md) | rust-dlc 0.8 evaluation: builds as `dlc`, does not build as `dlc-manager` on current stable Rust, and its CET machinery is ECDSA-based, not the spec's Taproot/Schnorr design |
 | [scripts/check_signet_env.py](scripts/check_signet_env.py) | WP1 environment check: reports which Signet prerequisites are present on the machine |
 | [prototype/WP1_ENVIRONMENT.md](prototype/WP1_ENVIRONMENT.md) | WP1 preparation: environment-check result, install steps, faucet and key rules |
+| [DECISIONS.md](DECISIONS.md) | Decision record 2026-12-15: rollup, BULL2, oracle lag |
 | [LICENSE](LICENSE) | MIT |
 | [CONTRIBUTING.md](CONTRIBUTING.md) | How to contribute |
 | [SECURITY.md](SECURITY.md) | How to report vulnerabilities |
 
-## Open decisions
+## Decisions
 
-- **Rollup:** Alpen Strata vs Citrea vs a custom BitVM2 rollup (decides the bridge proof, not the DLC math).
-- **BULL2:** tradable token or internal accounting only?
+- **Rollup:** decided 2026-12-15 by technical delegation (reversible by the owner) — Citrea as the Phase 2 target, Alpen Strata as fallback, custom BitVM2 rejected; see [DECISIONS.md](DECISIONS.md).
+- **BULL2:** decided 2026-12-15 — tradable token from the Phase 2 rollup deployment; Phase 1 stays accounting-only.
+- **Oracle lag:** decided 2026-12-15 — 15-minute TWAP when the 1-hour move exceeds 20%, circuit breaker read hour-over-hour; Phase 1 keeps the plain 1-hour TWAP.
 - **Build order:** DLC prototype on Signet first, then threshold-oracle testnet, then audit and guarded mainnet.
 
 ## Disclaimer

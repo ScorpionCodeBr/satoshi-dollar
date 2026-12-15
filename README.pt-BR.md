@@ -91,10 +91,11 @@ Ele imprime a tabela de liquidação (US$ 81 mil / 99 mil / 45 mil / 180 mil / 1
 | [CONTRIBUTING.md](CONTRIBUTING.md) | Como contribuir |
 | [SECURITY.md](SECURITY.md) | Como reportar vulnerabilidades |
 
-## Decisões em aberto
+## Decisões
 
-- **Rollup:** Alpen Strata vs Citrea vs um rollup BitVM2 próprio (decide a prova da ponte, e não a matemática do DLC).
-- **BULL2:** token negociável ou só contabilidade interna?
+- **Rollup:** decidido em 15/12/2026 por delegação técnica (reversível pelo dono do projeto) — Citrea como alvo da Fase 2, Alpen Strata como reserva, BitVM2 próprio rejeitado; ver [DECISIONS.md](DECISIONS.md).
+- **BULL2:** decidido em 15/12/2026 — token negociável a partir da implantação do rollup na Fase 2; a Fase 1 continua só contabilidade.
+- **Atraso do oráculo:** decidido em 15/12/2026 — TWAP de 15 minutos quando o movimento de 1 hora passa de 20%, disjuntor lido hora contra hora; a Fase 1 mantém o TWAP de 1 hora.
 - **Ordem de construção:** primeiro o protótipo DLC na Signet, depois a testnet com oráculo de limiar, depois auditoria e mainnet guardada.
 
 ## Aviso legal
