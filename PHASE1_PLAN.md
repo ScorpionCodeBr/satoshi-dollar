@@ -1963,6 +1963,41 @@ uppercase hex, and a repeated sizing option would last-win
 and the three refusals. WP5 itself still needs the faucet coins
 in both wallets (re-checked 0/0 this round).
 
+**WP5 vault funding broadcast on Signet 2026-12-15** (smaller
+notional, labelled as such): oracle samples refreshed by candle
+bootstrap (61 per-minute medians, coinbase/kraken/bitstamp;
+Binance region-blocked), 1-hour TWAP $45,333.70. Vault proposed
+at P0 4,533,370 cents, mint 500 cents ($5), created_at
+1797305867, C = 11,029 sats/side, vault_id
+`4e07cb6b1b3c4390a53258f41e27254e077803f7aca1c6cef8151817a18cde09`,
+funding address `tb1p405nwnnqu3gcl77xrxcde0vw26jc5ffae540a50cm6cffcxxstkqnrc39g`
+— ledger `propose` and `regtest_cet address signet` agree on
+vault_id, address, collateral and both payout addresses. The
+real oracle announced the event before funding
+(`prototype/satd-oracle/runs/announcement-4e07cb6b….json`, oracle
+key pinned at propose). Exit set pre-signed and gate-verified
+before broadcast: joint refund
+`fc7a68062728c7ac7e1242e1520559a578a8c039e95533d7ee79edbf715aabd1`
+(locktime height 337243 = tip 335227 + 2,016 blocks, maturity
++ 7 days; 10,923 sats/side after the 106-sat fee share) and one
+partial refund per side (user
+`465948cd060fffc155ac613b8fe28e874a20627e7b0810083f8a48fbb83152b5`,
+HP `4e28da1c1a459d736c44583f63b06b3987adbb1415c7d4c30ffbf5a92abd9cb0`,
+10,829 sats each after a 200-sat fee). Both funding transactions
+signed in their own wallets (output 0 exactly C to the vault
+script, 400-sat fee, 153 vB, change back to the funding wallet)
+and broadcast through the gated CLI: user
+`c7bedcd651264ccf6bd97bea3d515002522911fa27c42802f0a1aed8be60055c`
+(change 7,271 sats), HP
+`27f600e9e7da1d9a35efd56c651b4e378ca40eba06dff0d3a42659709ed5968f`
+(change 8,571 sats). At the last gated read both were known in
+the mempool with 0 confirmations (tip 335228, no new block for
+~15 minutes); booking (`fund --mode signet`), `activate`,
+attestation, CET broadcast and the manual roll are the next
+round's steps, in that order, once both confirm. 119 root +
+161 CLI + 65 oracle tests pass, `simulate.py` exit 0, env check
+green. Signet test coins only; no token, no real funds.
+
 ### WP6 — Gap-crash and insurance-fund draw demonstration
 
 Demonstrate the failure path that the fund exists for, on the local ledger
