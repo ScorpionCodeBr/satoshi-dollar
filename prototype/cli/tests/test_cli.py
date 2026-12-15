@@ -3921,6 +3921,84 @@ class TestPublicApiSignetSource(unittest.TestCase):
         self.assertIsNone(handler.redirect_request(
             None, None, 302, "found", None, "https://example.com"))
 
+    def test_public_api_fallback_only_when_unreachable(self):
+        # Premise check 2026-12-15: the single pinned base
+        # (mempool.space) timed out repeatedly from this machine
+        # while the faucet coins sat confirmed, so WP5's first
+        # on-chain step had no chain read at all. A second pinned
+        # Esplora base now answers -- but only when the first is
+        # transport-unreachable. A definite HTTP answer refuses
+        # in place: consulting the other base after a 500 could
+        # mask inconsistent evidence with a plausible answer.
+        import urllib.error
+
+        class Headers:
+            def get_content_type(self):
+                return "application/json"
+
+        class Resp:
+            def __init__(self, url):
+                self._url = url
+                self._body = b'{"spent": false}'
+                self.status = 200
+                self.headers = Headers()
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *exc):
+                return False
+
+            def geturl(self):
+                return self._url
+
+            def read(self, _n=-1):
+                body, self._body = self._body, b""
+                return body
+
+        path = f"/tx/{self.TXID}/outspend/0"
+        saved = satd_mod._open_public_api
+        try:
+            calls = []
+
+            def first_down(req, timeout):
+                calls.append(req.full_url)
+                if "blockstream.info" in req.full_url:
+                    raise urllib.error.URLError("timed out")
+                return Resp(req.full_url)
+
+            satd_mod._open_public_api = first_down
+            self.assertEqual(
+                satd_mod._public_api_get_json(path),
+                {"spent": False})
+            self.assertEqual(len(calls), 2)
+            self.assertIn("mempool.space", calls[1])
+
+            # A definite HTTP answer never falls through.
+            calls.clear()
+
+            def first_500(req, timeout):
+                calls.append(req.full_url)
+                raise urllib.error.HTTPError(
+                    req.full_url, 500, "boom", None, None)
+
+            satd_mod._open_public_api = first_500
+            with self.assertRaises(ledger_mod.LedgerError):
+                satd_mod._public_api_get_json(path)
+            self.assertEqual(len(calls), 1)
+
+            # Both bases unreachable: one refusal naming both.
+            def all_down(req, timeout):
+                raise urllib.error.URLError("timed out")
+
+            satd_mod._open_public_api = all_down
+            with self.assertRaises(ledger_mod.LedgerError) as ctx:
+                satd_mod._public_api_get_json(path)
+            self.assertIn("mempool.space", str(ctx.exception))
+            self.assertIn("blockstream.info", str(ctx.exception))
+        finally:
+            satd_mod._open_public_api = saved
+
     def test_cli_fund_and_activate_via_public_api(self):
         with tempfile.TemporaryDirectory() as d:
             path = os.path.join(d, "ledger.json")

@@ -68,9 +68,12 @@ Signet evidence has two sources, chosen explicitly by the operator
   node        the local Signet node (bitcoin-cli getrawtransaction /
               gettxout; needs the tx in a wallet or txindex, and a
               synced node for confirmations).
-  public-api  the pinned public Signet API
-              (https://mempool.space/signet/api, PHASE1_PLAN.md
-              WP1 fallback): /tx/<txid> for the transaction and its
+  public-api  the pinned public Signet APIs
+              (blockstream.info, then mempool.space, both
+              /signet/api Esplora bases; the second answers only
+              when the first is transport-unreachable -- a
+              definite HTTP answer refuses in place):
+              /tx/<txid> for the transaction and its
               block height, /blocks/tip/height for confirmations,
               /tx/<txid>/outspend/<vout> for the unspent check. This
               is the only read-back that works on a machine whose
@@ -419,7 +422,31 @@ def _require_distinct(values, what):
 # Live-checked 2026-12-14: /tx/<txid> and /tx/<txid>/outspend/0
 # answer 200 application/json at the requested URL, and
 # /blocks/tip/height answers 200 text/plain with the bare height.
-_PUBLIC_API_BASE = "https://mempool.space/signet/api"
+# Two pinned Esplora bases, tried in order, blockstream.info
+# first: mempool.space timed out repeatedly from this machine
+# on 2026-12-14/15 (30 s read timeouts on tip and balance
+# reads; per-request fallback behind it still cost 30 s per
+# request, four requests for one balance pair) while
+# blockstream.info answered the same Signet tip (335215,
+# 2026-12-15) -- with the faucet coins confirmed that night,
+# the single pinned base was the only thing between WP5 and
+# its first on-chain step. The
+# fallback engages ONLY when a base is transport-unreachable
+# (no HTTP answer at all): an HTTP error, a redirect, a wrong
+# content type or a malformed body is a definite answer from a
+# pinned source and refuses without consulting the other base,
+# so fallback can never mask inconsistent evidence. A broadcast
+# POST that fails at transport may or may not have been
+# received; resubmitting the identical signed transaction to
+# the second pinned base is idempotent (same txid, already-known
+# is an HTTP refusal, not a second transaction), and if every
+# base fails at transport the outcome stays uncertain exactly
+# as before.
+_PUBLIC_API_BASES = (
+    "https://blockstream.info/signet/api",
+    "https://mempool.space/signet/api",
+)
+_PUBLIC_API_BASE = _PUBLIC_API_BASES[0]
 _MAX_HTTP_BYTES = 5_000_000
 _HTTP_CHUNK_BYTES = 65_536
 _HTTP_TIMEOUT_SECONDS = 30
@@ -446,14 +473,37 @@ class _PublicApiHttpError(LedgerError):
         self.code = code
 
 
+class _PublicApiUnreachable(LedgerError):
+    """No HTTP answer at all from this pinned base (timeout,
+    connection failure): the one failure the fallback base may
+    answer instead. Every definite answer refuses in place."""
+
+
 def _public_api_request(path, content_type, data=None,
                         allow_not_found=False):
     """One pinned public-API answer as text, or a clean refusal.
 
-    With allow_not_found, an HTTP 404 returns None instead of
-    refusing -- the broadcast pre-check's "tx not known yet".
-    Every other error still refuses."""
-    url = _PUBLIC_API_BASE + path
+    Bases are tried in order; only a transport-unreachable base
+    falls through to the next pinned base. With allow_not_found,
+    an HTTP 404 returns None instead of refusing -- the
+    broadcast pre-check's "tx not known yet". Every other error
+    still refuses."""
+    unreachable = []
+    for base in _PUBLIC_API_BASES:
+        try:
+            return _public_api_request_at(
+                base, path, content_type, data=data,
+                allow_not_found=allow_not_found)
+        except _PublicApiUnreachable as exc:
+            unreachable.append(str(exc))
+    raise LedgerError(
+        "public Signet API unreachable at every pinned base: "
+        + "; ".join(unreachable))
+
+
+def _public_api_request_at(base, path, content_type, data=None,
+                           allow_not_found=False):
+    url = base + path
     headers = {"User-Agent": "satd-cli/0.1"}
     if data is not None:
         headers["Content-Type"] = "text/plain"
@@ -520,7 +570,7 @@ def _public_api_request(path, content_type, data=None,
             f"HTTP {exc.code}" + (f": {detail}" if detail else ""),
             exc.code) from None
     except (OSError, urllib.error.URLError) as exc:
-        raise LedgerError(
+        raise _PublicApiUnreachable(
             f"public Signet API unreachable for {url}: {exc}"
         ) from None
     try:
@@ -1920,8 +1970,9 @@ def main(argv=None):
         help="where Signet evidence is read back from (and, for "
              "broadcast, submitted to): the local "
              "node (default) or the pinned public Signet API "
-             "(https://mempool.space/signet/api) for a machine "
-             "whose node cannot sync; the same evidence gates "
+             "(blockstream.info, then mempool.space, /signet/api) "
+             "for a machine whose node cannot sync; the same "
+             "evidence gates "
              "apply either way")
     sub = parser.add_subparsers(dest="cmd", required=True,
                                 parser_class=_Parser)

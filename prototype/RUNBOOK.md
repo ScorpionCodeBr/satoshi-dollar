@@ -4,11 +4,14 @@ Step-by-step procedure to repeat the Phase 1 acceptance work: one DLC
 vault, one oracle, manual roll, no real value. Written so a builder who
 did not write the code can repeat it from this file alone.
 
-**Status 2026-12-11:** everything except the on-chain leg (WP5) is
+**Status 2026-12-15:** everything except the on-chain leg (WP5) is
 repeatable today and was re-run while writing this runbook (see §2 and
-§4). WP5 — funding and settling from real Signet UTXOs — is still
-blocked on faucet coins (see §5); its transaction-id table is empty on
-purpose and must only be filled from a real Signet run.
+§4). WP5 started 2026-12-14/15: both wallets hold 20,000 confirmed
+Signet sats each (distribution tx
+`ae84d4d20491b1736d1bd938610ab491ffc6730b59edce96a423ae98e384fccf`,
+block 335210) and the WP1 test payment is broadcast (see §5 table);
+the vault leg follows at a smaller notional sized to those balances.
+Table rows are filled only from the real Signet run.
 
 Signet only. No mainnet transaction, no real BTC, no token, no real
 funds at any step. Human-readable text in American English. Every
@@ -65,7 +68,7 @@ section 4 is pinned by the CLI suite).
 python3 simulate.py            # exit 0; last line: "All rows match
                                # WHITEPAPER.md sections 4.3, ... 8, 8.1."
 python3 -m unittest discover -s tests            # 119 tests, OK
-cd prototype/cli        && python3 -m unittest discover -s tests   # 160 tests, OK
+cd prototype/cli        && python3 -m unittest discover -s tests   # 161 tests, OK
 cd ../satd-oracle       && python3 -m unittest discover -s tests   # 65 tests, OK
 cd ..                   && cargo test --offline  # 73 tests passed
 ```
@@ -267,19 +270,22 @@ rejected, a tampered attestation is rejected, and state/fund are
 unchanged on every rejection. This is ledger accounting only; no BTC
 moves.
 
-## 5. WP5 — on-chain acceptance run on Signet (BLOCKED: faucet coins)
+## 5. WP5 — on-chain acceptance run on Signet (STARTED 2026-12-14/15)
 
 Do not start this section until both wallets actually hold Signet
 coins, verified on-chain (public API address lookup), not assumed.
 
-Current blocker (2026-12-10/11, WP1_ENVIRONMENT.md §7): the alt faucet's
-Cloudflare Turnstile failed 5 automated attempts and Mutinynet
-requires GitHub sign-in. Do **not** retry the automated Turnstile
-attempts. Unblocking needs a human: solve the Turnstile manually, or
-sign in to Mutinynet with GitHub. Reference amount: the canonical
-vault needs 0.111111 BTC per side (0.222222 BTC total), far above one
-faucet request — expect several requests/days or a smaller-notional
-first run, clearly labelled as such with vectors recomputed.
+Funded 2026-12-14: distribution tx
+`ae84d4d20491b1736d1bd938610ab491ffc6730b59edce96a423ae98e384fccf`
+confirmed in block 335210, 20,000 sats to each WP5 wallet (verified
+2026-12-15 with the gated `signet-balance` read: 20,000 confirmed
+UTXO sats per side, tip 335216). Reference amount: the canonical
+vault needs 0.111111 BTC per side (0.222222 BTC total), far above
+these balances — the first run is smaller-notional, clearly labelled
+as such with vectors recomputed. Chain reads/broadcast go through
+the pinned public APIs (blockstream.info first, mempool.space
+fallback on transport failure only): mempool.space timed out
+repeatedly from this machine on 2026-12-14/15.
 
 Smaller-notional first run (the expected shape): size the mint to
 the confirmed balance, never the other way round. Collateral per
@@ -504,7 +510,7 @@ Once coins exist, in order:
 
 | Step | Expected | Actual txid | Actual split / notes |
 |---|---|---|---|
-| WP1 test payment user → HP | confirms, ≥1 conf | — pending faucet coins — | |
+| WP1 test payment user → HP | confirms, ≥1 conf | `6a84bdc18b88b28e4413b23c501fa074c7b2227ba8620bb8bacc80814ee856fe` | broadcast 2026-12-15, in mempool at tip 335216; 1,000 sats user → HP, 18,700 change, 300-sat fee, 141 vB; `--expect-payment` verified; confirmation pending |
 | Funding (user side) | 11,111,111 sats to P2TR vault output (canonical) | — | |
 | Funding (HP side) | 11,111,111 sats to P2TR vault output (canonical) | — | |
 | Settlement CET | §8 row for attested P1, within 1 sat | — | |

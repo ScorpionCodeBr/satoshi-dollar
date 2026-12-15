@@ -174,9 +174,12 @@ in the ledger JSON with the vault id, the attestation that caused it
   Signet node with `bitcoin-cli getrawtransaction`/`gettxout`
   (the transaction must be in a wallet or the node needs
   txindex, and confirmations need a synced node); `public-api`
-  reads the pinned public Signet API
-  (`https://mempool.space/signet/api`: `/tx/<txid>`,
-  `/blocks/tip/height`, `/tx/<txid>/outspend/<vout>`) for a
+  reads the pinned public Signet APIs
+  (`https://blockstream.info/signet/api`, then
+  `https://mempool.space/signet/api` only when the first is
+  transport-unreachable — a definite HTTP answer refuses in
+  place: `/tx/<txid>`, `/blocks/tip/height`,
+  `/tx/<txid>/outspend/<vout>`) for a
   machine whose node cannot sync — premise check 2026-12-14:
   the local node sits at block 0, so a real confirmed Signet tx
   was invisible to `fund`, and WP5 would have stayed unbookable
@@ -507,7 +510,7 @@ reloads and retries instead of overwriting. Without `fcntl`
 
 ```
 cd prototype/cli
-python3 -m unittest discover -s tests -v   # 160 tests, no network
+python3 -m unittest discover -s tests -v   # 161 tests, no network
 ```
 
 Test keys in the tests are the integers 1, 2, 3 as secrets — public,
