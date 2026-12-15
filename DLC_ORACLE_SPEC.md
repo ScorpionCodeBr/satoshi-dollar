@@ -1069,10 +1069,21 @@ draw path is demonstrated on a simulated gap crash.
    Ranking (instant settlement, -30% hour): (b) 0.00% < (a) 5.08% <
    baseline 17.65% = (c) continuing crash; with the 10-minute delay:
    (b) 5.00% < (a) 9.83% < baseline 21.76% = (c) continuing crash.
-   Not decided in v0.1; the rule stays the 1-hour TWAP. The Phase 1
-   attestation service (PHASE1_PLAN.md WP3) must log the 15-minute
-   TWAP alongside the 1-hour TWAP, so the Phase 2 decision is made
-   from real attestation data, not only from this simulation.
+   Decision taken 2026-12-15 (DECISIONS.md §3): candidate (a) — the
+   15-minute TWAP when the 1-hour move exceeds 20% (strict), for
+   settlement and roll-check attestations alike — and the circuit
+   breaker reading is pinned hour-over-hour (this hour's 1-hour TWAP
+   against the previous hour's; §5.4), a different comparison from the
+   within-hour move that shortens the window. The selection engine is
+   implemented as a pure Phase 2 module,
+   `prototype/keeper/stress_twap.py`, with tests; it is not wired into
+   signing. Phase 1 is unchanged: the v0.1 attestation still attests
+   the plain 1-hour TWAP with `twap_window_seconds` fixed at 3600
+   (§5.3), and the Phase 1 attestation service (PHASE1_PLAN.md WP3)
+   must still log the 15-minute TWAP alongside the 1-hour TWAP. The
+   attestation-format change the rule needs — the signed window length
+   (3600 or 900) becoming part of what verifiers check — is still
+   pending and arrives with the Phase 2 threshold oracle.
 7. **Roll fees — reading and payer** — the spec never says whether a
    roll charges the mint fee, the redeem fee, both, or neither, and
    the whitepaper §7.4 table (one mint + one redeem per 30 days) is
