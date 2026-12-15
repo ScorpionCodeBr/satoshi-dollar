@@ -126,6 +126,58 @@ def _canonical_int(text):
     return int(text)
 
 
+class _SingleUseAction(argparse.Action):
+    """One option, given at most once.
+
+    Premise check 2026-12-14, reproduced before the fix:
+    argparse is last-wins, so `seed-fund --sats 100 --sats 700`
+    booked 700 and `--sat 50` (an unambiguous abbreviation)
+    booked too -- the command a reviewer reads in the
+    transcript could name one amount, price, attestation file
+    or oracle key first and silently act on another, the same
+    ambiguity the duplicate-JSON-key gates refuse in evidence
+    files. A repeated option now refuses at parse time, before
+    the ledger is loaded or any key is read, and abbreviations
+    are off (see _Parser), so every option has exactly one
+    spelling and one value. Duplicated in the sibling CLI:
+    the two share no module and each runs standalone.
+    """
+
+    def __call__(self, parser, namespace, values,
+                 option_string=None):
+        seen = getattr(namespace, "_seen_options", None)
+        if seen is None:
+            seen = set()
+            namespace._seen_options = seen
+        if self.dest in seen:
+            parser.error(
+                f"argument {option_string}: may be given only "
+                "once (a repeat would silently override the "
+                "first value)")
+        seen.add(self.dest)
+        setattr(namespace, self.dest,
+                self.const if self.nargs == 0 else values)
+
+
+class _Parser(argparse.ArgumentParser):
+    """ArgumentParser with single-use, unabbreviated options."""
+
+    def __init__(self, *args, **kwargs):
+        kwargs.setdefault("allow_abbrev", False)
+        super().__init__(*args, **kwargs)
+
+    def add_argument(self, *args, **kwargs):
+        if args and args[0].startswith("-"):
+            action = kwargs.get("action")
+            if action is None:
+                kwargs["action"] = _SingleUseAction
+            elif action == "store_true":
+                kwargs.update(action=_SingleUseAction, nargs=0,
+                              const=True)
+                kwargs.setdefault("default", False)
+        return super().add_argument(*args, **kwargs)
+
+
 def _load_key():
     """The oracle secret, exactly as `keygen` wrote it or refused.
 
@@ -1339,8 +1391,9 @@ def cmd_verify_outcome(args):
 
 
 def main():
-    parser = argparse.ArgumentParser(description="SATD Phase 1 oracle service")
-    sub = parser.add_subparsers(dest="cmd", required=True)
+    parser = _Parser(description="SATD Phase 1 oracle service")
+    sub = parser.add_subparsers(dest="cmd", required=True,
+                                parser_class=_Parser)
     sub.add_parser("keygen")
     sub.add_parser("sample")
     boot = sub.add_parser("bootstrap")

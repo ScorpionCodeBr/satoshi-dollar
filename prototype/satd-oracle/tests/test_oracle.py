@@ -1806,5 +1806,50 @@ class TestCanonicalIntegerGate(unittest.TestCase):
                              proc.stdout + proc.stderr)
 
 
+class TestSingleOptionGate(unittest.TestCase):
+    """Every option is given at most once, unabbreviated.
+
+    Premise check 2026-12-14, reproduced before the fix on the
+    sibling CLI: argparse is last-wins, so a repeated
+    --p0-cents (or --vault-id, --file, --oracle-pubkey) would
+    silently override the first value, and an unambiguous
+    abbreviation parsed too. Repeats and abbreviations now
+    refuse at parse time, before any key or file is read."""
+
+    def test_repeats_and_abbreviations_refuse_at_parse_time(self):
+        import subprocess
+        here = os.path.dirname(os.path.dirname(
+            os.path.abspath(__file__)))
+        cases = [
+            (["verify", "--file", "/nonexistent.json",
+              "--oracle-pubkey", "aa", "--p0-cents", "9000000",
+              "--p0-cents", "1"], "may be given only once"),
+            (["verify", "--file", "/nonexistent.json",
+              "--file", "/other.json", "--oracle-pubkey", "aa",
+              "--p0-cents", "9000000"], "may be given only once"),
+            (["verify", "--file", "/nonexistent.json",
+              "--oracle-pubkey", "aa", "--p0", "9000000"],
+             "required: --p0-cents"),
+        ]
+        for argv, marker in cases:
+            proc = subprocess.run(
+                [sys.executable, os.path.join(here, "attest.py")]
+                + argv, capture_output=True, text=True,
+                timeout=60)
+            self.assertNotEqual(proc.returncode, 0, msg=argv)
+            self.assertIn(marker, proc.stdout + proc.stderr,
+                          msg=argv)
+            self.assertNotIn("Traceback",
+                             proc.stdout + proc.stderr)
+        # The single, full spelling still reaches the file gate.
+        proc = subprocess.run(
+            [sys.executable, os.path.join(here, "attest.py"),
+             "verify", "--file", "/nonexistent.json",
+             "--oracle-pubkey", "aa", "--p0-cents", "9000000"],
+            capture_output=True, text=True, timeout=60)
+        self.assertIn("cannot read attestation file",
+                      proc.stdout + proc.stderr)
+
+
 if __name__ == "__main__":
     unittest.main()

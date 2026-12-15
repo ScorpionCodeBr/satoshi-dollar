@@ -1895,6 +1895,22 @@ window + miner skew still refuses untouched. 157 CLI tests
 exit 0, env check green; both WP5 wallets re-checked 0/0
 this round. WP5 itself still needs faucet coins.
 
+**Single-option gate DONE 2026-12-14** (CLI `satd.py`, oracle
+`attest.py`): premise finding — argparse is last-wins, so
+`seed-fund --sats 100 --sats 700` booked 700 and the
+unambiguous abbreviation `--sat 50` booked too (both
+reproduced): the command a reviewer reads in the transcript
+could name one amount, price, attestation file or oracle key
+first and silently act on another, the same ambiguity the
+duplicate-JSON-key gates refuse in evidence files. Both CLIs
+now parse through a `_Parser` whose options are single-use
+(a repeat, `--opt=value` form and `--manual` included,
+refuses at parse time before the ledger is loaded or any key
+is read) with abbreviations off, so every option has exactly
+one spelling and one value. 160 CLI tests (was 159), 63
+oracle tests (was 62); Signet tip height 335196 via the
+pinned public API. WP5 itself still needs faucet coins.
+
 ### WP6 — Gap-crash and insurance-fund draw demonstration
 
 Demonstrate the failure path that the fund exists for, on the local ledger

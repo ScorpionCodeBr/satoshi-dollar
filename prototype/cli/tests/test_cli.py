@@ -5338,5 +5338,60 @@ class TestCanonicalIntegerGate(unittest.TestCase):
             satd_mod._parse_expect_payment(pair + "0500")
 
 
+class TestSingleOptionGate(unittest.TestCase):
+    """Every option is given at most once, unabbreviated.
+
+    Premise check 2026-12-14, reproduced before the fix:
+    argparse is last-wins, so `seed-fund --sats 100 --sats 700`
+    booked 700 and the abbreviation `--sat 50` booked too --
+    the transcript could name one amount, attestation file or
+    oracle key first and silently act on another, the same
+    ambiguity the duplicate-JSON-key gates refuse in evidence
+    files. Repeats and abbreviations now refuse at parse time,
+    before the ledger is loaded."""
+
+    def _run(self, argv):
+        return subprocess.run(
+            [sys.executable, os.path.join(CLI_DIR, "satd.py")]
+            + argv, capture_output=True, text=True, timeout=60)
+
+    def test_repeats_and_abbreviations_refuse_before_booking(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            ledger_path = os.path.join(tmp, "ledger.json")
+            cases = [
+                (["--ledger", ledger_path, "seed-fund",
+                  "--sats", "100", "--sats", "700"],
+                 "may be given only once"),
+                (["--ledger", ledger_path, "--ledger", ledger_path,
+                  "seed-fund", "--sats", "100"],
+                 "may be given only once"),
+                (["--ledger", ledger_path, "seed-fund",
+                  "--sats=100", "--sats=700"],
+                 "may be given only once"),
+                (["settle", "abc", "--attestation", "x.json",
+                  "--oracle-pubkey", "aa",
+                  "--manual", "--manual"],
+                 "may be given only once"),
+                (["--ledger", ledger_path, "seed-fund",
+                  "--sat", "50"], "required: --sats"),
+                (["--ledg", ledger_path, "seed-fund",
+                  "--sats", "50"], "invalid choice"),
+            ]
+            for argv, marker in cases:
+                proc = self._run(argv)
+                self.assertNotEqual(proc.returncode, 0, msg=argv)
+                self.assertIn(marker, proc.stderr, msg=argv)
+                self.assertNotIn("Traceback", proc.stderr)
+            # Refused at parse time: no ledger was even created.
+            self.assertFalse(os.path.exists(ledger_path))
+            # The single, full spelling still books.
+            proc = self._run(["--ledger", ledger_path,
+                              "seed-fund", "--sats", "100"])
+            self.assertEqual(proc.returncode, 0, proc.stderr)
+            self.assertEqual(
+                json.loads(proc.stdout)["insurance_fund_sats"],
+                100)
+
+
 if __name__ == "__main__":
     unittest.main()
