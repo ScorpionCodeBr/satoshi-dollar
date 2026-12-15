@@ -1152,6 +1152,74 @@ class TestOutcomeAttestation(unittest.TestCase):
         self.assertTrue(oracle.verify_outcome_attestation(
             other_vault, announcement, self.P0))
 
+    def test_nonce_equal_to_oracle_key_refused(self):
+        # Premise check 2026-12-15: R == P was accepted by
+        # announce/attest/verify (the Rust side already refused
+        # it). The published scalar is then s = d'*(1+e), so
+        # anyone recovers the oracle secret as s/(1+e). The
+        # negated secret n-d has the same x-only key and must
+        # refuse too.
+        import tempfile
+
+        import attest
+        curve_order = int(
+            "FFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFEBAAEDCE6AF48A03BBFD25E8CD0364141",
+            16)
+        negated = (curve_order - 3).to_bytes(32, "big")
+        for bad_nonce in (SECRET_3, negated):
+            with self.assertRaises(ValueError):
+                oracle.announce_event(SECRET_3, self.VAULT_ID, bad_nonce)
+            with self.assertRaises(ValueError):
+                oracle.attest_outcome(
+                    oracle_secret=SECRET_3, nonce_secret=bad_nonce,
+                    vault_id_bytes=self.VAULT_ID,
+                    price_cents=9_900_000, p0_cents=self.P0)
+        # Hand-built records bypassing announce: the independent
+        # verifier must still refuse R == P.
+        pub = bip340.pubkey_from_secret(SECRET_3)
+        announcement = {
+            "version": oracle.ATTESTATION_VERSION,
+            "vault_id": self.VAULT_ID.hex(),
+            "oracle_pubkey": pub.hex(),
+            "nonce_point": pub.hex(),
+        }
+        message = oracle.outcome_message(self.VAULT_ID, 120)
+        sig = bip340.schnorr_sign_with_nonce(SECRET_3, SECRET_3, message)
+        outcome = {
+            "version": oracle.ATTESTATION_VERSION,
+            "vault_id": self.VAULT_ID.hex(),
+            "oracle_pubkey": pub.hex(),
+            "nonce_point": pub.hex(),
+            "attested_price_usd_cents": 9_900_000,
+            "p0_usd_cents": self.P0,
+            "cet_step": 120,
+            "price_bps": 11000,
+            "grid_price_usd_cents": 9_900_000,
+            "outcome_message": message.hex(),
+            "signature": sig.hex(),
+            "adaptation_secret": sig[32:].hex(),
+        }
+        failures = oracle.verify_outcome_attestation(
+            outcome, announcement, self.P0)
+        self.assertTrue(
+            any("nonce point equals the oracle key" in f
+                for f in failures), failures)
+        # A restored event state carrying the oracle secret as
+        # the nonce secret refuses in the loader, before any
+        # burn or release.
+        state = {
+            "announcement": announcement,
+            "nonce_secret_hex": SECRET_3.hex(),
+            "status": "announced",
+        }
+        with tempfile.TemporaryDirectory() as tmp:
+            path = os.path.join(tmp, "event.json")
+            with open(path, "w") as f:
+                json.dump(state, f)
+            os.chmod(path, 0o600)
+            with self.assertRaises(SystemExit):
+                attest._load_event(path, self.VAULT_ID.hex(), pub)
+
     def test_verify_outcome_never_raises_on_malformed_input(self):
         announcement = oracle.announce_event(SECRET_3, self.VAULT_ID,
                                              SECRET_4)

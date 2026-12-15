@@ -1214,6 +1214,14 @@ def _load_event(path, vault_id_hex, oracle_pub, action="ATTEST"):
     if nonce_point.hex() != announcement["nonce_point"]:
         refuse("nonce secret does not derive "
                  "the announced nonce point")
+    # Premise check 2026-12-15: a state restored with the
+    # oracle secret (or its negation) as the nonce secret
+    # loaded clean, and attest-outcome would publish a scalar
+    # anyone can divide back into the oracle secret (R == P).
+    # Refuse before any burn or release, announced or attested.
+    if nonce_point == oracle_pub:
+        refuse("announced nonce point equals the oracle key; "
+               "attesting under it would leak the oracle secret")
     if status == "attested":
         step = state["attested_cet_step"]
         price = state["attested_price_usd_cents"]
@@ -1337,7 +1345,7 @@ def _announce(args):
             announcement = oracle.announce_event(secret, vault_id, nonce_secret)
             break
         except ValueError:
-            continue  # out-of-range nonce secret; draw again
+            continue  # out-of-range nonce, or R == P; draw again
     # State first, announcement second: never publish an R whose
     # nonce secret was not durably stored. Exclusive: the state
     # file takes its name only if no event exists yet.

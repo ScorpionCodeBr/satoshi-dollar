@@ -912,11 +912,24 @@ def announce_event(oracle_secret, vault_id_bytes, nonce_secret):
     and is never part of the announcement."""
     if len(vault_id_bytes) != 32:
         raise ValueError("vault_id must be 32 bytes")
+    oracle_pubkey = pubkey_from_secret(oracle_secret)
+    nonce_point = pubkey_from_secret(nonce_secret)
+    # Premise check 2026-12-15: R == P was accepted here (and by
+    # the verifier below) while the Rust side refuses it
+    # (tx.rs check_announcement). With R == P the published
+    # scalar is s = d'*(1+e), so anyone recovers the oracle's
+    # effective secret as s/(1+e) — every future vault on this
+    # key is compromised. Comparing x-only points also catches
+    # the negated secret n-d, which has the same x-only key.
+    if nonce_point == oracle_pubkey:
+        raise ValueError(
+            "event nonce point equals the oracle key; attesting "
+            "under it would leak the oracle secret")
     return {
         "version": ATTESTATION_VERSION,
         "vault_id": vault_id_bytes.hex(),
-        "oracle_pubkey": pubkey_from_secret(oracle_secret).hex(),
-        "nonce_point": pubkey_from_secret(nonce_secret).hex(),
+        "oracle_pubkey": oracle_pubkey.hex(),
+        "nonce_point": nonce_point.hex(),
     }
 
 
@@ -1031,6 +1044,14 @@ def verify_outcome_attestation(outcome, announcement, p0_cents):
                 failures.append("outcome_message does not recompute")
             oracle_pub = bytes.fromhex(outcome.get("oracle_pubkey", ""))
             nonce_xonly = bytes.fromhex(outcome.get("nonce_point", ""))
+            # R == P leaks the oracle secret from the published
+            # scalar (see announce_event); the independent
+            # verifier must not approve what announce refuses.
+            # Parsed bytes, so an uppercase spelling cannot slip.
+            if nonce_xonly == oracle_pub:
+                failures.append(
+                    "nonce point equals the oracle key; the "
+                    "published scalar leaks the oracle secret")
             sig = bytes.fromhex(outcome.get("signature", ""))
             if len(sig) != 64:
                 failures.append("signature is not 64 bytes")

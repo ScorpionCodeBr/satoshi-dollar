@@ -31,7 +31,7 @@ prototype/
     bip340.py                # pure-Python BIP340 Schnorr sign/verify
     oracle.py                # fetchers, median/discard, TWAP, price + outcome attestation, breaker
     attest.py                # CLI: keygen, sample, bootstrap, attest, verify, announce, attest-outcome, verify-outcome
-    tests/test_oracle.py     # 65 tests
+    tests/test_oracle.py     # 66 tests
     RUNBOOK.md               # WP3 runbook (breaker reading, keys, live run)
   RUNBOOK.md                 # WP7 operator runbook (repeat WP5/WP6; WP5 txid table filled from the 2026-12-15 Signet run)
   RUST_DLC_EVALUATION.md     # rust-dlc 0.8 evaluation (WP2, plan section 7 risk 1)
@@ -923,6 +923,15 @@ prototype/
   partially met at the smaller notional; Phase 2 waits on the
   owner's rollup/BULL2 decisions. 161 CLI + 65 oracle + 119 root
   Python tests and 73 Rust tests pass, `simulate.py` exit 0.
+- **Oracle nonce-equals-key refusal: done 2026-12-15.** Premise
+  finding: the Python oracle accepted an event nonce point equal
+  to the oracle key (R == P) in announce/attest/verify, while the
+  Rust side already refused it — with R == P the published scalar
+  is s = d'*(1+e), so anyone recovers the oracle secret as
+  s/(1+e). `announce_event` (covering `attest_outcome` and the
+  CLI redraw loop), `verify_outcome_attestation`, and the event
+  state loader now all refuse it, including the negated secret
+  n-d with the same x-only key. 66 oracle tests.
 
 ## Build and test
 
