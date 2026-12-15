@@ -305,7 +305,7 @@ rejected, a tampered attestation is rejected, and state/fund are
 unchanged on every rejection. This is ledger accounting only; no BTC
 moves.
 
-## 5. WP5 — on-chain acceptance run on Signet (STARTED 2026-12-14/15)
+## 5. WP5 — on-chain acceptance run on Signet (live leg complete 2026-12-15, smaller notional)
 
 Do not start this section until both wallets actually hold Signet
 coins, verified on-chain (public API address lookup), not assumed.

@@ -26,14 +26,14 @@ prototype/
     satd.py                  # propose / fund / activate / settle / roll / redeem / status
     ledger.py                # spec section 2 state machine + fee/fund accounting
     vault_address.py         # MuSig2/Taproot funding + payout address derivation (WP4/WP5 binding)
-    tests/test_cli.py        # 45 tests
+    tests/test_cli.py        # 161 tests
   satd-oracle/               # WP3: single-oracle attestation service (Python)
     bip340.py                # pure-Python BIP340 Schnorr sign/verify
     oracle.py                # fetchers, median/discard, TWAP, price + outcome attestation, breaker
     attest.py                # CLI: keygen, sample, bootstrap, attest, verify, announce, attest-outcome, verify-outcome
-    tests/test_oracle.py     # 32 tests
+    tests/test_oracle.py     # 65 tests
     RUNBOOK.md               # WP3 runbook (breaker reading, keys, live run)
-  RUNBOOK.md                 # WP7 operator runbook (repeat WP5/WP6; WP5 txid table pending faucet coins)
+  RUNBOOK.md                 # WP7 operator runbook (repeat WP5/WP6; WP5 txid table filled from the 2026-12-15 Signet run)
   RUST_DLC_EVALUATION.md     # rust-dlc 0.8 evaluation (WP2, plan section 7 risk 1)
   WP1_ENVIRONMENT.md         # Signet environment record (WP1)
   SIGNET_ENV_SETUP.md        # dated field log of the first env survey
@@ -908,11 +908,27 @@ prototype/
   interpolated `oracle.price_at`. WP5 still needs faucet
   coins.
 
+- **WP5 live leg + WP7: done 2026-12-15** (smaller notional,
+  manual labels). Faucet coins funded both wallets with 20,000
+  sats each; a $5 mint at P0 $45,333.70 (C = 11,029 sats/side)
+  funded and activated on Signet (block 335229), rolled manually
+  via the sequential variant (old CET and successor funding
+  confirmed block 335239, successor ACTIVE at P0 $44,755.53,
+  C = 11,171 sats/side), and the successor settled by CET
+  confirmed in block 335245 — both vaults SETTLED, ledger status
+  clean, every txid and split in `RUNBOOK.md` §5. The canonical
+  $10,000 §8 chain remains regtest-only: it needs 11,111,111
+  sats per side against roughly 18,000 held. Phase 1 exit
+  criteria are assessed in `PHASE1_PLAN.md` §8 — criterion 1
+  partially met at the smaller notional; Phase 2 waits on the
+  owner's rollup/BULL2 decisions. 161 CLI + 65 oracle + 119 root
+  Python tests and 73 Rust tests pass, `simulate.py` exit 0.
+
 ## Build and test
 
 ```bash
 cd prototype
-cargo test --offline   # 72 tests; dependencies are in the local cargo cache
+cargo test --offline   # 73 tests; dependencies are in the local cargo cache
 cargo clippy --offline --all-targets
 cargo fmt --check
 ```

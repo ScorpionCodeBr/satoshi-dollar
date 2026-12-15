@@ -2180,6 +2180,24 @@ HP-economics input) are recorded in the runbook §6–§7. Remaining
 Phase 1: WP5 only, blocked on faucet coins (human Turnstile or
 Mutinynet GitHub sign-in).
 
+**Update 2026-12-15: WP7 complete at the smaller notional.** Faucet
+coins arrived (20,000 sats per wallet, distribution confirmed in
+block 335210) and the WP5 live leg ran end to end on Signet at a
+$5 mint with manual labels: funding confirmed block 335229,
+manual-roll CET and successor funding confirmed block 335239,
+successor settle CET confirmed block 335245, both vaults SETTLED
+with clean ledger status re-derivation (runbook §5 table, filled
+with actual txids and splits). The runbook now records the full
+repeatable procedure including the sequential-roll funding-source
+variant the live run actually used. What WP7 cannot claim: the
+canonical $10,000 chain (11,111,111 sats per side) has still only
+run on regtest — the Signet wallets hold roughly 18,000 sats per
+side after the live leg, three orders of magnitude short, and
+closing that gap is faucet-scale, outside this project's control.
+Whether the smaller-notional live leg satisfies the intent of
+exit criterion 1 (§8) or the canonical run remains required is
+the project owner's call, recorded here rather than decided.
+
 ## 6. Sequencing and effort
 
 Work packages run in order; WP2 and WP3 are independent of each other and
@@ -2227,6 +2245,31 @@ From spec §10, made measurable:
 5. All code and docs are in the repo, tests pass, and the batch is ready for
    review — Phase 2 starts only after these criteria are met and the rollup
    decision is made.
+
+**Assessment 2026-12-15** (after the WP5 live leg; test counts
+re-verified this date: 119 root + 161 CLI + 65 oracle Python tests
+and 73 Rust tests pass, `simulate.py` exit 0, environment check
+green):
+
+1. **Partially met.** A full mint → manual roll → settle cycle
+   executed on Signet driven by the CLI (blocks 335229/335239/
+   335245, both vaults SETTLED), with on-chain splits matching the
+   CET grid exactly. But at a $5 mint with manual labels, not the
+   canonical $10,000 §8 chain, which remains regtest-rehearsed
+   only; the §8 rows are reproduced within 1 satoshi offline and
+   on regtest, not on Signet. Closing this literally needs
+   11,111,111 sats per side of Signet coins.
+2. **Met** (WP6, ledger-recorded fund payment and haircut).
+3. **Met** (runbook §5 table filled from the actual run; the
+   sequential-roll variant is documented as executed).
+4. **Met** (Signet test coins only; no token, no mainnet).
+5. **Met** (counts above; batch pushed and ready for review).
+
+Phase 2 therefore still waits on two things that are not code:
+the rollup decision (and the BULL2 question), which are the
+project owner's, and — unless he accepts the smaller-notional
+leg as satisfying criterion 1's intent — a canonical-notional
+Signet run that needs faucet-scale test coins.
 
 ## 9. Verification note
 
