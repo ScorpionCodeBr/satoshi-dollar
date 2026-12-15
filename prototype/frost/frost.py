@@ -18,6 +18,8 @@ from Feldman verifiable secret sharing run by a dealer who knows the
 group secret. Spec section 5.1 requires a separate distributed key
 generation (DKG) per tier, in which no party ever holds the group
 secret, plus an audited FROST implementation (RFC 9591 ciphersuite).
+``dkg.py`` in this directory prototypes that DKG (in-process message
+exchange, no transport) and produces shares for this signing path.
 This module proves the threshold math and BIP340 compatibility
 locally; it must never generate keys that protect value. Likewise
 there is no network transport or coordinator protocol here: one

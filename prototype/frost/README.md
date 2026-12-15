@@ -15,10 +15,19 @@ attestation: `s*G == R + e*P == T(m)` (spec §4.2/§5.3, tested).
 
 - `frost.py` — dealer setup, signer sessions, partial verification
   with identifiable abort, aggregation, tier setups.
+- `dkg.py` — distributed key generation replacing the trusted
+  dealer for prototype purposes: each participant contributes its
+  own polynomial, no party ever holds the group secret, faulty
+  contributions abort naming the participant. Round messages are
+  explicit data structures; exchange is in-process (no transport).
 - `tests/test_frost.py` — unittest suite (thresholds and subsets,
   tier separation, forged 4-of-5 aggregate, tampered partial/share,
   swapped commitment, nonce-reuse refusal, deterministic vector,
   outcome adaptor relation, malformed-input refusals).
+- `tests/test_dkg.py` — DKG suite (honest DKG per tier + signing,
+  t−1 cannot sign or reconstruct, identifiable abort on tampered
+  share/commitment/proof and missing/duplicate/misaddressed
+  messages, even-y normalization, seeded determinism).
 
 Run: `python3 -m unittest discover -s prototype/frost/tests -v`
 (from the repo root; the pure-Python affine arithmetic is slow, so
@@ -28,13 +37,32 @@ the suite takes on the order of a minute).
 
 Standard two-round FROST, adapted to BIP340 x-only keys:
 
-- **Setup (trusted dealer, see limits).** Feldman VSS: degree-(t−1)
-  polynomial `f` over Z_n, `f(0)` the group secret, share
-  `s_i = f(i)` for signer ids 1..7 (never 0), coefficient commitments
-  `C_j = a_j*G`, verification shares `Y_i = s_i*G`. If `f(0)*G` has
-  odd y, all coefficients are negated so the group point is the
-  even-y BIP340 lift of the x-only group key. Any share checks
-  against the commitments: `s_i*G == sum_j i^j * C_j`.
+- **Setup (DKG, or trusted dealer — see limits).** The dealer path
+  is Feldman VSS: degree-(t−1) polynomial `f` over Z_n, `f(0)` the
+  group secret, share `s_i = f(i)` for signer ids 1..7 (never 0),
+  coefficient commitments `C_j = a_j*G`, verification shares
+  `Y_i = s_i*G`. If `f(0)*G` has odd y, all coefficients are negated
+  so the group point is the even-y BIP340 lift of the x-only group
+  key. Any share checks against the commitments:
+  `s_i*G == sum_j i^j * C_j`. The DKG path (`dkg.py`) reaches the
+  same public parameters with no dealer: each of the 7 participants
+  contributes its own degree-(t−1) polynomial `f_i`, broadcasts
+  Feldman commitments `a_i_j*G` plus a Schnorr proof of knowledge of
+  `a_i_0` (round 1), and sends `f_i(k)` to participant `k`
+  (round 2). Each participant verifies every received share against
+  the sender's commitments, sums them into its final share
+  `s_k = sum_i f_i(k)`, and derives aggregate commitments
+  `C_j = sum_i a_i_j*G`, the group key, and verification shares
+  `Y_k = sum_j k^j * C_j` from the public transcript alone — every
+  participant derives identical `GroupPublic` values, and no party
+  ever holds or computes the group secret `sum_i a_i_0`. If the
+  group point has odd y, everyone negates their final share and the
+  aggregate commitments together (the same even-y rule as the
+  dealer). A missing, duplicated, malformed, or invalid contribution
+  aborts finalization naming the responsible participant; the DKG
+  never proceeds with a subset of contributions. Each tier runs its
+  own DKG (`generate_tier_dkgs`), and tier group-key collisions are
+  refused.
 - **Round 1.** Each signer in the subset `S` (|S| ≥ t) generates a
   hiding+binding nonce pair `(d_i, e_i)` from `secrets` and publishes
   compressed commitments `D_i = d_i*G`, `E_i = e_i*G`.
@@ -62,16 +90,24 @@ tests; the defaults are secure randomness.
 
 ## Honest limits
 
-- **Trusted dealer, not DKG.** The dealer knows the group secret and
-  every share. Spec §5.1 requires a separate distributed key
-  generation per tier in production, where no party ever holds the
-  group secret. This prototype proves the threshold math and BIP340
-  compatibility locally; its keys must never protect value.
+- **DKG prototype, in-process only.** `dkg.py` removes the trusted
+  dealer — no party holds the group secret — but round messages are
+  exchanged in one process as data structures. There is no
+  authenticated/encrypted transport for share messages, no
+  coordinator, and no complaint/disqualification round: identifiable
+  abort names the faulty contribution assuming the reporting
+  participant is honest, which the simulation guarantees and a real
+  deployment must not (a recipient falsely claiming a bad share
+  cannot be adjudicated here). A failed DKG restarts from scratch
+  with fresh polynomials. The dealer path in `frost.py` remains for
+  comparison and still knows the group secret; never use it for keys
+  that protect value. Seeded/injected DKG material is test-only:
+  anyone holding the seed can recompute every share.
 - **Custom prototype crypto, not audited, not for production.**
   Production means an audited FROST implementation (RFC 9591
-  ciphersuite) with a real DKG, constant-time arithmetic, and
-  reviewed nonce generation. The affine pure-Python arithmetic here
-  is neither constant-time nor fast.
+  ciphersuite) with its DKG, real transport, constant-time
+  arithmetic, and reviewed nonce generation. The affine pure-Python
+  arithmetic here is neither constant-time nor fast.
 - **No transport or coordinator.** One process plays every role;
   there is no network protocol, no signer authentication, no
   commitment-list distribution, and no handling of a signer dropping

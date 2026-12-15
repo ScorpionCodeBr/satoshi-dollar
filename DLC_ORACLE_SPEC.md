@@ -472,8 +472,18 @@ witnesses; that the oracle attested the CET's step remains the
   Phase 1 rules are unchanged. `prototype/frost/` is the local proof
   of this threshold math and its BIP340 compatibility (aggregate
   signatures verify under the tier group key and their scalar adapts
-  a CET like Phase 1); it uses a trusted dealer for share generation
-  and is not the production DKG this section requires.
+  a CET like Phase 1). It now also prototypes the DKG this section
+  requires (`prototype/frost/dkg.py`, recorded 2026-12-15): each of
+  the 7 oracles contributes its own polynomial with Feldman
+  commitments and a proof of knowledge of its constant term, shares
+  are verified against the sender's commitments, faulty
+  contributions abort naming the participant, and no party ever
+  holds the group secret; each tier runs a separate DKG. It is
+  still not the production DKG: messages are exchanged in-process
+  (no authenticated transport or coordinator), there is no
+  complaint/disqualification round to adjudicate a false bad-share
+  claim, and production requires an audited FROST implementation
+  (RFC 9591 ciphersuite) with its DKG and real transport.
 - **Key rotation:** a new oracle set means a new `oracle_set_id` (new
   tier keys included) and new vaults only. Existing vaults keep the set
   they were created with. Rotation is a material change and requires a
