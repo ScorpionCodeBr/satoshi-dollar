@@ -31,6 +31,19 @@
 //!       two payout addresses, as key=value lines.
 //!   regtest_cet cet <p0_cents> <p1_cents> <user_txid> <user_vout>
 //!                   <hp_txid> <hp_vout> <fee_sats> [--wrong-outcome]
+//!                   [--oracle-xonly <hex> --oracle-nonce-xonly <hex>
+//!                    --attestation <hex>]
+//!       With the three oracle options (all or none, never with
+//!       --wrong-outcome) the CET is built under an external
+//!       oracle's announced nonce and adapted with its published
+//!       attestation signature -- the WP5 Signet shape, where
+//!       `attest.py announce`/`attest-outcome` own the oracle key
+//!       and this binary never sees an oracle secret. The
+//!       attestation must be a valid BIP-340 signature over this
+//!       vault/step outcome message under the announced key and
+//!       nonce, or nothing is built. Without them, the test oracle
+//!       (secret 3) announces and attests internally, as the
+//!       regtest rehearsal pins.
 //!       Adaptor-sign the two-input CET spending those funding
 //!       outpoints under the outcome adaptor point for the attested
 //!       price step, adapt both signatures with the oracle's
@@ -67,7 +80,9 @@ use std::str::FromStr;
 use bitcoin::consensus::encode::serialize_hex;
 use bitcoin::{Address, Network, OutPoint, Txid, Witness};
 use satd_vault::cet::{cet_for_price, cet_payout};
-use satd_vault::oracle::{adaptation_secret, announce, attest, outcome_message};
+use satd_vault::oracle::{
+    adaptation_secret, announce, attest, outcome_message, OracleAnnouncement,
+};
 use satd_vault::tx::{
     complete_signed_partial_refund, complete_signed_refund, payout_script_pubkey,
     side_funding_txout, sign_cet_tx_adaptor_two_inputs, sign_partial_refund_tx,
@@ -144,23 +159,35 @@ fn parse_cents(s: &str, what: &str) -> Result<u64, String> {
     parse_canonical(s, what)
 }
 
+/// External-oracle inputs for `cet`: the announcement the oracle
+/// published before funding and the attestation signature it
+/// published for the settled step. All three or none.
+#[derive(Default)]
+struct OracleOptions {
+    oracle_xonly: Option<String>,
+    nonce_xonly: Option<String>,
+    attestation: Option<String>,
+}
+
 /// Split trailing `--mint-cents`/`--created-at`/`--wrong-outcome`
-/// options from the positional arguments. Each option at most
-/// once (a repeat would silently override the first sizing, the
-/// same last-wins ambiguity the Python CLIs refuse), an unknown
-/// `--` token refuses instead of being read as a positional, and
-/// option values take the canonical spelling. Returns the
-/// positionals, the terms options, and the wrong-outcome flag
-/// (only `cet` accepts it; other commands refuse it).
+/// and external-oracle options from the positional arguments. Each
+/// option at most once (a repeat would silently override the first
+/// sizing, the same last-wins ambiguity the Python CLIs refuse),
+/// an unknown `--` token refuses instead of being read as a
+/// positional, and option values take the canonical spelling.
+/// Returns the positionals, the terms options, the wrong-outcome
+/// flag and the oracle options (only `cet` accepts the last two;
+/// other commands refuse them).
 fn split_options(
     args: &[String],
-    allow_wrong_outcome: bool,
-) -> Result<(Vec<String>, TermsOptions, bool), String> {
+    allow_cet_options: bool,
+) -> Result<(Vec<String>, TermsOptions, bool, OracleOptions), String> {
     let mut positional = Vec::new();
     let mut opts = TermsOptions::default();
     let mut seen_mint = false;
     let mut seen_created = false;
     let mut wrong_outcome = false;
+    let mut oracle = OracleOptions::default();
     let mut i = 0;
     while i < args.len() {
         match args[i].as_str() {
@@ -186,12 +213,30 @@ fn split_options(
                 }
                 i += 2;
             }
-            "--wrong-outcome" if allow_wrong_outcome => {
+            "--wrong-outcome" if allow_cet_options => {
                 if wrong_outcome {
                     return Err("--wrong-outcome may be given only once".into());
                 }
                 wrong_outcome = true;
                 i += 1;
+            }
+            "--oracle-xonly" | "--oracle-nonce-xonly" | "--attestation"
+                if allow_cet_options =>
+            {
+                let name = args[i].clone();
+                let slot = match name.as_str() {
+                    "--oracle-xonly" => &mut oracle.oracle_xonly,
+                    "--oracle-nonce-xonly" => &mut oracle.nonce_xonly,
+                    _ => &mut oracle.attestation,
+                };
+                if slot.is_some() {
+                    return Err(format!("{name} may be given only once"));
+                }
+                let value = args
+                    .get(i + 1)
+                    .ok_or_else(|| format!("{name} needs a value"))?;
+                *slot = Some(value.clone());
+                i += 2;
             }
             other if other.starts_with("--") => {
                 return Err(format!("unknown option {other:?}"));
@@ -202,7 +247,7 @@ fn split_options(
             }
         }
     }
-    Ok((positional, opts, wrong_outcome))
+    Ok((positional, opts, wrong_outcome, oracle))
 }
 
 /// Test-only oracle event nonce secret, derived from the vault id
@@ -245,8 +290,30 @@ fn paid_sats(tx: &bitcoin::Transaction, secret_byte: u8) -> Result<u64, String> 
         .sum())
 }
 
+/// One canonical hex spelling, as for txids: lowercase only, exact
+/// length, so the announcement/attestation a reviewer reads in the
+/// transcript is the one the CET is built under.
+fn parse_hex<const N: usize>(s: &str, what: &str) -> Result<[u8; N], String> {
+    if s.len() != 2 * N
+        || !s
+            .bytes()
+            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+    {
+        return Err(format!(
+            "bad {what}: {} lowercase hex characters only",
+            2 * N
+        ));
+    }
+    let mut out = [0u8; N];
+    for (i, byte) in out.iter_mut().enumerate() {
+        *byte = u8::from_str_radix(&s[2 * i..2 * i + 2], 16)
+            .map_err(|e| format!("bad {what}: {e}"))?;
+    }
+    Ok(out)
+}
+
 fn cmd_address(args: &[String]) -> Result<(), String> {
-    let (args, opts, _) = split_options(args, false)?;
+    let (args, opts, _, _) = split_options(args, false)?;
     if args.len() != 3 {
         return Err("usage: address <regtest|signet> <p0_cents> <p1_cents> \
              [--mint-cents <cents>] [--created-at <unix>]"
@@ -315,7 +382,7 @@ fn parse_outpoint(txid: &str, vout: &str) -> Result<OutPoint, String> {
 }
 
 fn cmd_refund(args: &[String]) -> Result<(), String> {
-    let (args, opts, _) = split_options(args, false)?;
+    let (args, opts, _, _) = split_options(args, false)?;
     if args.len() != 9 {
         return Err("usage: refund <p0_cents> <user_txid> <user_vout> \
              <hp_txid> <hp_vout> <locktime_height> <fee_per_side_sats> \
@@ -382,7 +449,7 @@ fn cmd_refund(args: &[String]) -> Result<(), String> {
 }
 
 fn cmd_partial_refund(args: &[String]) -> Result<(), String> {
-    let (args, opts, _) = split_options(args, false)?;
+    let (args, opts, _, _) = split_options(args, false)?;
     if args.len() != 8 {
         return Err("usage: partial-refund <p0_cents> <user|hp> <txid> <vout> \
              <locktime_height> <fee_sats> <current_height> <now>"
@@ -454,10 +521,12 @@ fn cmd_cet(args: &[String]) -> Result<(), String> {
     // Exact arity: a mistyped --wrong-outcome (or any extra argument)
     // must refuse, not silently build the good CET the operator
     // believes is the negative control.
-    let (args, opts, wrong_outcome) = split_options(args, true)?;
+    let (args, opts, wrong_outcome, oracle) = split_options(args, true)?;
     if args.len() != 7 {
         return Err("usage: cet <p0_cents> <p1_cents> <user_txid> <user_vout> \
              <hp_txid> <hp_vout> <fee_sats>  [--wrong-outcome] \
+             [--oracle-xonly <hex> --oracle-nonce-xonly <hex> \
+              --attestation <hex>] \
              [--mint-cents <cents>] [--created-at <unix>]"
             .into());
     }
@@ -472,9 +541,67 @@ fn cmd_cet(args: &[String]) -> Result<(), String> {
     let payout = cet_for_price(&terms, p1_cents)
         .ok_or_else(|| format!("no CET exists for price {p1_cents} cents"))?;
 
-    let nonce_sk = oracle_nonce_secret(&terms);
-    let announcement = announce(&secret(3), &nonce_sk);
+    // External oracle (WP5 Signet) or the internal test oracle
+    // (regtest rehearsal). The external attestation is judged
+    // before any signing: it must name the announced nonce and
+    // verify as a BIP-340 signature over this vault/step outcome
+    // message under the announced oracle key -- an attestation
+    // for another vault, step, key or nonce adapts nothing here
+    // and must refuse, not build a CET whose witnesses the chain
+    // would reject after the operator believes it settled.
+    let external = match (
+        &oracle.oracle_xonly,
+        &oracle.nonce_xonly,
+        &oracle.attestation,
+    ) {
+        (None, None, None) => None,
+        (Some(key), Some(nonce), Some(att)) => {
+            if wrong_outcome {
+                return Err(
+                    "--wrong-outcome is the test-oracle negative control; \
+                     it cannot combine with an external attestation"
+                        .into(),
+                );
+            }
+            Some((
+                OracleAnnouncement {
+                    oracle_xonly: parse_hex(key, "--oracle-xonly")?,
+                    nonce_xonly: parse_hex(nonce, "--oracle-nonce-xonly")?,
+                },
+                parse_hex::<64>(att, "--attestation")?,
+            ))
+        }
+        _ => {
+            return Err(
+                "--oracle-xonly, --oracle-nonce-xonly and --attestation \
+                 are all-or-none"
+                    .into(),
+            )
+        }
+    };
     let outcome = outcome_message(&terms, &payout);
+    let (announcement, external_attestation) = match external {
+        Some((announcement, attestation)) => {
+            if attestation[..32] != announcement.nonce_xonly {
+                return Err(
+                    "attestation nonce does not match --oracle-nonce-xonly".into(),
+                );
+            }
+            let xonly =
+                secp256k1::XOnlyPublicKey::from_byte_array(announcement.oracle_xonly)
+                    .map_err(|e| format!("bad --oracle-xonly: {e}"))?;
+            let signature = secp256k1::schnorr::Signature::from_byte_array(attestation);
+            Secp256k1::new()
+                .verify_schnorr(&signature, &outcome, &xonly)
+                .map_err(|_| {
+                    "attestation does not verify over this vault/step \
+                     outcome message under --oracle-xonly"
+                        .to_string()
+                })?;
+            (announcement, Some(attestation))
+        }
+        None => (announce(&secret(3), &oracle_nonce_secret(&terms)), None),
+    };
     let point = announcement
         .adaptor_point(&outcome)
         .map_err(|e| e.to_string())?;
@@ -508,12 +635,15 @@ fn cmd_cet(args: &[String]) -> Result<(), String> {
     } else {
         payout
     };
-    let attestation = attest(
-        &secret(3),
-        &nonce_sk,
-        &outcome_message(&terms, &attested_payout),
-    )
-    .map_err(|e| e.to_string())?;
+    let attestation = match external_attestation {
+        Some(attestation) => attestation,
+        None => attest(
+            &secret(3),
+            &oracle_nonce_secret(&terms),
+            &outcome_message(&terms, &attested_payout),
+        )
+        .map_err(|e| e.to_string())?,
+    };
     let adapting_secret = adaptation_secret(&attestation);
     for (input, sig) in tx.input.iter_mut().zip(sigs.iter()) {
         let adapted =

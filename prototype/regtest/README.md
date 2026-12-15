@@ -1,9 +1,10 @@
 # WP5 regtest rehearsal
 
-Signet acceptance (PHASE1_PLAN.md WP5) is blocked on faucet coins.
-This rehearsal runs the exact WP5 on-chain leg on a local regtest
-node, where coins are free, so the only thing left unproven is the
-Signet broadcast itself.
+Signet acceptance (PHASE1_PLAN.md WP5) started 2026-12-14/15: both
+wallets funded (20,000 sats each) and the WP1 test payment confirmed
+(block 335217); the vault leg follows at a smaller notional. This
+rehearsal runs the exact WP5 on-chain leg on a local regtest node,
+where coins are free.
 
 ```
 python3 prototype/regtest/rehearse_wp5.py
@@ -80,8 +81,19 @@ created 1_700_000_000) could never book on Signet: 11,111,111
 sats/side is far above one faucet drip, and funding lands years
 after the 24 h proposal window (stale-P0 refusal).
 
+Plus external-oracle builder checks 2026-12-15: 63/63 checks — `regtest_cet cet`
+with `--oracle-xonly/--oracle-nonce-xonly/--attestation` builds
+under an announcement/attestation it did not create (the WP5
+Signet shape -- `attest.py` owns the oracle key, the builder never
+sees an oracle secret) after verifying the attestation over this
+vault/step outcome message; a neighbouring-step attestation, a
+partial option set, and `--wrong-outcome` combined with an
+external attestation each refuse. Before this the builder could
+only announce/attest with its internal test oracle (secret 3), so
+the Signet CET could not be the one the real oracle unlocked.
+
 What this does not prove: anything about Signet. Different chain,
-test keys, no faucet, no public broadcast, no oracle attestation
-from live prices. WP5 still needs Signet faucet coins; when they
-arrive, the same builder (`regtest_cet cet <p0> <p1> ...`) produces
-the CET for the real funding outpoints.
+test keys, no public broadcast, no oracle attestation from live
+prices. The same builder (`regtest_cet cet <p0> <p1> ...` with the
+external-oracle options) produces the CET for the real funding
+outpoints.

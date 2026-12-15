@@ -20,8 +20,14 @@ the funding transaction from real Signet UTXOs still needs faucet coins,
 so WP5 (the on-chain acceptance run) is next once coins arrive. WP6
 (gap-crash demo on the ledger) is done 2026-12-11 — see WP6 below; WP7
 (runbook) is drafted 2026-12-11 (`prototype/RUNBOOK.md`) for everything
-except the WP5 txids, whose table stays empty until a real Signet run.
-No testnet activity yet, no code on Signet.
+except the WP5 txids. WP5 started 2026-12-14/15: both wallets hold
+20,000 confirmed Signet sats each (distribution block 335210) and
+the WP1 test payment confirmed in block 335217; the vault leg
+follows at a smaller notional sized to those balances, with the
+CET built under the real oracle's announcement/attestation
+(`regtest_cet cet --oracle-xonly/--oracle-nonce-xonly/
+--attestation`, 2026-12-15). Signet test coins only; no token, no
+real funds.
 **Companion docs:** [WHITEPAPER.md](WHITEPAPER.md) (design), [DLC_ORACLE_SPEC.md](DLC_ORACLE_SPEC.md) (interfaces, Phase 1 subset in §10), [simulate.py](simulate.py) (verified math).
 **Language:** American English.
 

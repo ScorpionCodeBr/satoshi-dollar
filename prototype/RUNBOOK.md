@@ -452,7 +452,18 @@ Once coins exist, in order:
    here earlier is resolved (2026-12-12): the Rust builder now
    spends both C outputs in one two-input CET, matching spec §3 —
    no joint funding transaction is needed.
-4. Attest the live TWAP (§3), broadcast the CET with the same
+4. Attest the live TWAP (§3) and the outcome (`attest.py
+   attest-outcome`, §3), build the CET under that external
+   announcement/attestation -- `regtest_cet cet <p0> <p1>
+   <user_txid> <user_vout> <hp_txid> <hp_vout> <fee>
+   --oracle-xonly <announcement oracle_pubkey>
+   --oracle-nonce-xonly <announcement nonce_point>
+   --attestation <outcome signature> --mint-cents <mint>
+   --created-at <created>`; the builder verifies the attestation
+   over this vault/step outcome message before signing and
+   refuses any other vault/step/key/nonce, so the CET it prints
+   is the one the oracle unlocked, never the test-oracle CET --
+   broadcast the CET with the same
    gated `broadcast` command (`--expect-txid` from the completed
    CET gate), wait for >= 1 confirmation with the gated
    `signet-tx --require-confirmations 1 <cet-txid>` read
@@ -510,7 +521,7 @@ Once coins exist, in order:
 
 | Step | Expected | Actual txid | Actual split / notes |
 |---|---|---|---|
-| WP1 test payment user → HP | confirms, ≥1 conf | `6a84bdc18b88b28e4413b23c501fa074c7b2227ba8620bb8bacc80814ee856fe` | broadcast 2026-12-15, in mempool at tip 335216; 1,000 sats user → HP, 18,700 change, 300-sat fee, 141 vB; `--expect-payment` verified; confirmation pending |
+| WP1 test payment user → HP | confirms, ≥1 conf | `6a84bdc18b88b28e4413b23c501fa074c7b2227ba8620bb8bacc80814ee856fe` | broadcast 2026-12-15, confirmed in block 335217 (5 confirmations at tip 335221, gated `signet-tx --expect-payment` read); 1,000 sats user → HP, 18,700 change, 300-sat fee, 141 vB. Balances after: user 18,700, HP 21,000 confirmed sats |
 | Funding (user side) | 11,111,111 sats to P2TR vault output (canonical) | — | |
 | Funding (HP side) | 11,111,111 sats to P2TR vault output (canonical) | — | |
 | Settlement CET | §8 row for attested P1, within 1 sat | — | |

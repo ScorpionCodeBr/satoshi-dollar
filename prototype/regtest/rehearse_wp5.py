@@ -1,8 +1,9 @@
 #!/usr/bin/env python3
 """WP5 rehearsal on a local regtest node (PHASE1_PLAN.md WP5).
 
-Signet acceptance is blocked on faucet coins, so this rehearses the
-exact WP5 on-chain leg where coins are free: a throwaway regtest
+Signet acceptance started 2026-12-14/15 (wallets funded, WP1 test
+payment confirmed; vault leg next at a smaller notional). This
+rehearses the exact WP5 on-chain leg where coins are free: a throwaway regtest
 bitcoind in a temp datadir, and the full canonical roll chain
 $90,000 -> $117,000 -> $81,000 (WP5 steps 1-4):
 
@@ -47,7 +48,7 @@ This proves the transaction shapes and witnesses validate and
 confirm under real consensus rules, and that the roll chain's
 satoshi flows match the ledger math. It does NOT prove anything
 about Signet: different chain, test keys 1/2/3, no faucet, no
-public broadcast. WP5 itself still needs Signet coins.
+public broadcast. WP5 itself is under way on Signet.
 
 Usage: python3 prototype/regtest/rehearse_wp5.py [--keep-datadir]
 Exit code 0 only if every check passes.
@@ -369,6 +370,58 @@ def main():
                   refused.stderr.strip().splitlines()[-1]
                   if refused.stderr else "")
 
+        # External-oracle CET (the WP5 Signet shape): the builder
+        # must build under an announcement/attestation it did not
+        # create -- attest.py owns the real oracle key -- and
+        # refuse an attestation for another step, a partial option
+        # set, or the test-oracle negative control combined with
+        # an external attestation. Oracle secret 7 / nonce 8 are
+        # rehearsal-only, distinct from the builder's secret 3.
+        sys.path.insert(0, os.path.join(PROTOTYPE, "satd-oracle"))
+        import oracle as oracle_mod
+        canon = cargo_example("address", "signet", 9_000_000, 9_900_000)
+        outcome = oracle_mod.attest_outcome(
+            oracle_secret=(7).to_bytes(32, "big"),
+            nonce_secret=(8).to_bytes(32, "big"),
+            vault_id_bytes=bytes.fromhex(canon["vault_id"]),
+            price_cents=9_900_000, p0_cents=9_000_000)
+        ext_args = ["cet", "9000000", "9900000", "11" * 32, "0",
+                    "22" * 32, "0", str(CET_FEE_SATS),
+                    "--oracle-xonly", outcome["oracle_pubkey"],
+                    "--oracle-nonce-xonly", outcome["nonce_point"],
+                    "--attestation", outcome["signature"]]
+        ext = cargo_example(*ext_args)
+        check("external-oracle CET builds under the announced nonce",
+              ext["oracle_xonly"] == outcome["oracle_pubkey"]
+              and ext["oracle_nonce_xonly"] == outcome["nonce_point"]
+              and ext["attestation"] == outcome["signature"]
+              and int(ext["cet_user_sats"]) == 10_101_010
+              and int(ext["cet_hp_sats"]) == 12_121_212 - CET_FEE_SATS,
+              f"step {ext['cet_step']}, user {ext['cet_user_sats']}, "
+              f"hp {ext['cet_hp_sats']}")
+        neighbour = oracle_mod.attest_outcome(
+            oracle_secret=(7).to_bytes(32, "big"),
+            nonce_secret=(8).to_bytes(32, "big"),
+            vault_id_bytes=bytes.fromhex(canon["vault_id"]),
+            price_cents=9_945_000, p0_cents=9_000_000)
+        for label, argv in (
+            ("neighbouring-step external attestation refuses",
+             ext_args[:-1] + [neighbour["signature"]]),
+            ("partial external-oracle options refuse",
+             ext_args[:-2]),
+            ("--wrong-outcome with external attestation refuses",
+             ext_args + ["--wrong-outcome"]),
+        ):
+            refused = subprocess.run(
+                [CARGO, "run", "--quiet", "--example", "regtest_cet",
+                 "--", *argv],
+                capture_output=True, text=True, cwd=PROTOTYPE)
+            check(label,
+                  refused.returncode != 0
+                  and "cet_hex=" not in refused.stdout,
+                  refused.stderr.strip().splitlines()[-1]
+                  if refused.stderr else "")
+
         run(
             [
                 BITCOIND,
@@ -657,8 +710,8 @@ def main():
         print(f"HP withdrew {hp_withdraw_sats} sats at $117,000, topped up "
               f"{hp_topup_sats} sats at $81,000, net P&L ${hp_net_usd:,.2f} "
               f"(simulate.py exact-price: ${totals['hp_net_pnl_usd']:,.2f}).")
-        print("This is a regtest rehearsal only — WP5 on Signet still "
-              "needs faucet coins.")
+        print("This is a regtest rehearsal only — WP5 on Signet has "
+              "its coins and WP1 payment confirmed; vault leg next.")
     finally:
         try:
             node.cli("stop")
