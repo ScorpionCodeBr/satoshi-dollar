@@ -511,7 +511,38 @@ Once coins exist, in order:
    `confirmed-funding`, but terms whose funding confirmed after
    the window refuse — re-agree them and re-sign the successor
    refund at a fresh `created_at` instead of booking expired
-   terms.
+   terms. Funding-source constraint (found 2026-12-15, before
+   the live roll): the sequence above assumes each wallet can
+   fund the successor before the old CET pays out. In the
+   smaller-notional live run it cannot — after funding, the
+   wallets hold only their change (user 7,271 sats, HP 8,571)
+   against a successor collateral of about C = 11,029 sats per
+   side at an unchanged price, so successor funding cannot be
+   built from the change alone, and the CET payout outputs do
+   not exist on chain yet to spend. Two honest variants:
+   (a) sequential — broadcast the CET first, wait for its
+   confirmation, then build successor funding from the
+   confirmed payout plus change (the user payout is M / P1,
+   exactly the successor collateral, so the change input
+   carries the funding fee; the HP payout plus change covers
+   its side unless the price fell far, in which case the HP
+   top-up is external coins, as in the simulation), co-sign
+   the successor exit set, broadcast, and book with the same
+   `--successor-created-at` — the successor funding blocks
+   must still land inside the 24 h proposal window from that
+   epoch, which a same-day CET confirmation leaves ample room
+   for; the cost is an unhedged gap between CET confirmation
+   and successor funding confirmation, acceptable for the
+   labelled manual first roll and recorded as such, never
+   presented as an atomic roll. (b) chained — successor
+   funding spends the unconfirmed CET payout output; the
+   builder and verify gates take prevouts from the chain
+   view, so this needs gate support for a prevout taken from
+   the completed CET itself before it can be used. Until (b)
+   exists, use (a) whenever change alone cannot fund the
+   successor, and check that arithmetic before attesting —
+   discovering it after the CET broadcast strands the roll
+   mid-sequence.
    Reference: +30% from $90,000 → new vault at $117,000, each side
    0.085470 BTC, HP withdraws 0.051282 BTC. Two-leg chain
    $90,000 → $117,000 → $81,000: `simulate.py` exact-price HP net

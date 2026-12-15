@@ -1998,6 +1998,23 @@ round's steps, in that order, once both confirm. 119 root +
 161 CLI + 65 oracle tests pass, `simulate.py` exit 0, env check
 green. Signet test coins only; no token, no real funds.
 
+**WP5 roll funding-source constraint 2026-12-15** (found while
+both funding transactions sat unconfirmed at tip 335228):
+RUNBOOK step 5 built successor funding before broadcasting
+the old CET, but in the live smaller-notional run each wallet
+holds only its change after funding (user 7,271 sats, HP
+8,571) against successor collateral of about 11,029 sats per
+side at an unchanged price, and the CET payout outputs do
+not exist on chain yet. The runbook now records the
+sequential variant (CET confirms first, successor funding
+built from confirmed payout plus change, booked with the
+same `--successor-created-at` inside its 24 h proposal
+window, unhedged gap labelled, never presented as atomic)
+and the chained variant's missing gate support (prevout
+taken from the completed CET itself). Check the arithmetic
+before attesting. Funding confirmation, booking and
+activation remain the next on-chain steps.
+
 ### WP6 — Gap-crash and insurance-fund draw demonstration
 
 Demonstrate the failure path that the fund exists for, on the local ledger

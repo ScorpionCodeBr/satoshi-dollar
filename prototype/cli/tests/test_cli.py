@@ -5337,6 +5337,11 @@ class TestRunbookWalkthrough(unittest.TestCase):
             runbook = f.read()
         # Both rehearsal clocks are in the documented sequence.
         self.assertGreaterEqual(runbook.count("--now 1796000000"), 2)
+        # The live roll's funding-source constraint stays
+        # documented: change alone cannot fund the successor.
+        self.assertIn(
+            "successor funding cannot be\n   built from the "
+            "change alone", runbook)
         count = unittest.defaultTestLoader.loadTestsFromModule(
             sys.modules[__name__]).countTestCases()
         self.assertIn(f"# {count} tests", runbook)
