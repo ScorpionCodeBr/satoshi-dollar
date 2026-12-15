@@ -2295,14 +2295,24 @@ with commitment-list digest, identifiable abort on equivocation or
 invalid partial, rejection of replayed/misbound junk without
 disturbing the session, deadline expiry naming missing signers, and
 a participant endpoint that refuses a forged round-2 request
-without burning its nonce pair). Spec: DLC_ORACLE_SPEC.md
-§5.1/§5.3. Honest limits
+without burning its nonce pair), and a transport-agnostic DKG
+session layer (`prototype/frost/dkg_transport.py`: strict canonical
+wire codec binding session/tier/threshold/participant set, round 2
+shares encrypted to the recipient's transport key so the
+coordinator routes ciphertext it cannot decrypt and retains only
+share hashes, round 1 proofs verified on receipt, identifiable
+abort on equivocation or an invalid round 1, rejection of
+replayed/misbound junk without disturbing the session, deadline
+expiry naming missing participants, and a participant endpoint that
+refuses a forged transcript without burning or revealing shares).
+Spec: DLC_ORACLE_SPEC.md §5.1/§5.3. Honest limits
 recorded there and in `prototype/frost/README.md`: designated-set
 outcome liveness (only the announced `t` signers can sign a tier's
 outcome), in-memory burns and session state, no network or
-authenticated transport itself and no DKG transport (the
-coordinator is a single point for liveness, not safety — it cannot
-forge, but can stall or censor a session), custom
+authenticated transport itself (both coordinators are single
+points for liveness, not safety — they cannot forge or decrypt,
+but can stall or censor a session; a false bad-share claim in the
+DKG remains unadjudicated), custom
 unaudited crypto, stress tier as booking/policy rule, fallback
 locktime enforced by the CET `nLockTime`. Nothing is deployed, no
 token exists, and no real funds are involved; the canonical-notional

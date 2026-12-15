@@ -19,7 +19,8 @@ attestation: `s*G == R + e*P == T(m)` (spec §4.2/§5.3, tested).
   dealer for prototype purposes: each participant contributes its
   own polynomial, no party ever holds the group secret, faulty
   contributions abort naming the participant. Round messages are
-  explicit data structures; exchange is in-process (no transport).
+  explicit data structures; `dkg_transport.py` carries them over
+  wire bytes.
 - `attestation_v2.py` — the Phase 2 attestation wiring (spec
   §5.1/§5.3): the `oracle_set_id` commitment to the three tier keys
   (domain-separated SHA-256 over each tier name, threshold, oracle
@@ -77,6 +78,35 @@ attestation: `s*G == R + e*P == T(m)` (spec §4.2/§5.3, tested).
   an explicit parameter on every receive call — authentication
   itself (mTLS/Noise in production) is the transport's job, not
   implemented here.
+- `dkg_transport.py` — transport-agnostic DKG session layer, the
+  DKG counterpart of `coordinator.py`: a strict canonical wire codec
+  (same fail-closed discipline) for the round 1 commitment
+  broadcast, the coordinator's round 1 transcript, and the round 2
+  encrypted share, each binding version, session id, tier,
+  threshold, participant count, and a participant-set digest over
+  the sorted participant ids and their transport public keys, so
+  replay/cross-session/cross-tier/cross-set confusion rejects;
+  round 2 shares encrypted to the recipient's transport public key
+  (ephemeral secp256k1 ECDH reusing `bip340` point arithmetic,
+  HKDF-SHA256 bound to the full session context, encrypt-then-MAC —
+  a prototype custom composition, unaudited), so a share value never
+  appears in plaintext on the wire; a `DkgCoordinator` state machine
+  (collecting round 1 → collecting round 2 → complete / aborted /
+  expired) that verifies each round 1 proof of knowledge on receipt,
+  issues the transcript, and routes share ciphertext retaining only
+  its hash — it cannot decrypt shares — with identifiable abort on
+  equivocation or an invalid round 1, idempotent exact duplicates,
+  rejection without disturbing the session for
+  replayed/misbound/unauthenticated/early junk, and deadline expiry
+  naming missing participants; and a `DkgParticipantEndpoint`
+  wrapping one `dkg.DkgParticipant` plus its transport secret (never
+  exposed in messages) that validates the transcript (binding,
+  digest, proofs, its own published commitment) before producing
+  shares, so a forged transcript is refused without burning or
+  revealing shares, decrypts shares addressed to it, and finalizes
+  through the `dkg` Feldman path. The transport-authenticated
+  sender id is an explicit parameter on every receive call, as in
+  `coordinator.py`.
 - `tests/test_frost.py` — unittest suite (thresholds and subsets,
   tier separation, forged 4-of-5 aggregate, tampered partial/share,
   swapped commitment, nonce-reuse refusal, deterministic vector,
@@ -100,6 +130,22 @@ attestation: `s*G == R + e*P == T(m)` (spec §4.2/§5.3, tested).
   dropout past the deadline expiring naming the missing signers;
   forged round-2 requests refused without nonce burn, then the
   honest request signs; malformed wire bytes failing closed).
+- `tests/test_dkg_transport.py` — DKG transport suite (happy path
+  normal 5-of-7 driven only through wire bytes,
+  deriving the same shares/public parameters as the in-process DKG
+  and signing BIP340-verifiably; share plaintext and transport
+  secrets absent from wire bytes and coordinator state;
+  replay/cross-tier/cross-set/sender-mismatch/non-participant/
+  early-share/off-curve rejection without disturbing the session;
+  equivocating round 1 and share and invalid round 1
+  (proof/count/off-curve) aborting naming the participant; exact
+  duplicates idempotent including after completion; dropout past
+  the deadline expiring naming missing participants in both rounds;
+  forged transcripts refused without burning shares, then the
+  honest transcript accepted; tampered/misaddressed/plaintext-field
+  shares failing closed; equivocating MAC-valid share aborting the
+  endpoint; bad Feldman share aborting finalize naming the sender;
+  malformed wire bytes failing closed).
 - `tests/test_outcome_v2.py` — outcome v2 suite (grid math
   cross-checked against the Phase 1 oracle module, Jacobian public
   arithmetic cross-checked against `bip340.py`, announcement
@@ -112,7 +158,7 @@ attestation: `s*G == R + e*P == T(m)` (spec §4.2/§5.3, tested).
 
 Run: `python3 -m unittest discover -s prototype/frost/tests -v`
 (from the repo root; the pure-Python affine arithmetic is slow, so
-the suite takes on the order of a minute).
+the suite takes several minutes).
 
 ## Math summary
 
@@ -171,19 +217,26 @@ tests; the defaults are secure randomness.
 
 ## Honest limits
 
-- **DKG prototype, in-process only.** `dkg.py` removes the trusted
-  dealer — no party holds the group secret — but round messages are
-  exchanged in one process as data structures. There is no
-  authenticated/encrypted transport for share messages (the
-  signing-session coordinator in `coordinator.py` does not carry DKG
-  messages), and no complaint/disqualification round: identifiable
-  abort names the faulty contribution assuming the reporting
-  participant is honest, which the simulation guarantees and a real
-  deployment must not (a recipient falsely claiming a bad share
-  cannot be adjudicated here). A failed DKG restarts from scratch
-  with fresh polynomials. The dealer path in `frost.py` remains for
-  comparison and still knows the group secret; never use it for keys
-  that protect value. Seeded/injected DKG material is test-only:
+- **DKG prototype over an abstract transport.** `dkg.py` removes
+  the trusted dealer — no party holds the group secret — and
+  `dkg_transport.py` carries its round messages over wire bytes:
+  round 2 shares are encrypted to the recipient's transport key and
+  the coordinator routes ciphertext it cannot decrypt (it retains
+  only share wire hashes), so it is a single point for liveness,
+  not safety, and its "complete" means routed, not accepted by
+  recipients. But nothing here moves bytes between machines or
+  authenticates a sender: identity binding is the transport's job
+  (mTLS/Noise in production), the share encryption is a custom
+  unaudited composition (ephemeral ECDH + HKDF-SHA256 +
+  encrypt-then-MAC), and there is no complaint/disqualification
+  round: a recipient falsely claiming a bad share still cannot be
+  adjudicated — the coordinator cannot decrypt the share to check
+  the claim, so identifiable abort assumes the reporting
+  participant is honest, which a real deployment must not. A failed
+  DKG restarts from scratch with fresh polynomials and ephemeral
+  keys. The dealer path in `frost.py` remains for comparison and
+  still knows the group secret; never use it for keys that protect
+  value. Seeded/injected DKG or transport material is test-only:
   anyone holding the seed can recompute every share.
 - **Custom prototype crypto, not audited, not for production.**
   Production means an audited FROST implementation (RFC 9591
@@ -198,7 +251,8 @@ tests; the defaults are secure randomness.
   transport-authenticated sender id it is handed and only checks it
   against the claimed signer id, so a deployment must bind signer
   ids to real transport identities (mTLS/Noise) or equivocation
-  attribution is meaningless. There is likewise no DKG transport.
+  attribution is meaningless. (The DKG session layer in
+  `dkg_transport.py` has the same abstract-transport limit.)
   The coordinator is a single point for liveness, not safety: it
   holds only public data and partials, never shares or nonce
   secrets, so it cannot forge a signature, but it can stall or

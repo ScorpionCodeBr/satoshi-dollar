@@ -1,0 +1,1009 @@
+"""Tests for the DKG transport/session layer (Phase 2).
+
+Spec mapping: DLC_ORACLE_SPEC.md section 5.1 (separate DKG per tier:
+normal 5-of-7, stress 6-of-7, fallback 4-of-7, no party holding the
+group secret). The DKG is driven only through wire bytes:
+coordinator and participant endpoints are separate objects and every
+hop is encoded/decoded, as an authenticated transport would carry
+it. Round 2 shares must never appear in plaintext on the wire, the
+coordinator must be unable to decrypt them, replay/misbound junk
+must be rejected without disturbing the session, and authenticated
+equivocation or an invalid round 1 must abort naming the
+participant. Deterministic coefficients and small injected
+transport/ephemeral secrets are test fixtures only (the pure-Python
+affine curve arithmetic is slow); the default secure-randomness
+path is exercised for transport keys and share encryption.
+"""
+
+import hashlib
+import json
+import sys
+import unittest
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "satd-oracle"))
+
+import bip340  # noqa: E402
+import dkg_transport  # noqa: E402
+import frost  # noqa: E402
+from dkg import DkgAbortError, DkgResult, run_dkg  # noqa: E402
+from dkg_transport import (  # noqa: E402
+    DkgCoordinator,
+    DkgParticipantEndpoint,
+    DkgTransportError,
+    MessageRejected,
+    SessionAborted,
+    WireError,
+    decode_message,
+    encode_message,
+    encode_round1_transcript,
+    generate_transport_keypair,
+    participant_set_digest,
+    transcript_digest,
+    transport_pubkey_from_secret,
+)
+from frost import threshold_sign  # noqa: E402
+
+PARTICIPANT_IDS = tuple(range(1, 8))
+MESSAGE_HASH = hashlib.sha256(b"SATD DKG transport test message").digest()
+
+
+def small_coefficients(threshold, offset):
+    """Per-participant small coefficient lists (fixtures, as in test_dkg)."""
+    return tuple(
+        tuple(
+            offset + participant_id * 101 + j * 10_007 + participant_id * j * 131
+            for j in range(threshold)
+        )
+        for participant_id in PARTICIPANT_IDS
+    )
+
+
+NORMAL_COEFFICIENTS = small_coefficients(5, 1_000_000)
+
+# Small injected transport/ephemeral secrets keep the affine point
+# arithmetic fast; production secrets are full-size random scalars.
+TRANSPORT_SECRETS = {
+    participant_id: 0x5EED_00 + participant_id * 7_919
+    for participant_id in PARTICIPANT_IDS
+}
+TRANSPORT_PUBKEYS = {
+    participant_id: transport_pubkey_from_secret(secret)
+    for participant_id, secret in TRANSPORT_SECRETS.items()
+}
+SET_DIGEST = participant_set_digest(TRANSPORT_PUBKEYS)
+
+
+def session_id(label):
+    return hashlib.sha256(f"SATD DKG transport session {label}".encode()).digest()
+
+
+def ephemeral_secrets(sender_id):
+    return {
+        recipient_id: 0xE0_0000 + sender_id * 10_729 + recipient_id * 7_919
+        for recipient_id in PARTICIPANT_IDS
+    }
+
+
+def share_value(coefficients, sender_id, recipient_id):
+    """f_sender(recipient_id) from the injected fixture coefficients."""
+    value = 0
+    for coefficient in reversed(coefficients[sender_id - 1]):
+        value = (value * recipient_id + coefficient) % frost._N
+    return value
+
+
+def nonce_pairs(seed, signer_ids):
+    return {
+        signer_id: (seed * 1_000_003 + signer_id * 7_919 + 11,
+                    seed * 2_000_003 + signer_id * 104_729 + 17)
+        for signer_id in signer_ids
+    }
+
+
+class FakeClock:
+    def __init__(self, now=1_000.0):
+        self.now = now
+
+    def __call__(self):
+        return self.now
+
+
+def mutate_wire(wire, mutate):
+    message = json.loads(json.dumps(decode_message(wire)))
+    mutate(message)
+    return encode_message(message)
+
+
+def drive_dkg(tier, coefficients, label):
+    """One full honest DKG driven only through wire bytes."""
+    sid = session_id(label)
+    clock = FakeClock()
+    coordinator = DkgCoordinator(
+        tier, sid, TRANSPORT_PUBKEYS, deadline=2_000.0, clock=clock
+    )
+    endpoints = {
+        participant_id: DkgParticipantEndpoint(
+            participant_id, tier, sid, TRANSPORT_PUBKEYS,
+            TRANSPORT_SECRETS[participant_id],
+            coefficients=coefficients[participant_id - 1],
+        )
+        for participant_id in PARTICIPANT_IDS
+    }
+    round1_wires = {
+        participant_id: endpoints[participant_id].round1_wire()
+        for participant_id in PARTICIPANT_IDS
+    }
+    round1_returns = {}
+    transcript_wire = None
+    for participant_id in PARTICIPANT_IDS:
+        result = coordinator.receive_round1(
+            participant_id, round1_wires[participant_id]
+        )
+        round1_returns[participant_id] = result
+        if result is not None:
+            transcript_wire = result
+    transcript_returns = {
+        participant_id: endpoints[participant_id].receive_transcript(
+            transcript_wire
+        )
+        for participant_id in PARTICIPANT_IDS
+    }
+    share_wires = {
+        sender_id: endpoints[sender_id].produce_share_wires(
+            ephemeral_secrets(sender_id)
+        )
+        for sender_id in PARTICIPANT_IDS
+    }
+    deliveries = {}
+    for sender_id in PARTICIPANT_IDS:
+        for recipient_id in PARTICIPANT_IDS:
+            deliveries[(sender_id, recipient_id)] = coordinator.receive_share(
+                sender_id, share_wires[sender_id][recipient_id]
+            )
+    share_returns = {}
+    for sender_id in PARTICIPANT_IDS:
+        for recipient_id in PARTICIPANT_IDS:
+            delivery = deliveries[(sender_id, recipient_id)]
+            share_returns[(sender_id, recipient_id)] = endpoints[
+                delivery.recipient_id
+            ].receive_share(sender_id, delivery.wire)
+    finalized = {
+        participant_id: endpoints[participant_id].finalize()
+        for participant_id in PARTICIPANT_IDS
+    }
+    return {
+        "session_id": sid,
+        "clock": clock,
+        "coordinator": coordinator,
+        "endpoints": endpoints,
+        "round1_wires": round1_wires,
+        "round1_returns": round1_returns,
+        "transcript_wire": transcript_wire,
+        "transcript_returns": transcript_returns,
+        "share_wires": share_wires,
+        "deliveries": deliveries,
+        "share_returns": share_returns,
+        "finalized": finalized,
+    }
+
+
+class DkgTransportFixture(unittest.TestCase):
+    """One honest normal-tier DKG over wire bytes, shared by the tests.
+
+    Negative tests build fresh coordinators/endpoints from the
+    fixture wires (same session binding), so the expensive public
+    proof verifications hit the memoized public arithmetic.
+    """
+
+    @classmethod
+    def setUpClass(cls):
+        cls.session = drive_dkg("normal", NORMAL_COEFFICIENTS, "fixture-normal")
+        cls.in_process = run_dkg(
+            5, 7, coefficients_by_participant=NORMAL_COEFFICIENTS
+        )
+
+    def fresh_coordinator(self, clock=None, deadline=2_000.0):
+        return DkgCoordinator(
+            "normal", self.session["session_id"], TRANSPORT_PUBKEYS,
+            deadline=deadline, clock=clock or FakeClock(),
+        )
+
+    def fresh_endpoint(self, participant_id):
+        return DkgParticipantEndpoint(
+            participant_id, "normal", self.session["session_id"],
+            TRANSPORT_PUBKEYS, TRANSPORT_SECRETS[participant_id],
+            coefficients=NORMAL_COEFFICIENTS[participant_id - 1],
+        )
+
+    def drive_coordinator_to_round2(self, coordinator):
+        transcript = None
+        for participant_id in PARTICIPANT_IDS:
+            result = coordinator.receive_round1(
+                participant_id, self.session["round1_wires"][participant_id]
+            )
+            if result is not None:
+                transcript = result
+        return transcript
+
+    def crafted_transcript_for(self, endpoint):
+        """Honest transcript carrying this fresh endpoint's own round 1.
+
+        The other entries are the fixture broadcasts (same injected
+        coefficients, so the same commitments and shares); only the
+        endpoint's own entry is replaced, because its proof nonce --
+        and therefore its round 1 wire -- is fresh.
+        """
+        messages = []
+        for participant_id in PARTICIPANT_IDS:
+            if participant_id == endpoint.participant_id:
+                wire = endpoint.round1_wire()
+            else:
+                wire = self.session["round1_wires"][participant_id]
+            decoded = decode_message(wire)
+            messages.append(
+                dkg_transport._commitment_message_from_payload(
+                    participant_id, decoded["payload"]
+                )
+            )
+        return encode_round1_transcript(
+            self.session["session_id"], "normal", SET_DIGEST, messages
+        )
+
+    def endpoint_with_transcript(self, participant_id):
+        endpoint = self.fresh_endpoint(participant_id)
+        endpoint.round1_wire()
+        self.assertTrue(
+            endpoint.receive_transcript(self.crafted_transcript_for(endpoint))
+        )
+        return endpoint
+
+
+class HappyPathTests(DkgTransportFixture):
+    def test_normal_5_of_7_over_wire_bytes_only(self):
+        run = self.session
+        coordinator = run["coordinator"]
+        self.assertEqual(coordinator.state, "complete")
+        self.assertEqual(coordinator.missing_participants, ())
+        # Transcript only issued on the last round 1 broadcast.
+        for participant_id in PARTICIPANT_IDS[:-1]:
+            self.assertIsNone(run["round1_returns"][participant_id])
+        self.assertEqual(
+            run["round1_returns"][7], run["transcript_wire"]
+        )
+        transcript = decode_message(run["transcript_wire"])
+        self.assertEqual(transcript["type"], "round1_transcript")
+        self.assertEqual(transcript["tier"], "normal")
+        self.assertEqual(transcript["threshold"], 5)
+        self.assertEqual(transcript["participant_count"], 7)
+        self.assertEqual(
+            transcript["participant_set_digest"], SET_DIGEST.hex()
+        )
+        self.assertEqual(
+            [e["participant_id"] for e in transcript["payload"]["entries"]],
+            list(PARTICIPANT_IDS),
+        )
+        entries = [
+            dkg_transport._commitment_message_from_payload(
+                entry["participant_id"], entry
+            )
+            for entry in transcript["payload"]["entries"]
+        ]
+        self.assertEqual(
+            transcript["payload"]["transcript_digest"],
+            transcript_digest(
+                run["session_id"], "normal", SET_DIGEST, entries
+            ).hex(),
+        )
+        self.assertEqual(
+            coordinator.transcript_digest.hex(),
+            transcript["payload"]["transcript_digest"],
+        )
+        self.assertTrue(all(run["transcript_returns"].values()))
+        self.assertTrue(all(run["share_returns"].values()))
+        # Deliveries route to the addressed recipient; only the last
+        # routed share completes the session.
+        for (sender_id, recipient_id), delivery in run["deliveries"].items():
+            self.assertEqual(delivery.recipient_id, recipient_id)
+            self.assertEqual(
+                delivery.wire, run["share_wires"][sender_id][recipient_id]
+            )
+            self.assertEqual(
+                delivery.session_complete,
+                (sender_id, recipient_id) == (7, 7),
+            )
+        # The coordinator retained only share wire hashes.
+        self.assertEqual(len(coordinator.share_hashes), 49)
+        for (sender_id, recipient_id), wire_hash in (
+            coordinator.share_hashes.items()
+        ):
+            self.assertEqual(
+                wire_hash,
+                hashlib.sha256(
+                    run["share_wires"][sender_id][recipient_id]
+                ).digest(),
+            )
+        # Every participant derives identical public parameters and
+        # the same share as the in-process DKG with the same
+        # injected coefficients.
+        public = run["finalized"][1][1]
+        for participant_id in PARTICIPANT_IDS:
+            share, derived = run["finalized"][participant_id]
+            self.assertEqual(derived, public)
+            self.assertEqual(derived, self.in_process.public)
+            self.assertEqual(share, self.in_process.share(participant_id))
+            self.assertTrue(run["endpoints"][participant_id].is_finalized)
+        # The resulting shares sign through the FROST path and the
+        # aggregate is an ordinary BIP340 signature.
+        setup = DkgResult(
+            public=public,
+            shares=tuple(
+                run["finalized"][participant_id][0]
+                for participant_id in PARTICIPANT_IDS
+            ),
+        )
+        signature = threshold_sign(
+            setup, (1, 2, 3, 4, 5), MESSAGE_HASH,
+            nonce_pairs=nonce_pairs(71, (1, 2, 3, 4, 5)),
+        )
+        self.assertTrue(
+            bip340.schnorr_verify(public.group_pubkey, MESSAGE_HASH, signature)
+        )
+
+    def test_share_plaintext_and_transport_secrets_never_on_wire(self):
+        for sender_id in PARTICIPANT_IDS:
+            for recipient_id in PARTICIPANT_IDS:
+                wire = self.session["share_wires"][sender_id][recipient_id]
+                value = share_value(NORMAL_COEFFICIENTS, sender_id, recipient_id)
+                self.assertNotIn(value.to_bytes(32, "big"), wire)
+                self.assertNotIn(f"{value:064x}".encode(), wire)
+                payload = decode_message(wire)["payload"]
+                self.assertEqual(
+                    set(payload), {"ephemeral_pubkey", "ciphertext", "mac"}
+                )
+        for participant_id in PARTICIPANT_IDS:
+            secret = TRANSPORT_SECRETS[participant_id]
+            for wire in (
+                self.session["round1_wires"][participant_id],
+                self.session["share_wires"][participant_id][participant_id],
+            ):
+                self.assertNotIn(secret.to_bytes(32, "big"), wire)
+                self.assertNotIn(f"{secret:064x}".encode(), wire)
+        # The coordinator's retained state holds no share plaintext.
+        retained = repr(self.session["coordinator"].share_hashes)
+        for sender_id in PARTICIPANT_IDS:
+            value = share_value(NORMAL_COEFFICIENTS, sender_id, 1)
+            self.assertNotIn(f"{value:064x}", retained)
+
+    def test_default_random_transport_keys_and_share_encryption(self):
+        secret_a, pubkey_a = generate_transport_keypair()
+        secret_b, pubkey_b = generate_transport_keypair()
+        self.assertNotEqual(secret_a, secret_b)
+        self.assertEqual(transport_pubkey_from_secret(secret_a), pubkey_a)
+        # A large, random-looking share value under a fresh ephemeral
+        # secret (the production default path) round-trips and never
+        # appears in plaintext; the wrong transport secret fails MAC.
+        value = int.from_bytes(
+            hashlib.sha256(b"SATD transport encryption fixture").digest(),
+            "big",
+        ) % (frost._N - 1) + 1
+        import secrets as secrets_module
+
+        wire = dkg_transport._encrypt_share_value(
+            value,
+            session_id=session_id("encryption"),
+            tier="normal",
+            set_digest=SET_DIGEST,
+            sender_id=1,
+            recipient_id=2,
+            recipient_pubkey=pubkey_b,
+            ephemeral_secret=secrets_module.randbelow(frost._N - 1) + 1,
+        )
+        self.assertNotIn(value.to_bytes(32, "big"), wire)
+        self.assertNotIn(f"{value:064x}".encode(), wire)
+        message = decode_message(wire)
+        self.assertEqual(
+            dkg_transport._decrypt_share_message(
+                message, transport_secret=secret_b, recipient_pubkey=pubkey_b
+            ),
+            value,
+        )
+        with self.assertRaises(MessageRejected):
+            dkg_transport._decrypt_share_message(
+                message, transport_secret=secret_a, recipient_pubkey=pubkey_b
+            )
+
+    def test_exact_duplicates_idempotent_including_after_completion(self):
+        coordinator = self.fresh_coordinator()
+        transcript = self.drive_coordinator_to_round2(coordinator)
+        self.assertEqual(transcript, self.session["transcript_wire"])
+        # Exact duplicate round 1 after round 2 opens: same transcript.
+        self.assertEqual(
+            coordinator.receive_round1(1, self.session["round1_wires"][1]),
+            transcript,
+        )
+        for sender_id in PARTICIPANT_IDS:
+            for recipient_id in PARTICIPANT_IDS:
+                coordinator.receive_share(
+                    sender_id,
+                    self.session["share_wires"][sender_id][recipient_id],
+                )
+        self.assertEqual(coordinator.state, "complete")
+        duplicate = coordinator.receive_share(
+            1, self.session["share_wires"][1][2]
+        )
+        self.assertTrue(duplicate.session_complete)
+        self.assertEqual(duplicate.recipient_id, 2)
+        # Conflicting duplicates after completion are rejected and
+        # cannot un-route shares or change the completed state.
+        conflicting_share = mutate_wire(
+            self.session["share_wires"][1][2],
+            lambda m: m["payload"].__setitem__(
+                "ciphertext", "00" * 32
+            ),
+        )
+        with self.assertRaises(MessageRejected):
+            coordinator.receive_share(1, conflicting_share)
+        rival_round1 = self.fresh_endpoint(1).round1_wire()
+        with self.assertRaises(MessageRejected):
+            coordinator.receive_round1(1, rival_round1)
+        self.assertEqual(coordinator.state, "complete")
+
+    def test_participant_set_digest_binds_ids_and_transport_keys(self):
+        self.assertEqual(participant_set_digest(TRANSPORT_PUBKEYS), SET_DIGEST)
+        altered = dict(TRANSPORT_PUBKEYS)
+        altered[7] = transport_pubkey_from_secret(0x5EED_9999)
+        self.assertNotEqual(participant_set_digest(altered), SET_DIGEST)
+        with self.assertRaises(DkgTransportError):
+            participant_set_digest({1: TRANSPORT_PUBKEYS[1]})
+
+
+class CoordinatorRejectionTests(DkgTransportFixture):
+    """Rejected junk must not disturb (or abort) the session."""
+
+    def test_misbound_sender_and_early_junk_rejected_then_honest(self):
+        coordinator = self.fresh_coordinator()
+        honest = self.session["round1_wires"][1]
+        cases = [
+            # Replay from another session.
+            (1, mutate_wire(
+                honest,
+                lambda m: m.__setitem__(
+                    "session_id", session_id("elsewhere").hex()
+                ),
+            )),
+            # Cross-tier relabel (threshold follows the tier).
+            (1, mutate_wire(
+                honest,
+                lambda m: (m.__setitem__("tier", "fallback"),
+                           m.__setitem__("threshold", 4)),
+            )),
+            # Different participant set / transport keys.
+            (1, mutate_wire(
+                honest,
+                lambda m: m.__setitem__(
+                    "participant_set_digest", "11" * 32
+                ),
+            )),
+            # Claimed sender 1, transport-authenticated as participant 2.
+            (2, honest),
+            # Sender outside the participant set.
+            (8, mutate_wire(honest, lambda m: m.__setitem__("sender_id", 8))),
+        ]
+        for authenticated_id, wire in cases:
+            with self.assertRaises(MessageRejected):
+                coordinator.receive_round1(authenticated_id, wire)
+            self.assertEqual(coordinator.state, "collecting_round1")
+            self.assertEqual(
+                coordinator.missing_participants, PARTICIPANT_IDS
+            )
+        # A share before the transcript exists is early junk.
+        with self.assertRaises(MessageRejected):
+            coordinator.receive_share(1, self.session["share_wires"][1][2])
+        # A transcript sent to the coordinator is not accepted input.
+        with self.assertRaises(MessageRejected):
+            coordinator.receive(1, self.session["transcript_wire"])
+        self.assertEqual(coordinator.state, "collecting_round1")
+        # The honest broadcast is still accepted afterwards.
+        self.assertIsNone(coordinator.receive_round1(1, honest))
+        self.assertEqual(
+            coordinator.missing_participants, (2, 3, 4, 5, 6, 7)
+        )
+
+    def test_off_curve_ephemeral_share_rejected_then_honest(self):
+        coordinator = self.fresh_coordinator()
+        self.drive_coordinator_to_round2(coordinator)
+        bad_x = next(x for x in range(1, 1000) if bip340._lift_x(x) is None)
+        bad_wire = mutate_wire(
+            self.session["share_wires"][1][2],
+            lambda m: m["payload"].__setitem__(
+                "ephemeral_pubkey",
+                (b"\x02" + bad_x.to_bytes(32, "big")).hex(),
+            ),
+        )
+        with self.assertRaises(MessageRejected):
+            coordinator.receive_share(1, bad_wire)
+        self.assertEqual(coordinator.state, "collecting_round2")
+        self.assertIn((1, 2), coordinator.missing_share_pairs)
+        delivery = coordinator.receive_share(
+            1, self.session["share_wires"][1][2]
+        )
+        self.assertEqual(delivery.recipient_id, 2)
+        self.assertNotIn((1, 2), coordinator.missing_share_pairs)
+        # A share to a recipient outside the set is rejected too.
+        with self.assertRaises(MessageRejected):
+            coordinator.receive_share(
+                1,
+                mutate_wire(
+                    self.session["share_wires"][1][2],
+                    lambda m: m.__setitem__("recipient_id", 8),
+                ),
+            )
+        self.assertEqual(coordinator.state, "collecting_round2")
+
+    def test_constructor_validation(self):
+        sid = self.session["session_id"]
+        duplicate_keys = dict(TRANSPORT_PUBKEYS)
+        duplicate_keys[7] = duplicate_keys[6]
+        bad_x = next(x for x in range(1, 1000) if bip340._lift_x(x) is None)
+        off_curve = dict(TRANSPORT_PUBKEYS)
+        off_curve[7] = b"\x02" + bad_x.to_bytes(32, "big")
+        missing = {k: v for k, v in TRANSPORT_PUBKEYS.items() if k != 7}
+        for pubkeys in (duplicate_keys, off_curve, missing):
+            with self.assertRaises(DkgTransportError):
+                DkgCoordinator("normal", sid, pubkeys, deadline=2_000.0)
+        with self.assertRaises(DkgTransportError):  # unknown tier
+            DkgCoordinator("extreme", sid, TRANSPORT_PUBKEYS, deadline=2_000.0)
+        with self.assertRaises(DkgTransportError):  # short session id
+            DkgCoordinator(
+                "normal", b"short", TRANSPORT_PUBKEYS, deadline=2_000.0
+            )
+        with self.assertRaises(DkgTransportError):  # secret/key mismatch
+            DkgParticipantEndpoint(
+                1, "normal", sid, TRANSPORT_PUBKEYS,
+                TRANSPORT_SECRETS[2],
+                coefficients=NORMAL_COEFFICIENTS[0],
+            )
+        with self.assertRaises(DkgTransportError):  # not a participant
+            DkgParticipantEndpoint(
+                8, "normal", sid, TRANSPORT_PUBKEYS,
+                TRANSPORT_SECRETS[1],
+                coefficients=NORMAL_COEFFICIENTS[0],
+            )
+
+
+class CoordinatorAbortTests(DkgTransportFixture):
+    """Attributable misbehavior aborts, naming the participant."""
+
+    def test_equivocating_round1_aborts_naming_participant(self):
+        coordinator = self.fresh_coordinator()
+        self.assertIsNone(
+            coordinator.receive_round1(1, self.session["round1_wires"][1])
+        )
+        self.assertIsNone(
+            coordinator.receive_round1(1, self.session["round1_wires"][1])
+        )
+        rival = self.fresh_endpoint(1).round1_wire()
+        self.assertNotEqual(rival, self.session["round1_wires"][1])
+        with self.assertRaises(SessionAborted) as caught:
+            coordinator.receive_round1(1, rival)
+        self.assertEqual(caught.exception.participant_id, 1)
+        self.assertEqual(coordinator.state, "aborted")
+        self.assertEqual(coordinator.culprit_participant_id, 1)
+        self.assertIsNone(coordinator.transcript_wire)
+        with self.assertRaises(MessageRejected):
+            coordinator.receive_round1(2, self.session["round1_wires"][2])
+
+    def test_invalid_round1_aborts_naming_participant(self):
+        # Invalid proof of knowledge (response tampered).
+        coordinator = self.fresh_coordinator()
+        decoded = decode_message(self.session["round1_wires"][2])
+        response = int(decoded["payload"]["proof"]["response"], 16)
+        bad_proof = mutate_wire(
+            self.session["round1_wires"][2],
+            lambda m: m["payload"]["proof"].__setitem__(
+                "response", f"{response + 1:064x}"
+            ),
+        )
+        with self.assertRaises(SessionAborted) as caught:
+            coordinator.receive_round1(2, bad_proof)
+        self.assertEqual(caught.exception.participant_id, 2)
+        self.assertEqual(coordinator.state, "aborted")
+        # Wrong commitment count for the tier threshold.
+        coordinator = self.fresh_coordinator()
+        short = mutate_wire(
+            self.session["round1_wires"][3],
+            lambda m: m["payload"].__setitem__(
+                "commitments", m["payload"]["commitments"][:4]
+            ),
+        )
+        with self.assertRaises(SessionAborted) as caught:
+            coordinator.receive_round1(3, short)
+        self.assertEqual(caught.exception.participant_id, 3)
+        self.assertEqual(coordinator.state, "aborted")
+        # Off-curve commitment point.
+        coordinator = self.fresh_coordinator()
+        bad_x = next(x for x in range(1, 1000) if bip340._lift_x(x) is None)
+
+        def break_commitment(message):
+            message["payload"]["commitments"][1] = (
+                b"\x02" + bad_x.to_bytes(32, "big")
+            ).hex()
+
+        with self.assertRaises(SessionAborted) as caught:
+            coordinator.receive_round1(
+                4, mutate_wire(self.session["round1_wires"][4], break_commitment)
+            )
+        self.assertEqual(caught.exception.participant_id, 4)
+        self.assertEqual(coordinator.state, "aborted")
+
+    def test_equivocating_share_aborts_naming_sender(self):
+        coordinator = self.fresh_coordinator()
+        self.drive_coordinator_to_round2(coordinator)
+        honest = self.session["share_wires"][1][2]
+        delivery = coordinator.receive_share(1, honest)
+        self.assertFalse(delivery.session_complete)
+        # Exact duplicate is idempotent...
+        self.assertEqual(coordinator.receive_share(1, honest), delivery)
+        # ...but a second, different ciphertext to the same recipient
+        # from the authenticated sender aborts.
+        conflicting = mutate_wire(
+            honest,
+            lambda m: m["payload"].__setitem__(
+                "ciphertext",
+                f"{int(m['payload']['ciphertext'], 16) ^ 1:064x}",
+            ),
+        )
+        with self.assertRaises(SessionAborted) as caught:
+            coordinator.receive_share(1, conflicting)
+        self.assertEqual(caught.exception.participant_id, 1)
+        self.assertEqual(coordinator.state, "aborted")
+        self.assertEqual(coordinator.culprit_participant_id, 1)
+
+
+class DeadlineTests(DkgTransportFixture):
+    def test_dropout_in_round1_expires_naming_missing(self):
+        clock = FakeClock()
+        coordinator = self.fresh_coordinator(clock=clock, deadline=1_060.0)
+        for participant_id in PARTICIPANT_IDS[:-1]:
+            coordinator.receive_round1(
+                participant_id, self.session["round1_wires"][participant_id]
+            )
+        clock.now = 1_061.0
+        with self.assertRaises(MessageRejected):
+            coordinator.receive_round1(7, self.session["round1_wires"][7])
+        self.assertEqual(coordinator.state, "expired")
+        self.assertEqual(coordinator.missing_participants, (7,))
+        self.assertIn("7", coordinator.failure_reason)
+        self.assertIsNone(coordinator.transcript_wire)
+
+    def test_dropout_in_round2_expires_naming_missing(self):
+        clock = FakeClock()
+        coordinator = self.fresh_coordinator(clock=clock, deadline=1_060.0)
+        self.drive_coordinator_to_round2(coordinator)
+        for recipient_id in PARTICIPANT_IDS:
+            coordinator.receive_share(
+                1, self.session["share_wires"][1][recipient_id]
+            )
+        coordinator.receive_share(2, self.session["share_wires"][2][1])
+        clock.now = 2_000.0
+        self.assertTrue(coordinator.check_expiry())
+        self.assertEqual(coordinator.state, "expired")
+        self.assertEqual(
+            coordinator.missing_participants, (2, 3, 4, 5, 6, 7)
+        )
+        self.assertIn((2, 7), coordinator.missing_share_pairs)
+        self.assertIn((7, 1), coordinator.missing_share_pairs)
+        self.assertNotIn((1, 1), coordinator.missing_share_pairs)
+        self.assertIn("round 2", coordinator.failure_reason)
+
+
+class EndpointTests(DkgTransportFixture):
+    def test_forged_transcript_refused_without_burn_then_honest(self):
+        endpoint = self.fresh_endpoint(3)
+        # Transcript before publishing round 1: refused.
+        with self.assertRaises(MessageRejected):
+            endpoint.receive_transcript(self.session["transcript_wire"])
+        endpoint.round1_wire()
+        crafted = self.crafted_transcript_for(endpoint)
+        cases = [
+            # Fixture transcript: own commitment substituted (fresh
+            # proof nonce), so the own-commitment check refuses it.
+            self.session["transcript_wire"],
+            # Tampered transcript digest.
+            mutate_wire(
+                crafted,
+                lambda m: m["payload"].__setitem__(
+                    "transcript_digest", "00" * 32
+                ),
+            ),
+            # Wrong session binding.
+            mutate_wire(
+                crafted,
+                lambda m: m.__setitem__(
+                    "session_id", session_id("elsewhere").hex()
+                ),
+            ),
+        ]
+        # An entry with an invalid proof of knowledge, digest
+        # recomputed to match the forged entries.
+        messages = []
+        for participant_id in PARTICIPANT_IDS:
+            wire = (
+                endpoint.round1_wire()
+                if participant_id == 3
+                else self.session["round1_wires"][participant_id]
+            )
+            decoded = decode_message(wire)
+            message = dkg_transport._commitment_message_from_payload(
+                participant_id, decoded["payload"]
+            )
+            if participant_id == 4:
+                from dataclasses import replace
+
+                message = replace(
+                    message,
+                    proof=replace(
+                        message.proof,
+                        response=message.proof.response + 1,
+                    ),
+                )
+            messages.append(message)
+        cases.append(
+            encode_round1_transcript(
+                self.session["session_id"], "normal", SET_DIGEST, messages
+            )
+        )
+        for wire in cases:
+            with self.assertRaises(MessageRejected):
+                endpoint.receive_transcript(wire)
+            self.assertFalse(endpoint.has_accepted_transcript)
+            self.assertFalse(endpoint.has_produced_shares)
+        # The honest transcript is still accepted and shares are
+        # produced only now.
+        self.assertTrue(endpoint.receive_transcript(crafted))
+        self.assertFalse(endpoint.receive_transcript(crafted))
+        share_wires = endpoint.produce_share_wires(ephemeral_secrets(3))
+        self.assertEqual(set(share_wires), set(PARTICIPANT_IDS))
+        # A different second transcript is refused.
+        with self.assertRaises(MessageRejected):
+            endpoint.receive_transcript(self.session["transcript_wire"])
+
+    def test_share_junk_rejected_then_honest_shares_finalize(self):
+        endpoint = self.endpoint_with_transcript(2)
+        honest = self.session["share_wires"][1][2]
+        cases = [
+            # Addressed to another recipient.
+            (1, self.session["share_wires"][1][3], MessageRejected),
+            # Transport-authenticated sender mismatch.
+            (3, honest, MessageRejected),
+            # Replay from another session.
+            (1, mutate_wire(
+                honest,
+                lambda m: m.__setitem__(
+                    "session_id", session_id("elsewhere").hex()
+                ),
+            ), MessageRejected),
+            # Cross-tier relabel.
+            (1, mutate_wire(
+                honest,
+                lambda m: (m.__setitem__("tier", "fallback"),
+                           m.__setitem__("threshold", 4)),
+            ), MessageRejected),
+            # Tampered ciphertext / MAC.
+            (1, mutate_wire(
+                honest,
+                lambda m: m["payload"].__setitem__(
+                    "ciphertext",
+                    f"{int(m['payload']['ciphertext'], 16) ^ 1:064x}",
+                ),
+            ), MessageRejected),
+            (1, mutate_wire(
+                honest,
+                lambda m: m["payload"].__setitem__("mac", "00" * 32),
+            ), MessageRejected),
+            # Sender outside the participant set.
+            (8, mutate_wire(
+                honest, lambda m: m.__setitem__("sender_id", 8)
+            ), MessageRejected),
+        ]
+        for authenticated_id, wire, error in cases:
+            with self.assertRaises(error):
+                endpoint.receive_share(authenticated_id, wire)
+            self.assertEqual(
+                endpoint.missing_share_senders, PARTICIPANT_IDS
+            )
+            self.assertFalse(endpoint.is_aborted)
+        # A plaintext-looking share field is not in the schema at all.
+        plaintext = json.loads(json.dumps(decode_message(honest)))
+        plaintext["payload"]["value"] = f"{12345:064x}"
+        with self.assertRaises(WireError):
+            endpoint.receive_share(
+                1,
+                json.dumps(
+                    plaintext, sort_keys=True, separators=(",", ":")
+                ).encode(),
+            )
+        # Honest shares still arrive and finalize to the fixture share.
+        for sender_id in PARTICIPANT_IDS:
+            self.assertTrue(
+                endpoint.receive_share(
+                    sender_id, self.session["share_wires"][sender_id][2]
+                )
+            )
+        self.assertFalse(endpoint.receive_share(1, honest))
+        share, public = endpoint.finalize()
+        self.assertEqual(share, self.session["finalized"][2][0])
+        self.assertEqual(public, self.session["finalized"][2][1])
+        with self.assertRaises(MessageRejected):
+            endpoint.finalize()
+
+    def test_finalize_missing_shares_named_and_not_burned(self):
+        endpoint = self.endpoint_with_transcript(4)
+        for sender_id in PARTICIPANT_IDS[:-1]:
+            endpoint.receive_share(
+                sender_id, self.session["share_wires"][sender_id][4]
+            )
+        with self.assertRaises(MessageRejected) as caught:
+            endpoint.finalize()
+        self.assertIn("7", str(caught.exception))
+        self.assertFalse(endpoint.is_finalized)
+        endpoint.receive_share(7, self.session["share_wires"][7][4])
+        share, public = endpoint.finalize()
+        self.assertEqual(share, self.session["finalized"][4][0])
+        self.assertEqual(public, self.session["finalized"][4][1])
+
+    def test_equivocating_mac_valid_share_aborts_endpoint(self):
+        endpoint = self.endpoint_with_transcript(5)
+        endpoint.receive_share(1, self.session["share_wires"][1][5])
+        conflicting = dkg_transport._encrypt_share_value(
+            999_983,
+            session_id=self.session["session_id"],
+            tier="normal",
+            set_digest=SET_DIGEST,
+            sender_id=1,
+            recipient_id=5,
+            recipient_pubkey=TRANSPORT_PUBKEYS[5],
+            ephemeral_secret=0xE999_0001,
+        )
+        with self.assertRaises(SessionAborted) as caught:
+            endpoint.receive_share(1, conflicting)
+        self.assertEqual(caught.exception.participant_id, 1)
+        self.assertTrue(endpoint.is_aborted)
+        self.assertEqual(endpoint.culprit_participant_id, 1)
+        with self.assertRaises(MessageRejected):
+            endpoint.finalize()
+        with self.assertRaises(MessageRejected):
+            endpoint.produce_share_wires(ephemeral_secrets(5))
+
+    def test_bad_feldman_share_aborts_finalize_naming_sender(self):
+        endpoint = self.endpoint_with_transcript(6)
+        bad_share = dkg_transport._encrypt_share_value(
+            999_979,
+            session_id=self.session["session_id"],
+            tier="normal",
+            set_digest=SET_DIGEST,
+            sender_id=2,
+            recipient_id=6,
+            recipient_pubkey=TRANSPORT_PUBKEYS[6],
+            ephemeral_secret=0xE999_0002,
+        )
+        for sender_id in PARTICIPANT_IDS:
+            wire = (
+                bad_share
+                if sender_id == 2
+                else self.session["share_wires"][sender_id][6]
+            )
+            self.assertTrue(endpoint.receive_share(sender_id, wire))
+        with self.assertRaises(DkgAbortError) as caught:
+            endpoint.finalize()
+        self.assertEqual(caught.exception.participant_id, 2)
+
+    def test_share_production_gating_and_caching(self):
+        endpoint = self.fresh_endpoint(7)
+        with self.assertRaises(MessageRejected):
+            endpoint.produce_share_wires(ephemeral_secrets(7))
+        with self.assertRaises(MessageRejected):
+            endpoint.receive_share(1, self.session["share_wires"][1][7])
+        endpoint.round1_wire()
+        endpoint.receive_transcript(self.crafted_transcript_for(endpoint))
+        with self.assertRaises(DkgTransportError):
+            endpoint.produce_share_wires({1: 12345})
+        duplicate_ephemeral = ephemeral_secrets(7)
+        duplicate_ephemeral[2] = duplicate_ephemeral[1]
+        with self.assertRaises(DkgTransportError):
+            endpoint.produce_share_wires(duplicate_ephemeral)
+        self.assertFalse(endpoint.has_produced_shares)
+        share_wires = endpoint.produce_share_wires(ephemeral_secrets(7))
+        # Retransmission is byte-identical, even if different
+        # ephemeral secrets are offered: re-encryption would look
+        # like equivocation.
+        self.assertEqual(
+            endpoint.produce_share_wires(ephemeral_secrets(8)), share_wires
+        )
+
+
+class WireCodecTests(DkgTransportFixture):
+    def test_canonical_roundtrip(self):
+        for wire in (
+            self.session["round1_wires"][1],
+            self.session["transcript_wire"],
+            self.session["share_wires"][1][2],
+        ):
+            self.assertEqual(encode_message(decode_message(wire)), wire)
+            spaced = json.dumps(decode_message(wire), sort_keys=True).encode()
+            with self.assertRaises(WireError):
+                decode_message(spaced)
+
+    def test_malformed_wire_bytes_fail_closed(self):
+        wire = self.session["round1_wires"][1]
+        honest = decode_message(wire)
+        share = decode_message(self.session["share_wires"][1][2])
+        transcript = decode_message(self.session["transcript_wire"])
+        cases = {}
+        unknown = dict(honest, surprise=1)
+        cases["unknown field"] = json.dumps(
+            unknown, sort_keys=True, separators=(",", ":")
+        ).encode()
+        missing = {k: v for k, v in honest.items() if k != "tier"}
+        cases["missing field"] = json.dumps(
+            missing, sort_keys=True, separators=(",", ":")
+        ).encode()
+        cases["duplicate key"] = b'{"version":1,' + wire[1:]
+        cases["trailing data"] = wire + b"{}"
+        cases["trailing space"] = wire + b" "
+        cases["float version"] = wire.replace(b'"version":1', b'"version":1.0')
+        cases["float threshold"] = wire.replace(
+            b'"threshold":5', b'"threshold":5.0'
+        )
+        bad_hex = json.loads(json.dumps(honest))
+        bad_hex["session_id"] = "zz" * 32
+        cases["bad hex"] = json.dumps(
+            bad_hex, sort_keys=True, separators=(",", ":")
+        ).encode()
+        upper = json.loads(json.dumps(honest))
+        upper["session_id"] = "AB" * 32
+        cases["uppercase hex"] = json.dumps(
+            upper, sort_keys=True, separators=(",", ":")
+        ).encode()
+        wrong_threshold = json.loads(json.dumps(honest))
+        wrong_threshold["threshold"] = 4
+        cases["threshold/tier mismatch"] = json.dumps(
+            wrong_threshold, sort_keys=True, separators=(",", ":")
+        ).encode()
+        wrong_count = json.loads(json.dumps(honest))
+        wrong_count["participant_count"] = 6
+        cases["participant count"] = json.dumps(
+            wrong_count, sort_keys=True, separators=(",", ":")
+        ).encode()
+        plaintext = json.loads(json.dumps(share))
+        plaintext["payload"]["value"] = "00" * 32
+        cases["plaintext share field"] = json.dumps(
+            plaintext, sort_keys=True, separators=(",", ":")
+        ).encode()
+        unsorted = json.loads(json.dumps(transcript))
+        unsorted["payload"]["entries"] = list(
+            reversed(unsorted["payload"]["entries"])
+        )
+        cases["unsorted transcript entries"] = json.dumps(
+            unsorted, sort_keys=True, separators=(",", ":")
+        ).encode()
+        cases["not json"] = b"round1 please"
+        cases["empty"] = b""
+        coordinator = self.fresh_coordinator()
+        for name, blob in cases.items():
+            with self.assertRaises(WireError, msg=name):
+                decode_message(blob)
+            with self.assertRaises(WireError, msg=name):
+                coordinator.receive_round1(1, blob)
+            self.assertEqual(
+                coordinator.state, "collecting_round1", msg=name
+            )
+            self.assertEqual(
+                coordinator.missing_participants, PARTICIPANT_IDS, msg=name
+            )
+
+
+if __name__ == "__main__":
+    unittest.main()

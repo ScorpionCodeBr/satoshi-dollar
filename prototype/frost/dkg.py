@@ -23,9 +23,9 @@ the shape of the FROST DKG in RFC 9591):
 - Round 2 (point-to-point): participant i sends share f_i(k) to
   participant k, for every k including itself. In production these
   messages travel over authenticated, encrypted channels; here they
-  are explicit data structures exchanged in-process, so a later
-  transport layer can carry exactly these messages. This module
-  does no networking.
+  are explicit data structures, and ``dkg_transport.py`` carries
+  exactly these messages over wire bytes (round 2 encrypted to the
+  recipient's transport key). This module does no networking.
 - Finalize: each participant verifies every received share against
   the sender's commitments (Feldman check, ``frost.verify_share``),
   sums the shares into its final share s_k = sum_i f_i(k), and
@@ -54,10 +54,12 @@ others derived and break threshold semantics. What this prototype
 does not implement: complaint/disqualification rounds (a recipient
 that falsely claims a bad share cannot be adjudicated here -- the
 abort assumes the reporting participant is honest, which the
-in-process simulation guarantees and a real deployment must not),
-authenticated transport, a coordinator, or dropout recovery. A
-failed DKG restarts from scratch with fresh polynomials; shares and
-proof nonces from an aborted run must never be reused.
+in-process simulation guarantees and a real deployment must not)
+or dropout recovery; ``dkg_transport.py`` adds the wire/session
+layer over an abstract authenticated transport, with the same
+unadjudicated-complaint limit. A failed DKG restarts from scratch
+with fresh polynomials; shares and proof nonces from an aborted
+run must never be reused.
 
 Randomness: coefficients and proof nonces come from ``secrets`` by
 default. An explicit ``seed`` parameter derives them deterministically
@@ -86,6 +88,7 @@ __all__ = [
     "CommitmentMessage",
     "ShareMessage",
     "DkgParticipant",
+    "verify_commitment_message",
     "DkgResult",
     "run_dkg",
     "generate_tier_dkgs",
@@ -217,6 +220,68 @@ def _share_matches_commitments(recipient_id: int, value: int, commitments) -> bo
         )
         power = power * recipient_id % _N
     return expected is not None and _bip340._point_mul(value) == expected
+
+
+def verify_commitment_message(message: CommitmentMessage, threshold: int) -> None:
+    """Verify one round 1 message standalone; abort naming its sender.
+
+    Checks the commitment count against ``threshold``, that every
+    commitment is a valid curve point, and the Schnorr proof of
+    knowledge of the constant term (z*G == R + c*C_0). This is the
+    receipt-time check a transport/coordinator layer runs on each
+    broadcast before accepting it into a transcript, and the same
+    check ``DkgParticipant.finalize`` runs over the full round 1 set:
+    one implementation, so the two can never disagree. All inputs
+    are public data, so the memoized public multiplication applies.
+    Raises ``DkgAbortError`` naming ``message.sender_id`` on any
+    failure; returns None on success.
+    """
+    if not isinstance(message, CommitmentMessage):
+        raise FrostError("commitment message must be a CommitmentMessage value")
+    sender_id = message.sender_id
+    if not frost._is_int(sender_id) or not 1 <= sender_id < _N:
+        raise FrostError("commitment sender_id must be an integer in [1, n-1]")
+    if not isinstance(message.commitments, tuple) or \
+            len(message.commitments) != threshold:
+        got = (
+            len(message.commitments)
+            if isinstance(message.commitments, (tuple, list))
+            else type(message.commitments).__name__
+        )
+        raise DkgAbortError(
+            sender_id,
+            f"expected {threshold} coefficient commitments, got {got}",
+        )
+    for j, encoded in enumerate(message.commitments):
+        try:
+            _decode_public_point(encoded)
+        except FrostError as exc:
+            raise DkgAbortError(
+                sender_id, f"commitment C_{j} of participant {sender_id}: {exc}"
+            ) from exc
+    proof = message.proof
+    if not isinstance(proof, ProofOfKnowledge):
+        raise DkgAbortError(sender_id, "missing proof of knowledge")
+    try:
+        nonce_point = _decode_public_point(proof.nonce_commitment)
+        constant_point = _decode_public_point(message.commitments[0])
+    except FrostError as exc:
+        raise DkgAbortError(sender_id, str(exc)) from exc
+    if not frost._is_int(proof.response) or not 0 <= proof.response < _N:
+        raise DkgAbortError(sender_id, "proof response out of range")
+    challenge = _pok_challenge(
+        sender_id, message.commitments[0], proof.nonce_commitment
+    )
+    if challenge == 0:
+        raise DkgAbortError(sender_id, "proof-of-knowledge challenge is zero")
+    lhs = frost._public_mul(proof.response, _bip340._G)
+    rhs = _bip340._point_add(
+        nonce_point, frost._public_mul(challenge, constant_point)
+    )
+    if lhs != rhs:
+        raise DkgAbortError(
+            sender_id, "proof of knowledge of constant term failed"
+        )
 
 
 class DkgParticipant:
@@ -379,51 +444,8 @@ class DkgParticipant:
             if participant_id not in by_sender:
                 raise DkgAbortError(participant_id, "missing commitment message")
         for sender_id in self._participant_ids:
-            message = by_sender[sender_id]
-            if not isinstance(message.commitments, tuple) or \
-                    len(message.commitments) != self._threshold:
-                raise DkgAbortError(
-                    sender_id,
-                    f"expected {self._threshold} coefficient commitments, "
-                    f"got {len(message.commitments)}",
-                )
-            for j, encoded in enumerate(message.commitments):
-                try:
-                    _decode_public_point(encoded)
-                except FrostError as exc:
-                    raise DkgAbortError(
-                        sender_id,
-                        f"commitment C_{j} of participant {sender_id}: {exc}",
-                    ) from exc
-            self._verify_proof(sender_id, message)
+            verify_commitment_message(by_sender[sender_id], self._threshold)
         return by_sender
-
-    def _verify_proof(self, sender_id: int, message: CommitmentMessage) -> None:
-        proof = message.proof
-        if not isinstance(proof, ProofOfKnowledge):
-            raise DkgAbortError(sender_id, "missing proof of knowledge")
-        try:
-            nonce_point = _decode_public_point(proof.nonce_commitment)
-            constant_point = _decode_public_point(message.commitments[0])
-        except FrostError as exc:
-            raise DkgAbortError(sender_id, str(exc)) from exc
-        if not frost._is_int(proof.response) or not 0 <= proof.response < _N:
-            raise DkgAbortError(sender_id, "proof response out of range")
-        challenge = _pok_challenge(
-            sender_id, message.commitments[0], proof.nonce_commitment
-        )
-        if challenge == 0:
-            raise DkgAbortError(sender_id, "proof-of-knowledge challenge is zero")
-        # z*G == R + c*C_0. All values are public, so the memoized
-        # public multiplication in frost.py applies.
-        lhs = frost._public_mul(proof.response, _bip340._G)
-        rhs = _bip340._point_add(
-            nonce_point, frost._public_mul(challenge, constant_point)
-        )
-        if lhs != rhs:
-            raise DkgAbortError(
-                sender_id, "proof of knowledge of constant term failed"
-            )
 
     def finalize(self, commitment_messages, share_messages):
         """Verify the transcript and derive (own Share, GroupPublic).

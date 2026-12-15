@@ -497,13 +497,27 @@ witnesses; that the oracle attested the CET's step remains the
   commitments and a proof of knowledge of its constant term, shares
   are verified against the sender's commitments, faulty
   contributions abort naming the participant, and no party ever
-  holds the group secret; each tier runs a separate DKG. It is
-  still not the production DKG: messages are exchanged in-process
-  (no authenticated DKG transport; the signing-session coordinator
-  below does not carry DKG messages), there is no
-  complaint/disqualification round to adjudicate a false bad-share
-  claim, and production requires an audited FROST implementation
-  (RFC 9591 ciphersuite) with its DKG and real transport.
+  holds the group secret; each tier runs a separate DKG.
+  `prototype/frost/dkg_transport.py` prototypes the DKG session
+  layer over wire bytes: a strict canonical codec binding session
+  id, tier, threshold, participant count, and a participant-set
+  digest over the participant ids and their transport public keys;
+  round 1 proofs of knowledge verified on receipt; round 2 shares
+  encrypted to the recipient's transport key (ephemeral ECDH,
+  HKDF-SHA256, encrypt-then-MAC -- a custom unaudited composition)
+  so the coordinator routes ciphertext it cannot decrypt and
+  retains only share hashes; identifiable abort on equivocation or
+  an invalid round 1; replayed/misbound junk rejected without
+  disturbing the session; deadline expiry naming missing
+  participants; and a participant endpoint that validates the
+  transcript (including its own published commitment) before
+  producing shares. It is still not the production DKG: sender
+  authentication is the abstract transport's job (mTLS/Noise in
+  production), there is no complaint/disqualification round to
+  adjudicate a false bad-share claim (the coordinator cannot
+  decrypt the share to check it), session state is in-memory, and
+  production requires an audited FROST implementation (RFC 9591
+  ciphersuite) with its DKG and real transport.
 - **Signing-session coordination (recorded 2026-12-15, from the
   local prototype).** `prototype/frost/coordinator.py` prototypes
   the session layer between the signing math and a transport: a
@@ -532,8 +546,8 @@ witnesses; that the oracle attested the CET's step remains the
   the round-2 digest themselves. Honest limit: this is coordination
   over an abstract authenticated transport, not a network protocol
   -- sender authentication (mTLS/Noise binding signer ids to
-  transport identities), DKG transport, and durable session state
-  remain deployment work, and the code is custom and unaudited.
+  transport identities) and durable session state remain
+  deployment work, and the code is custom and unaudited.
 - **Key rotation:** a new oracle set means a new `oracle_set_id` (new
   tier keys included) and new vaults only. Existing vaults keep the set
   they were created with. Rotation is a material change and requires a
