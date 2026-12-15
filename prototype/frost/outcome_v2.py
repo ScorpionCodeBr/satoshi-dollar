@@ -1,0 +1,1618 @@
+"""Phase 2 threshold outcome attestation for SATD (per tier).
+
+This module links the two signed objects of ``DLC_ORACLE_SPEC.md``
+sections 4.2/5.3 in their Phase 2 threshold form:
+
+- price evidence -- the attestation v2 of ``attestation_v2.py``,
+  FROST-signed under one tier group key (normal 5-of-7, stress
+  6-of-7, fallback 4-of-7); by itself it unlocks no CET;
+- outcome attestation -- a second FROST signature, under the same
+  tier key, over the outcome message of the nearest CET step to the
+  attested price. Its scalar ``s`` satisfies ``s*G == T(m)`` for the
+  step's adaptor point ``T(m) = R_m + e*P_tier``, so ``s`` adapts
+  exactly that step's CET in that tier's grid and no other.
+
+Announcement (pre-funding). FROST binding factors depend on the
+message *and* on the exact commitment list, so the group nonce
+``R_m`` of a step is only determined once the signing subset is
+fixed (spec section 5.1, per-outcome sessions). Each tier therefore
+announces, per vault, a **designated signer set** of exactly the
+tier threshold, fresh hiding+binding nonce pairs for those signers
+per CET step ``m`` in 0..300, and the derived per-step group nonce
+``R_m`` (x-only) and adaptor point ``T(m)`` (compressed), so every
+CET of the tier grid can be adaptor-signed before funding. The
+announcement commits to the ``oracle_set_id`` v2, the tier, the
+vault id, ``P0``, the designated set, and every step's nonce
+commitments, ``R_m``, and ``T(m)``.
+
+Honest consequence of the designated set: price-evidence signing
+keeps full threshold flexibility (any ``t`` of 7), but an outcome
+can only be signed by the announced set -- if one designated signer
+is unavailable at settlement, that tier's grid cannot be unlocked
+and the vault falls to another tier's grid or the refund path.
+Production must choose between this liveness trade, subset-indexed
+announcements/CET grids (21 normal, 7 stress, 35 fallback subsets),
+or another threshold-DLC construction; this prototype records the
+trade instead of hiding it. A larger designated set would be
+strictly worse (every announced signer must sign, since ``R_m`` is
+derived from the whole commitment list), so exactly ``t`` signers
+are announced.
+
+Outcome message v2. Phase 1 signs
+``SHA-256("SATD-DLC-OUTCOME-v1" || vault_id || step_be32 ||
+price_bps_be32)`` (``prototype/satd-oracle/oracle.py``, mirrored in
+``satd-vault/src/oracle.rs``). Those bytes cannot be reused here:
+they bind neither the tier, nor the oracle set, nor ``P0``, so the
+same message would be the outcome message of all three tier grids
+and of any oracle set that ever serves the vault -- tier separation
+would rest only on the keys differing, and a future key reuse or
+set rotation could replay an outcome across tiers/sets. Phase 2
+CET grids are new objects with no Phase 1 compatibility to keep,
+so the v2 message adds domain separation and the missing bindings
+while keeping the adaptor equations identical::
+
+    SHA-256("SATD-DLC-OUTCOME-v2" || 0x00 || oracle_set_id (32)
+            || tier || 0x00 || vault_id (32) || p0_cents_be64
+            || step_be32 || price_bps_be32)
+
+with ``e = H("BIP0340/challenge", R_x || P_tier_x || message)`` and
+``T(m) = R_m_even + e*P_tier`` exactly as in Phase 1 (``R_m_even``
+is the even-y lift of ``R_m``'s x-coordinate, which is what the
+FROST flip in ``frost.py`` makes the aggregate scalar satisfy).
+
+Grid math mirrors Phase 1 exactly: ``price_bps = 5000 + 50*m``,
+grid price ``(P0 * price_bps + 5000) // 10000`` (round-half-up),
+nearest step by ``oracle.nearest_cet_step``'s integer formula,
+including strict rejection one cent past either grid end. That
+formula rounds twice (price to bps, then bps to step), so the
+effective step boundary sits up to 0.5 bp of ``P0`` below the price
+midpoint between steps -- mirrored exactly, because the outcome
+step must match the CET the vault and ledger select
+(``satd-vault::cet::cet_for_price`` uses the same formula); removing
+the bias is a coordinated Phase 1 + Rust change, not an
+outcome-layer divergence. The tests cross-check this module's grid
+functions against the Phase 1 oracle module.
+
+Burn rules (two distinct burns, do not conflate them):
+
+- **Nonce burn, per (tier, vault, step).** A step's announced nonce
+  pairs sign at most once ever in the state object: two partials
+  under one pair leak the signer's share. The burn is recorded
+  before any partial is produced; if aggregation then fails, the
+  step stays burned without a release (a fresh announcement/vault
+  is the recovery, never a retry under the same pairs). Other
+  steps' pairs are cryptographically unaffected.
+- **Release burn, per announcement.** Once an outcome is released
+  for a tier/vault, a different outcome (another step, or the same
+  step at a different attested price) is refused: two released
+  outcomes for one vault are conflicting attestations (spec
+  section 5.4), even though only one CET can confirm. Re-requesting
+  the identical outcome (same tier/vault/``P0``/step/price, on
+  freshly verified price evidence) re-releases the recorded
+  outcome byte-identically without re-signing, so a lost evidence
+  file does not strand the vault -- the Phase 1 rule.
+
+Signing refuses before any partial exists when: the price evidence
+does not pass ``verify_attestation_v2`` against the pinned tier
+keys, this vault, and this ``P0``; the evidence tier differs from
+the announcement tier; the evidence is a ``default`` attestation
+(it authorizes the fund draw and has no CET step); the attested
+price has no grid step or its step was not announced; the setup is
+not the tier's pinned key/threshold; the signer set is below
+threshold, names a signer outside the tier setup, or differs from
+the designated announced set; or injected nonce pairs do not match
+the announced commitments. The fallback tier additionally inherits
+the section 5.5 gate through evidence verification (settlement
+only, opens at ``maturity_at + 72h`` with no quorum in the first
+24h) and the outcome records that instant as ``cet_locktime``.
+
+Honest limits:
+
+- **In-process prototype, no transport or coordinator.** The state
+  object holds every designated signer's nonce pairs for every
+  announced step in one process, and signing takes a collected
+  setup holding every share, exactly like ``attestation_v2.py``. A
+  deployment has each oracle hold only its own pairs/shares,
+  exchange round messages over authenticated channels, persist the
+  burn durably *before* releasing partials (Phase 1 fsyncs its
+  burn record; this in-memory state does not survive a restart),
+  and collect partials through a coordinator. None of that exists
+  here, and the burn is only as strong as this process's memory.
+- **Locktime and stress rules are not enforced by the signature.**
+  The fallback ``cet_locktime`` is enforced by the fallback CET
+  transaction's ``nLockTime`` on L1, not by the outcome signature;
+  an early-released fallback outcome scalar still cannot confirm
+  early, but this module's refusal to sign before the tier opens
+  is policy. Symmetrically the stress tier remains a
+  booking/policy rule, not an L1 gate: the normal grid exists and
+  5 colluding oracles could confirm it during a breaker (spec
+  section 5.1 enforceability limit).
+- **Custom prototype crypto, not audited, not for production**
+  (see ``README.md`` in this directory): production means an
+  audited FROST implementation (RFC 9591 ciphersuite) with its DKG
+  and real transport. Announcement derivation uses Jacobian
+  coordinates for *public* point arithmetic in this module (the
+  affine arithmetic in ``bip340.py`` would take minutes per tier
+  grid); it is cross-checked against ``bip340.py`` in the tests,
+  is not constant-time, and signing itself still runs through
+  ``frost.Signer``/``frost.aggregate`` unchanged.
+- **Caller-supplied state.** Evidence verification judges
+  freshness, breaker, maturity, and quorum against caller-passed
+  values; the caller must supply wall time and authoritative vault
+  state, never attestation-claimed values.
+- **Freshness across announcements is the caller's duty.** One
+  state object enforces distinct nonce values within its own
+  announcement, but it cannot detect a pair reused across tiers,
+  vaults, or price-evidence signing; any such reuse can leak a
+  share (spec section 5.1). Default pairs come from ``secrets``;
+  injected pairs are a test fixture only.
+
+Signet/test design only: no mainnet, no real funds, no token.
+"""
+
+from __future__ import annotations
+
+import copy
+import hashlib
+import secrets
+import sys
+from collections.abc import Mapping
+from dataclasses import dataclass
+from pathlib import Path
+
+# Sibling modules, imported the same way attestation_v2.py imports
+# them: this directory for frost/attestation_v2, ../keeper for
+# threshold_policy. frost.py puts ../satd-oracle on the path.
+_HERE = Path(__file__).resolve().parent
+for _path in (_HERE, _HERE.parent / "keeper"):
+    if str(_path) not in sys.path:
+        sys.path.insert(0, str(_path))
+
+import attestation_v2  # noqa: E402
+import frost  # noqa: E402
+import threshold_policy  # noqa: E402
+
+_bip340 = frost.bip340
+
+__all__ = [
+    "OutcomeV2Error",
+    "OutcomeV2Verdict",
+    "StepAnnouncement",
+    "OutcomeAnnouncement",
+    "OutcomeV2State",
+    "cet_grid_price_cents",
+    "price_bps_for_step",
+    "nearest_cet_step",
+    "outcome_message_v2",
+    "adaptor_point_v2",
+    "create_outcome_announcement",
+    "outcome_announcement_from_dict",
+    "sign_outcome_v2",
+    "verify_outcome_v2",
+    "CET_COUNT",
+    "CET_STEP_BPS",
+    "RANGE_MIN_BPS",
+    "OUTCOME_MESSAGE_TAG",
+]
+
+#: CET grid shape (spec section 4.2), mirroring the Phase 1 oracle.
+CET_COUNT = 301
+CET_STEP_BPS = 50
+RANGE_MIN_BPS = 5000
+RANGE_MAX_BPS = 20000
+
+#: Domain-separation tag of the v2 outcome message.
+OUTCOME_MESSAGE_TAG = "SATD-DLC-OUTCOME-v2"
+
+_HEX = frozenset("0123456789abcdefABCDEF")
+_P = _bip340._P
+_N = _bip340._N
+_G = _bip340._G
+
+
+class OutcomeV2Error(ValueError):
+    """An outcome rule or caller input was violated; nothing signed."""
+
+
+@dataclass(frozen=True)
+class OutcomeV2Verdict:
+    """Verification verdict on one v2 outcome attestation.
+
+    ``accepted`` is true only when the price evidence verifies, the
+    outcome binds the announcement's oracle set/tier/vault/``P0``,
+    the step is the nearest grid step of the attested price, the
+    group nonce and adaptor point match the announcement (and
+    recompute from its commitments), and the signature verifies
+    under the tier key with ``s*G == T(m)``.
+    """
+
+    accepted: bool
+    reason: str
+    detail: str = ""
+    tier: str | None = None
+    cet_step: int | None = None
+
+    @property
+    def reasons(self) -> tuple:
+        """The named reason(s) as a tuple (first failure wins)."""
+        return (self.reason,)
+
+
+def _is_int(value: object) -> bool:
+    return isinstance(value, int) and not isinstance(value, bool)
+
+
+def _is_hex(value: object, length: int) -> bool:
+    return (
+        isinstance(value, str)
+        and len(value) == length
+        and all(char in _HEX for char in value)
+    )
+
+
+# --- Grid math (mirrors prototype/satd-oracle/oracle.py exactly) ---
+
+
+def price_bps_for_step(step: int) -> int:
+    """Grid price of CET ``step`` in basis points of ``P0``."""
+    if not _is_int(step) or not 0 <= step < CET_COUNT:
+        raise OutcomeV2Error(f"CET step {step!r} outside 0..{CET_COUNT - 1}.")
+    return RANGE_MIN_BPS + step * CET_STEP_BPS
+
+
+def cet_grid_price_cents(p0_cents: int, step: int) -> int:
+    """Grid price of CET ``step`` in cents, round-half-up (spec 4.2)."""
+    if not _is_int(p0_cents) or p0_cents <= 0:
+        raise OutcomeV2Error("p0_cents must be a positive integer (USD cents).")
+    return (p0_cents * price_bps_for_step(step) + 5000) // 10000
+
+
+def nearest_cet_step(price_cents: int, p0_cents: int) -> int | None:
+    """Nearest CET step for ``price_cents``, or None outside the grid.
+
+    Identical integer formula to Phase 1 ``oracle.nearest_cet_step``
+    (and ``satd-vault::cet::cet_for_price``): prices one cent past
+    either grid end have no CET even though they would round to the
+    boundary step. The double rounding (price to bps, bps to step)
+    puts the effective boundary up to 0.5 bp of ``P0`` below the
+    price midpoint between steps; see the module docstring.
+    """
+    if not _is_int(p0_cents) or p0_cents <= 0:
+        raise OutcomeV2Error("p0_cents must be a positive integer (USD cents).")
+    if not _is_int(price_cents):
+        raise OutcomeV2Error("price_cents must be an integer (USD cents).")
+    floor = cet_grid_price_cents(p0_cents, 0)
+    cap = cet_grid_price_cents(p0_cents, CET_COUNT - 1)
+    if price_cents < floor or price_cents > cap:
+        return None
+    bps = (price_cents * 10000 + p0_cents // 2) // p0_cents
+    step = ((bps - RANGE_MIN_BPS) + CET_STEP_BPS // 2) // CET_STEP_BPS
+    return min(step, CET_COUNT - 1)
+
+
+def outcome_message_v2(
+    *, oracle_set_id: bytes, tier: str, vault_id: bytes,
+    p0_cents: int, step: int,
+) -> bytes:
+    """The v2 outcome message hash for one CET step (see docstring)."""
+    if not isinstance(oracle_set_id, bytes) or len(oracle_set_id) != 32:
+        raise OutcomeV2Error("oracle_set_id must be 32 bytes.")
+    if not isinstance(tier, str) or tier not in threshold_policy.TIER_THRESHOLDS:
+        raise OutcomeV2Error(
+            f"tier must be one of {list(attestation_v2.TIER_ORDER)} "
+            "(spec section 5.1)."
+        )
+    if not isinstance(vault_id, bytes) or len(vault_id) != 32:
+        raise OutcomeV2Error("vault_id must be 32 bytes.")
+    if not _is_int(p0_cents) or not 0 < p0_cents <= 2**64 - 1:
+        raise OutcomeV2Error("p0_cents must be a positive u64 integer.")
+    price_bps = price_bps_for_step(step)
+    digest = hashlib.sha256()
+    digest.update(OUTCOME_MESSAGE_TAG.encode("ascii") + b"\x00")
+    digest.update(oracle_set_id)
+    digest.update(tier.encode("ascii") + b"\x00")
+    digest.update(vault_id)
+    digest.update(p0_cents.to_bytes(8, "big"))
+    digest.update(step.to_bytes(4, "big"))
+    digest.update(price_bps.to_bytes(4, "big"))
+    return digest.digest()
+
+
+# --- Public point arithmetic in Jacobian coordinates ---
+#
+# Only public points are multiplied here (nonce commitments from
+# announced pairs, binding-factor multiples, adaptor points, the
+# s*G check). The formulas are the standard a=0 Jacobian doubling /
+# addition; tests cross-check every result shape against bip340.py's
+# affine arithmetic, and signing never uses this code.
+
+_INFINITY = (0, 1, 0)
+
+
+def _jac_from_affine(point):
+    return _INFINITY if point is None else (point[0], point[1], 1)
+
+
+def _jac_to_affine(point):
+    x, y, z = point
+    if z == 0:
+        return None
+    z_inv = pow(z, _P - 2, _P)
+    z_inv_sq = z_inv * z_inv % _P
+    return (x * z_inv_sq % _P, y * z_inv_sq % _P * z_inv % _P)
+
+
+def _jac_double(point):
+    x, y, z = point
+    if z == 0 or y == 0:
+        return _INFINITY
+    # a = 0 doubling: A = X^2, B = Y^2, C = B^2,
+    # D = 2((X+B)^2 - A - C), E = 3A, F = E^2.
+    a = x * x % _P
+    b = y * y % _P
+    c = b * b % _P
+    d = 2 * ((x + b) ** 2 - a - c) % _P
+    e = 3 * a % _P
+    x3 = (e * e - 2 * d) % _P
+    y3 = (e * (d - x3) - 8 * c) % _P
+    return (x3, y3, 2 * y % _P * z % _P)
+
+
+def _jac_add(left, right):
+    x1, y1, z1 = left
+    x2, y2, z2 = right
+    if z1 == 0:
+        return right
+    if z2 == 0:
+        return left
+    z1_sq = z1 * z1 % _P
+    z2_sq = z2 * z2 % _P
+    u1 = x1 * z2_sq % _P
+    u2 = x2 * z1_sq % _P
+    s1 = y1 * z2 % _P * z2_sq % _P
+    s2 = y2 * z1 % _P * z1_sq % _P
+    h = (u2 - u1) % _P
+    r = 2 * (s2 - s1) % _P
+    if h == 0:
+        return _jac_double(left) if r == 0 else _INFINITY
+    i = (2 * h) ** 2 % _P
+    j = h * i % _P
+    v = u1 * i % _P
+    x3 = (r * r - j - 2 * v) % _P
+    y3 = (r * (v - x3) - 2 * s1 % _P * j) % _P
+    z3 = ((z1 + z2) ** 2 - z1_sq - z2_sq) % _P * h % _P
+    return (x3, y3, z3)
+
+
+def _jac_add_affine(left, affine_point):
+    """Jacobian + affine (mixed addition, Z2 = 1 formulas)."""
+    x1, y1, z1 = left
+    if z1 == 0:
+        return _jac_from_affine(affine_point)
+    x2, y2 = affine_point
+    z1_sq = z1 * z1 % _P
+    u2 = x2 * z1_sq % _P
+    s2 = y2 * z1 % _P * z1_sq % _P
+    h = (u2 - x1) % _P
+    r = 2 * (s2 - y1) % _P
+    if h == 0:
+        return _jac_double(left) if r == 0 else _INFINITY
+    hh = h * h % _P
+    i = 4 * hh % _P
+    j = h * i % _P
+    v = x1 * i % _P
+    x3 = (r * r - j - 2 * v) % _P
+    y3 = (r * (v - x3) - 2 * y1 % _P * j) % _P
+    return (x3, y3, 2 * z1 % _P * h % _P)
+
+
+def _jac_mul(scalar: int, affine_point):
+    """``scalar * affine_point`` as an affine point (or None)."""
+    scalar %= _N
+    if scalar == 0 or affine_point is None:
+        return None
+    result = _INFINITY
+    for bit in bin(scalar)[2:]:
+        result = _jac_double(result)
+        if bit == "1":
+            result = _jac_add_affine(result, affine_point)
+    return _jac_to_affine(result)
+
+
+def _encode_point(point) -> bytes:
+    prefix = b"\x02" if point[1] % 2 == 0 else b"\x03"
+    return prefix + _bip340._bytes_from_int(point[0])
+
+
+def _decode_point(encoded, what: str):
+    try:
+        return frost._decode_point(encoded, what)
+    except frost.FrostError as exc:
+        raise OutcomeV2Error(str(exc)) from exc
+
+
+def adaptor_point_v2(tier_pubkey: bytes, group_nonce_x: bytes,
+                     message: bytes) -> bytes:
+    """Adaptor point ``T = R_even + e*P_tier``, compressed (33 bytes).
+
+    Same construction as Phase 1 ``bip340.adaptor_point``: ``R`` and
+    ``P`` are the even-y lifts of the x-only group nonce and tier
+    key, ``e`` is the BIP340 challenge over ``R_x || P_x || message``.
+    ``R_x == P_x`` is refused, as in Phase 1: the released scalar
+    would be ``s = d'(1 + e)`` for the effective secret ``d'``, so
+    anyone could recover it -- here that means the tier group
+    secret, compromising every vault on the tier key.
+    """
+    if not isinstance(tier_pubkey, bytes) or len(tier_pubkey) != 32:
+        raise OutcomeV2Error("tier_pubkey must be 32 bytes (BIP340 x-only).")
+    if not isinstance(group_nonce_x, bytes) or len(group_nonce_x) != 32:
+        raise OutcomeV2Error("group_nonce_x must be 32 bytes (x-only).")
+    if not isinstance(message, bytes) or len(message) != 32:
+        raise OutcomeV2Error("message must be 32 bytes (the outcome hash).")
+    if group_nonce_x == tier_pubkey:
+        raise OutcomeV2Error(
+            "group nonce equals the tier key; attesting under it "
+            "would leak the tier group secret."
+        )
+    r_point = _bip340._lift_x(_bip340._int_from_bytes(group_nonce_x))
+    p_point = _bip340._lift_x(_bip340._int_from_bytes(tier_pubkey))
+    if r_point is None:
+        raise OutcomeV2Error("group nonce is not a curve point.")
+    if p_point is None:
+        raise OutcomeV2Error("tier pubkey is not a curve point.")
+    challenge = (
+        _bip340._int_from_bytes(
+            _bip340._tagged_hash(
+                "BIP0340/challenge", group_nonce_x + tier_pubkey + message
+            )
+        )
+        % _N
+    )
+    total = _jac_to_affine(
+        _jac_add(
+            _jac_from_affine(r_point),
+            _jac_from_affine(_jac_mul(challenge, p_point)),
+        )
+    )
+    if total is None:
+        raise OutcomeV2Error("adaptor point is the point at infinity.")
+    return _encode_point(total)
+
+
+def _group_nonce_x(public, message: bytes, commitments: tuple) -> bytes:
+    """Per-step group nonce ``R_m`` x-coordinate for a commitment list.
+
+    Recomputes exactly what ``frost._session_context`` derives at
+    signing time -- binding factors from ``frost._binding_factor``
+    over the canonical commitment list, ``R = sum(D_i + rho_i*E_i)``
+    -- with Jacobian public arithmetic instead of affine. The
+    signing path asserts the aggregate signature's ``R`` equals the
+    announced value, and the tests pin the equivalence directly.
+    """
+    total = _INFINITY
+    for commitment in commitments:
+        rho = frost._binding_factor(
+            public, message, commitments, commitment.signer_id
+        )
+        hiding = _decode_point(commitment.hiding, "hiding commitment")
+        binding = _decode_point(commitment.binding, "binding commitment")
+        total = _jac_add(total, _jac_from_affine(hiding))
+        total = _jac_add(
+            total, _jac_from_affine(_jac_mul(rho, binding))
+        )
+    point = _jac_to_affine(total)
+    if point is None:
+        raise OutcomeV2Error(
+            "group nonce is the point at infinity (degenerate session)."
+        )
+    return _bip340._xonly_bytes(point)
+
+
+# --- Announcement (public) and state (secret nonce pairs + burns) ---
+
+
+@dataclass(frozen=True)
+class StepAnnouncement:
+    """One CET step's announced outcome session (public data only)."""
+
+    cet_step: int
+    price_bps: int
+    grid_price_usd_cents: int
+    # tuple[tuple[signer_id, hiding_hex, binding_hex], ...], by signer id
+    nonce_commitments: tuple
+    group_nonce: str  # R_m x-only, hex
+    adaptor_point: str  # T(m) compressed, hex
+
+    def commitments(self) -> tuple:
+        """The step's ``frost.NonceCommitment`` list, by signer id."""
+        return tuple(
+            frost.NonceCommitment(
+                signer_id=signer_id,
+                hiding=bytes.fromhex(hiding),
+                binding=bytes.fromhex(binding),
+            )
+            for signer_id, hiding, binding in self.nonce_commitments
+        )
+
+    def to_dict(self) -> dict:
+        return {
+            "cet_step": self.cet_step,
+            "price_bps": self.price_bps,
+            "grid_price_usd_cents": self.grid_price_usd_cents,
+            "nonce_commitments": [
+                {"signer_id": signer_id, "hiding": hiding,
+                 "binding": binding}
+                for signer_id, hiding, binding in self.nonce_commitments
+            ],
+            "group_nonce": self.group_nonce,
+            "adaptor_point": self.adaptor_point,
+        }
+
+
+@dataclass(frozen=True)
+class OutcomeAnnouncement:
+    """Pre-funding per-tier outcome announcement (public data only).
+
+    Commits to the ``oracle_set_id`` v2, tier, vault, ``P0``, the
+    designated signer set, and each announced step's nonce
+    commitments, group nonce, and adaptor point. CETs for the tier
+    grid are adaptor-signed under the steps' adaptor points before
+    funding; nothing secret is in this object.
+    """
+
+    oracle_set_id: str  # hex
+    threshold_tier: str
+    vault_id: str  # hex, lowercase
+    p0_usd_cents: int
+    signer_ids: tuple
+    steps: tuple  # tuple[StepAnnouncement, ...], by cet_step
+    version: int = 2
+
+    def step_announcement(self, step: int) -> StepAnnouncement | None:
+        for entry in self.steps:
+            if entry.cet_step == step:
+                return entry
+        return None
+
+    def to_dict(self) -> dict:
+        return {
+            "version": self.version,
+            "oracle_set_id": self.oracle_set_id,
+            "threshold_tier": self.threshold_tier,
+            "vault_id": self.vault_id,
+            "p0_usd_cents": self.p0_usd_cents,
+            "signer_ids": list(self.signer_ids),
+            "steps": [entry.to_dict() for entry in self.steps],
+        }
+
+
+class OutcomeV2State:
+    """Secret signing state for one announcement (in-process only).
+
+    Holds the designated signers' nonce pairs per announced step and
+    the burn/release records. Holding this object means holding
+    every designated signer's outcome nonce secrets for the vault;
+    a deployment keeps each pair with its own oracle and persists
+    burns durably before releasing partials (see module docstring).
+    The repr never shows nonce material.
+    """
+
+    def __init__(self, announcement: OutcomeAnnouncement, nonce_pairs):
+        self._announcement = announcement
+        # {step: {signer_id: (hiding, binding)}} -- secret.
+        self._nonce_pairs = nonce_pairs
+        self._burned_steps = set()
+        self._released = None  # recorded outcome dict, once released
+
+    @property
+    def announcement(self) -> OutcomeAnnouncement:
+        return self._announcement
+
+    @property
+    def burned_steps(self) -> tuple:
+        """Steps whose nonce pairs are burned (signed or attempted)."""
+        return tuple(sorted(self._burned_steps))
+
+    @property
+    def released_outcome(self) -> dict | None:
+        """Copy of the released outcome, or None if none released."""
+        return copy.deepcopy(self._released)
+
+    def __repr__(self) -> str:
+        return (
+            f"OutcomeV2State(tier={self._announcement.threshold_tier!r}, "
+            f"vault_id={self._announcement.vault_id[:16]!r}..., "
+            f"steps={len(self._announcement.steps)}, "
+            f"burned={sorted(self._burned_steps)}, "
+            f"released={self._released is not None})"
+        )
+
+
+def _check_setup_matches_tier(setup, tier: str, tier_pubkeys) -> None:
+    """The setup must be the declared tier's own key and threshold."""
+    threshold = getattr(setup, "threshold", None)
+    pubkey = getattr(setup, "group_pubkey", None)
+    participant_ids = getattr(
+        getattr(setup, "public", None), "participant_ids", None
+    )
+    if threshold != threshold_policy.TIER_THRESHOLDS[tier]:
+        raise OutcomeV2Error(
+            f"setup threshold {threshold!r} does not match the {tier} "
+            f"tier threshold {threshold_policy.TIER_THRESHOLDS[tier]} "
+            "(spec section 5.1)."
+        )
+    if pubkey != tier_pubkeys[tier]:
+        raise OutcomeV2Error(
+            f"setup group pubkey does not match the pinned {tier} "
+            "tier pubkey; refusing to announce/sign a tier label with "
+            "another tier's key (spec section 5.1)."
+        )
+    if tuple(participant_ids or ()) != tuple(
+        range(1, threshold_policy.ORACLE_COUNT + 1)
+    ):
+        raise OutcomeV2Error(
+            f"setup participants must be exactly signer ids "
+            f"1..{threshold_policy.ORACLE_COUNT} (spec section 5.1)."
+        )
+
+
+def _check_signer_ids(signer_ids, tier: str, *, exact_threshold: bool):
+    """Validate a signer id list; return it as a sorted tuple."""
+    if not isinstance(signer_ids, (list, tuple)):
+        raise OutcomeV2Error("signer_ids must be a list or tuple of ids.")
+    if not all(_is_int(signer_id) for signer_id in signer_ids):
+        raise OutcomeV2Error("signer ids must be integers (bool is not).")
+    if len(set(signer_ids)) != len(signer_ids):
+        raise OutcomeV2Error("duplicate signer id.")
+    if not set(signer_ids) <= set(
+        range(1, threshold_policy.ORACLE_COUNT + 1)
+    ):
+        raise OutcomeV2Error(
+            f"signer ids must be within 1..{threshold_policy.ORACLE_COUNT} "
+            "(signer not in the tier setup)."
+        )
+    threshold = threshold_policy.TIER_THRESHOLDS[tier]
+    if len(signer_ids) < threshold:
+        raise OutcomeV2Error(
+            f"the {tier} tier needs at least {threshold} signers, got "
+            f"{len(signer_ids)} (spec section 5.1)."
+        )
+    if exact_threshold and len(signer_ids) != threshold:
+        raise OutcomeV2Error(
+            f"the announced {tier} signer set must be exactly the "
+            f"tier threshold ({threshold} signers): R_m is derived "
+            "from the whole commitment list, so every announced "
+            "signer must sign and a larger set only loses liveness."
+        )
+    return tuple(sorted(signer_ids))
+
+
+def _check_nonce_pair(pair, what: str):
+    try:
+        hiding, binding = pair
+    except (TypeError, ValueError) as exc:
+        raise OutcomeV2Error(
+            f"{what} must be a (hiding, binding) pair."
+        ) from exc
+    for label, value in (("hiding", hiding), ("binding", binding)):
+        if not _is_int(value) or not 1 <= value <= _N - 1:
+            raise OutcomeV2Error(
+                f"{what} {label} nonce must be an integer in [1, n-1]."
+            )
+    if hiding == binding:
+        raise OutcomeV2Error(
+            f"{what} reuses one value as both hiding and binding nonce."
+        )
+    return (hiding, binding)
+
+
+def create_outcome_announcement(
+    *,
+    tier,
+    setup,
+    signer_ids,
+    tier_pubkeys,
+    vault_id,
+    p0_cents,
+    steps=None,
+    nonce_pairs_by_step=None,
+) -> OutcomeV2State:
+    """Announce one tier's outcome sessions for a vault (pre-funding).
+
+    ``signer_ids`` is the designated set: exactly the tier threshold
+    (see the module docstring for why). ``steps`` defaults to the
+    full grid 0..300; a subset announces only those steps (signing
+    an unannounced step later refuses) -- production announces the
+    full grid, subsets exist for tests and partial rehearsals.
+    ``nonce_pairs_by_step`` injects deterministic
+    ``{step: {signer_id: (hiding, binding)}}`` pairs for tests only;
+    by default every pair is drawn fresh from ``secrets``. Injected
+    values must be distinct across every signer and step: a reused
+    nonce value across two sessions leaks the signer's share.
+
+    Returns the secret ``OutcomeV2State``; publish
+    ``state.announcement`` (or its ``to_dict()``) before funding and
+    adaptor-sign the tier grid under its adaptor points.
+    """
+    if not isinstance(tier, str) or tier not in threshold_policy.TIER_THRESHOLDS:
+        raise OutcomeV2Error(
+            f"tier must be one of {list(attestation_v2.TIER_ORDER)} "
+            "(spec section 5.1)."
+        )
+    # Validates the pinned key set (distinct tier keys etc.) and
+    # derives the commitment; never caller-claimed.
+    oracle_set_id = attestation_v2.tier_oracle_set_id(tier_pubkeys)
+    _check_setup_matches_tier(setup, tier, tier_pubkeys)
+    designated = _check_signer_ids(signer_ids, tier, exact_threshold=True)
+    if not _is_hex(vault_id, 64):
+        raise OutcomeV2Error("vault_id must be 64 hex chars.")
+    vault_id = vault_id.lower()
+    if not _is_int(p0_cents) or not 0 < p0_cents <= 2**64 - 1:
+        raise OutcomeV2Error("p0_cents must be a positive u64 integer.")
+    if steps is None:
+        announced_steps = tuple(range(CET_COUNT))
+    else:
+        if not isinstance(steps, (list, tuple)) or not steps:
+            raise OutcomeV2Error("steps must be a non-empty list of CET steps.")
+        if not all(_is_int(step) for step in steps):
+            raise OutcomeV2Error("steps must be integers (bool is not).")
+        if len(set(steps)) != len(steps):
+            raise OutcomeV2Error("duplicate CET step in steps.")
+        for step in steps:
+            price_bps_for_step(step)  # range check, named refusal
+        announced_steps = tuple(sorted(steps))
+
+    if nonce_pairs_by_step is not None:
+        if not isinstance(nonce_pairs_by_step, Mapping):
+            raise OutcomeV2Error(
+                "nonce_pairs_by_step must map step -> signer id -> pair."
+            )
+        if set(nonce_pairs_by_step) != set(announced_steps):
+            raise OutcomeV2Error(
+                "nonce_pairs_by_step must cover exactly the announced steps."
+            )
+    nonce_pairs = {}
+    seen_values = set()
+    for step in announced_steps:
+        injected = (
+            nonce_pairs_by_step[step]
+            if nonce_pairs_by_step is not None else None
+        )
+        if injected is not None:
+            if not isinstance(injected, Mapping) or (
+                set(injected) != set(designated)
+            ):
+                raise OutcomeV2Error(
+                    f"nonce pairs for step {step} must cover exactly "
+                    "the designated signer set."
+                )
+        step_pairs = {}
+        for signer_id in designated:
+            if injected is not None:
+                pair = _check_nonce_pair(
+                    injected[signer_id],
+                    f"nonce pair of signer {signer_id} at step {step}",
+                )
+            else:
+                pair = (
+                    secrets.randbelow(_N - 1) + 1,
+                    secrets.randbelow(_N - 1) + 1,
+                )
+                while pair[0] == pair[1]:
+                    pair = (pair[0], secrets.randbelow(_N - 1) + 1)
+            for value in pair:
+                if value in seen_values:
+                    raise OutcomeV2Error(
+                        "nonce values must be distinct across every "
+                        "signer and step; a reused nonce pair leaks "
+                        "the signer's share."
+                    )
+                seen_values.add(value)
+            step_pairs[signer_id] = pair
+        nonce_pairs[step] = step_pairs
+
+    tier_pubkey = tier_pubkeys[tier]
+    step_announcements = []
+    for step in announced_steps:
+        commitments = tuple(
+            frost.NonceCommitment(
+                signer_id=signer_id,
+                hiding=_encode_point(
+                    _jac_mul(nonce_pairs[step][signer_id][0], _G)
+                ),
+                binding=_encode_point(
+                    _jac_mul(nonce_pairs[step][signer_id][1], _G)
+                ),
+            )
+            for signer_id in designated
+        )
+        message = outcome_message_v2(
+            oracle_set_id=oracle_set_id,
+            tier=tier,
+            vault_id=bytes.fromhex(vault_id),
+            p0_cents=p0_cents,
+            step=step,
+        )
+        group_nonce_x = _group_nonce_x(setup.public, message, commitments)
+        # adaptor_point_v2 refuses R_x == P_x (group-secret leak).
+        adaptor = adaptor_point_v2(tier_pubkey, group_nonce_x, message)
+        step_announcements.append(
+            StepAnnouncement(
+                cet_step=step,
+                price_bps=price_bps_for_step(step),
+                grid_price_usd_cents=cet_grid_price_cents(p0_cents, step),
+                nonce_commitments=tuple(
+                    (c.signer_id, c.hiding.hex(), c.binding.hex())
+                    for c in commitments
+                ),
+                group_nonce=group_nonce_x.hex(),
+                adaptor_point=adaptor.hex(),
+            )
+        )
+    announcement = OutcomeAnnouncement(
+        oracle_set_id=oracle_set_id.hex(),
+        threshold_tier=tier,
+        vault_id=vault_id,
+        p0_usd_cents=p0_cents,
+        signer_ids=designated,
+        steps=tuple(step_announcements),
+    )
+    return OutcomeV2State(announcement, nonce_pairs)
+
+
+_ANNOUNCEMENT_FIELDS = frozenset({
+    "version", "oracle_set_id", "threshold_tier", "vault_id",
+    "p0_usd_cents", "signer_ids", "steps",
+})
+_STEP_FIELDS = frozenset({
+    "cet_step", "price_bps", "grid_price_usd_cents",
+    "nonce_commitments", "group_nonce", "adaptor_point",
+})
+_COMMITMENT_FIELDS = frozenset({"signer_id", "hiding", "binding"})
+
+
+def outcome_announcement_from_dict(record) -> OutcomeAnnouncement:
+    """Parse an announcement dict strictly (structural checks only).
+
+    Exact field sets, types, hex shapes, designated set of exactly
+    the tier threshold, steps sorted and unique, commitments
+    covering exactly the designated set with valid compressed
+    points, and grid fields recomputed from ``P0``. Whether each
+    ``group_nonce``/``adaptor_point`` actually derives from the
+    commitments is judged by ``verify_outcome_v2`` for the step
+    being settled (and by construction at announcement time).
+    Raises ``OutcomeV2Error`` on any malformation.
+    """
+    if not isinstance(record, dict):
+        raise OutcomeV2Error("announcement must be a JSON object (dict).")
+    if not all(isinstance(key, str) for key in record):
+        raise OutcomeV2Error("announcement field names must be strings.")
+    if set(record) != _ANNOUNCEMENT_FIELDS:
+        raise OutcomeV2Error(
+            "announcement fields are not exactly the announced field set."
+        )
+    if not _is_int(record["version"]) or record["version"] != 2:
+        raise OutcomeV2Error("announcement version is not 2.")
+    if not _is_hex(record["oracle_set_id"], 64):
+        raise OutcomeV2Error("oracle_set_id must be 64 hex chars.")
+    tier = record["threshold_tier"]
+    if not isinstance(tier, str) or tier not in threshold_policy.TIER_THRESHOLDS:
+        raise OutcomeV2Error(
+            f"threshold_tier must be one of "
+            f"{list(attestation_v2.TIER_ORDER)} (spec section 5.1)."
+        )
+    if not _is_hex(record["vault_id"], 64):
+        raise OutcomeV2Error("vault_id must be 64 hex chars.")
+    p0_cents = record["p0_usd_cents"]
+    if not _is_int(p0_cents) or not 0 < p0_cents <= 2**64 - 1:
+        raise OutcomeV2Error("p0_usd_cents must be a positive u64 integer.")
+    designated = _check_signer_ids(
+        record["signer_ids"], tier, exact_threshold=True
+    )
+    if list(record["signer_ids"]) != list(designated):
+        raise OutcomeV2Error("signer_ids must be sorted ascending.")
+    raw_steps = record["steps"]
+    if not isinstance(raw_steps, list) or not raw_steps:
+        raise OutcomeV2Error("steps must be a non-empty list.")
+    steps = []
+    seen_commitments = set()
+    for entry in raw_steps:
+        if not isinstance(entry, dict) or not all(
+            isinstance(key, str) for key in entry
+        ):
+            raise OutcomeV2Error("each announced step must be an object.")
+        if set(entry) != _STEP_FIELDS:
+            raise OutcomeV2Error(
+                "announced step fields are not exactly the announced "
+                "field set."
+            )
+        step = entry["cet_step"]
+        price_bps = price_bps_for_step(step)  # also range-checks step
+        if entry["price_bps"] != price_bps:
+            raise OutcomeV2Error(f"price_bps does not match cet_step {step}.")
+        if not _is_int(entry["grid_price_usd_cents"]) or (
+            entry["grid_price_usd_cents"]
+            != cet_grid_price_cents(p0_cents, step)
+        ):
+            raise OutcomeV2Error(
+                f"grid_price_usd_cents does not match cet_step {step} "
+                "and p0_usd_cents."
+            )
+        raw_commitments = entry["nonce_commitments"]
+        if not isinstance(raw_commitments, list):
+            raise OutcomeV2Error("nonce_commitments must be a list.")
+        commitments = []
+        for raw in raw_commitments:
+            if not isinstance(raw, dict) or set(raw) != _COMMITMENT_FIELDS:
+                raise OutcomeV2Error(
+                    "nonce commitment fields are not exactly the "
+                    "announced field set."
+                )
+            signer_id = raw["signer_id"]
+            if not _is_int(signer_id):
+                raise OutcomeV2Error("commitment signer_id must be an integer.")
+            for label in ("hiding", "binding"):
+                if not _is_hex(raw[label], 66):
+                    raise OutcomeV2Error(
+                        f"{label} commitment must be 66 hex chars "
+                        "(compressed point)."
+                    )
+                encoded = bytes.fromhex(raw[label])
+                _decode_point(encoded, f"{label} commitment")
+                if encoded in seen_commitments:
+                    raise OutcomeV2Error(
+                        "a nonce commitment point repeats across the "
+                        "announcement; reused nonce material leaks "
+                        "the signer's share."
+                    )
+                seen_commitments.add(encoded)
+            if raw["hiding"].lower() == raw["binding"].lower():
+                raise OutcomeV2Error(
+                    "hiding and binding commitments must differ."
+                )
+            commitments.append(
+                (signer_id, raw["hiding"].lower(), raw["binding"].lower())
+            )
+        if tuple(c[0] for c in commitments) != designated:
+            raise OutcomeV2Error(
+                "nonce commitments must cover exactly the designated "
+                "signer set, sorted by signer id."
+            )
+        if not _is_hex(entry["group_nonce"], 64):
+            raise OutcomeV2Error("group_nonce must be 64 hex chars.")
+        if _bip340._lift_x(
+            int(entry["group_nonce"], 16)
+        ) is None:
+            raise OutcomeV2Error("group_nonce is not a curve point.")
+        if not _is_hex(entry["adaptor_point"], 66):
+            raise OutcomeV2Error(
+                "adaptor_point must be 66 hex chars (compressed point)."
+            )
+        _decode_point(
+            bytes.fromhex(entry["adaptor_point"]), "adaptor point"
+        )
+        steps.append(
+            StepAnnouncement(
+                cet_step=step,
+                price_bps=price_bps,
+                grid_price_usd_cents=entry["grid_price_usd_cents"],
+                nonce_commitments=tuple(commitments),
+                group_nonce=entry["group_nonce"].lower(),
+                adaptor_point=entry["adaptor_point"].lower(),
+            )
+        )
+    if [entry.cet_step for entry in steps] != sorted(
+        {entry.cet_step for entry in steps}
+    ):
+        raise OutcomeV2Error("announced steps must be sorted and unique.")
+    return OutcomeAnnouncement(
+        oracle_set_id=record["oracle_set_id"].lower(),
+        threshold_tier=tier,
+        vault_id=record["vault_id"].lower(),
+        p0_usd_cents=p0_cents,
+        signer_ids=designated,
+        steps=tuple(steps),
+    )
+
+
+# --- Signing ---
+
+
+def _verified_evidence_or_refuse(
+    announcement: OutcomeAnnouncement, evidence, tier_pubkeys, *,
+    breaker_active, maturity_at, quorum_reached_within_24h, now,
+):
+    """Verify price evidence for this announcement; return its step.
+
+    Shared by signing (refusals raise) -- verification has its own
+    fail-closed path. Returns ``(price_cents, step)``.
+    """
+    if isinstance(evidence, dict):
+        claimed_tier = evidence.get("threshold_tier")
+        if claimed_tier != announcement.threshold_tier:
+            raise OutcomeV2Error(
+                f"price evidence tier {claimed_tier!r} does not match "
+                f"the announcement tier "
+                f"{announcement.threshold_tier!r}; an outcome is "
+                "signed only under the tier that attested the price "
+                "(spec sections 5.1/5.3)."
+            )
+    verdict = attestation_v2.verify_attestation_v2(
+        evidence,
+        tier_pubkeys,
+        breaker_active=breaker_active,
+        maturity_at=maturity_at,
+        quorum_reached_within_24h=quorum_reached_within_24h,
+        now=now,
+        expected_vault_id=announcement.vault_id,
+        p0_cents=announcement.p0_usd_cents,
+    )
+    if not verdict.accepted:
+        raise OutcomeV2Error(
+            f"refusing to sign an outcome on unverified price "
+            f"evidence ({verdict.reason}): {verdict.detail}"
+        )
+    if verdict.tier != announcement.threshold_tier:
+        raise OutcomeV2Error(
+            "verified evidence tier does not match the announcement tier."
+        )
+    if evidence["attestation_type"] == "default" or (
+        verdict.cet_grid_tier is None
+    ):
+        raise OutcomeV2Error(
+            "a default attestation authorizes the section 7 fund "
+            "draw and has no CET step; no outcome is signed for it "
+            "(spec section 5.3)."
+        )
+    price = evidence["price_usd_cents"]
+    step = nearest_cet_step(price, announcement.p0_usd_cents)
+    if step is None:
+        raise OutcomeV2Error(
+            f"attested price {price} cents has no CET step for P0 "
+            f"{announcement.p0_usd_cents} cents (grid "
+            f"{cet_grid_price_cents(announcement.p0_usd_cents, 0)}.."
+            f"{cet_grid_price_cents(announcement.p0_usd_cents, CET_COUNT - 1)})."
+        )
+    return price, step
+
+
+def sign_outcome_v2(
+    state: OutcomeV2State,
+    *,
+    setup,
+    signer_ids,
+    evidence,
+    tier_pubkeys,
+    breaker_active,
+    maturity_at,
+    quorum_reached_within_24h,
+    now,
+    nonce_pairs=None,
+) -> dict:
+    """Sign (or identically re-release) one tier outcome attestation.
+
+    ``evidence`` is an attestation v2 dict; it must pass
+    ``verify_attestation_v2`` against the pinned ``tier_pubkeys``,
+    the announcement's vault, and its ``P0``, under the caller's
+    breaker/maturity/quorum/``now`` state, and its tier must be the
+    announcement's tier. The outcome step is the nearest grid step
+    of the attested price. ``signer_ids`` must be exactly the
+    designated announced set (below-threshold, unknown, and
+    non-designated sets refuse before any partial). ``nonce_pairs``
+    optionally injects ``{signer_id: (hiding, binding)}`` pairs,
+    which must reproduce the announced commitments exactly -- the
+    announced pairs in ``state`` are the default and the only ones
+    a deployment uses.
+
+    The step's nonce pairs burn before partials are produced and
+    the announcement release-burns on success; see the module
+    docstring. Re-requesting the identical outcome on freshly
+    verified evidence returns the recorded outcome byte-identically
+    without re-signing (signer/setup checks are skipped on that
+    path: nothing is signed). Returns the outcome dict; its
+    ``signature`` scalar is the adaptation secret for the step's
+    CET in this tier's grid.
+    """
+    if not isinstance(state, OutcomeV2State):
+        raise OutcomeV2Error("state must be an OutcomeV2State.")
+    announcement = state.announcement
+    tier = announcement.threshold_tier
+    # Pinned keys first: a broken pin set is a caller bug, and the
+    # announcement must belong to the pinned set being settled under.
+    oracle_set_id = attestation_v2.tier_oracle_set_id(tier_pubkeys)
+    if announcement.oracle_set_id != oracle_set_id.hex():
+        raise OutcomeV2Error(
+            "announcement oracle_set_id does not commit to the pinned "
+            "tier keys (spec section 5.1); refusing to sign an "
+            "outcome for another oracle set."
+        )
+    price, step = _verified_evidence_or_refuse(
+        announcement, evidence, tier_pubkeys,
+        breaker_active=breaker_active, maturity_at=maturity_at,
+        quorum_reached_within_24h=quorum_reached_within_24h, now=now,
+    )
+
+    # Release burn: identical re-release, or refuse a second outcome.
+    if state._released is not None:
+        released = state._released
+        if (
+            released["cet_step"] == step
+            and released["attested_price_usd_cents"] == price
+        ):
+            return copy.deepcopy(released)
+        raise OutcomeV2Error(
+            "an outcome was already released for this tier/vault "
+            f"(step {released['cet_step']} at "
+            f"{released['attested_price_usd_cents']} cents); a second, "
+            "different outcome is a conflicting attestation and is "
+            "refused -- only the identical outcome re-releases "
+            "(spec sections 4.2/5.4)."
+        )
+    if step in state._burned_steps:
+        raise OutcomeV2Error(
+            f"step {step}'s nonce pairs are already burned without a "
+            "release; they must never sign again (two partials under "
+            "one pair leak the signer's share). Recovery is a fresh "
+            "announcement/vault, not a retry."
+        )
+    step_announcement = announcement.step_announcement(step)
+    if step_announcement is None:
+        raise OutcomeV2Error(
+            f"CET step {step} was not announced for this tier/vault; "
+            "no CET was adaptor-signed under an outcome point for it."
+        )
+
+    _check_setup_matches_tier(setup, tier, tier_pubkeys)
+    requested = _check_signer_ids(signer_ids, tier, exact_threshold=False)
+    if requested != announcement.signer_ids:
+        raise OutcomeV2Error(
+            f"signer set {list(requested)} is not the designated "
+            f"announced set {list(announcement.signer_ids)}: R_m was "
+            "derived from that set's commitments, so no other subset "
+            "can produce the announced group nonce."
+        )
+
+    if nonce_pairs is not None:
+        if not isinstance(nonce_pairs, Mapping) or (
+            set(nonce_pairs) != set(announcement.signer_ids)
+        ):
+            raise OutcomeV2Error(
+                "injected nonce_pairs must cover exactly the "
+                "designated signer set."
+            )
+        pairs = {
+            signer_id: _check_nonce_pair(
+                nonce_pairs[signer_id],
+                f"injected nonce pair of signer {signer_id}",
+            )
+            for signer_id in announcement.signer_ids
+        }
+    else:
+        pairs = dict(state._nonce_pairs[step])
+
+    # Build the FROST session and check every commitment against
+    # the announcement before burning: a mismatched pair (injected,
+    # or corrupted state) refuses with nothing consumed.
+    signers = [
+        setup.signer(signer_id, nonce_pair=pairs[signer_id])
+        for signer_id in announcement.signer_ids
+    ]
+    commitments = [signer.commitment() for signer in signers]
+    if tuple(commitments) != step_announcement.commitments():
+        raise OutcomeV2Error(
+            "nonce commitments do not match the announcement for "
+            f"step {step}; refusing to sign under unannounced nonce "
+            "material (the CETs were adaptor-signed under the "
+            "announced R_m)."
+        )
+
+    message = outcome_message_v2(
+        oracle_set_id=oracle_set_id,
+        tier=tier,
+        vault_id=bytes.fromhex(announcement.vault_id),
+        p0_cents=announcement.p0_usd_cents,
+        step=step,
+    )
+    # Burn before any partial exists: from here the step can never
+    # sign again in this state, whatever happens next.
+    state._burned_steps.add(step)
+    partials = [signer.sign(message, commitments) for signer in signers]
+    signature = frost.aggregate(setup.public, message, commitments, partials)
+    if signature[:32].hex() != step_announcement.group_nonce:
+        raise OutcomeV2Error(
+            "aggregate signature R does not match the announced "
+            "group nonce; the step stays burned and nothing is "
+            "released."
+        )
+    outcome = {
+        "version": 2,
+        "oracle_set_id": announcement.oracle_set_id,
+        "threshold_tier": tier,
+        "vault_id": announcement.vault_id,
+        "p0_usd_cents": announcement.p0_usd_cents,
+        "attested_price_usd_cents": price,
+        "cet_step": step,
+        "price_bps": price_bps_for_step(step),
+        "grid_price_usd_cents": cet_grid_price_cents(
+            announcement.p0_usd_cents, step
+        ),
+        "outcome_message": message.hex(),
+        "group_nonce": step_announcement.group_nonce,
+        "adaptor_point": step_announcement.adaptor_point,
+        "signer_ids": list(announcement.signer_ids),
+        # Fallback CETs carry this as nLockTime (section 5.5); the
+        # locktime is enforced by the CET transaction, not by this
+        # signature. Other tiers have no outcome locktime.
+        "cet_locktime": (
+            threshold_policy.fallback_unlock_time(maturity_at)
+            if tier == "fallback" else None
+        ),
+        "signature": signature.hex(),
+        "adaptation_secret": signature[32:].hex(),
+    }
+    # Self-verify before release; a failure leaves the burn standing.
+    verdict = verify_outcome_v2(
+        announcement, outcome, evidence, tier_pubkeys,
+        breaker_active=breaker_active, maturity_at=maturity_at,
+        quorum_reached_within_24h=quorum_reached_within_24h, now=now,
+    )
+    if not verdict.accepted:
+        raise OutcomeV2Error(
+            f"outcome self-verification failed ({verdict.reason}): "
+            f"{verdict.detail} The step stays burned; nothing released."
+        )
+    state._released = copy.deepcopy(outcome)
+    return outcome
+
+
+# --- Verification (fail closed, like attestation_v2) ---
+
+_OUTCOME_FIELDS = frozenset({
+    "version", "oracle_set_id", "threshold_tier", "vault_id",
+    "p0_usd_cents", "attested_price_usd_cents", "cet_step",
+    "price_bps", "grid_price_usd_cents", "outcome_message",
+    "group_nonce", "adaptor_point", "signer_ids", "cet_locktime",
+    "signature", "adaptation_secret",
+})
+
+
+def verify_outcome_v2(
+    announcement,
+    outcome,
+    evidence,
+    tier_pubkeys,
+    *,
+    breaker_active,
+    maturity_at,
+    quorum_reached_within_24h,
+    now,
+) -> OutcomeV2Verdict:
+    """Verify one v2 outcome against its announcement and evidence.
+
+    ``announcement`` is an ``OutcomeAnnouncement`` or its dict form;
+    ``tier_pubkeys`` is the vault terms' pinned key set (malformed
+    pinned keys are a caller bug and raise, like
+    ``verify_attestation_v2``). The announcement, outcome, and
+    evidence are untrusted input: malformation fails closed with a
+    named reason and never raises.
+
+    Decision order (first failure wins): announcement structure and
+    binding to the pinned oracle set; outcome structure and binding
+    to the announcement (oracle set, tier, vault, ``P0``, signer
+    set, locktime); price evidence verification (policy, pinned
+    set, vault, price domain, tier signature) with tier match and
+    non-``default`` type; step is the nearest grid step of the
+    attested price and was announced; announced ``R_m``/``T(m)``
+    recompute from the step's commitments and the outcome carries
+    them; outcome message recomputes; BIP340 verification under
+    only the tier key; ``s*G == T(m)``. Acceptance means the scalar
+    adapts exactly that step's CET in that tier's grid.
+    """
+    oracle_set_id = attestation_v2.tier_oracle_set_id(tier_pubkeys)
+
+    def reject(reason, detail="", tier=None, step=None):
+        return OutcomeV2Verdict(
+            accepted=False, reason=reason, detail=detail,
+            tier=tier, cet_step=step,
+        )
+
+    if isinstance(announcement, dict):
+        try:
+            announcement = outcome_announcement_from_dict(announcement)
+        except OutcomeV2Error as exc:
+            return reject("malformed_announcement", str(exc))
+    if not isinstance(announcement, OutcomeAnnouncement):
+        return reject(
+            "malformed_announcement",
+            "announcement must be an OutcomeAnnouncement or its dict.",
+        )
+    tier = announcement.threshold_tier
+    if announcement.oracle_set_id != oracle_set_id.hex():
+        return reject(
+            "announcement_oracle_set_id_mismatch",
+            "announcement oracle_set_id does not commit to the pinned "
+            "tier keys (spec section 5.1).",
+            tier=tier,
+        )
+
+    if not isinstance(outcome, dict) or not all(
+        isinstance(key, str) for key in outcome
+    ):
+        return reject(
+            "malformed_outcome", "outcome must be a JSON object (dict).",
+            tier=tier,
+        )
+    if set(outcome) != _OUTCOME_FIELDS:
+        return reject(
+            "malformed_outcome",
+            "outcome fields are not exactly the attested field set.",
+            tier=tier,
+        )
+    if not _is_int(outcome["version"]) or outcome["version"] != 2:
+        return reject("unsupported_version", "outcome version is not 2.",
+                      tier=tier)
+    # Binding to the announcement: a relabelled tier, another vault,
+    # another P0, or another oracle set rejects here, before any
+    # signature math -- and the signature checks below bind the rest.
+    for field, expected, reason in (
+        ("oracle_set_id", announcement.oracle_set_id,
+         "oracle_set_id_mismatch"),
+        ("threshold_tier", tier, "tier_mismatch"),
+        ("vault_id", announcement.vault_id, "vault_id_mismatch"),
+        ("p0_usd_cents", announcement.p0_usd_cents, "p0_mismatch"),
+    ):
+        value = outcome[field]
+        if isinstance(value, str):
+            value = value.lower()
+        if value != expected:
+            return reject(
+                reason,
+                f"outcome {field} does not match the announcement; "
+                "an outcome for another tier/vault/P0/oracle set "
+                "adapts no CET of this grid.",
+                tier=tier,
+            )
+    if not isinstance(outcome["signer_ids"], list) or not all(
+        _is_int(signer_id) for signer_id in outcome["signer_ids"]
+    ) or outcome["signer_ids"] != list(announcement.signer_ids):
+        return reject(
+            "signer_set_mismatch",
+            "outcome signer_ids do not match the designated "
+            "announced set.",
+            tier=tier,
+        )
+    expected_locktime = None
+    if tier == "fallback":
+        if not _is_int(maturity_at) or maturity_at < 0:
+            return reject(
+                "malformed_maturity_at",
+                "maturity_at must be a non-negative integer.",
+                tier=tier,
+            )
+        expected_locktime = threshold_policy.fallback_unlock_time(
+            maturity_at
+        )
+    if outcome["cet_locktime"] != expected_locktime:
+        return reject(
+            "cet_locktime_mismatch",
+            "cet_locktime must be maturity_at + 72h for the fallback "
+            "tier and null otherwise (spec section 5.5); the "
+            "locktime itself is enforced by the CET transaction.",
+            tier=tier,
+        )
+    price = outcome["attested_price_usd_cents"]
+    step = outcome["cet_step"]
+    if not _is_int(price) or price <= 0:
+        return reject("malformed_price",
+                      "attested_price_usd_cents must be positive.", tier=tier)
+    if not _is_int(step) or not 0 <= step < CET_COUNT:
+        return reject("malformed_cet_step",
+                      f"cet_step outside 0..{CET_COUNT - 1}.", tier=tier)
+    if not _is_int(outcome["price_bps"]) or (
+        outcome["price_bps"] != price_bps_for_step(step)
+    ):
+        return reject("price_bps_mismatch",
+                      "price_bps does not match cet_step.", tier, step)
+    if not _is_int(outcome["grid_price_usd_cents"]) or (
+        outcome["grid_price_usd_cents"]
+        != cet_grid_price_cents(announcement.p0_usd_cents, step)
+    ):
+        return reject("grid_price_mismatch",
+                      "grid_price_usd_cents does not match cet_step/P0.",
+                      tier, step)
+
+    # Price evidence: full v2 verification against the pinned set,
+    # this vault, and this P0, under caller-supplied state.
+    if isinstance(evidence, dict) and (
+        evidence.get("threshold_tier") != tier
+    ):
+        return reject(
+            "evidence_tier_mismatch",
+            "price evidence tier does not match the outcome tier; "
+            "the outcome tier is proven by the tier key, never by "
+            "relabelling (spec section 5.1).",
+            tier, step,
+        )
+    verdict = attestation_v2.verify_attestation_v2(
+        evidence,
+        tier_pubkeys,
+        breaker_active=breaker_active,
+        maturity_at=maturity_at,
+        quorum_reached_within_24h=quorum_reached_within_24h,
+        now=now,
+        expected_vault_id=announcement.vault_id,
+        p0_cents=announcement.p0_usd_cents,
+    )
+    if not verdict.accepted:
+        return reject(
+            f"evidence_{verdict.reason}",
+            f"price evidence does not verify: {verdict.detail}",
+            tier, step,
+        )
+    if verdict.tier != tier:
+        return reject("evidence_tier_mismatch",
+                      "verified evidence tier does not match.", tier, step)
+    if evidence["attestation_type"] == "default" or (
+        verdict.cet_grid_tier is None
+    ):
+        return reject(
+            "default_has_no_cet_step",
+            "a default attestation authorizes the fund draw and "
+            "unlocks no CET (spec section 5.3).",
+            tier, step,
+        )
+    if evidence["price_usd_cents"] != price:
+        return reject(
+            "price_mismatch",
+            "outcome attested price does not match the price evidence.",
+            tier, step,
+        )
+    nearest = nearest_cet_step(price, announcement.p0_usd_cents)
+    if nearest != step:
+        return reject(
+            "step_not_nearest",
+            f"cet_step {step} is not the nearest grid step of price "
+            f"{price} cents for P0 {announcement.p0_usd_cents} cents "
+            f"(nearest is {nearest}).",
+            tier, step,
+        )
+    step_announcement = announcement.step_announcement(step)
+    if step_announcement is None:
+        return reject(
+            "step_not_announced",
+            f"CET step {step} was not announced for this tier/vault.",
+            tier, step,
+        )
+
+    # The announced R_m/T(m) must recompute from the committed nonce
+    # pairs and the v2 message; the outcome must carry exactly them.
+    message = outcome_message_v2(
+        oracle_set_id=oracle_set_id,
+        tier=tier,
+        vault_id=bytes.fromhex(announcement.vault_id),
+        p0_cents=announcement.p0_usd_cents,
+        step=step,
+    )
+    if outcome["outcome_message"] != message.hex():
+        return reject(
+            "outcome_message_mismatch",
+            "outcome_message does not recompute from the oracle set, "
+            "tier, vault, P0, and step.",
+            tier, step,
+        )
+    # A GroupPublic is needed for binding factors; only its group
+    # pubkey enters the derivation, so build the minimal public
+    # shell around the pinned tier key via the commitment check in
+    # frost (threshold/participants are the tier's by construction).
+    try:
+        commitments = step_announcement.commitments()
+        recomputed_r = _group_nonce_x(
+            _TierPublicShell(tier, tier_pubkeys[tier]), message, commitments
+        )
+        recomputed_t = adaptor_point_v2(
+            tier_pubkeys[tier], recomputed_r, message
+        )
+    except (OutcomeV2Error, frost.FrostError) as exc:
+        return reject("malformed_announcement", str(exc), tier, step)
+    if recomputed_r.hex() != step_announcement.group_nonce:
+        return reject(
+            "announced_group_nonce_mismatch",
+            "announced group_nonce does not derive from the step's "
+            "nonce commitments; the announcement is not the session "
+            "the CETs were adaptor-signed under.",
+            tier, step,
+        )
+    if recomputed_t.hex() != step_announcement.adaptor_point:
+        return reject(
+            "announced_adaptor_point_mismatch",
+            "announced adaptor_point does not recompute as "
+            "R_m + e*P_tier.",
+            tier, step,
+        )
+    if outcome["group_nonce"] != step_announcement.group_nonce:
+        return reject(
+            "group_nonce_mismatch",
+            "outcome group_nonce is not the announced R_m for this "
+            "tier/step.",
+            tier, step,
+        )
+    if outcome["adaptor_point"] != step_announcement.adaptor_point:
+        return reject(
+            "adaptor_point_mismatch",
+            "outcome adaptor_point is not the announced T(m).",
+            tier, step,
+        )
+
+    if not _is_hex(outcome["signature"], 128):
+        return reject("malformed_signature",
+                      "signature must be 128 hex chars.", tier, step)
+    signature = bytes.fromhex(outcome["signature"])
+    if signature[:32].hex() != step_announcement.group_nonce:
+        return reject(
+            "signature_r_mismatch",
+            "signature R is not the announced group nonce R_m.",
+            tier, step,
+        )
+    if outcome["adaptation_secret"] != signature[32:].hex():
+        return reject(
+            "adaptation_secret_mismatch",
+            "adaptation_secret is not the signature scalar.",
+            tier, step,
+        )
+    # Only the tier's pinned key: a signature valid under another
+    # tier proves that other tier, not this one (spec section 5.1).
+    if not _bip340.schnorr_verify(tier_pubkeys[tier], message, signature):
+        return reject(
+            "signature_does_not_verify_under_tier_key",
+            f"signature does not verify under the pinned {tier} tier "
+            "key over the outcome message.",
+            tier, step,
+        )
+    scalar = _bip340._int_from_bytes(signature[32:])
+    if not 1 <= scalar <= _N - 1:
+        return reject("malformed_signature",
+                      "signature scalar out of range.", tier, step)
+    if _encode_point(_jac_mul(scalar, _G)) != bytes.fromhex(
+        step_announcement.adaptor_point
+    ):
+        return reject(
+            "scalar_not_adaptor",
+            "s*G is not the announced adaptor point T(m); the scalar "
+            "adapts no CET of this grid.",
+            tier, step,
+        )
+    return OutcomeV2Verdict(
+        accepted=True,
+        reason=f"accepted_{tier}_outcome",
+        detail=(
+            f"price evidence verifies under the {tier} tier key and "
+            f"the outcome scalar adapts exactly CET step {step} of "
+            f"the {tier} grid (s*G == T(m))."
+            + (
+                " Fallback CET locktime is maturity_at + 72h, "
+                "enforced by the CET transaction."
+                if tier == "fallback" else ""
+            )
+        ),
+        tier=tier,
+        cet_step=step,
+    )
+
+
+class _TierPublicShell:
+    """Minimal public shell for binding-factor derivation.
+
+    ``frost._binding_factor`` reads only ``group_pubkey``; the
+    verifier has the pinned tier key but not the tier's full
+    ``GroupPublic`` (commitments/verification shares live with the
+    oracle set, not the vault terms). This shell carries exactly
+    the pinned key so the recomputation cannot silently use any
+    other key.
+    """
+
+    def __init__(self, tier: str, group_pubkey: bytes):
+        self.threshold = threshold_policy.TIER_THRESHOLDS[tier]
+        self.participant_ids = tuple(
+            range(1, threshold_policy.ORACLE_COUNT + 1)
+        )
+        self.group_pubkey = group_pubkey

@@ -286,6 +286,15 @@ def validate_attestation_v2(
     # v2 deliberately removes/refuses before the generic unknown check. ---
     if not isinstance(attestation, dict):
         return reject("malformed_attestation", "attestation must be a JSON object (dict).")
+    if not all(isinstance(key, str) for key in attestation):
+        # JSON object keys are strings; anything else is malformed.
+        # Refuse before the sorted() unknown-field check below, which
+        # raised TypeError comparing mixed-type keys (e.g. {1: ..,
+        # "x": ..}) instead of failing closed with a named reason.
+        return reject(
+            "malformed_attestation",
+            "attestation field names must be strings.",
+        )
     if "signer_count" in attestation:
         return reject(
             "signer_count_not_trusted",

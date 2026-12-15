@@ -283,6 +283,20 @@ class TestStrictSchema(unittest.TestCase):
         for bad in (None, [], "attestation", 42):
             self.assertEqual(self.reject_reason(bad), "malformed_attestation")
 
+    def test_mixed_type_unknown_keys_fail_closed(self):
+        # Regression: unknown keys of mixed types reached sorted() in
+        # the unknown-field check and raised TypeError ('<' between
+        # int/str/tuple) instead of failing closed with a verdict.
+        for bad in (
+            {1: "x", "note": "y"},
+            {(1, 2): "x", 3: "y", "note": "z"},
+            {**attestation(self.NOW), 1: "x"},
+            {**attestation(self.NOW), None: "x", 2.5: "y"},
+        ):
+            verdict = validate(bad, self.NOW)
+            self.assertFalse(verdict.accepted)
+            self.assertEqual(verdict.reason, "malformed_attestation")
+
     def test_version_must_be_integer_2(self):
         for version in (1, 3, True, "2", 2.0):
             att = attestation(self.NOW, version=version)

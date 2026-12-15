@@ -2271,6 +2271,32 @@ project owner's, and — unless he accepts the smaller-notional
 leg as satisfying criterion 1's intent — a canonical-notional
 Signet run that needs faucet-scale test coins.
 
+**Phase 2 update 2026-12-15.** The rollup/BULL2 decisions are
+recorded in DECISIONS.md (Citrea target, BULL2 tradable from the
+Phase 2 deployment; both reversible by the owner before deployment).
+The threshold-oracle slice is prototyped locally, in-process only:
+tier policy (`prototype/keeper/threshold_policy.py`, normal 5-of-7 /
+stress 6-of-7 / fallback 4-of-7, each tier its own FROST group key),
+FROST signing and per-tier DKG (`prototype/frost/frost.py`,
+`dkg.py`), attestation v2 price evidence wired end to end
+(`prototype/frost/attestation_v2.py`: `oracle_set_id` commitment to
+the three tier keys, signer refusals, policy + tier-key
+verification), and threshold outcome attestation per tier
+(`prototype/frost/outcome_v2.py`: pre-funding announcement of a
+designated signer set with per-step nonce commitments, group nonces
+`R_m`, and adaptor points `T(m)` for the full 301-step grid;
+outcome signing only on verified same-tier price evidence, never
+for `default`; per-step nonce burn plus per-announcement release
+burn with identical re-release; fail-closed verification including
+`s*G == T(m)`). Spec: DLC_ORACLE_SPEC.md §5.1/§5.3. Honest limits
+recorded there and in `prototype/frost/README.md`: designated-set
+outcome liveness (only the announced `t` signers can sign a tier's
+outcome), in-memory burns, no transport/coordinator, custom
+unaudited crypto, stress tier as booking/policy rule, fallback
+locktime enforced by the CET `nLockTime`. Nothing is deployed, no
+token exists, and no real funds are involved; the canonical-notional
+Signet leg above remains open.
+
 ## 9. Verification note
 
 Every number in this plan was reproduced from `simulate.py` before writing:

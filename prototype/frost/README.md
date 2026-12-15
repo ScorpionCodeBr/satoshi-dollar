@@ -33,6 +33,29 @@ attestation: `s*G == R + e*P == T(m)` (spec §4.2/§5.3, tested).
   keys (plus optional vault id and price domain against `P0`), and
   BIP340-verifies the signature under only the declared tier's
   pinned key — a signature valid under another tier key rejects.
+- `outcome_v2.py` — threshold outcome attestation per tier (spec
+  §4.2/§5.1/§5.3): pre-funding announcement committing, per tier and
+  vault, to the `oracle_set_id`, a designated signer set of exactly
+  the tier threshold, fresh nonce pairs per signer per CET step
+  (full 0..300 grid by default), and each step's group nonce `R_m`
+  and adaptor point `T(m) = R_m + e*P_tier`, so the tier CET grid can
+  be adaptor-signed before funding; a signer that signs only on
+  price evidence passing `attestation_v2` verification for the same
+  tier/vault/`P0` (never for `default`, which has no CET step),
+  producing the aggregate signature whose scalar adapts exactly the
+  nearest step's CET; and a fail-closed verifier (evidence, tier /
+  vault / `P0` / oracle-set binding, nearest step, announced `R_m` /
+  `T(m)` recomputed from the commitments, BIP340 under only the tier
+  key, `s*G == T(m)`). The v2 outcome message domain-separates and
+  binds oracle set, tier, vault, and `P0` (Phase 1 bytes bind none of
+  tier/set/`P0` and cannot be reused across tier grids); the adaptor
+  equations are Phase 1's unchanged. Burns: a step's nonce pairs sign
+  at most once ever in the state object, and once an outcome is
+  released a different outcome for that tier/vault is refused while
+  the identical outcome re-releases byte-identically. Announcement
+  derivation uses Jacobian coordinates for public point arithmetic
+  (cross-checked against `bip340.py`); signing still runs through
+  `frost.Signer`/`frost.aggregate`.
 - `tests/test_frost.py` — unittest suite (thresholds and subsets,
   tier separation, forged 4-of-5 aggregate, tampered partial/share,
   swapped commitment, nonce-reuse refusal, deterministic vector,
@@ -47,6 +70,15 @@ attestation: `s*G == R + e*P == T(m)` (spec §4.2/§5.3, tested).
   tier-relabel rejection, breaker/fallback/900-second rules at sign
   and verify, malformed input failing closed, odd-cent `P0` price
   domain).
+- `tests/test_outcome_v2.py` — outcome v2 suite (grid math
+  cross-checked against the Phase 1 oracle module, Jacobian public
+  arithmetic cross-checked against `bip340.py`, announcement
+  determinism/key-binding/full 301-step grid, happy path per tier
+  with the adaptor equation checked independently, boundaries and
+  tie, burn/re-release/conflicting-outcome refusal, cross-tier
+  relabel, wrong vault/`P0`/oracle set, `default` evidence,
+  below-threshold and non-designated signer sets, tampered
+  signature/`R`/announcement).
 
 Run: `python3 -m unittest discover -s prototype/frost/tests -v`
 (from the repo root; the pure-Python affine arithmetic is slow, so
@@ -134,11 +166,27 @@ tests; the defaults are secure randomness.
 - **Attestation v2 is price evidence, in-process.** The
   `attestation_v2.py` signer takes a collected setup holding every
   share in one process, and a verified v2 attestation unlocks no CET
-  by itself: the outcome attestation and its CET adaptor relation
-  are a separate signed object, not produced or checked there. The
-  verifier also judges freshness/breaker/maturity/quorum against
-  caller-supplied state and checks the price domain only when `P0`
-  is supplied; it does not fetch prices or recompute the TWAP.
+  by itself: the outcome attestation (`outcome_v2.py`) is a separate
+  signed object. The verifier also judges
+  freshness/breaker/maturity/quorum against caller-supplied state
+  and checks the price domain only when `P0` is supplied; it does
+  not fetch prices or recompute the TWAP.
+- **Outcome v2: designated signer set, in-memory burns.** Because
+  FROST binding factors commit to the exact commitment list, `R_m`
+  is only derivable pre-funding for a fixed signer set, so each
+  tier announcement designates exactly `t` signers and only that
+  set can sign the outcome — price evidence keeps any-`t`-of-7
+  flexibility, outcome signing does not, and an unavailable
+  designated signer strands that tier's grid (another tier's grid
+  or the refund path remains). Production must choose between this
+  liveness trade, subset-indexed announcements/CET grids, or another
+  threshold-DLC construction. The state object holds every
+  designated signer's nonce pairs in one process and its burns are
+  in-memory only (Phase 1 fsyncs its burn record; a deployment must
+  persist burns durably before releasing partials). The fallback
+  outcome records `cet_locktime = maturity_at + 72h`, enforced by
+  the fallback CET's `nLockTime`, not by the signature; the stress
+  tier remains a booking/policy rule, not an L1 gate.
 - **Nonce freshness is load-bearing.** Two partial signatures under
   one nonce pair leak the signer's share, the same burn rule as
   Phase 1. Because binding factors depend on the message, `R`

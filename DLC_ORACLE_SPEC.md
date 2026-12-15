@@ -729,6 +729,66 @@ prototype — collected shares, no transport or coordinator, price
 evidence only (the outcome attestation above remains separate) —
 and it is not wired into Phase 1 signing.
 
+**Outcome attestation v2 (Phase 2 threshold form; recorded
+2026-12-15, from the local prototype below).** Each tier announces
+its outcome sessions per vault before funding
+(`prototype/frost/outcome_v2.py`): because FROST binding factors
+commit to the exact commitment list, the per-step group nonce
+`R_m` is only derivable pre-funding for a fixed signer set, so the
+announcement designates exactly the tier threshold of signers
+(normal 5, stress 6, fallback 4 of the 7), commits fresh
+hiding+binding nonce pairs for those signers per CET step
+`m = 0..300`, and publishes each step's `R_m` and adaptor point
+`T(m) = R_m + e*P_tier` together with the `oracle_set_id`, tier,
+vault id, and `P0` it binds; the tier's CET grid is adaptor-signed
+under the `T(m)` before funding. Honest consequence: price
+evidence keeps any-`t`-of-7 flexibility, but only the designated
+set can sign that tier's outcome — an unavailable designated signer
+strands that tier's grid (another tier's grid or the refund path
+remains), and production must choose between this liveness trade,
+subset-indexed announcements/CET grids (21 normal, 7 stress, 35
+fallback subsets), or another threshold-DLC construction. The v2
+outcome message is
+`SHA-256("SATD-DLC-OUTCOME-v2" || 0x00 || oracle_set_id || tier ||
+0x00 || vault_id || P0_be64 || step_be32 || price_bps_be32)`: the
+Phase 1 v1 bytes bind neither tier, oracle set, nor `P0`, so reusing
+them would make one message the outcome of all three tier grids and
+of any set serving the vault, with tier separation resting only on
+the keys differing; Phase 2 grids are new objects, so v2 adds the
+bindings and keeps the §4.2 adaptor equations identical
+(`e = H("BIP0340/challenge", R_x || P_tier_x || message)`,
+`s*G == T(m)`). Grid and nearest-step math are Phase 1's exactly
+(round-half-up grid prices, one cent past either grid end has no
+CET; premise check 2026-12-15: the shared formula rounds twice —
+price to bps, then bps to step — so the effective step boundary
+sits up to 0.5 bp of `P0` below the price midpoint between steps,
+e.g. at `P0 = $90,000` step 101 already settles from $90,220.50,
+not the $90,225 midpoint. Mirrored deliberately so the outcome step
+matches the CET the vault/ledger select; removing the bias is a
+coordinated Phase 1 + Rust change). Signing requires price evidence that
+passes v2 verification for the same tier, vault, and `P0` under the
+caller's breaker/maturity/quorum state; `default` evidence has no
+CET step and never produces an outcome. Two burns apply: a step's
+nonce pairs sign at most once ever (recorded before partials are
+produced; a failed aggregation leaves the step burned without a
+release), and once an outcome is released for a tier/vault a
+different outcome is refused as conflicting (§5.4) while the
+identical outcome re-releases byte-identically without re-signing.
+Verification re-verifies the evidence, binds oracle set/tier/vault/
+`P0`/designated set, checks the step is the nearest grid step of
+the attested price, recomputes the announced `R_m`/`T(m)` from the
+step's commitments, BIP340-verifies under only the tier key, and
+checks `s*G == T(m)`; a relabelled tier, wrong step, or tampered
+`R`/`s` rejects. The fallback outcome records
+`cet_locktime = maturity_at + 72h` (§5.5), enforced by the fallback
+CET's `nLockTime`, not by the signature; the stress tier remains a
+booking/policy rule, not an L1 gate (§5.1). It is still an
+in-process prototype — collected shares and nonce pairs, in-memory
+burns (a deployment persists burns durably before releasing
+partials, as Phase 1 fsyncs its burn record), no transport or
+coordinator, custom unaudited crypto — and it is not wired into
+Phase 1 signing.
+
 ### 5.4 Circuit breaker (automatic, no human in the loop)
 
 | Condition | Action |
