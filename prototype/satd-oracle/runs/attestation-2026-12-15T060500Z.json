@@ -1,0 +1,35 @@
+{
+  "attestation": {
+    "attestation_type": "settlement",
+    "oracle_set_id": "58816da078a63f7ab5aecb1e96d8ce78bf0153edbf746be7e802ffabc6e82ee7",
+    "price_usd_cents": 4449481,
+    "signature": "2b43e3d883e1fbd0f60d343303450b59cbc0482f2dc89698f7651f19b4a3ad0f922f6801c904dc1458c766a34c141dc434665ef0216ab6411b3c89957f749cab",
+    "sources": [
+      "bitstamp",
+      "coinbase",
+      "kraken"
+    ],
+    "twap_end": 1797314700,
+    "twap_start": 1797311100,
+    "twap_window_seconds": 3600,
+    "vault_id": "9f247260d5d95e625b5fc48dd3bcc712f818ea8b422fe6e845616a2c28bdf3ce",
+    "version": 1
+  },
+  "breaker": null,
+  "note": "15-minute TWAP is logged for the Phase 2 staleness decision (spec section 11.6 candidate (a)); it is not used for settlement in Phase 1.",
+  "oracle_pubkey": "bcddff77e7c33fb69748df4ebd617a550ec6dba242bf587a8fbbfd6b47d1d43a",
+  "p0_usd_cents": 4475553,
+  "price_usd_cents": 4449481,
+  "samples_used": 61,
+  "sources_present_in_every_sample": [
+    "bitstamp",
+    "coinbase",
+    "kraken"
+  ],
+  "twap_15m_usd": 44363.67733333333,
+  "twap_1h_usd": 44494.813083333334,
+  "window": {
+    "end": 1797314700,
+    "start": 1797311100
+  }
+}

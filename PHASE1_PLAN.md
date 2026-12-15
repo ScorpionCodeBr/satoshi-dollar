@@ -30,8 +30,11 @@ the vault (500 cents minted, mint fee rounds to 0 at this
 notional), with the CET to be built under the real oracle's
 announcement/attestation (`regtest_cet cet
 --oracle-xonly/--oracle-nonce-xonly/--attestation`, 2026-12-15);
-settlement and the manual roll are next. Signet test coins only; no token, no
-real funds.
+the manual roll (CET confirmed block 335239, successor ACTIVE)
+and the second-leg manual settle of the successor (CET
+confirmed block 335245, both vaults SETTLED) followed the same
+day, completing the WP5 live leg at smaller notional. Signet
+test coins only; no token, no real funds.
 **Companion docs:** [WHITEPAPER.md](WHITEPAPER.md) (design), [DLC_ORACLE_SPEC.md](DLC_ORACLE_SPEC.md) (interfaces, Phase 1 subset in §10), [simulate.py](simulate.py) (verified math).
 **Language:** American English.
 
@@ -2061,6 +2064,27 @@ an atomic roll. Signet test coins only; no token, no real
 funds. WP5's manual-roll leg is complete; what remains of
 WP5 is the roll-chain second leg / settle-or-redeem exit of
 the successor vault.
+
+**WP5 second leg on Signet 2026-12-15** (labelled manual
+settle of the successor): fresh candle bootstrap (61 medians,
+coinbase/kraken/bitstamp) gave a 1-hour TWAP of $44,494.81;
+the `settlement` attestation (−0.58% from successor P0
+$44,755.53) and the outcome attestation for CET step 99 (grid
+$44,531.75, 9,950 bps) were signed under the successor
+announcement recorded before its funding. The CET
+(`741abf6e5fdcfab5a32f80cb5bdf0470104faf7bcf78be0e64831f13adad1cf8`,
+212 vB, 212-sat fee from the HP share) paid the user 11,228
+sats and the HP 10,902 sats (gross HP share 11,114; total
+22,342 = 2C) and confirmed in block 335245 (block_time
+1797315697, gated `signet-tx` read). `settle --manual` booked
+it against the confirmed CET (trigger `manual`, verification
+clock `confirmed-cet`): the successor is SETTLED, both vaults
+are SETTLED, and ledger status re-derivation is clean. That
+completes the WP5 live leg at the smaller notional the faucet
+balances allow ($5 mint, manual labels); the canonical
+$10,000 two-leg chain remains regtest-rehearsed only, and its
+quantized HP net P&L expectation (−$188.19) is unchanged.
+Signet test coins only; no token, no real funds.
 
 ### WP6 — Gap-crash and insurance-fund draw demonstration
 

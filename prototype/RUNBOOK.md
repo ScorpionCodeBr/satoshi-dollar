@@ -35,7 +35,17 @@ ACTIVE with 500 cents minted, HP top-up 522 sats recorded.
 Booking first exposed a gate bug: a manual roll required a
 `settlement` attestation, but the live roll attested
 `roll_check`, so the confirmed CET was unbookable; a manual
-roll now takes either type a roll already takes. Table rows
+roll now takes either type a roll already takes. The successor
+then settled as the roll-chain second leg (labelled manual):
+a fresh `settlement` attestation at TWAP $44,494.81 unlocked
+CET step 99 (grid $44,531.75), the CET broadcast and confirmed
+in block 335245 paying 11,228 sats to the user and 10,902 to
+the HP (212-sat fee from the HP share), and `settle --manual`
+booked it against the confirmed CET (verification clock
+`confirmed-cet`); both vaults are SETTLED and ledger status
+re-derivation is clean. That completes the WP5 live leg at the
+smaller notional the faucet balances allow; the canonical
+$10,000 chain remains regtest-rehearsed only. Table rows
 are filled only from the real Signet run.
 
 Signet only. No mainnet transaction, no real BTC, no token, no real
@@ -582,7 +592,7 @@ Once coins exist, in order:
 | Funding (HP side) | 11,111,111 sats to P2TR vault output (canonical) | `27f600e9e7da1d9a35efd56c651b4e378ca40eba06dff0d3a42659709ed5968f` | same vault: 11,029 sats to the vault output, 8,571 change, 400-sat fee, 153 vB; broadcast 2026-12-15, confirmed in block 335229 (6 confirmations at tip 335234) |
 | Settlement CET | §8 row for attested P1, within 1 sat | `f1100b84f231e389ed2f5aff08fd9da2aa2c91b13e8b5575b5c832df66567567` | manual-roll CET, sequential variant (§5 step 5a): fresh samples bootstrap (61 medians, coinbase/kraken/bitstamp), `roll_check` TWAP $44,755.53 vs P0 $45,333.70 (−1.28%, below the 30% trigger, labelled manual), outcome attestation for CET step 97 (grid $44,653.69, 9,850 bps) under the pre-funding announcement; CET built with the external-oracle gate, 212 vB, 212-sat fee from the HP share, user 11,197 sats / HP 10,649 sats (total 22,058 = 2C); broadcast 2026-12-15 inside the 10-minute freshness bound, confirmed in block 335239 (block_time 1797311243, gated `signet-tx` read) |
 | Roll: new funding + HP top-up/withdrawal | M / P1 per side; HP diff per §4 | user `80e242f01f40453d4e6713a04a8b296096d26acdef868205ba91861512026da0`, HP `b56f5fa17c56c7cc515e56796ed4f2a5c2f36f50097fb70ef2aea79229729a95` | successor vault `9f247260d5d95e625b5fc48dd3bcc712f818ea8b422fe6e845616a2c28bdf3ce`, P0_new $44,755.53, mint 500 cents, created_at 1797311215 (agreed at attestation, for `--successor-created-at`), C = 11,171 sats/side; oracle announced before successor funding; exit set pre-signed and gate-verified before broadcast (joint refund `d0548216f676c373f6317f0b636e68e8963cd62fa7519b57cb0c87913af22637`, locktime 337255, 11,065/side; partials `fb82e102…2a920` / `8980b77a…5715`, 11,060 each); each funding tx spends the confirmed CET payout plus the wallet change (user 11,197+7,271, change back 6,897; HP 10,649+8,571, change back 7,649; 400-sat fee, 210 vB each), broadcast 2026-12-15, both confirmed in block 335239 (block_time 1797311243; 5 confirmations at tip 335243, gated `signet-tx` read); ledger `roll --manual --successor-created-at 1797311215` booked 2026-12-15 inside the successor's 24 h proposal window — old vault SETTLED (trigger `manual`, clock `confirmed-cet`), successor ACTIVE, 500 cents minted, HP top-up 522 sats (11,171 − 10,649) recorded, status re-derivation clean (no mismatch vaults) |
-| Roll-chain second leg | HP net P&L ≈ −$188.19 at 1 sat/vB (quantized; exact-price −$153.85) | — | |
+| Roll-chain second leg | HP net P&L ≈ −$188.19 at 1 sat/vB (quantized; exact-price −$153.85) — canonical $10,000 chain, regtest only | `741abf6e5fdcfab5a32f80cb5bdf0470104faf7bcf78be0e64831f13adad1cf8` | smaller-notional live second leg, labelled manual settle of the successor: fresh samples bootstrap (61 medians, coinbase/kraken/bitstamp), `settlement` TWAP $44,494.81 vs successor P0 $44,755.53 (−0.58%), outcome attestation for CET step 99 (grid $44,531.75, 9,950 bps) under the pre-funding successor announcement; CET built with the external-oracle gate, 212 vB, 212-sat fee from the HP share, user 11,228 sats / HP 10,902 sats paid (gross HP share 11,114; total 22,342 = 2C); broadcast 2026-12-15 inside the 10-minute freshness bound, confirmed in block 335245 (block_time 1797315697, gated `signet-tx` read); ledger `settle --manual` booked against the confirmed CET (trigger `manual`, clock `confirmed-cet`, 2 confirmations at booking) — successor SETTLED, both vaults SETTLED, status re-derivation clean. WP5 live leg complete at smaller notional; canonical chain stays regtest-only |
 
 ## 6. Known limitations (Phase 1, by design)
 
