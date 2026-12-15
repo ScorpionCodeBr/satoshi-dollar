@@ -44,7 +44,20 @@ SATD balances in reserved system accounts, so they are part of supply.
   series rolls (old series burned, holder claims recorded, new series
   issued 1:1 to the successor's hedge provider of record).
 - Stability fees and transfers move SATD between accounts and
-  conserve supply. Insurance draws burn SATD from the fund account,
+  conserve supply. The stability fee is the hedge provider's pay
+  (whitepaper section 7.4): its sink share -- 80%, or the whole fee
+  once the fund is at target and the fund share redirects to the
+  sink -- is recorded per vault as claimable by that vault's
+  ``hp_of_record`` and leaves the sink only when that HP claims it
+  (``claim_fee_sink``). BULL2 holders get none of it: transferring
+  BULL2 never moves the entitlement, which stays with the HP of
+  record in every vault state, including after close or roll. The
+  mint/redeem sink share has no recipient specified in the spec, so
+  it stays in the sink as undistributed protocol balance, recorded
+  per vault as such; this engine invents no recipient for it. At
+  all times the sink balance equals the sum over vaults of
+  HP-claimable plus protocol amounts, and a claim conserves supply.
+  Insurance draws burn SATD from the fund account,
   extinguishing that claim against the pool; the BTC payout itself is
   an L1 event outside this engine.
 
@@ -310,6 +323,16 @@ class TokenLedger:
             fee_cents, fund_share_bps, supply_for_target)
         self._credit_satd(INSURANCE_FUND_ACCOUNT, to_fund)
         self._credit_satd(FEE_SINK_ACCOUNT, to_sink)
+        # Sink attribution: the stability fee is the HP's pay, so its
+        # sink share is claimable by the vault's hp_of_record. The
+        # mint/redeem sink share has no specified recipient in the
+        # spec and stays undistributed protocol balance.
+        if kind == "stability":
+            vault["fee_sink_hp_claimable_cents"] += to_sink
+        elif kind in ("mint", "redeem"):
+            vault["fee_sink_protocol_cents"] += to_sink
+        else:  # internal callers only; never guess an attribution
+            raise TokenLedgerError(f"unknown fee kind {kind!r}")
         vault["fees"].append({
             "kind": kind,
             "fee_cents": fee_cents,
@@ -345,6 +368,9 @@ class TokenLedger:
             "stability_fees_cents": 0,
             "haircut_bps": 0,
             "insurance_drawn_cents": 0,
+            "fee_sink_hp_claimable_cents": 0,
+            "fee_sink_distributed_to_hp_cents": 0,
+            "fee_sink_protocol_cents": 0,
             "bull2_issued_units": mint_cents,
             "bull2_settlement_claims": None,
             "rolled_from": rolled_from,
@@ -381,6 +407,28 @@ class TokenLedger:
 
     def fund_at_target(self):
         return self.fund_balance() >= self.fund_target_cents()
+
+    def fee_sink_balance(self):
+        return self._satd[FEE_SINK_ACCOUNT]
+
+    def fee_sink_claimable_cents(self, vault_id):
+        """Stability-fee sink share claimable by the vault's HP."""
+        return self._vault(vault_id)["fee_sink_hp_claimable_cents"]
+
+    def fee_sink_protocol_cents(self, vault_id):
+        """Undistributed mint/redeem sink share recorded on a vault."""
+        return self._vault(vault_id)["fee_sink_protocol_cents"]
+
+    def fee_sink_claimable_for_account(self, account):
+        """Total HP-claimable sink balance of an account, all vaults.
+
+        Only vaults where ``account`` is ``hp_of_record`` count;
+        holding BULL2 confers no claim.
+        """
+        _check_account(account)
+        return sum(vault["fee_sink_hp_claimable_cents"]
+                   for vault in self._vaults.values()
+                   if vault["hp_of_record"] == account)
 
     @property
     def breaker_active(self):
@@ -895,8 +943,11 @@ class TokenLedger:
         cannot drift or double-charge. The Phase 1 ledger has no
         balances and only records the fee; here the payer is the
         vault's user (the fee is the user's cost of the hedge) and
-        the split is 20% insurance fund / 80% fee sink. Distribution
-        from the sink to the hedge provider is outside this engine.
+        the split is 20% insurance fund / 80% fee sink. The sink
+        share is the hedge provider's pay (whitepaper section 7.4):
+        it is recorded as claimable by the vault's ``hp_of_record``
+        (the whole fee once the fund is at target and its share
+        redirects to the sink) and paid out by ``claim_fee_sink``.
         Insufficient user balance rejects atomically; the days are
         not recorded as accrued.
         """
@@ -932,7 +983,61 @@ class TokenLedger:
                     "fee_cents": fee_cents, "payer": payer,
                     "fee_to_insurance_fund_cents": to_fund,
                     "fee_to_fee_sink_cents": to_sink,
+                    "fee_sink_hp_claimable_increment_cents": to_sink,
+                    "fee_sink_hp_claimable_cents":
+                        vault["fee_sink_hp_claimable_cents"],
                     "stability_days_accrued": total_days}
+        return self._atomic(op)
+
+    # -- fee-sink distribution to the hedge provider ------------------------
+
+    def claim_fee_sink(self, vault_id, claimant):
+        """Pay a vault's claimable stability-fee sink share to its HP.
+
+        The stability fee is the hedge provider's pay (whitepaper
+        section 7.4), so the sink share accrued on a vault belongs
+        to that vault's ``hp_of_record`` -- never to BULL2 holders:
+        transferring BULL2 does not move the entitlement. The claim
+        moves the full claimable amount from the fee sink to the
+        claimant, conserves supply, and works in every vault state
+        (ACTIVE, DEFAULTED, CLOSED, ROLLED) and while the circuit
+        breaker is active: an HP can claim after close or roll, and
+        a roll successor's entitlement is its own -- the old vault's
+        claimable stays with the old HP even if the successor has a
+        different one. The mint/redeem sink share is not claimable
+        here: the spec names no recipient for it, so it remains
+        undistributed protocol balance in the sink. Rejection
+        (unknown vault, reserved or wrong claimant, zero claimable)
+        is atomic.
+        """
+        def op():
+            vault = self._vault(vault_id)
+            _check_account(claimant, "claimant")
+            if claimant != vault["hp_of_record"]:
+                raise TokenLedgerError(
+                    f"only the vault's hp_of_record "
+                    f"{vault['hp_of_record']!r} can claim its fee-sink "
+                    f"share, not {claimant!r} (BULL2 holders have no "
+                    "claim on it)")
+            amount = vault["fee_sink_hp_claimable_cents"]
+            if amount == 0:
+                raise TokenLedgerError(
+                    f"vault {vault_id!r} has no claimable fee-sink "
+                    "balance")
+            self._debit_satd(FEE_SINK_ACCOUNT, amount)
+            self._credit_satd(claimant, amount)
+            vault["fee_sink_hp_claimable_cents"] = 0
+            vault["fee_sink_distributed_to_hp_cents"] += amount
+            self._log("claim_fee_sink", vault_id=vault_id,
+                      claimant=claimant)
+            return {"vault_id": vault_id, "claimant": claimant,
+                    "amount_cents": amount,
+                    "fee_sink_balance_cents": self.fee_sink_balance(),
+                    "fee_sink_hp_claimable_cents": 0,
+                    "fee_sink_distributed_to_hp_cents":
+                        vault["fee_sink_distributed_to_hp_cents"],
+                    "fee_sink_protocol_cents":
+                        vault["fee_sink_protocol_cents"]}
         return self._atomic(op)
 
     # -- circuit breaker (attested input, not an admin switch) ----------------

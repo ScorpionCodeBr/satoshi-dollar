@@ -14,8 +14,9 @@ arrives as an *intent* signed by the corresponding secret key:
         "account": "pk:02<64 hex>",
         "nonce": <int, per-account, starting at 0>,
         "action": "transfer_satd" | "transfer_bull2" | "redeem"
-                  | "close_vault" | "request_force_exit"
-                  | "cancel_force_exit" | "execute_force_exit",
+                  | "close_vault" | "claim_fee_sink"
+                  | "request_force_exit" | "cancel_force_exit"
+                  | "execute_force_exit",
         "params": {...exact keys per action...},
     }
     signature = ECDSA/secp256k1 over sha256(canonical_json(intent)),
@@ -28,7 +29,8 @@ Rules enforced before anything moves:
   canonical encoding is JSON with sorted keys and no whitespace, so
   the signed bytes are unambiguous.
 - The signer is the actor: ``from_account`` / ``holder`` /
-  ``presenter`` / ``requester`` in params must equal ``account``. A
+  ``presenter`` / ``claimant`` / ``requester`` in params must equal
+  ``account``. A
   valid signature from Alice can never move Bob's balance, even if
   the params say so. For forced exit this signature is also the
   emulated proof of DLC ownership: only the vault user's key can
@@ -37,6 +39,11 @@ Rules enforced before anything moves:
   are still attested values chosen by the signer, not L1 block
   time; signing them proves who claimed the time, not that the time
   is true. L1 anchoring is what makes the 7-day window real.
+- ``claim_fee_sink`` pays a vault's claimable stability-fee sink
+  share to its hedge provider of record; the claimant is pinned to
+  the signer and the ledger additionally requires the signer to be
+  that vault's ``hp_of_record``, so a BULL2 holder's valid signature
+  still cannot collect the HP's pay.
 - Replay protection: the nonce must equal the account's next expected
   nonce. It increments only when the action succeeds; a rejected
   action (bad signature, insufficient balance, ...) consumes nothing
@@ -111,6 +118,7 @@ ACTION_PARAMS = {
                                  "amount_units"}),
     "redeem": frozenset({"vault_id", "holder", "amount_cents"}),
     "close_vault": frozenset({"vault_id", "presenter", "reason"}),
+    "claim_fee_sink": frozenset({"vault_id", "claimant"}),
     "request_force_exit": frozenset({"vault_id", "requester",
                                      "requested_at"}),
     "cancel_force_exit": frozenset({"vault_id", "requester",
@@ -123,6 +131,7 @@ _ACTOR_FIELD = {
     "transfer_bull2": "from_account",
     "redeem": "holder",
     "close_vault": "presenter",
+    "claim_fee_sink": "claimant",
     "request_force_exit": "requester",
     "cancel_force_exit": "requester",
     "execute_force_exit": "requester",

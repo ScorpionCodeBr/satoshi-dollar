@@ -1282,13 +1282,17 @@ verified L1 lock proof. These are enforced by making the contract immutable
 at deployment — no admin key, no upgrade proxy (whitepaper §2, principle 4).
 
 **Phase 2 emulated engine status (2026-12-15).** The accounting above now
-exists as an emulation in `prototype/engine/` (128 tests): SATD balances,
+exists as an emulation in `prototype/engine/` (142 tests): SATD balances,
 per-vault BULL2 series issued 1:1 against funded vaults and burned with
 the vault lifecycle (transfer never moves `hp_of_record` or its
 obligations, per DECISIONS.md), mint/redeem/stability fee splitting into
 the insurance fund and a fee sink (§7 shares, fund share redirected to
-the sink once the fund reaches its 10.5% target), partial and full
-redeem, presenter-burn close, roll with SATD untouched and the BULL2
+the sink once the fund reaches its 10.5% target), fee-sink
+distribution of the stability fee's sink share to the vault's hedge
+provider of record (the HP's pay, whitepaper §7.4; claimable in any
+vault state, never by BULL2 holders; the mint/redeem sink share has
+no recipient specified and stays undistributed protocol balance),
+partial and full redeem, presenter-burn close, roll with SATD untouched and the BULL2
 series swapped, gap-default haircut (ceil) with fund draws, the §5.4
 breaker as an attested input event that pauses minting only, and the
 `force_exit` escape emulated: the vault user records a request, the
@@ -1298,8 +1302,8 @@ successor with the same deadline), and execution after the deadline
 has exactly the economics of a full redeem of the remaining gross, so
 it is a censorship escape, never a fee dodge. A bridge syncs Phase 1
 vault records into the engine, user actions (transfers, redeem,
-close, forced exit) require signed intents with per-account nonce
-replay protection, and a durable single-writer store persists the
+close, fee-sink claim, forced exit) require signed intents with
+per-account nonce replay protection, and a durable single-writer store persists the
 integrated state -- bridge, ledger, and nonce state in one atomic
 envelope -- fail-closed, so a spent intent cannot be replayed after
 a restart (a version-1 store file, which never persisted nonces, is
@@ -1312,8 +1316,9 @@ attestation id, not a verified L1 proof; forced-exit timestamps are
 attested values under a monotonic clock, not L1 block time, and the BTC
 payout still needs the oracle attestation and L1 DLC settlement; the
 fund balance is SATD-denominated accounting, not the BTC reserve of
-§7; fee-sink distribution to the hedge provider is not modeled; and
-the roll fee reading (§11.7) remains open, so the engine charges no
+§7; the mint/redeem fee-sink share remains undistributed protocol
+balance because no recipient is specified for it; and the roll fee
+reading (§11.7) remains open, so the engine charges no
 roll fee and records that rather than assuming one.
 
 ---

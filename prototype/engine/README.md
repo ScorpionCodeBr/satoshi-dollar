@@ -29,7 +29,19 @@ one with per-holder settlement claims recorded. The stability fee
 (300 bps annual, cumulative whole days, mirroring
 `prototype/cli/ledger.py`) is paid by the vault user, split 20% fund /
 80% sink. While the fund is at or above its 10.5%-of-supply target,
-the fund share of new fees goes to the sink instead. Every accepted
+the fund share of new fees goes to the sink instead. The stability
+fee is the hedge provider's pay (whitepaper section 7.4), so its
+sink share -- 80%, or the whole fee once the fund share redirects
+-- is recorded per vault as claimable by that vault's
+`hp_of_record` and paid out by `claim_fee_sink`, in any vault state
+(including after close or roll; a successor's entitlement is its
+own) and regardless of the breaker. BULL2 holders get none of it:
+transferring BULL2 never moves the entitlement. The mint/redeem
+sink share has no recipient specified in the spec, so it stays in
+the sink as undistributed protocol balance, recorded per vault;
+no recipient is invented for it. The sink balance always equals
+the sum over vaults of HP-claimable plus protocol amounts, and a
+claim conserves supply. Every accepted
 operation appends to an event log; `audit()` replays the log and must
 reproduce every balance and vault record exactly, and
 `to_dict`/`from_dict` reject tampered state through the same check.
@@ -135,8 +147,10 @@ boundary, because they could never be reloaded.
 `signed_intents.py` is the authentication layer for user-initiated
 actions. An acting account must be named `"pk:" + compressed
 secp256k1 pubkey hex` (the naming the bridge already derives), and
-`transfer_satd`, `transfer_bull2`, `redeem`, `close_vault`, and the
-three forced-exit actions below arrive
+`transfer_satd`, `transfer_bull2`, `redeem`, `close_vault`,
+`claim_fee_sink` (claimant pinned to the signer, who must also be
+the vault's `hp_of_record`), and the three forced-exit actions
+below arrive
 as intents — `{version, domain, account, nonce, action, params}` in
 canonical JSON — signed ECDSA/secp256k1 (low-s; high-s rejected) over
 the sha256 of that encoding. The actor field in params must equal the
@@ -206,9 +220,11 @@ python3 -m unittest discover -s prototype/engine/tests -v
 - The insurance fund here is a SATD-denominated accounting balance;
   spec section 7 holds the real fund in BTC and converts fee income
   through the redeem path. That conversion is not modeled.
-- The fee sink is a single accounting account; distribution from it
-  (for example the stability fee's share to the hedge provider) is
-  outside this engine.
+- Fee-sink distribution covers only the stability fee's sink
+  share, payable to the vault's `hp_of_record` (above). The
+  mint/redeem sink share stays undistributed protocol balance
+  because the spec names no recipient for it; deciding that
+  recipient is a spec decision, not an engine one.
 - No admin functions exist by design: no mint without activation, no
   balance editing, and the breaker enters only as an attested input
   event that pauses minting, never redemption.
@@ -233,4 +249,4 @@ python3 -m unittest discover -s prototype/engine/tests -v
 - Persistence is single-host, single-writer emulation: not Citrea or
   rollup persistence, no data availability, no L1 anchoring. The
   forced-exit window runs on attested timestamps, not L1 time (see
-  above). Fee-sink distribution remains a separate milestone.
+  above).

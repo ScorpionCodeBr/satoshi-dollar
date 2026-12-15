@@ -120,8 +120,7 @@ Honest limits:
   the file beyond the 0600 mode.
 - Single-host, single-writer emulation only. This is not Citrea or
   rollup persistence: no data availability, no sequencer, no forced
-  exit, no L1 anchoring. Fee-sink distribution remains a separate
-  milestone; signed intents and emulated forced exit are
+  exit, no L1 anchoring. Signed intents and emulated forced exit are
   authenticated and persisted, but their timestamps are still
   attested values, not L1 time.
 """
