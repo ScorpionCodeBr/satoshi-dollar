@@ -105,7 +105,7 @@ python3 simulate.py            # exit 0; last line: "All rows match
 python3 -m unittest discover -s tests            # 119 tests, OK
 cd prototype/cli        && python3 -m unittest discover -s tests   # 163 tests, OK
 cd ../satd-oracle       && python3 -m unittest discover -s tests   # 67 tests, OK
-cd ..                   && cargo test --offline  # 81 tests passed
+cd ..                   && cargo test --offline  # 82 tests passed
 ```
 
 The five spec §8 settlement rows (canonical vault: mint $10,000 at

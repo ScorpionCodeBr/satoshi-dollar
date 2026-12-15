@@ -1032,11 +1032,24 @@ prototype/
   `_terms_mismatches` flags a hand-edited record past the bound.
   163 CLI tests.
 
+- Party-key point gate in the terms (premise check 2026-12-15):
+  `VaultTerms::new`/`validate` judged only the shared-x rule, so
+  terms carrying a non-point key (the 2026-12-10 fixture bug's
+  quadratic non-residue x) or a bad prefix byte constructed and
+  validated clean — grid, vault id, and outcome messages derive,
+  but no funding output, aggregate, or signer can ever be built,
+  while the Python ledger refuses the same keys at `propose`.
+  Both boundaries now parse each party key as a compressed
+  secp256k1 point (`terms::check_party_keys`), and
+  `payout_script_pubkey` parses the compressed key whole before
+  dropping its prefix, matching Python `payout_address`.
+  82 Rust tests.
+
 ## Build and test
 
 ```bash
 cd prototype
-cargo test --offline   # 81 tests; dependencies are in the local cargo cache
+cargo test --offline   # 82 tests; dependencies are in the local cargo cache
 cargo clippy --offline --all-targets
 cargo fmt --check
 ```

@@ -1039,12 +1039,18 @@ pub fn verify_final_funding_tx_pair(
 /// pubkey. The party spends it with its own key; the vault does not
 /// need to know how.
 pub fn payout_script_pubkey(party_pubkey: &[u8; 33]) -> Result<ScriptBuf, TxError> {
-    let xonly: [u8; 32] = party_pubkey[1..]
+    // Parse the compressed key whole before dropping its prefix
+    // (premise check 2026-12-15): judging only the x-coordinate
+    // built a payout script for a 0x04-prefixed non-key, which
+    // the Python `payout_address` refuses — the two derivations
+    // are cross-pinned, so they must refuse the same inputs.
+    let parsed = PublicKey::from_slice(party_pubkey)
+        .map_err(|e| TxError::InvalidKeys(format!("party key is not a compressed point: {e}")))?;
+    let xonly: [u8; 32] = parsed.serialize()[1..]
         .try_into()
         .expect("33-byte key minus prefix");
-    let parsed = XOnlyPublicKey::from_byte_array(xonly);
-    let internal =
-        parsed.map_err(|e| TxError::InvalidKeys(format!("party key is not x-only: {e}")))?;
+    let internal = XOnlyPublicKey::from_byte_array(xonly)
+        .map_err(|e| TxError::InvalidKeys(format!("party key is not x-only: {e}")))?;
     p2tr_script_pubkey(&internal)
 }
 

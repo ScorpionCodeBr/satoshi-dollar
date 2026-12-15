@@ -9,6 +9,7 @@
 //! All amounts are integers: prices and notional in US cents, collateral
 //! in satoshis. `C_sats = floor(M_cents / P0_cents * 1e8)` per the plan.
 
+use secp256k1::PublicKey;
 use sha2::{Digest, Sha256};
 
 /// One week, in seconds (spec section 3: maturity `created_at + 604800`).
@@ -119,12 +120,34 @@ fn derive_vault_id(
     hasher.finalize().into()
 }
 
+/// Both party keys must be real compressed secp256k1 points with
+/// distinct x-coordinates. Premise check 2026-12-15: `new` and
+/// `validate` judged only the shared-x rule, so terms carrying a
+/// non-point key (the 2026-12-10 fixture bug's quadratic
+/// non-residue x) or a bad prefix byte constructed and validated
+/// clean — a vault whose grid, outcome messages, and vault id all
+/// derive, but which no funding output, aggregate, or signer can
+/// ever build, while the Python ledger's `propose` refuses the
+/// same keys at the door. The terms boundary refuses them here,
+/// where every other unbuildable-terms bound already lives.
+fn check_party_keys(user_pubkey: &[u8; 33], hp_pubkey: &[u8; 33]) -> Result<(), &'static str> {
+    PublicKey::from_slice(user_pubkey)
+        .map_err(|_| "user pubkey is not a compressed secp256k1 point")?;
+    PublicKey::from_slice(hp_pubkey)
+        .map_err(|_| "HP pubkey is not a compressed secp256k1 point")?;
+    if user_pubkey[1..] == hp_pubkey[1..] {
+        return Err("user and HP keys share an x-coordinate (identical or negation pair); one secret controls both halves of the 2-of-2");
+    }
+    Ok(())
+}
+
 impl VaultTerms {
     /// Build terms from the two parties' compressed pubkeys, entry
     /// price, notional, and creation time. Returns an error on a
-    /// zero price or notional, party keys sharing an x-coordinate
-    /// (identical or a negation pair -- one secret controls both
-    /// halves of the 2-of-2, premise check 2026-12-14), collateral
+    /// zero price or notional, party keys that are not compressed
+    /// secp256k1 points or share an x-coordinate (identical or a
+    /// negation pair -- one secret controls both halves of the
+    /// 2-of-2, premise check 2026-12-14), collateral
     /// below `MIN_COLLATERAL_SATS` (the cap CET's user share would
     /// be dust and could never relay), or collateral beyond the
     /// money supply.
@@ -148,9 +171,7 @@ impl VaultTerms {
         if mint_cents == 0 {
             return Err("notional must be non-zero");
         }
-        if user_pubkey[1..] == hp_pubkey[1..] {
-            return Err("user and HP keys share an x-coordinate (identical or negation pair); one secret controls both halves of the 2-of-2");
-        }
+        check_party_keys(&user_pubkey, &hp_pubkey)?;
         let collateral = collateral_for(mint_cents, p0_cents);
         if collateral < MIN_COLLATERAL_SATS as u128 {
             return Err("collateral per side is too small: the cap CET user share (about C/2) would be at or below the P2TR dust limit, so the cap CET could never relay");
@@ -194,9 +215,7 @@ impl VaultTerms {
         if self.mint_cents == 0 {
             return Err("notional must be non-zero");
         }
-        if self.user_pubkey[1..] == self.hp_pubkey[1..] {
-            return Err("user and HP keys share an x-coordinate (identical or negation pair); one secret controls both halves of the 2-of-2");
-        }
+        check_party_keys(&self.user_pubkey, &self.hp_pubkey)?;
         let collateral = collateral_for(self.mint_cents, self.p0_cents);
         if collateral < MIN_COLLATERAL_SATS as u128 {
             return Err("collateral per side is too small: the cap CET user share (about C/2) would be at or below the P2TR dust limit, so the cap CET could never relay");
@@ -425,6 +444,60 @@ pub(crate) mod tests {
                 .is_err(),
             "negation pair at construction"
         );
+    }
+
+    #[test]
+    fn party_keys_must_be_compressed_points() {
+        // Premise check 2026-12-15: construction and `validate`
+        // judged only the shared-x rule, so a non-point key or a
+        // bad prefix byte built terms that validated clean — grid,
+        // vault id, and outcome messages all derive, but no
+        // funding output, aggregate, or signer can ever be built
+        // from them, while the Python ledger refuses the same
+        // keys at `propose`. Both boundaries refuse here.
+        // The 2026-12-10 fixture bug: x is a quadratic
+        // non-residue, so this is not a curve point at all.
+        let non_point: [u8; 33] = [
+            0x02, 0xc6, 0x04, 0x7f, 0x94, 0x41, 0xed, 0x7d, 0x6d, 0x30, 0x45, 0x9f, 0xe2, 0xa4,
+            0xb8, 0xbc, 0x72, 0x78, 0x22, 0x18, 0x31, 0x93, 0x3c, 0x76, 0x0e, 0xa8, 0xfe, 0xd2,
+            0xba, 0x35, 0x6d, 0x8f, 0x03,
+        ];
+        assert_eq!(
+            VaultTerms::new(USER_PK, non_point, 9_000_000, 1_000_000, 1_700_000_000),
+            Err("HP pubkey is not a compressed secp256k1 point")
+        );
+        assert_eq!(
+            VaultTerms::new(non_point, HP_PK, 9_000_000, 1_000_000, 1_700_000_000),
+            Err("user pubkey is not a compressed secp256k1 point")
+        );
+        // A valid x under a non-compressed prefix is not a key
+        // either, whichever party carries it.
+        for prefix in [0x00u8, 0x04, 0x06, 0xff] {
+            let mut bad_prefix = USER_PK;
+            bad_prefix[0] = prefix;
+            assert!(
+                VaultTerms::new(bad_prefix, HP_PK, 9_000_000, 1_000_000, 1_700_000_000).is_err(),
+                "prefix {prefix:#04x} at construction"
+            );
+        }
+        // An edited record carrying a non-point key refuses in
+        // `validate` on the key itself, not only on the vault-id
+        // mismatch the edit also creates.
+        let mut edited = canonical_terms();
+        edited.hp_pubkey = non_point;
+        assert_eq!(
+            edited.validate(),
+            Err("HP pubkey is not a compressed secp256k1 point")
+        );
+        // The payout derivation refuses the same inputs the
+        // Python `payout_address` refuses (bad prefix included),
+        // instead of judging the x-coordinate alone.
+        let mut bad_prefix = USER_PK;
+        bad_prefix[0] = 0x04;
+        assert!(crate::tx::payout_script_pubkey(&bad_prefix).is_err());
+        assert!(crate::tx::payout_script_pubkey(&non_point).is_err());
+        assert!(crate::tx::payout_script_pubkey(&USER_PK).is_ok());
+        assert!(canonical_terms().validate().is_ok());
     }
 
     #[test]

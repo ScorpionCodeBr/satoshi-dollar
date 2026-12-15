@@ -174,7 +174,12 @@ grid could not be built whole (premise check 2026-12-15: the Rust
 terms refused that price, but the Python ledger judged only the
 u64 encoding, so mint and `P0` both at `u64::MAX` proposed and
 audited clean at 1e8 sats per side — a vault no signer could
-build). (Prototype: `VaultTerms::validate` in
+build). Party keys that are not compressed secp256k1 points are
+refused at the same boundary (premise check 2026-12-15: the Rust
+terms judged only the shared-x rule, so a non-point or
+bad-prefix key constructed and validated clean while the Python
+ledger refused it at proposal — again a vault no funding output
+or signer could build). (Prototype: `VaultTerms::validate` in
 `prototype/satd-vault/src/terms.rs`, enforced by every transaction
 builder and verification gate in `tx.rs`; `Ledger._terms_mismatches`
 in `prototype/cli/ledger.py`, enforced before
