@@ -111,7 +111,8 @@ boundary, because they could never be reloaded.
 `signed_intents.py` is the authentication layer for user-initiated
 actions. An acting account must be named `"pk:" + compressed
 secp256k1 pubkey hex` (the naming the bridge already derives), and
-`transfer_satd`, `transfer_bull2`, `redeem`, and `close_vault` arrive
+`transfer_satd`, `transfer_bull2`, `redeem`, `close_vault`, and the
+three forced-exit actions below arrive
 as intents — `{version, domain, account, nonce, action, params}` in
 canonical JSON — signed ECDSA/secp256k1 (low-s; high-s rejected) over
 the sha256 of that encoding. The actor field in params must equal the
@@ -129,6 +130,32 @@ integrated into `engine_store.py`: a caller who persists only the
 ledger and resets nonces re-opens replay, stated rather than hidden.
 The crypto is pure-Python prototype code (no side-channel hardening);
 test keys only.
+
+## Forced exit (emulated)
+
+`request_force_exit` / `cancel_force_exit` / `execute_force_exit` in
+`token_ledger.py` emulate the section 9 censorship escape: the vault
+user (the DLC party — a SATD holder who is not the vault user holds
+fungible SATD and has no claim on this vault's leg) records a
+request, which opens the 7-day window without freezing the vault,
+and executes after the deadline. Execution has exactly the economics
+of a full redeem of the remaining gross notional — same 10 bps fee,
+same split, same ceil haircut — so forced exit is never a fee dodge,
+only a censorship escape; the BULL2 series is burned with holder
+claims recorded and the vault closes with reason `force_exit`. If
+the sequencer does include a full redeem or a close during the
+window, the pending request is cleared as moot; a partial redeem
+leaves it pending; a roll transfers it to the successor vault with
+the same deadline, so rolling cannot defeat or reset the window.
+The circuit breaker never blocks requesting, cancelling, or
+executing. All three actions are user-signed intents (above). The
+timestamps are attested values under a monotonic ledger clock, not
+L1 block time: a lying clock defeats the window in this emulation,
+and L1 anchoring of the request is what makes the window real.
+Forced exit records the exit claim and closes the vault; the BTC
+payout still needs the oracle attestation and the L1 DLC settlement
+— no BTC moves here, and demonstrating the path on the target
+rollup's testnet remains a pre-deployment gate (DECISIONS.md).
 
 ## Run the tests
 
@@ -172,6 +199,7 @@ python3 -m unittest discover -s prototype/engine/tests -v
   are public keys), but it is readable by anyone the 0600 file mode
   admits.
 - Persistence is single-host, single-writer emulation: not Citrea or
-  rollup persistence, no data availability, no forced exit, no L1
-  anchoring. Emulated forced exit and fee-sink distribution remain
-  separate milestones.
+  rollup persistence, no data availability, no L1 anchoring. The
+  forced-exit window runs on attested timestamps, not L1 time (see
+  above). Fee-sink distribution and persisting nonce state atomically
+  with the ledger in `engine_store.py` remain separate milestones.

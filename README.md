@@ -90,7 +90,7 @@ It prints the settlement table ($81k / $99k / $45k / $180k / $117k), the two-leg
 | [DECISIONS.md](DECISIONS.md) | Decision record 2026-12-15: rollup, BULL2, oracle lag |
 | [prototype/frost](prototype/frost) | Phase 2 threshold oracle prototype: FROST signing (normal 5-of-7 / stress 6-of-7 / fallback 4-of-7 tier keys), per-tier DKG with a transport/session layer (encrypted round 2 shares, coordinator that cannot decrypt them), signing-session coordinator, attestation v2 price evidence, and per-tier outcome attestation with pre-funding nonce announcements and CET adaptor points (155 tests, unaudited) |
 | [prototype/keeper](prototype/keeper) | Phase 2 keeper policy prototype: threshold-tier attestation policy, stress-TWAP selection, auto-roll checks (96 tests) |
-| [prototype/engine](prototype/engine) | Phase 2 emulated rollup engine: SATD balances, tradable per-vault BULL2 series, fee splitting, insurance fund, haircuts, rolls, and circuit breaker in integer cents with an auditable event log, plus a bridge that syncs Phase 1 vault records into the engine (50 tests, in-memory emulation only, no deployment) |
+| [prototype/engine](prototype/engine) | Phase 2 emulated rollup engine: SATD balances, tradable per-vault BULL2 series, fee splitting, insurance fund, haircuts, rolls, circuit breaker, and the 7-day forced-exit escape in integer cents with an auditable event log, plus a bridge that syncs Phase 1 vault records into the engine, durable single-writer persistence, and signed user intents with replay protection (114 tests, emulation only, no deployment) |
 | [LICENSE](LICENSE) | MIT |
 | [CONTRIBUTING.md](CONTRIBUTING.md) | How to contribute |
 | [SECURITY.md](SECURITY.md) | How to report vulnerabilities |

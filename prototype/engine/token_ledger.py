@@ -73,11 +73,35 @@ funded-lock event, no balance editing, no pause switch. The section
 (``record_breaker``); while it is active, activation (minting) is
 rejected and redemption, transfers, rolls, and closes still work.
 
+Forced exit (spec section 9, ``force_exit(vault_id, proof)``) is the
+L1 escape if the sequencer censors: the vault's user records a
+forced-exit request, and after a 7-day window may execute it even if
+the sequencer never included a redeem. Executing burns the remaining
+gross notional with exactly the economics of a full redeem of that
+remainder -- same redeem fee, same fund/sink split, same haircut --
+so forced exit is never a fee dodge. It records the exit claim and
+closes the vault (``close_reason = "force_exit"``, BULL2 series
+burned with claims recorded); it does not move BTC, whose payout
+still needs the oracle attestation and the L1 DLC settlement. A
+pending request does not freeze the vault: partial redeems proceed,
+a full redeem or a close clears the request as moot, and a roll
+transfers the request to the successor vault with the same deadline,
+so a roll cannot defeat or reset the escape window. The circuit
+breaker never blocks requesting, cancelling, or executing.
+
 Limits: accounts are bare string ids with no signatures or
 authentication -- the caller is a trusted sequencer. A
 ``lock_proof_id`` is an opaque attestation id, not a verified L1
-proof. Nothing here deploys to Citrea or anywhere else, creates a
-real token, or touches real funds.
+proof. Forced-exit timestamps are caller-supplied attested values,
+not L1 block time: the engine only enforces that they never go
+backwards (a monotonic attested clock), so a lying clock defeats
+the 7-day window -- anchoring the request on L1 is what makes the
+window real. Proof of DLC ownership is represented here by
+``requester == vault user`` (in the signed layer, by the signature);
+SATD holders who are not the vault's user cannot force-exit, because
+they hold fungible SATD while the vault leg belongs to the user.
+Nothing here deploys to Citrea or anywhere else, creates a real
+token, or touches real funds.
 """
 
 from __future__ import annotations
@@ -98,6 +122,9 @@ RESERVED_ACCOUNTS = frozenset({INSURANCE_FUND_ACCOUNT, FEE_SINK_ACCOUNT})
 MAX_ID_LENGTH = 128
 MAX_AMOUNT_CENTS = 10 ** 18
 
+FORCE_EXIT_WINDOW_SECONDS = 7 * 24 * 3600   # 7-day window, spec section 9
+MAX_TIMESTAMP = 2 ** 63 - 1                 # attested Unix seconds bound
+
 VAULT_ACTIVE = "ACTIVE"
 VAULT_DEFAULTED = "DEFAULTED"
 VAULT_CLOSED = "CLOSED"      # fully redeemed or presenter-burned
@@ -108,6 +135,12 @@ CLOSE_REASONS = frozenset({"maturity", "roll_trigger", "manual"})
 ROLL_FEE_NOTE = (
     "roll fee reading is open (spec section 11.7); "
     "no roll fee charged by this engine"
+)
+
+FORCE_EXIT_NOTE = (
+    "forced exit records the exit claim and closes the vault; "
+    "the BTC payout still needs the oracle attestation and the "
+    "L1 DLC settlement -- no BTC moves in this engine"
 )
 
 
@@ -162,6 +195,15 @@ def _check_bps(value, what, high=10_000):
     return value
 
 
+def _check_timestamp(value, what):
+    if not isinstance(value, int) or isinstance(value, bool) \
+            or value < 0 or value > MAX_TIMESTAMP:
+        raise TokenLedgerError(
+            f"{what} must be an integer Unix timestamp between 0 and "
+            f"{MAX_TIMESTAMP}, not {value!r}")
+    return value
+
+
 def _ceil_div(num, den):
     return -(-num // den)
 
@@ -174,6 +216,13 @@ class TokenLedger:
         self._bull2 = {}          # series (vault_id) -> {holder: units}
         self._vaults = {}         # vault_id -> record dict
         self._breaker_active = False
+        # Pending forced-exit requests: vault_id -> {vault_id,
+        # requester, requested_at, deadline}. At most one per vault.
+        self._force_exits = {}
+        # Latest attested timestamp seen in any accepted forced-exit
+        # operation; forced-exit timestamps must never regress below
+        # it. Caller-supplied in this emulation, not L1 block time.
+        self._clock = 0
         self._events = []         # append-only log of accepted operations
 
     # -- internal helpers -------------------------------------------------
@@ -182,12 +231,14 @@ class TokenLedger:
         """Run fn(); on any rejection restore the exact prior state."""
         backup = (copy.deepcopy(self._satd), copy.deepcopy(self._bull2),
                   copy.deepcopy(self._vaults), self._breaker_active,
+                  copy.deepcopy(self._force_exits), self._clock,
                   copy.deepcopy(self._events))
         try:
             return fn()
         except Exception:
             (self._satd, self._bull2, self._vaults,
-             self._breaker_active, self._events) = backup
+             self._breaker_active, self._force_exits, self._clock,
+             self._events) = backup
             raise
 
     def _log(self, event_type, **fields):
@@ -219,6 +270,24 @@ class TokenLedger:
         if vault is None:
             raise TokenLedgerError(f"unknown vault {vault_id!r}")
         return vault
+
+    def _advance_clock(self, timestamp, what):
+        """Validate an attested timestamp against the monotonic clock.
+
+        Rejects a timestamp earlier than the latest one seen in any
+        accepted forced-exit operation. On acceptance the clock moves
+        to ``timestamp``; ``_atomic`` restores it if the operation is
+        rejected for any other reason, so a rejected operation never
+        moves the clock.
+        """
+        _check_timestamp(timestamp, what)
+        if timestamp < self._clock:
+            raise TokenLedgerError(
+                f"{what} {timestamp} regresses below the latest "
+                f"attested timestamp {self._clock}; forced-exit "
+                "timestamps must be non-decreasing")
+        self._clock = timestamp
+        return timestamp
 
     def _split_fee(self, fee_cents, fund_share_bps, supply_for_target):
         """Return (to_fund, to_sink); parts sum exactly to the fee.
@@ -319,6 +388,15 @@ class TokenLedger:
 
     def vault_record(self, vault_id):
         return copy.deepcopy(self._vault(vault_id))
+
+    def force_exit_request(self, vault_id):
+        """Pending forced-exit request for a vault, or None.
+
+        Raises on an unknown vault, mirroring ``vault_record``.
+        """
+        self._vault(vault_id)
+        pending = self._force_exits.get(vault_id)
+        return copy.deepcopy(pending) if pending is not None else None
 
     def vault_ids(self):
         return sorted(self._vaults)
@@ -432,6 +510,9 @@ class TokenLedger:
         haircut (ceil) if it defaulted. Partial redeems are allowed;
         when cumulative gross redeemed reaches ``M`` the vault closes
         and its BULL2 series is burned with per-holder claims recorded.
+        A redeem that closes the vault also clears any pending
+        forced-exit request (sequencer inclusion made it moot); a
+        partial redeem leaves the request pending.
         """
         def op():
             vault = self._vault(vault_id)
@@ -465,6 +546,7 @@ class TokenLedger:
                 vault["state"] = VAULT_CLOSED
                 vault["close_reason"] = "redeemed"
                 claims = self._burn_bull2_series(vault)
+                self._force_exits.pop(vault_id, None)
             self._log("redeem", vault_id=vault_id, holder=holder,
                       amount_cents=amount_cents)
             return {
@@ -488,7 +570,8 @@ class TokenLedger:
         burned amount reduced by any recorded haircut (ceil). The
         BULL2 series is burned and holder claims are recorded, so
         closing never strands BULL2 holders. A roll to a successor
-        vault is ``roll_vault``, which burns no SATD.
+        vault is ``roll_vault``, which burns no SATD. Closing clears
+        any pending forced-exit request for the vault.
         """
         def op():
             vault = self._vault(vault_id)
@@ -514,6 +597,7 @@ class TokenLedger:
             vault["state"] = VAULT_CLOSED
             vault["close_reason"] = reason
             claims = self._burn_bull2_series(vault)
+            self._force_exits.pop(vault_id, None)
             self._log("close_vault", vault_id=vault_id,
                       presenter=presenter, reason=reason)
             return {
@@ -536,7 +620,10 @@ class TokenLedger:
         BULL2 series is burned with holder claims recorded; the new
         series is issued 1:1 to the successor's hedge provider of
         record (the old one unless ``new_hp_of_record`` is given).
-        The successor needs its own attested funded-lock id.
+        The successor needs its own attested funded-lock id. A pending
+        forced-exit request transfers to the successor with the same
+        requester, ``requested_at``, and deadline: a roll must not
+        defeat or reset the escape window.
         """
         def op():
             old = self._vault(old_vault_id)
@@ -561,6 +648,10 @@ class TokenLedger:
                 lock_proof_id=lock_proof_id, rolled_from=old_vault_id)
             self._vaults[new_vault_id] = new
             self._bull2[new_vault_id] = {hp: old["mint_cents"]}
+            pending = self._force_exits.pop(old_vault_id, None)
+            if pending is not None:
+                pending["vault_id"] = new_vault_id
+                self._force_exits[new_vault_id] = pending
             self._log("roll_vault", old_vault_id=old_vault_id,
                       new_vault_id=new_vault_id,
                       lock_proof_id=lock_proof_id,
@@ -573,7 +664,165 @@ class TokenLedger:
                 "fee_charged_cents": 0,
                 "fee_note": ROLL_FEE_NOTE,
                 "bull2_settlement_claims": claims,
+                "force_exit_transferred": pending is not None,
                 "new_vault": copy.deepcopy(new),
+            }
+        return self._atomic(op)
+
+    # -- forced exit (spec section 9: the L1 escape) -------------------------
+
+    def request_force_exit(self, vault_id, requester, requested_at):
+        """Record a forced-exit request; opens the 7-day window.
+
+        Only the vault's user (the DLC party) can request: SATD
+        holders who are not the vault user hold fungible SATD and
+        have no claim on this vault's leg. The request does not
+        freeze the vault -- redeems, rolls, and closes proceed as
+        usual while the window runs. ``requested_at`` is an attested
+        timestamp (caller-supplied in this emulation, not L1 block
+        time) and must not regress below the ledger clock.
+        """
+        def op():
+            vault = self._vault(vault_id)
+            _check_account(requester, "requester")
+            self._advance_clock(requested_at, "requested_at")
+            if vault["state"] not in (VAULT_ACTIVE, VAULT_DEFAULTED):
+                raise TokenLedgerError(
+                    f"forced exit needs an ACTIVE or DEFAULTED vault, "
+                    f"not {vault['state']}")
+            if requester != vault["user"]:
+                raise TokenLedgerError(
+                    f"only the vault user {vault['user']!r} can "
+                    f"force-exit vault {vault_id!r}, not {requester!r}")
+            if vault_id in self._force_exits:
+                raise TokenLedgerError(
+                    f"vault {vault_id!r} already has a pending "
+                    "forced-exit request")
+            if requested_at > MAX_TIMESTAMP - FORCE_EXIT_WINDOW_SECONDS:
+                raise TokenLedgerError(
+                    "requested_at is too close to the timestamp bound: "
+                    "the 7-day deadline would be unrepresentable and "
+                    "the request could never execute")
+            deadline = requested_at + FORCE_EXIT_WINDOW_SECONDS
+            self._force_exits[vault_id] = {
+                "vault_id": vault_id,
+                "requester": requester,
+                "requested_at": requested_at,
+                "deadline": deadline,
+            }
+            self._log("request_force_exit", vault_id=vault_id,
+                      requester=requester, requested_at=requested_at)
+            return {"vault_id": vault_id, "requester": requester,
+                    "requested_at": requested_at, "deadline": deadline,
+                    "window_seconds": FORCE_EXIT_WINDOW_SECONDS}
+        return self._atomic(op)
+
+    def cancel_force_exit(self, vault_id, requester, cancelled_at):
+        """Cancel a pending forced-exit request.
+
+        Only the requester (the vault user) can cancel. After a
+        cancel, a fresh request is allowed and opens a new window.
+        """
+        def op():
+            self._vault(vault_id)
+            _check_account(requester, "requester")
+            self._advance_clock(cancelled_at, "cancelled_at")
+            pending = self._force_exits.get(vault_id)
+            if pending is None:
+                raise TokenLedgerError(
+                    f"vault {vault_id!r} has no pending forced-exit "
+                    "request to cancel")
+            if requester != pending["requester"]:
+                raise TokenLedgerError(
+                    f"only the requester {pending['requester']!r} can "
+                    f"cancel the forced exit of vault {vault_id!r}, "
+                    f"not {requester!r}")
+            if cancelled_at < pending["requested_at"]:
+                raise TokenLedgerError(
+                    f"cancelled_at {cancelled_at} precedes the "
+                    f"request at {pending['requested_at']}")
+            del self._force_exits[vault_id]
+            self._log("cancel_force_exit", vault_id=vault_id,
+                      requester=requester, cancelled_at=cancelled_at)
+            return {"vault_id": vault_id, "requester": requester,
+                    "requested_at": pending["requested_at"],
+                    "deadline": pending["deadline"],
+                    "cancelled_at": cancelled_at}
+        return self._atomic(op)
+
+    def execute_force_exit(self, vault_id, requester, executed_at):
+        """Execute a pending forced exit once the window has elapsed.
+
+        Economics are identical to a full redeem of the remaining
+        gross notional, so forced exit is never a fee dodge: the
+        requester burns the remaining ``M - redeemed``, the redeem
+        fee is split fund/sink as usual, and the net claim is
+        reduced by any recorded haircut (ceil). The vault closes
+        with ``close_reason = "force_exit"`` and its BULL2 series is
+        burned with holder claims recorded. This records the exit
+        claim only: the BTC payout still needs the oracle
+        attestation and the L1 DLC settlement.
+        """
+        def op():
+            vault = self._vault(vault_id)
+            _check_account(requester, "requester")
+            self._advance_clock(executed_at, "executed_at")
+            pending = self._force_exits.get(vault_id)
+            if pending is None:
+                raise TokenLedgerError(
+                    f"vault {vault_id!r} has no pending forced-exit "
+                    "request to execute")
+            if requester != pending["requester"] \
+                    or requester != vault["user"]:
+                raise TokenLedgerError(
+                    f"only the requester {pending['requester']!r} "
+                    f"(the vault user) can execute the forced exit "
+                    f"of vault {vault_id!r}, not {requester!r}")
+            if executed_at < pending["deadline"]:
+                raise TokenLedgerError(
+                    f"forced-exit window for vault {vault_id!r} runs "
+                    f"until {pending['deadline']}; cannot execute at "
+                    f"{executed_at}")
+            if vault["state"] not in (VAULT_ACTIVE, VAULT_DEFAULTED):
+                raise TokenLedgerError(
+                    f"forced exit needs an ACTIVE or DEFAULTED vault, "
+                    f"not {vault['state']}")
+            remaining = vault["mint_cents"] - vault["redeemed_cents"]
+            if self._satd.get(requester, 0) < remaining:
+                raise TokenLedgerError(
+                    f"insufficient SATD balance for {requester!r}: "
+                    f"{self._satd.get(requester, 0)} < {remaining} "
+                    "(the remaining gross notional must be burned)")
+            fee_cents = remaining * REDEEM_FEE_BPS // 10_000
+            self._debit_satd(requester, remaining)
+            to_fund, to_sink = self._charge_fee(
+                vault, "redeem", fee_cents, FUND_SHARE_MINT_REDEEM_BPS,
+                supply_for_target=self.satd_supply() + fee_cents)
+            gross_claim = remaining - fee_cents
+            haircut_cents = _ceil_div(
+                gross_claim * vault["haircut_bps"], 10_000)
+            vault["redeemed_cents"] = vault["mint_cents"]
+            vault["redeem_fees_cents"] += fee_cents
+            vault["state"] = VAULT_CLOSED
+            vault["close_reason"] = "force_exit"
+            claims = self._burn_bull2_series(vault)
+            del self._force_exits[vault_id]
+            self._log("execute_force_exit", vault_id=vault_id,
+                      requester=requester, executed_at=executed_at)
+            return {
+                "vault_id": vault_id, "requester": requester,
+                "burned_cents": remaining, "fee_cents": fee_cents,
+                "fee_to_insurance_fund_cents": to_fund,
+                "fee_to_fee_sink_cents": to_sink,
+                "haircut_cents": haircut_cents,
+                "net_claim_cents": gross_claim - haircut_cents,
+                "vault_state": vault["state"],
+                "close_reason": vault["close_reason"],
+                "bull2_settlement_claims": claims,
+                "requested_at": pending["requested_at"],
+                "deadline": pending["deadline"],
+                "executed_at": executed_at,
+                "note": FORCE_EXIT_NOTE,
             }
         return self._atomic(op)
 
@@ -718,6 +967,8 @@ class TokenLedger:
             },
             "vaults": copy.deepcopy(self._vaults),
             "breaker_active": self._breaker_active,
+            "force_exits": copy.deepcopy(self._force_exits),
+            "clock": self._clock,
             "events": copy.deepcopy(self._events),
         }
 
@@ -727,17 +978,26 @@ class TokenLedger:
 
         The structure is validated strictly, then the event log is
         replayed and must reproduce the serialized state exactly; a
-        hand-edited balance, vault field, or event fails here.
+        hand-edited balance, vault field, forced-exit request, clock,
+        or event fails here. States serialized before forced exit
+        existed (without ``force_exits``/``clock``) are rejected:
+        there is no production state to migrate.
         """
         if not isinstance(data, dict) or set(data) != {
                 "satd_balances", "bull2_balances", "vaults",
-                "breaker_active", "events"}:
+                "breaker_active", "force_exits", "clock", "events"}:
             raise TokenLedgerError("serialized ledger has wrong shape")
         if not isinstance(data["breaker_active"], bool):
             raise TokenLedgerError("breaker_active must be a bool")
-        for field in ("satd_balances", "bull2_balances", "vaults"):
+        for field in ("satd_balances", "bull2_balances", "vaults",
+                      "force_exits"):
             if not isinstance(data[field], dict):
                 raise TokenLedgerError(f"{field} must be a dict")
+        for vault_id, pending in data["force_exits"].items():
+            if not isinstance(pending, dict):
+                raise TokenLedgerError(
+                    f"force_exits[{vault_id!r}] must be a dict")
+        _check_timestamp(data["clock"], "clock")
         if not isinstance(data["events"], list):
             raise TokenLedgerError("events must be a list")
         ledger = cls()
@@ -745,6 +1005,8 @@ class TokenLedger:
         ledger._bull2 = copy.deepcopy(data["bull2_balances"])
         ledger._vaults = copy.deepcopy(data["vaults"])
         ledger._breaker_active = data["breaker_active"]
+        ledger._force_exits = copy.deepcopy(data["force_exits"])
+        ledger._clock = data["clock"]
         ledger._events = copy.deepcopy(data["events"])
         ledger.audit()
         return ledger
@@ -752,9 +1014,10 @@ class TokenLedger:
     def audit(self):
         """Replay the event log and compare against live state.
 
-        Returns True when every balance, supply, vault record, and
-        the breaker state re-derive exactly; raises AuditError
-        listing the mismatches otherwise.
+        Returns True when every balance, supply, vault record, the
+        breaker state, pending forced-exit requests, and the clock
+        re-derive exactly; raises AuditError listing the mismatches
+        otherwise.
         """
         replay = TokenLedger()
         try:

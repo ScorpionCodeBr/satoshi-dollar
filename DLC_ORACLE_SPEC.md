@@ -1282,23 +1282,36 @@ verified L1 lock proof. These are enforced by making the contract immutable
 at deployment — no admin key, no upgrade proxy (whitepaper §2, principle 4).
 
 **Phase 2 emulated engine status (2026-12-15).** The accounting above now
-exists as an in-memory emulation in `prototype/engine/token_ledger.py`
-(35 tests): SATD balances, per-vault BULL2 series issued 1:1 against
-funded vaults and burned with the vault lifecycle (transfer never moves
-`hp_of_record` or its obligations, per DECISIONS.md), mint/redeem/stability
-fee splitting into the insurance fund and a fee sink (§7 shares, fund
-share redirected to the sink once the fund reaches its 10.5% target),
-partial and full redeem, presenter-burn close, roll with SATD untouched
-and the BULL2 series swapped, gap-default haircut (ceil) with fund draws,
-and the §5.4 breaker as an attested input event that pauses minting only.
-An append-only event log re-derives the full state under `audit()`, and
-rejected operations leave state unchanged. Limits, stated plainly: this
-is emulation, not a Citrea deployment; accounts carry no signatures or
-authentication, so the caller is a trusted sequencer; a lock proof is an
-opaque attestation id, not a verified L1 proof; the fund balance is
-SATD-denominated accounting, not the BTC reserve of §7; and the roll fee
-reading (§11.7) remains open, so the engine charges no roll fee and
-records that rather than assuming one.
+exists as an emulation in `prototype/engine/` (114 tests): SATD balances,
+per-vault BULL2 series issued 1:1 against funded vaults and burned with
+the vault lifecycle (transfer never moves `hp_of_record` or its
+obligations, per DECISIONS.md), mint/redeem/stability fee splitting into
+the insurance fund and a fee sink (§7 shares, fund share redirected to
+the sink once the fund reaches its 10.5% target), partial and full
+redeem, presenter-burn close, roll with SATD untouched and the BULL2
+series swapped, gap-default haircut (ceil) with fund draws, the §5.4
+breaker as an attested input event that pauses minting only, and the
+`force_exit` escape emulated: the vault user records a request, the
+7-day window runs without freezing the vault (a full redeem or close
+during it clears the request as moot; a roll transfers it to the
+successor with the same deadline), and execution after the deadline
+has exactly the economics of a full redeem of the remaining gross, so
+it is a censorship escape, never a fee dodge. A bridge syncs Phase 1
+vault records into the engine, a durable single-writer store persists
+the integrated state fail-closed, and user actions (transfers, redeem,
+close, forced exit) require signed intents with per-account nonce
+replay protection. An append-only event log re-derives the full state
+under `audit()`, and rejected operations leave state unchanged. Limits,
+stated plainly: this is emulation, not a Citrea deployment;
+sequencer-side inputs (activation, roll, stability fee, haircut,
+breaker) are still trusted-sequencer calls; a lock proof is an opaque
+attestation id, not a verified L1 proof; forced-exit timestamps are
+attested values under a monotonic clock, not L1 block time, and the BTC
+payout still needs the oracle attestation and L1 DLC settlement; the
+fund balance is SATD-denominated accounting, not the BTC reserve of
+§7; nonce state is not yet persisted atomically with the ledger; and
+the roll fee reading (§11.7) remains open, so the engine charges no
+roll fee and records that rather than assuming one.
 
 ---
 

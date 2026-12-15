@@ -14,7 +14,8 @@ arrives as an *intent* signed by the corresponding secret key:
         "account": "pk:02<64 hex>",
         "nonce": <int, per-account, starting at 0>,
         "action": "transfer_satd" | "transfer_bull2" | "redeem"
-                  | "close_vault",
+                  | "close_vault" | "request_force_exit"
+                  | "cancel_force_exit" | "execute_force_exit",
         "params": {...exact keys per action...},
     }
     signature = ECDSA/secp256k1 over sha256(canonical_json(intent)),
@@ -27,8 +28,15 @@ Rules enforced before anything moves:
   canonical encoding is JSON with sorted keys and no whitespace, so
   the signed bytes are unambiguous.
 - The signer is the actor: ``from_account`` / ``holder`` /
-  ``presenter`` in params must equal ``account``. A valid signature
-  from Alice can never move Bob's balance, even if the params say so.
+  ``presenter`` / ``requester`` in params must equal ``account``. A
+  valid signature from Alice can never move Bob's balance, even if
+  the params say so. For forced exit this signature is also the
+  emulated proof of DLC ownership: only the vault user's key can
+  request, cancel, or execute. The timestamps inside forced-exit
+  intents (``requested_at`` / ``cancelled_at`` / ``executed_at``)
+  are still attested values chosen by the signer, not L1 block
+  time; signing them proves who claimed the time, not that the time
+  is true. L1 anchoring is what makes the 7-day window real.
 - Replay protection: the nonce must equal the account's next expected
   nonce. It increments only when the action succeeds; a rejected
   action (bad signature, insufficient balance, ...) consumes nothing
@@ -91,12 +99,21 @@ ACTION_PARAMS = {
                                  "amount_units"}),
     "redeem": frozenset({"vault_id", "holder", "amount_cents"}),
     "close_vault": frozenset({"vault_id", "presenter", "reason"}),
+    "request_force_exit": frozenset({"vault_id", "requester",
+                                     "requested_at"}),
+    "cancel_force_exit": frozenset({"vault_id", "requester",
+                                    "cancelled_at"}),
+    "execute_force_exit": frozenset({"vault_id", "requester",
+                                     "executed_at"}),
 }
 _ACTOR_FIELD = {
     "transfer_satd": "from_account",
     "transfer_bull2": "from_account",
     "redeem": "holder",
     "close_vault": "presenter",
+    "request_force_exit": "requester",
+    "cancel_force_exit": "requester",
+    "execute_force_exit": "requester",
 }
 _INTENT_KEYS = frozenset({"version", "domain", "account", "nonce",
                           "action", "params"})
@@ -289,7 +306,7 @@ class AuthenticatedEngine:
     Sequencer-side operations (activation, roll, stability fee,
     haircut, breaker) are reached through ``self.ledger`` directly and
     remain trusted-sequencer calls in this emulation; see the module
-    docstring. Only the four user actions require signatures.
+    docstring. Only the user actions require signatures.
     """
 
     def __init__(self, ledger=None):
