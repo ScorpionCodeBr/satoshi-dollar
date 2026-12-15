@@ -1007,11 +1007,22 @@ prototype/
   the unsigned `cet_tx` builder stays fee-agnostic so the §8
   rows remain reproducible. 80 Rust tests.
 
+- Direct-signer nonce-seed gate (premise check 2026-12-15): the
+  grid presign and the two-party session refused a zero master
+  seed, but every direct signer (`sign_cet_adaptor`,
+  `sign_cet_tx_adaptor`, the two-input CET and joint-refund
+  signers, `sign_partial_refund_tx`) accepted one. SecNonce
+  derivation takes only the seed and the public key, so a known
+  seed makes the secret nonce computable by anyone and the
+  partial signature leaks the signer's secret key. All direct
+  signers now require nonzero, distinct seeds
+  (`tx::require_nonce_seeds`). 81 Rust tests.
+
 ## Build and test
 
 ```bash
 cd prototype
-cargo test --offline   # 80 tests; dependencies are in the local cargo cache
+cargo test --offline   # 81 tests; dependencies are in the local cargo cache
 cargo clippy --offline --all-targets
 cargo fmt --check
 ```

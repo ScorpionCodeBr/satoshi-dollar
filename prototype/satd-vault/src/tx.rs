@@ -143,6 +143,32 @@ fn require_min_relay_fee(what: &str, fee_sats: u64, signed_vsize: u64) -> Result
     Ok(())
 }
 
+/// Refuse a zero or repeated MuSig2 nonce seed. SecNonce
+/// derivation takes only the seed and the signer's public key, so
+/// a known seed (zero above all) makes the secret nonce computable
+/// by anyone, and the partial signature then leaks the signer's
+/// secret key; a repeated seed reuses a nonce across signings,
+/// which leaks it too. The grid presign and the two-party session
+/// already refused a zero master seed; premise check 2026-12-15
+/// found every direct signer still accepted one.
+fn require_nonce_seeds(seeds: &[[u8; 32]]) -> Result<(), TxError> {
+    for (i, seed) in seeds.iter().enumerate() {
+        if *seed == [0u8; 32] {
+            return Err(TxError::SigningFailed(
+                "nonce seeds must be nonzero secret randomness: a known seed makes the MuSig2 secret nonce computable and leaks the signer's secret key"
+                    .into(),
+            ));
+        }
+        if seeds[i + 1..].contains(seed) {
+            return Err(TxError::SigningFailed(
+                "nonce seeds must all differ: reusing a MuSig2 nonce across signings leaks the signer's secret key"
+                    .into(),
+            ));
+        }
+    }
+    Ok(())
+}
+
 /// Estimated signed vsize of an unsigned transaction whose inputs
 /// will carry `witness_bytes` of witness each (stack count and
 /// item lengths included): stripped size at 4 weight units per
@@ -1306,6 +1332,7 @@ pub fn sign_cet_tx_adaptor(
     user_nonce_seed: [u8; 32],
     hp_nonce_seed: [u8; 32],
 ) -> Result<(Transaction, AdaptorSignature), TxError> {
+    require_nonce_seeds(&[user_nonce_seed, hp_nonce_seed])?;
     check_signers(terms, user_sk, hp_sk, &[funding_txout])?;
     check_grid_payout(terms, payout)?;
     let tx = cet_tx(
@@ -1371,22 +1398,12 @@ pub fn sign_cet_tx_adaptor_two_inputs(
     user_nonce_seeds: [[u8; 32]; 2],
     hp_nonce_seeds: [[u8; 32]; 2],
 ) -> Result<(Transaction, [AdaptorSignature; 2]), TxError> {
-    let seeds = [
+    require_nonce_seeds(&[
         user_nonce_seeds[0],
         user_nonce_seeds[1],
         hp_nonce_seeds[0],
         hp_nonce_seeds[1],
-    ];
-    for i in 0..seeds.len() {
-        for j in (i + 1)..seeds.len() {
-            if seeds[i] == seeds[j] {
-                return Err(TxError::SigningFailed(
-                    "nonce seeds must all differ: reusing a MuSig2 nonce across the two                      input sighashes leaks the signer's secret key"
-                        .into(),
-                ));
-            }
-        }
-    }
+    ])?;
     check_signers(terms, user_sk, hp_sk, &funding_txouts)?;
     check_grid_payout(terms, payout)?;
     let tx = cet_tx_two_inputs(
@@ -1611,22 +1628,12 @@ pub fn sign_refund_tx_two_inputs(
         user_fee_sats.saturating_add(hp_fee_sats),
         TWO_INPUT_EXIT_SIGNED_VSIZE,
     )?;
-    let seeds = [
+    require_nonce_seeds(&[
         user_nonce_seeds[0],
         user_nonce_seeds[1],
         hp_nonce_seeds[0],
         hp_nonce_seeds[1],
-    ];
-    for i in 0..seeds.len() {
-        for j in (i + 1)..seeds.len() {
-            if seeds[i] == seeds[j] {
-                return Err(TxError::SigningFailed(
-                    "nonce seeds must all differ: reusing a MuSig2 nonce across the two input sighashes leaks the signer's secret key"
-                        .into(),
-                ));
-            }
-        }
-    }
+    ])?;
     validate_refund_locktime(terms, refund_locktime, current_height, now)?;
     let tx = refund_tx_two_inputs(
         terms,
@@ -1967,11 +1974,7 @@ pub fn sign_partial_refund_tx(
     hp_nonce_seed: [u8; 32],
 ) -> Result<SignedPartialRefund, TxError> {
     require_min_relay_fee("partial refund", fee_sats, PARTIAL_REFUND_SIGNED_VSIZE)?;
-    if user_nonce_seed == hp_nonce_seed {
-        return Err(TxError::SigningFailed(
-            "nonce seeds must differ between signers".into(),
-        ));
-    }
+    require_nonce_seeds(&[user_nonce_seed, hp_nonce_seed])?;
     validate_refund_locktime(terms, refund_locktime, current_height, now)?;
     let tx = partial_refund_tx(
         terms,
@@ -5346,6 +5349,99 @@ mod tests {
             0,
             [[0x11; 32], [0x12; 32]],
             [[0x11; 32], [0x23; 32]],
+        )
+        .is_err());
+    }
+
+    #[test]
+    fn direct_signers_reject_zero_or_shared_nonce_seeds() {
+        // Premise check 2026-12-15: the grid presign and the
+        // two-party session refused a zero master seed, but every
+        // direct signer accepted one. SecNonce derivation takes
+        // only the seed and the public key, so a known (zero) seed
+        // makes the secret nonce computable by anyone and the
+        // partial signature leaks the signer's secret key.
+        let terms = canonical_terms();
+        let (user_funding, hp_funding) = side_fundings();
+        let payout = cet_payout(&terms, 120).expect("step 120 exists");
+        let point = outcome_point(&terms, &payout);
+        // Single-input CET signer: zero and shared seeds.
+        for (u, h) in [
+            ([0u8; 32], [0x22; 32]),
+            ([0x11; 32], [0u8; 32]),
+            ([0x11; 32], [0x11; 32]),
+        ] {
+            assert!(sign_cet_tx_adaptor(
+                &secret(1),
+                &secret(2),
+                &point,
+                &terms,
+                &payout,
+                funding_outpoint(),
+                &funding_txout(&terms).expect("joint funding"),
+                212,
+                u,
+                h,
+            )
+            .is_err());
+        }
+        // Two-input CET signer: a zero among four distinct seeds.
+        assert!(sign_cet_tx_adaptor_two_inputs(
+            &secret(1),
+            &secret(2),
+            &point,
+            &terms,
+            &payout,
+            funding_outpoint(),
+            hp_funding_outpoint(),
+            [&user_funding, &hp_funding],
+            212,
+            [[0u8; 32], [0x12; 32]],
+            [[0x21; 32], [0x22; 32]],
+        )
+        .is_err());
+        // Joint refund signer: same.
+        assert!(sign_refund_tx_two_inputs(
+            &secret(1),
+            &secret(2),
+            &terms,
+            funding_outpoint(),
+            hp_funding_outpoint(),
+            [&user_funding, &hp_funding],
+            400_000,
+            500,
+            500,
+            SETUP_HEIGHT,
+            SETUP_NOW,
+            [[0x31; 32], [0x32; 32]],
+            [[0u8; 32], [0x42; 32]],
+        )
+        .is_err());
+        // Prototype CET-message adaptor signer: same refusal.
+        assert!(crate::adaptor::sign_cet_adaptor(
+            &secret(1),
+            &secret(2),
+            &point,
+            &terms,
+            &payout,
+            [0u8; 32],
+            [0x22; 32],
+        )
+        .is_err());
+        // Partial refund signer: zero seed (shared already refused).
+        assert!(sign_partial_refund_tx(
+            &secret(1),
+            &secret(2),
+            &terms,
+            VaultSide::User,
+            funding_outpoint(),
+            &user_funding,
+            400_000,
+            200,
+            SETUP_HEIGHT,
+            SETUP_NOW,
+            [0u8; 32],
+            [0x61; 32],
         )
         .is_err());
     }

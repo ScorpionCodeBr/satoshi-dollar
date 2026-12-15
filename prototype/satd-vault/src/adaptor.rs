@@ -137,6 +137,18 @@ pub fn sign_cet_adaptor(
     // (premise check 2026-12-15): the adaptor point binds the
     // step, so signing an edited split under it would let that
     // step's attestation release a different split.
+    // Zero or shared nonce seeds refuse, as in the tx signers:
+    // SecNonce derivation takes only seed + public key, so a
+    // known seed makes the secret nonce computable by anyone and
+    // the partial leaks the signer's secret key.
+    if user_nonce_seed == [0u8; 32]
+        || hp_nonce_seed == [0u8; 32]
+        || user_nonce_seed == hp_nonce_seed
+    {
+        return Err(AdaptorError::SigningFailed(
+            "nonce seeds must be nonzero, distinct secret randomness".into(),
+        ));
+    }
     if !payout_is_grid_step(terms, payout) {
         return Err(AdaptorError::InvalidKeys(format!(
             "step {} payout is not a grid step of these terms",
