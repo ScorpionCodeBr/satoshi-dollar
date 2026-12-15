@@ -30,9 +30,12 @@ functions a keeper, oracle, or rollup contract would call.
   window 3600/900 with 900 only for settlement/roll_check per
   DECISIONS.md §3, no v1 `fallback` boolean), breaker requires stress
   to book, fallback opens only at `maturity_at + 72h` with no quorum in
-  the first 24h and settles only. No signature verification: the
-  verdict names the tier key the caller must verify under. Not wired
-  into Phase 1 signing; v1 is unchanged.
+  the first 24h and settles only. This module does no signature
+  verification: the verdict names the tier key the caller must verify
+  under. That wiring now exists in `../frost/attestation_v2.py`, which
+  runs this policy, checks the `oracle_set_id` against the pinned tier
+  keys, and BIP340-verifies the signature under only the declared
+  tier's key. Not wired into Phase 1 signing; v1 is unchanged.
 - `tests/test_auto_roll.py`, `tests/test_stress_twap.py`,
   `tests/test_threshold_policy.py` — unittest suites (boundaries,
   breaker interaction, staleness, wrong types, non-ACTIVE states,

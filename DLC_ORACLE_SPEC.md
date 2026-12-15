@@ -437,6 +437,25 @@ witnesses; that the oracle attested the CET's step remains the
   never reused across tiers, and one nonce attests at most once ever.
   Fallback-grid CETs carry `nLockTime = maturity_at + 72h` (§5.5), so
   the fallback tier cannot confirm early even if 4 oracles collude.
+- **`oracle_set_id` v2 construction (recorded 2026-12-15, from the
+  local prototype below).** The id is the SHA-256 of the exact
+  preimage `"SATD-ORACLE-SET/v2" || 0x00 || "normal" || 0x00 || 5 ||
+  7 || normal_pubkey || "stress" || 0x00 || 6 || 7 || stress_pubkey
+  || "fallback" || 0x00 || 4 || 7 || fallback_pubkey`, where each
+  threshold and the oracle count are single bytes and each pubkey is
+  the 32-byte BIP340 x-only tier group key, tiers in that fixed
+  order. The domain tag separates it from every other SATD hash,
+  including the Phase 1 id (a bare SHA-256 of the single oracle key,
+  unchanged). Swapping two tier keys changes the id, and duplicate
+  tier keys are refused — two tiers sharing a key would make the
+  tiers indistinguishable. The id commits to the three keys, their
+  thresholds, and the set size, not to participant identities,
+  verification shares, or CET grids: a verifier still needs the
+  actual pinned tier keys from the vault terms, and checks the
+  attestation's id against them before verifying the signature.
+  Implemented as `tier_oracle_set_id` in
+  `prototype/frost/attestation_v2.py`, with tests pinning the exact
+  preimage.
 - **Why one key per tier.** A FROST aggregate signature verifies under
   one group key and reveals nothing about how many signers produced it:
   with a single aggregate key nobody can prove an attestation met
@@ -696,8 +715,19 @@ requires stress to book, §5.4; fallback opens only at
 §5.5; stress accepted with or without a breaker so a stronger
 attestation never strands a vault) is implemented as a pure module,
 `prototype/keeper/threshold_policy.py`, with tests; it does no
-signature verification and returns which tier key must verify. It is
-not wired into Phase 1 signing.
+signature verification and returns which tier key must verify. The
+full wiring is prototyped in `prototype/frost/attestation_v2.py`
+(recorded 2026-12-15): the signer derives `oracle_set_id` from the
+three tier keys (§5.1 construction), refuses before signing anything
+the policy or verifier would refuse — including signing a tier label
+with another tier's setup — and the verifier runs the policy, checks
+`oracle_set_id` against the pinned tier keys (plus the vault id and
+the price domain against `P0` when supplied), then BIP340-verifies
+under only the declared tier's pinned key, failing closed with a
+named reason on malformed attestations. It is still an in-process
+prototype — collected shares, no transport or coordinator, price
+evidence only (the outcome attestation above remains separate) —
+and it is not wired into Phase 1 signing.
 
 ### 5.4 Circuit breaker (automatic, no human in the loop)
 

@@ -20,6 +20,19 @@ attestation: `s*G == R + e*P == T(m)` (spec §4.2/§5.3, tested).
   own polynomial, no party ever holds the group secret, faulty
   contributions abort naming the participant. Round messages are
   explicit data structures; exchange is in-process (no transport).
+- `attestation_v2.py` — the Phase 2 attestation wiring (spec
+  §5.1/§5.3): the `oracle_set_id` commitment to the three tier keys
+  (domain-separated SHA-256 over each tier name, threshold, oracle
+  count, and x-only group key in fixed normal/stress/fallback order,
+  so swapping tier keys changes the id and duplicate tier keys are
+  refused), the canonical v2 message and its hash, a signer that
+  refuses before signing anything the verifier or the keeper policy
+  would refuse (including signing a tier label with another tier's
+  setup), and a verifier that runs `keeper/threshold_policy.py`,
+  checks the attestation's `oracle_set_id` against the pinned tier
+  keys (plus optional vault id and price domain against `P0`), and
+  BIP340-verifies the signature under only the declared tier's
+  pinned key — a signature valid under another tier key rejects.
 - `tests/test_frost.py` — unittest suite (thresholds and subsets,
   tier separation, forged 4-of-5 aggregate, tampered partial/share,
   swapped commitment, nonce-reuse refusal, deterministic vector,
@@ -28,6 +41,12 @@ attestation: `s*G == R + e*P == T(m)` (spec §4.2/§5.3, tested).
   t−1 cannot sign or reconstruct, identifiable abort on tampered
   share/commitment/proof and missing/duplicate/misaddressed
   messages, even-y normalization, seeded determinism).
+- `tests/test_attestation_v2.py` — attestation v2 suite
+  (`oracle_set_id` determinism/tier-swap/refusals, end-to-end
+  sign+verify per tier mixing dealer and DKG setups, tamper and
+  tier-relabel rejection, breaker/fallback/900-second rules at sign
+  and verify, malformed input failing closed, odd-cent `P0` price
+  domain).
 
 Run: `python3 -m unittest discover -s prototype/frost/tests -v`
 (from the repo root; the pure-Python affine arithmetic is slow, so
@@ -112,6 +131,14 @@ tests; the defaults are secure randomness.
   there is no network protocol, no signer authentication, no
   commitment-list distribution, and no handling of a signer dropping
   out mid-session beyond aborting and starting a fresh session.
+- **Attestation v2 is price evidence, in-process.** The
+  `attestation_v2.py` signer takes a collected setup holding every
+  share in one process, and a verified v2 attestation unlocks no CET
+  by itself: the outcome attestation and its CET adaptor relation
+  are a separate signed object, not produced or checked there. The
+  verifier also judges freshness/breaker/maturity/quorum against
+  caller-supplied state and checks the price domain only when `P0`
+  is supplied; it does not fetch prices or recompute the TWAP.
 - **Nonce freshness is load-bearing.** Two partial signatures under
   one nonce pair leak the signer's share, the same burn rule as
   Phase 1. Because binding factors depend on the message, `R`
