@@ -512,8 +512,11 @@ witnesses; that the oracle attested the CET's step remains the
   participants; and a participant endpoint that validates the
   transcript (including its own published commitment) before
   producing shares. It is still not the production DKG: sender
-  authentication is the abstract transport's job (mTLS/Noise in
-  production), there is no complaint/disqualification round to
+  authentication is prototyped in `prototype/frost/auth_transport.py`
+  over an emulated in-memory relay (below) but not yet wired into
+  this DKG session layer, and production needs mTLS/Noise or an
+  audited equivalent with provisioned identity keys; there is no
+  complaint/disqualification round to
   adjudicate a false bad-share claim (the coordinator cannot
   decrypt the share to check it), session state is in-memory, and
   production requires an audited FROST implementation (RFC 9591
@@ -543,11 +546,44 @@ witnesses; that the oracle attested the CET's step remains the
   public data and partials, never shares or nonce secrets: it is a
   single point for liveness, not safety -- it cannot forge, but it
   can stall or censor a session, which is why participants verify
-  the round-2 digest themselves. Honest limit: this is coordination
-  over an abstract authenticated transport, not a network protocol
-  -- sender authentication (mTLS/Noise binding signer ids to
-  transport identities) and durable session state remain
-  deployment work, and the code is custom and unaudited.
+  the round-2 digest themselves. Honest limit: the coordinator
+  itself is coordination over an abstract authenticated transport,
+  not a network protocol -- sender authentication is prototyped
+  below over an emulated relay, and real network deployment plus
+  durable session state remain deployment work, and the code is
+  custom and unaudited.
+- **Authenticated transport (recorded 2026-12-15, from the local
+  prototype).** `prototype/frost/auth_transport.py` builds the
+  transport the session layers above assumed, over an emulated
+  in-memory pipe (labelled emulation, not sockets/TLS/Noise):
+  long-term BIP340 identity keypairs pinned per participant id in a
+  roster (coordinator 0, signers 1..7) with a roster digest; a
+  four-flight mutual-authentication handshake (hello, response,
+  confirm, finished) where each side signs the handshake transcript
+  -- binding roster digest, fresh context id, both ids in
+  initiator/responder roles, and both ephemeral ECDH keys -- and
+  verifies the peer against the pinned roster key for the claimed
+  id, so claiming another signer's id or presenting a valid key not
+  pinned for that id fails the handshake and there is no
+  unauthenticated fallback; directional HKDF-SHA256 channel keys
+  bound to the transcript; sequenced encrypt-then-MAC frames
+  (verify before decrypt) failing closed on replay, duplication,
+  reordering, tampering, truncation, and cross-channel/cross-session
+  injection without disturbing the channel; and sender identity
+  derived from the handshake (`channel.peer_id`; frames carry no
+  sender field), wired into the signing coordinator by an adapter
+  that leaves its semantics unchanged and proven on a full normal
+  5-of-7 session through an adversarial emulated relay
+  (drop/duplicate/hold/tamper), including an impersonator claiming a
+  selected signer and relay replay/tamper of partials. Honest
+  limits: custom unaudited composition in pure Python (not
+  constant-time), emulated network only -- framing, retransmission,
+  timeouts, and connection management over sockets are deployment
+  work, as are identity-key provisioning, rotation, and revocation
+  (the roster is pinned in code; a compromised identity key is that
+  participant until the roster changes); the DKG session layer is
+  not yet wired over these channels, and the coordinator remains a
+  single point for liveness, not safety.
 - **Key rotation:** a new oracle set means a new `oracle_set_id` (new
   tier keys included) and new vaults only. Existing vaults keep the set
   they were created with. Rotation is a material change and requires a
@@ -773,7 +809,8 @@ named reason on malformed attestations. It is still an in-process
 prototype — collected shares, price evidence only (the outcome
 attestation above remains separate), not wired into Phase 1
 signing; the §5.1 session coordinator can carry its FROST signing
-round over wire bytes, but no authenticated transport exists yet.
+round over the authenticated channels prototyped in §5.1
+(emulated relay only, not a real network deployment).
 
 **Outcome attestation v2 (Phase 2 threshold form; recorded
 2026-12-15, from the local prototype below).** Each tier announces
@@ -835,7 +872,8 @@ partials, as Phase 1 fsyncs its burn record), custom unaudited
 crypto — and it is not wired into Phase 1 signing. (The §5.1
 session coordinator coordinates a generic FROST signing session
 over wire bytes; the outcome announcement/burn state above is not
-yet carried by it, and no authenticated transport exists.)
+yet carried by it; the authenticated transport of §5.1 is
+emulated-relay only and does not yet carry outcome state.)
 
 ### 5.4 Circuit breaker (automatic, no human in the loop)
 

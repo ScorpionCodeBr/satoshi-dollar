@@ -1,0 +1,1454 @@
+"""Authenticated transport for the SATD FROST oracle tiers (Phase 2).
+
+``coordinator.py`` and ``dkg_transport.py`` are session layers over an
+abstract transport: every receive call takes a transport-authenticated
+sender id as an explicit, caller-asserted parameter, and both modules
+record sender authentication itself (mTLS/Noise in production) as not
+implemented. This module builds that missing piece as code, over an
+emulated in-memory pipe, so the authentication claim can be tested
+instead of assumed:
+
+- **Identity roster.** Each participant (the signing coordinator is
+  participant 0; oracle signers are 1..7) has a long-term BIP340
+  identity keypair. A ``Roster`` pins participant id -> x-only identity
+  public key, with a domain-separated roster digest. Identity is the
+  pinned key for an id, never a key a peer merely presents.
+- **Mutual-authentication handshake** between two endpoints over an
+  untrusted byte pipe, four flights: hello (initiator id, intended
+  responder id, roster digest, fresh context id, ephemeral ECDH
+  public key), response (responder ephemeral key plus its BIP340
+  signature over the handshake transcript), confirm (initiator
+  signature over the same transcript), and finished (the responder's
+  first channel frame, proving it derived the channel keys and
+  accepted the confirm). The transcript binds the roster digest, the
+  context id, both participant ids in initiator/responder roles, and
+  both ephemeral public keys; each signature additionally binds the
+  signer's own id and role, so a signature cannot be reflected or
+  replayed into another session, roster, pairing, or role. Each side
+  verifies the peer signature against the *pinned roster key for the
+  claimed id*: claiming another participant's id, or presenting a
+  valid key that is not pinned for that id, fails the handshake.
+  There is no fallback or unauthenticated mode: a channel object
+  exists only after mutual authentication succeeds, and a failed
+  handshake attempt is terminal (recovery is a fresh attempt with a
+  fresh context and fresh ephemeral keys).
+- **Authenticated channel.** Directional encryption/MAC keys come
+  from HKDF-SHA256 over the ephemeral ECDH shared point, salted and
+  domain-separated by the transcript, so keys are bound to this
+  roster, context, pairing, and ephemeral exchange. Frames are
+  encrypt-then-MAC (HMAC-SHA256 keystream XOR, HMAC-SHA256 tag over
+  the transcript hash, direction, sequence number, length, and
+  ciphertext, verified with ``hmac.compare_digest`` before any
+  decryption -- the same composition pattern as the share encryption
+  in ``dkg_transport.py``). Each direction has its own keys and a
+  strict sequence counter starting at 0: replay, duplication,
+  reordering past the expected sequence, tampering, truncation,
+  trailing data, and frames injected from another channel or session
+  all fail closed with ``FrameRejected`` and leave the channel's
+  sequence state untouched, so an honest retransmission of the
+  expected frame still succeeds. A frame carries no sender field at
+  all: the sender identity is ``channel.peer_id``, derived from the
+  handshake, never from a caller-supplied value.
+- **Emulated adversarial relay.** ``EmulatedRelay`` is an in-memory
+  pipe for tests that records frames and can drop, duplicate, hold
+  (reorder), and tamper them. It is emulation only -- labelled as
+  such wherever it appears -- not sockets, TLS, or Noise, and nothing
+  here moves bytes between machines.
+- **Signing-session adapter.** ``AuthenticatedCoordinator`` and
+  ``AuthenticatedParticipant`` wire channels to
+  ``coordinator.SigningCoordinator`` / ``SigningParticipant`` without
+  changing their semantics: the coordinator adapter decrypts a frame
+  on one of its established channels and passes ``channel.peer_id``
+  as the authenticated signer id. Selecting which connection a frame
+  arrived on is routing (like choosing a socket); the identity
+  asserted to the coordinator comes only from that connection's
+  handshake. The same generic channels can carry DKG session bytes
+  (``dkg_transport.py``) with ``channel.peer_id`` as the authenticated
+  sender id, but that wiring is not built or tested here.
+
+Honest limits: this is a custom, unaudited crypto composition
+(ephemeral secp256k1 ECDH reusing ``frost.bip340`` point arithmetic,
+HKDF-SHA256, HMAC keystream/MAC, BIP340 transcript signatures) in
+pure Python -- neither constant-time nor fast -- and production needs
+an audited transport (Noise/mTLS) with reviewed key handling. The
+network is an emulated in-memory relay, not a real deployment:
+framing, retransmission, timeouts, and connection management over
+sockets remain deployment work, as do identity-key provisioning,
+rotation, and revocation (the roster is pinned in code here; who
+pins it, and how a compromised identity key is replaced, is an
+operational decision this module cannot make). Endpoint state
+(including the local ephemeral-reuse guard) is in-memory only. The
+coordinator remains a single point for liveness, not safety: it
+holds only public data and partials and now also identity/channel
+keys for its own connections, but no shares or nonce secrets, so it
+still cannot forge a signature; it can stall or censor a session.
+Injected identity secrets, ephemeral secrets, context ids, and
+signature aux randomness are deterministic test fixtures only --
+anyone holding an identity secret *is* that participant.
+Signet/test design only -- no mainnet keys, no real funds, no token.
+"""
+
+from __future__ import annotations
+
+import hashlib
+import hmac
+import secrets
+from dataclasses import dataclass, field
+
+import coordinator
+import frost
+
+_bip340 = frost.bip340
+_N = frost._N
+
+__all__ = [
+    "AuthTransportError",
+    "HandshakeError",
+    "FrameRejected",
+    "Identity",
+    "generate_identity",
+    "Roster",
+    "roster_digest",
+    "AuthEndpoint",
+    "InitiatorHandshake",
+    "ResponderHandshake",
+    "AuthenticatedChannel",
+    "EmulatedRelay",
+    "AuthenticatedCoordinator",
+    "AuthenticatedParticipant",
+    "COORDINATOR_ID",
+    "MAX_PLAINTEXT_BYTES",
+]
+
+#: Participant id of the signing-session coordinator in the roster.
+#: Oracle signers keep their FROST ids 1..7.
+COORDINATOR_ID = 0
+
+#: Largest plaintext one frame carries. Coordinator wire messages are
+#: a few hundred bytes; the cap exists so a hostile length field
+#: cannot make a receiver buffer or keystream unbounded data.
+MAX_PLAINTEXT_BYTES = 1_048_576
+
+_MAGIC = b"SAT1"
+_TYPE_HELLO = 0x01
+_TYPE_RESPONSE = 0x02
+_TYPE_CONFIRM = 0x03
+_TYPE_FRAME = 0x10
+
+_ROSTER_TAG = b"SATD-AUTH/roster-v1"
+_TRANSCRIPT_TAG = b"SATD-AUTH/handshake-transcript-v1"
+_SIGNATURE_TAG = b"SATD-AUTH/handshake-signature-v1"
+_CHANNEL_KDF_TAG = b"SATD-AUTH/channel-keys-v1"
+_KEYSTREAM_TAG = b"SATD-AUTH/frame-keystream-v1"
+_FRAME_MAC_TAG = b"SATD-AUTH/frame-mac-v1"
+_FINISHED_PAYLOAD_TAG = b"SATD-AUTH/finished-v1"
+
+_ROLE_INITIATOR = b"initiator"
+_ROLE_RESPONDER = b"responder"
+
+# Fixed handshake flight layouts (all integers big-endian):
+#   hello:    magic(4) type(1) context(32) initiator_id(4)
+#             responder_id(4) roster_digest(32) ephemeral(33)
+#   response: hello fields with the responder ephemeral key, plus
+#             the responder transcript signature(64)
+#   confirm:  magic(4) type(1) context(32) initiator_id(4)
+#             responder_id(4) roster_digest(32) initiator_ephemeral(33)
+#             responder_ephemeral(33) initiator signature(64)
+#   frame:    magic(4) type(1) sequence(8) ciphertext_length(4)
+#             ciphertext(N) mac(32)
+_HELLO_LENGTH = 4 + 1 + 32 + 4 + 4 + 32 + 33
+_RESPONSE_LENGTH = _HELLO_LENGTH + 64
+_CONFIRM_LENGTH = 4 + 1 + 32 + 4 + 4 + 32 + 33 + 33 + 64
+_FRAME_HEADER_LENGTH = 4 + 1 + 8 + 4
+_MAC_LENGTH = 32
+
+_MAX_SEQUENCE = (1 << 64) - 1
+
+
+class AuthTransportError(ValueError):
+    """An authenticated-transport rule was violated; fail closed."""
+
+
+class HandshakeError(AuthTransportError):
+    """Mutual authentication failed; no channel was established.
+
+    The handshake attempt is terminal: retrying means a fresh attempt
+    with a fresh context id and fresh ephemeral keys, never resuming
+    a failed one.
+    """
+
+
+class FrameRejected(AuthTransportError):
+    """A channel frame was rejected; the channel is undisturbed.
+
+    Replay, reordering past the expected sequence, tampering,
+    truncation, and cross-channel/cross-session injection all land
+    here. The expected sequence does not advance, so an honest
+    retransmission of the expected frame can still succeed; junk
+    frames cannot abort an honest channel (denial of service only,
+    which no transport can prevent).
+    """
+
+
+def _is_int(value):
+    return isinstance(value, int) and not isinstance(value, bool)
+
+
+def _check_participant_id(value, what="participant_id"):
+    if not _is_int(value) or not 0 <= value <= 0xFFFFFFFF:
+        raise AuthTransportError(
+            f"{what} must be an integer in [0, 2^32 - 1]"
+        )
+    return value
+
+
+def _check_secret_scalar(value, what):
+    if not _is_int(value) or not 1 <= value <= _N - 1:
+        raise AuthTransportError(f"{what} must be an integer in [1, n-1]")
+    return value
+
+
+def _hkdf_sha256(ikm, salt, info, length):
+    """HKDF-SHA256 extract+expand (RFC 5869), as in dkg_transport.py."""
+    prk = hmac.new(salt, ikm, hashlib.sha256).digest()
+    output = b""
+    block = b""
+    counter = 1
+    while len(output) < length:
+        block = hmac.new(
+            prk, block + info + bytes([counter]), hashlib.sha256
+        ).digest()
+        output += block
+        counter += 1
+    return output[:length]
+
+
+# ---------------------------------------------------------------------------
+# Identities and the pinned roster.
+# ---------------------------------------------------------------------------
+
+
+@dataclass(frozen=True)
+class Identity:
+    """One participant's long-term identity keypair.
+
+    ``secret`` is the 32-byte BIP340 secret; ``pubkey`` is the x-only
+    public key a roster pins for ``participant_id``. Holding the
+    secret *is* being that participant: it never appears in a
+    handshake flight or frame.
+    """
+
+    participant_id: int
+    secret: bytes = field(repr=False)
+
+    def __post_init__(self):
+        _check_participant_id(self.participant_id)
+        if not isinstance(self.secret, bytes) or len(self.secret) != 32:
+            raise AuthTransportError("identity secret must be 32 bytes")
+        _check_secret_scalar(
+            int.from_bytes(self.secret, "big"), "identity secret"
+        )
+        # Cached: deriving it is a point multiplication, and the
+        # pure-Python arithmetic here is slow.
+        object.__setattr__(
+            self, "_pubkey", _bip340.pubkey_from_secret(self.secret)
+        )
+
+    @property
+    def pubkey(self):
+        """32-byte x-only identity public key."""
+        return self._pubkey
+
+
+def generate_identity(participant_id, secret=None):
+    """A fresh identity for ``participant_id``.
+
+    ``secret`` (32 bytes) may be injected for deterministic tests
+    only; the default is secure randomness. Provisioning -- who
+    generates identity keys, where secrets live, how they rotate or
+    are revoked -- is deployment work, not done here.
+    """
+    _check_participant_id(participant_id)
+    if secret is None:
+        while True:
+            candidate = secrets.token_bytes(32)
+            if 1 <= int.from_bytes(candidate, "big") <= _N - 1:
+                secret = candidate
+                break
+    return Identity(participant_id=participant_id, secret=bytes(secret))
+
+
+def _validate_roster_keys(identity_pubkeys):
+    if not isinstance(identity_pubkeys, dict) or len(identity_pubkeys) < 2:
+        raise AuthTransportError(
+            "identity_pubkeys must pin at least two participants"
+        )
+    validated = {}
+    for participant_id, pubkey in identity_pubkeys.items():
+        _check_participant_id(participant_id)
+        if not isinstance(pubkey, bytes) or len(pubkey) != 32:
+            raise AuthTransportError(
+                f"identity public key of participant {participant_id} "
+                "must be 32 bytes (x-only)"
+            )
+        if _bip340._lift_x(int.from_bytes(pubkey, "big")) is None:
+            raise AuthTransportError(
+                f"identity public key of participant {participant_id} "
+                "is not a curve point"
+            )
+        validated[participant_id] = pubkey
+    if len(set(validated.values())) != len(validated):
+        raise AuthTransportError(
+            "identity public keys must be distinct per participant; a "
+            "shared key would let one secret holder be two participants"
+        )
+    return validated
+
+
+def _digest_of(validated_pubkeys):
+    hasher = hashlib.sha256()
+    hasher.update(_ROSTER_TAG)
+    hasher.update(b"\x00")
+    hasher.update(len(validated_pubkeys).to_bytes(4, "big"))
+    for participant_id in sorted(validated_pubkeys):
+        hasher.update(participant_id.to_bytes(4, "big"))
+        hasher.update(validated_pubkeys[participant_id])
+    return hasher.digest()
+
+
+def roster_digest(identity_pubkeys):
+    """Domain-separated SHA-256 over sorted ids + identity pubkeys."""
+    return _digest_of(_validate_roster_keys(identity_pubkeys))
+
+
+class Roster:
+    """Pinned participant id -> identity public key mapping.
+
+    The roster is the trust root of the handshake: a peer is who the
+    roster says its id's key is, and the roster digest is bound into
+    every handshake transcript, so two endpoints pinning different
+    rosters (for example an attacker roster pinning the attacker's
+    key under a victim's id) cannot complete a handshake.
+    """
+
+    def __init__(self, identity_pubkeys):
+        self._pubkeys = _validate_roster_keys(identity_pubkeys)
+        self._digest = _digest_of(self._pubkeys)
+
+    @classmethod
+    def from_identities(cls, identities):
+        """Roster pinning each identity's public key under its id."""
+        pubkeys = {}
+        for identity in identities:
+            if not isinstance(identity, Identity):
+                raise AuthTransportError("identities must be Identity values")
+            if identity.participant_id in pubkeys:
+                raise AuthTransportError(
+                    f"duplicate identity for participant "
+                    f"{identity.participant_id}"
+                )
+            pubkeys[identity.participant_id] = identity.pubkey
+        return cls(pubkeys)
+
+    @property
+    def digest(self):
+        return self._digest
+
+    @property
+    def participant_ids(self):
+        return tuple(sorted(self._pubkeys))
+
+    def __contains__(self, participant_id):
+        return participant_id in self._pubkeys
+
+    def pubkey_for(self, participant_id):
+        """Pinned identity public key for an id; refuses unknown ids."""
+        try:
+            return self._pubkeys[participant_id]
+        except KeyError:
+            raise AuthTransportError(
+                f"participant {participant_id!r} is not in the roster"
+            ) from None
+
+
+# ---------------------------------------------------------------------------
+# Handshake transcript, signatures, and channel keys.
+# ---------------------------------------------------------------------------
+
+
+def _transcript_bytes(roster_digest_value, context_id, initiator_id,
+                      responder_id, initiator_ephemeral,
+                      responder_ephemeral):
+    return b"".join(
+        [
+            _TRANSCRIPT_TAG,
+            b"\x00",
+            roster_digest_value,
+            context_id,
+            initiator_id.to_bytes(4, "big"),
+            responder_id.to_bytes(4, "big"),
+            initiator_ephemeral,
+            responder_ephemeral,
+        ]
+    )
+
+
+def _transcript_hash(*args):
+    return hashlib.sha256(_transcript_bytes(*args)).digest()
+
+
+def _signature_message(transcript_hash, signer_id, role):
+    """32-byte message one side signs to authenticate the transcript.
+
+    Binding the signer's own id and role prevents reflection: the
+    responder's signature can never be presented as the initiator's,
+    even between the same pair in the opposite direction.
+    """
+    return hashlib.sha256(
+        _SIGNATURE_TAG
+        + b"\x00"
+        + transcript_hash
+        + signer_id.to_bytes(4, "big")
+        + role
+        + b"\x00"
+    ).digest()
+
+
+def _sign_transcript(identity, transcript_hash, role, aux_rand):
+    return _bip340.schnorr_sign(
+        identity.secret,
+        _signature_message(transcript_hash, identity.participant_id, role),
+        aux_rand=aux_rand,
+    )
+
+
+def _verify_transcript_signature(pinned_pubkey, transcript_hash, signer_id,
+                                 role, signature):
+    return _bip340.schnorr_verify(
+        pinned_pubkey,
+        _signature_message(transcript_hash, signer_id, role),
+        signature,
+    )
+
+
+def _channel_keys(shared_point, transcript_hash, roster_digest_value,
+                  context_id, initiator_id, responder_id,
+                  initiator_ephemeral, responder_ephemeral):
+    """Directional (enc, mac) key pairs from the ECDH shared point.
+
+    HKDF-SHA256 with the transcript hash as salt and a
+    domain-separated info string re-binding the full handshake
+    context, split into initiator->responder and responder->initiator
+    encryption and MAC keys, so a frame can never verify in the
+    opposite direction or in another session.
+    """
+    if shared_point is None:
+        raise HandshakeError(
+            "ECDH shared secret is the point at infinity; handshake refused"
+        )
+    info = b"".join(
+        [
+            _CHANNEL_KDF_TAG,
+            b"\x00",
+            roster_digest_value,
+            context_id,
+            initiator_id.to_bytes(4, "big"),
+            responder_id.to_bytes(4, "big"),
+            initiator_ephemeral,
+            responder_ephemeral,
+        ]
+    )
+    material = _hkdf_sha256(
+        ikm=frost._encode_point(shared_point),
+        salt=transcript_hash,
+        info=info,
+        length=128,
+    )
+    return (
+        (material[0:32], material[32:64]),    # initiator -> responder
+        (material[64:96], material[96:128]),  # responder -> initiator
+    )
+
+
+def _keystream(encryption_key, sequence, length):
+    """HMAC-SHA256 keystream blocks for one frame.
+
+    The sequence number is part of every block input and the
+    encryption key is unique to this channel and direction, so a
+    keystream block is never reused within a channel (the same
+    construction as the share encryption in ``dkg_transport.py``,
+    there with a single block at counter 0).
+    """
+    output = b""
+    counter = 0
+    while len(output) < length:
+        output += hmac.new(
+            encryption_key,
+            _KEYSTREAM_TAG
+            + b"\x00"
+            + sequence.to_bytes(8, "big")
+            + counter.to_bytes(4, "big"),
+            hashlib.sha256,
+        ).digest()
+        counter += 1
+    return output[:length]
+
+
+# ---------------------------------------------------------------------------
+# The authenticated channel.
+# ---------------------------------------------------------------------------
+
+
+class AuthenticatedChannel:
+    """One mutually authenticated, encrypted, sequenced channel.
+
+    Instances are handed out only by a successful handshake; the
+    adapters accept no channel they did not establish that way.
+    ``peer_id`` is
+    the authenticated identity of the other end, derived from the
+    handshake against the pinned roster -- frames carry no sender
+    field, so nothing a sender writes can change it.
+    """
+
+    def __init__(self, *, local_id, peer_id, roster_digest_value,
+                 transcript_hash, send_keys, receive_keys,
+                 send_sequence=0, receive_sequence=0):
+        self._local_id = local_id
+        self._peer_id = peer_id
+        self._roster_digest = roster_digest_value
+        self._transcript_hash = transcript_hash
+        self._send_encryption_key, self._send_mac_key = send_keys
+        self._receive_encryption_key, self._receive_mac_key = receive_keys
+        self._send_sequence = send_sequence
+        self._receive_sequence = receive_sequence
+        self._closed = False
+
+    @property
+    def local_id(self):
+        return self._local_id
+
+    @property
+    def peer_id(self):
+        """Authenticated identity of the peer, from the handshake."""
+        return self._peer_id
+
+    @property
+    def roster_digest(self):
+        return self._roster_digest
+
+    @property
+    def transcript_hash(self):
+        return self._transcript_hash
+
+    @property
+    def closed(self):
+        return self._closed
+
+    @property
+    def next_send_sequence(self):
+        return self._send_sequence
+
+    @property
+    def next_receive_sequence(self):
+        return self._receive_sequence
+
+    def close(self):
+        """Close the channel and drop its keys; further use refuses."""
+        self._closed = True
+        self._send_encryption_key = None
+        self._send_mac_key = None
+        self._receive_encryption_key = None
+        self._receive_mac_key = None
+
+    def _frame_mac(self, mac_key, sender_id, recipient_id, sequence,
+                   ciphertext):
+        return hmac.new(
+            mac_key,
+            b"".join(
+                [
+                    _FRAME_MAC_TAG,
+                    b"\x00",
+                    self._transcript_hash,
+                    sender_id.to_bytes(4, "big"),
+                    recipient_id.to_bytes(4, "big"),
+                    sequence.to_bytes(8, "big"),
+                    len(ciphertext).to_bytes(4, "big"),
+                    ciphertext,
+                ]
+            ),
+            hashlib.sha256,
+        ).digest()
+
+    def send(self, plaintext):
+        """Encrypt+MAC one plaintext into a frame for the untrusted pipe."""
+        if self._closed:
+            raise AuthTransportError("channel is closed")
+        if not isinstance(plaintext, (bytes, bytearray)):
+            raise AuthTransportError("plaintext must be bytes")
+        plaintext = bytes(plaintext)
+        if len(plaintext) > MAX_PLAINTEXT_BYTES:
+            raise AuthTransportError(
+                f"plaintext exceeds {MAX_PLAINTEXT_BYTES} bytes"
+            )
+        if self._send_sequence > _MAX_SEQUENCE:
+            raise AuthTransportError(
+                "sequence space exhausted; a fresh handshake is required"
+            )
+        sequence = self._send_sequence
+        keystream = _keystream(
+            self._send_encryption_key, sequence, len(plaintext)
+        )
+        ciphertext = bytes(p ^ k for p, k in zip(plaintext, keystream))
+        mac = self._frame_mac(
+            self._send_mac_key, self._local_id, self._peer_id,
+            sequence, ciphertext,
+        )
+        self._send_sequence += 1
+        return b"".join(
+            [
+                _MAGIC,
+                bytes([_TYPE_FRAME]),
+                sequence.to_bytes(8, "big"),
+                len(ciphertext).to_bytes(4, "big"),
+                ciphertext,
+                mac,
+            ]
+        )
+
+    def receive(self, frame):
+        """Verify, sequence-check, and decrypt one frame.
+
+        Returns the plaintext. Any defect -- malformed, truncated,
+        trailing data, wrong sequence (replay/reorder/gap), MAC
+        mismatch (tamper or a frame from another channel/session) --
+        raises ``FrameRejected`` before decryption and leaves the
+        expected sequence unchanged.
+        """
+        if self._closed:
+            raise AuthTransportError("channel is closed")
+        if not isinstance(frame, (bytes, bytearray)):
+            raise FrameRejected("frame must be bytes")
+        frame = bytes(frame)
+        if len(frame) < _FRAME_HEADER_LENGTH + _MAC_LENGTH:
+            raise FrameRejected("frame is truncated")
+        if frame[:4] != _MAGIC or frame[4] != _TYPE_FRAME:
+            raise FrameRejected("frame has a bad magic or type")
+        sequence = int.from_bytes(frame[5:13], "big")
+        length = int.from_bytes(frame[13:17], "big")
+        if length > MAX_PLAINTEXT_BYTES:
+            raise FrameRejected("frame length exceeds the maximum")
+        if len(frame) != _FRAME_HEADER_LENGTH + length + _MAC_LENGTH:
+            raise FrameRejected(
+                "frame length does not match its header "
+                "(truncated or trailing data)"
+            )
+        if sequence != self._receive_sequence:
+            raise FrameRejected(
+                f"frame sequence {sequence} is not the expected "
+                f"{self._receive_sequence} (replay, duplication, or "
+                "reordering past the expected frame)"
+            )
+        ciphertext = frame[_FRAME_HEADER_LENGTH:_FRAME_HEADER_LENGTH + length]
+        mac = frame[_FRAME_HEADER_LENGTH + length:]
+        expected_mac = self._frame_mac(
+            self._receive_mac_key, self._peer_id, self._local_id,
+            sequence, ciphertext,
+        )
+        if not hmac.compare_digest(expected_mac, mac):
+            raise FrameRejected(
+                "frame MAC verification failed (tampered frame, or a "
+                "frame from another channel/session/direction)"
+            )
+        keystream = _keystream(
+            self._receive_encryption_key, sequence, length
+        )
+        plaintext = bytes(c ^ k for c, k in zip(ciphertext, keystream))
+        self._receive_sequence += 1
+        return plaintext
+
+
+# ---------------------------------------------------------------------------
+# Handshake state machines.
+# ---------------------------------------------------------------------------
+
+
+def _parse_hello_like(frame, expected_type, expected_length, what):
+    if not isinstance(frame, (bytes, bytearray)):
+        raise HandshakeError(f"{what} must be bytes")
+    frame = bytes(frame)
+    if len(frame) != expected_length:
+        raise HandshakeError(
+            f"{what} must be exactly {expected_length} bytes "
+            "(truncated or trailing data)"
+        )
+    if frame[:4] != _MAGIC or frame[4] != expected_type:
+        raise HandshakeError(f"{what} has a bad magic or type")
+    return frame
+
+
+def _hello_fields(frame):
+    return {
+        "context_id": frame[5:37],
+        "initiator_id": int.from_bytes(frame[37:41], "big"),
+        "responder_id": int.from_bytes(frame[41:45], "big"),
+        "roster_digest": frame[45:77],
+        "ephemeral": frame[77:110],
+    }
+
+
+def _encode_hello_like(message_type, context_id, initiator_id,
+                       responder_id, roster_digest_value, ephemeral,
+                       signature=None):
+    parts = [
+        _MAGIC,
+        bytes([message_type]),
+        context_id,
+        initiator_id.to_bytes(4, "big"),
+        responder_id.to_bytes(4, "big"),
+        roster_digest_value,
+        ephemeral,
+    ]
+    if signature is not None:
+        parts.append(signature)
+    return b"".join(parts)
+
+
+class AuthEndpoint:
+    """One participant's transport endpoint: identity plus pinned roster.
+
+    The endpoint deliberately does not require its own identity key
+    to match the roster pin: authentication is the *peer's* check of
+    the transcript signature against the pinned key, and an endpoint
+    holding a wrong or unpinned key for its claimed id simply fails
+    every handshake (which is exactly what an impersonator with its
+    own key experiences). ``identity_matches_roster`` lets an honest
+    deployment fail fast on misprovisioning instead.
+
+    The endpoint remembers the ephemeral public keys it has used and
+    refuses reuse: an ephemeral secret must never serve two
+    handshakes. That state is in-memory only.
+    """
+
+    def __init__(self, identity, roster):
+        if not isinstance(identity, Identity):
+            raise AuthTransportError("identity must be an Identity value")
+        if not isinstance(roster, Roster):
+            raise AuthTransportError("roster must be a Roster value")
+        self._identity = identity
+        self._roster = roster
+        self._used_ephemeral_pubkeys = set()
+
+    @property
+    def participant_id(self):
+        return self._identity.participant_id
+
+    @property
+    def roster(self):
+        return self._roster
+
+    def identity_matches_roster(self):
+        """True when this endpoint's key is the roster pin for its id."""
+        return (
+            self.participant_id in self._roster
+            and hmac.compare_digest(
+                self._roster.pubkey_for(self.participant_id),
+                self._identity.pubkey,
+            )
+        )
+
+    def _fresh_ephemeral(self, ephemeral_secret):
+        """(secret, compressed pubkey), refusing local reuse.
+
+        ``ephemeral_secret`` may be injected for deterministic tests
+        only; the default is secure randomness.
+        """
+        if ephemeral_secret is None:
+            ephemeral_secret = secrets.randbelow(_N - 1) + 1
+        _check_secret_scalar(ephemeral_secret, "ephemeral secret")
+        pubkey = frost._encode_point(_bip340._point_mul(ephemeral_secret))
+        if pubkey in self._used_ephemeral_pubkeys:
+            raise AuthTransportError(
+                "ephemeral key reuse refused; each handshake needs a "
+                "fresh ephemeral secret"
+            )
+        self._used_ephemeral_pubkeys.add(pubkey)
+        return ephemeral_secret, pubkey
+
+    def initiate(self, peer_id, context_id=None, ephemeral_secret=None):
+        """Start a handshake to ``peer_id``; returns InitiatorHandshake.
+
+        Send ``handshake.hello`` over the untrusted pipe, feed the
+        reply to ``accept_response``, send the confirm it returns,
+        and feed the finished frame to ``accept_finished`` to obtain
+        the channel. ``context_id`` (32 bytes) may be injected for
+        deterministic tests only; it must be fresh per attempt.
+        """
+        _check_participant_id(peer_id, "peer_id")
+        if peer_id == self.participant_id:
+            raise AuthTransportError("an endpoint cannot handshake with itself")
+        if peer_id not in self._roster:
+            raise AuthTransportError(
+                f"peer {peer_id} is not in the roster; refusing to "
+                "authenticate an unpinned identity"
+            )
+        if context_id is None:
+            context_id = secrets.token_bytes(32)
+        if not isinstance(context_id, bytes) or len(context_id) != 32:
+            raise AuthTransportError("context_id must be exactly 32 bytes")
+        secret, pubkey = self._fresh_ephemeral(ephemeral_secret)
+        return InitiatorHandshake(
+            endpoint=self,
+            peer_id=peer_id,
+            context_id=context_id,
+            ephemeral_secret=secret,
+            ephemeral_pubkey=pubkey,
+        )
+
+    def respond(self, hello, ephemeral_secret=None, aux_rand=None):
+        """Answer a hello flight; returns ResponderHandshake.
+
+        Send ``handshake.response`` back, then feed the confirm to
+        ``accept_confirm`` to obtain the channel and the finished
+        frame to send. A hello naming another responder, an unknown
+        initiator, a different roster, or an off-curve ephemeral key
+        raises ``HandshakeError`` and establishes nothing.
+        ``aux_rand`` may be injected for deterministic tests only.
+        """
+        frame = _parse_hello_like(hello, _TYPE_HELLO, _HELLO_LENGTH, "hello")
+        fields = _hello_fields(frame)
+        if fields["responder_id"] != self.participant_id:
+            raise HandshakeError(
+                f"hello is addressed to participant "
+                f"{fields['responder_id']}, not {self.participant_id}"
+            )
+        if fields["initiator_id"] == self.participant_id:
+            raise HandshakeError("hello claims this endpoint as initiator")
+        if fields["initiator_id"] not in self._roster:
+            raise HandshakeError(
+                f"initiator {fields['initiator_id']} is not in the "
+                "roster; unpinned identities are refused"
+            )
+        if not hmac.compare_digest(
+            fields["roster_digest"], self._roster.digest
+        ):
+            raise HandshakeError(
+                "hello roster digest does not match the pinned roster "
+                "(the peer pins different identity keys)"
+            )
+        try:
+            initiator_point = frost._decode_point(
+                fields["ephemeral"], "initiator ephemeral public key"
+            )
+        except frost.FrostError as exc:
+            raise HandshakeError(str(exc)) from exc
+        secret, pubkey = self._fresh_ephemeral(ephemeral_secret)
+        return ResponderHandshake(
+            endpoint=self,
+            initiator_id=fields["initiator_id"],
+            context_id=fields["context_id"],
+            initiator_ephemeral=fields["ephemeral"],
+            initiator_point=initiator_point,
+            ephemeral_secret=secret,
+            ephemeral_pubkey=pubkey,
+            aux_rand=aux_rand,
+        )
+
+
+class InitiatorHandshake:
+    """Initiator side of one handshake attempt; single-use.
+
+    States: awaiting response -> awaiting finished -> established.
+    Any verification failure is terminal for this attempt.
+    """
+
+    def __init__(self, *, endpoint, peer_id, context_id,
+                 ephemeral_secret, ephemeral_pubkey):
+        self._endpoint = endpoint
+        self._peer_id = peer_id
+        self._context_id = context_id
+        self._ephemeral_secret = ephemeral_secret
+        self._ephemeral_pubkey = ephemeral_pubkey
+        self._state = "awaiting_response"
+        self._transcript_hash = None
+        self._pending_channel = None
+        self.hello = _encode_hello_like(
+            _TYPE_HELLO,
+            context_id,
+            endpoint.participant_id,
+            peer_id,
+            endpoint.roster.digest,
+            ephemeral_pubkey,
+        )
+
+    @property
+    def peer_id(self):
+        return self._peer_id
+
+    @property
+    def context_id(self):
+        return self._context_id
+
+    @property
+    def transcript_hash(self):
+        return self._transcript_hash
+
+    def _fail(self, detail):
+        self._state = "failed"
+        self._ephemeral_secret = None
+        self._pending_channel = None
+        raise HandshakeError(detail)
+
+    def accept_response(self, response, aux_rand=None):
+        """Verify the responder flight; return the confirm flight.
+
+        The responder is authenticated here: its signature must
+        verify under the pinned roster key for the intended peer id,
+        over a transcript matching this attempt exactly (context,
+        ids, roster, initiator ephemeral key). ``aux_rand`` may be
+        injected for deterministic tests only.
+        """
+        if self._state != "awaiting_response":
+            raise HandshakeError(
+                f"handshake is {self._state}; a fresh attempt is required"
+            )
+        try:
+            frame = _parse_hello_like(
+                response, _TYPE_RESPONSE, _RESPONSE_LENGTH, "response"
+            )
+        except HandshakeError as exc:
+            self._fail(str(exc))
+        fields = _hello_fields(frame)
+        signature = frame[_HELLO_LENGTH:]
+        endpoint = self._endpoint
+        if (
+            fields["context_id"] != self._context_id
+            or fields["initiator_id"] != endpoint.participant_id
+            or fields["responder_id"] != self._peer_id
+            or not hmac.compare_digest(
+                fields["roster_digest"], endpoint.roster.digest
+            )
+        ):
+            self._fail(
+                "response does not match this handshake attempt "
+                "(context, ids, or roster; replay or cross-session "
+                "confusion)"
+            )
+        try:
+            responder_point = frost._decode_point(
+                fields["ephemeral"], "responder ephemeral public key"
+            )
+        except frost.FrostError as exc:
+            self._fail(str(exc))
+        transcript_hash = _transcript_hash(
+            endpoint.roster.digest,
+            self._context_id,
+            endpoint.participant_id,
+            self._peer_id,
+            self._ephemeral_pubkey,
+            fields["ephemeral"],
+        )
+        pinned = endpoint.roster.pubkey_for(self._peer_id)
+        if not _verify_transcript_signature(
+            pinned, transcript_hash, self._peer_id, _ROLE_RESPONDER,
+            signature,
+        ):
+            self._fail(
+                f"responder signature does not verify under the "
+                f"pinned identity key for participant {self._peer_id} "
+                "(impersonation or wrong identity key)"
+            )
+        shared_point = _bip340._point_mul(
+            self._ephemeral_secret, responder_point
+        )
+        try:
+            initiator_keys, responder_keys = _channel_keys(
+                shared_point,
+                transcript_hash,
+                endpoint.roster.digest,
+                self._context_id,
+                endpoint.participant_id,
+                self._peer_id,
+                self._ephemeral_pubkey,
+                fields["ephemeral"],
+            )
+        except HandshakeError as exc:
+            self._fail(str(exc))
+        self._transcript_hash = transcript_hash
+        # The channel exists internally but is not handed out until
+        # the responder's finished frame proves it accepted our
+        # confirm; until then no application frame can be sent.
+        self._pending_channel = AuthenticatedChannel(
+            local_id=endpoint.participant_id,
+            peer_id=self._peer_id,
+            roster_digest_value=endpoint.roster.digest,
+            transcript_hash=transcript_hash,
+            send_keys=initiator_keys,
+            receive_keys=responder_keys,
+        )
+        confirm_signature = _sign_transcript(
+            endpoint._identity, transcript_hash, _ROLE_INITIATOR, aux_rand
+        )
+        confirm = b"".join(
+            [
+                _MAGIC,
+                bytes([_TYPE_CONFIRM]),
+                self._context_id,
+                endpoint.participant_id.to_bytes(4, "big"),
+                self._peer_id.to_bytes(4, "big"),
+                endpoint.roster.digest,
+                self._ephemeral_pubkey,
+                fields["ephemeral"],
+                confirm_signature,
+            ]
+        )
+        self._state = "awaiting_finished"
+        self._ephemeral_secret = None
+        return confirm
+
+    def accept_finished(self, finished_frame):
+        """Verify the finished frame; return the established channel.
+
+        The finished frame is the responder's sequence-0 channel
+        frame carrying the transcript hash, so it proves the
+        responder authenticated us, derived the same keys, and
+        accepted the confirm. Anything else fails the attempt.
+        """
+        if self._state != "awaiting_finished":
+            raise HandshakeError(
+                f"handshake is {self._state}; a fresh attempt is required"
+            )
+        try:
+            payload = self._pending_channel.receive(finished_frame)
+        except FrameRejected as exc:
+            self._fail(f"finished frame rejected: {exc}")
+        expected = _FINISHED_PAYLOAD_TAG + b"\x00" + self._transcript_hash
+        if not hmac.compare_digest(payload, expected):
+            self._fail("finished frame payload does not match the transcript")
+        channel = self._pending_channel
+        self._pending_channel = None
+        self._state = "established"
+        return channel
+
+
+class ResponderHandshake:
+    """Responder side of one handshake attempt; single-use.
+
+    The response flight authenticates the responder to the
+    initiator; the channel is established only when the confirm
+    flight authenticates the initiator against its pinned key.
+    """
+
+    def __init__(self, *, endpoint, initiator_id, context_id,
+                 initiator_ephemeral, initiator_point,
+                 ephemeral_secret, ephemeral_pubkey, aux_rand):
+        self._endpoint = endpoint
+        self._initiator_id = initiator_id
+        self._context_id = context_id
+        self._initiator_ephemeral = initiator_ephemeral
+        self._initiator_point = initiator_point
+        self._ephemeral_secret = ephemeral_secret
+        self._ephemeral_pubkey = ephemeral_pubkey
+        self._state = "awaiting_confirm"
+        self._transcript_hash = _transcript_hash(
+            endpoint.roster.digest,
+            context_id,
+            initiator_id,
+            endpoint.participant_id,
+            initiator_ephemeral,
+            ephemeral_pubkey,
+        )
+        signature = _sign_transcript(
+            endpoint._identity, self._transcript_hash, _ROLE_RESPONDER,
+            aux_rand,
+        )
+        self.response = _encode_hello_like(
+            _TYPE_RESPONSE,
+            context_id,
+            initiator_id,
+            endpoint.participant_id,
+            endpoint.roster.digest,
+            ephemeral_pubkey,
+            signature=signature,
+        )
+
+    @property
+    def peer_id(self):
+        return self._initiator_id
+
+    @property
+    def context_id(self):
+        return self._context_id
+
+    @property
+    def transcript_hash(self):
+        return self._transcript_hash
+
+    def _fail(self, detail):
+        self._state = "failed"
+        self._ephemeral_secret = None
+        raise HandshakeError(detail)
+
+    def accept_confirm(self, confirm):
+        """Verify the confirm flight; return (channel, finished frame).
+
+        The initiator is authenticated here: its signature must
+        verify under the pinned roster key for the claimed initiator
+        id, over exactly this attempt's transcript. A valid signature
+        under any other key -- including a key the initiator honestly
+        owns but that is not pinned for that id -- fails.
+        """
+        if self._state != "awaiting_confirm":
+            raise HandshakeError(
+                f"handshake is {self._state}; a fresh attempt is required"
+            )
+        try:
+            frame = _parse_hello_like(
+                confirm, _TYPE_CONFIRM, _CONFIRM_LENGTH, "confirm"
+            )
+        except HandshakeError as exc:
+            self._fail(str(exc))
+        endpoint = self._endpoint
+        context_id = frame[5:37]
+        initiator_id = int.from_bytes(frame[37:41], "big")
+        responder_id = int.from_bytes(frame[41:45], "big")
+        roster_digest_value = frame[45:77]
+        initiator_ephemeral = frame[77:110]
+        responder_ephemeral = frame[110:143]
+        signature = frame[143:]
+        if (
+            context_id != self._context_id
+            or initiator_id != self._initiator_id
+            or responder_id != endpoint.participant_id
+            or not hmac.compare_digest(
+                roster_digest_value, endpoint.roster.digest
+            )
+            or initiator_ephemeral != self._initiator_ephemeral
+            or responder_ephemeral != self._ephemeral_pubkey
+        ):
+            self._fail(
+                "confirm does not match this handshake attempt "
+                "(context, ids, roster, or ephemeral keys; replay or "
+                "cross-session confusion)"
+            )
+        pinned = endpoint.roster.pubkey_for(self._initiator_id)
+        if not _verify_transcript_signature(
+            pinned, self._transcript_hash, self._initiator_id,
+            _ROLE_INITIATOR, signature,
+        ):
+            self._fail(
+                f"initiator signature does not verify under the "
+                f"pinned identity key for participant "
+                f"{self._initiator_id} (impersonation or wrong "
+                "identity key)"
+            )
+        shared_point = _bip340._point_mul(
+            self._ephemeral_secret, self._initiator_point
+        )
+        try:
+            initiator_keys, responder_keys = _channel_keys(
+                shared_point,
+                self._transcript_hash,
+                endpoint.roster.digest,
+                self._context_id,
+                self._initiator_id,
+                endpoint.participant_id,
+                self._initiator_ephemeral,
+                self._ephemeral_pubkey,
+            )
+        except HandshakeError as exc:
+            self._fail(str(exc))
+        channel = AuthenticatedChannel(
+            local_id=endpoint.participant_id,
+            peer_id=self._initiator_id,
+            roster_digest_value=endpoint.roster.digest,
+            transcript_hash=self._transcript_hash,
+            send_keys=responder_keys,
+            receive_keys=initiator_keys,
+        )
+        finished = channel.send(
+            _FINISHED_PAYLOAD_TAG + b"\x00" + self._transcript_hash
+        )
+        self._state = "established"
+        self._ephemeral_secret = None
+        return channel, finished
+
+
+# ---------------------------------------------------------------------------
+# Emulated adversarial relay (emulation only, not a network).
+# ---------------------------------------------------------------------------
+
+
+class EmulatedRelay:
+    """In-memory untrusted pipe for tests -- EMULATION, not a network.
+
+    ``transmit(direction, frame)`` records the frame in ``history``
+    (so tests can capture and replay it) and returns the list of
+    frames actually delivered, after applying any queued adversarial
+    action for that direction: ``drop_next``, ``duplicate_next``,
+    ``tamper_next`` (flip bits at an offset), or ``hold_next``
+    (deliver nothing now; ``release_held`` delivers later, which is
+    how reordering is emulated). Directions are caller-chosen labels
+    such as ``"signer1->coordinator"``. Nothing here opens a socket;
+    a real deployment replaces this with its network stack and keeps
+    the handshake/channel bytes unchanged.
+    """
+
+    def __init__(self):
+        self.history = []  # [(direction, frame)] as transmitted
+        self._actions = {}  # direction -> [action, ...]
+        self._held = {}  # direction -> [frame, ...]
+
+    def _queue(self, direction, action):
+        self._actions.setdefault(direction, []).append(action)
+
+    def drop_next(self, direction):
+        self._queue(direction, ("drop",))
+
+    def duplicate_next(self, direction):
+        self._queue(direction, ("duplicate",))
+
+    def tamper_next(self, direction, offset=0, xor=0x01):
+        self._queue(direction, ("tamper", offset, xor))
+
+    def hold_next(self, direction):
+        self._queue(direction, ("hold",))
+
+    def release_held(self, direction):
+        """Deliver frames held for a direction, in held order."""
+        return self._held.pop(direction, [])
+
+    def transmit(self, direction, frame):
+        """Pass one frame through the emulated pipe; return deliveries."""
+        frame = bytes(frame)
+        self.history.append((direction, frame))
+        actions = self._actions.get(direction)
+        if not actions:
+            return [frame]
+        action = actions.pop(0)
+        if action[0] == "drop":
+            return []
+        if action[0] == "duplicate":
+            return [frame, frame]
+        if action[0] == "hold":
+            self._held.setdefault(direction, []).append(frame)
+            return []
+        if action[0] == "tamper":
+            _, offset, xor = action
+            if not 0 <= offset < len(frame):
+                raise AuthTransportError(
+                    "tamper offset is outside the frame"
+                )
+            mutated = bytearray(frame)
+            mutated[offset] ^= xor
+            return [bytes(mutated)]
+        raise AuthTransportError(f"unknown relay action {action[0]!r}")
+
+
+# ---------------------------------------------------------------------------
+# Signing-session adapter (coordinator.py semantics unchanged).
+# ---------------------------------------------------------------------------
+
+
+class AuthenticatedCoordinator:
+    """A ``SigningCoordinator`` reached only over authenticated channels.
+
+    Signers initiate handshakes to the coordinator endpoint;
+    ``begin_handshake``/``finish_handshake`` drive the responder side
+    and register each established channel under its authenticated
+    peer id (one live channel per signer; a second established
+    channel for the same signer refuses, so frames can never be
+    ambiguous about which connection they belong to). Application
+    frames enter through ``receive_frame(channel, frame)``: choosing
+    the channel object is connection routing, and the signer id
+    handed to the coordinator is ``channel.peer_id`` from the
+    handshake -- there is no parameter by which a caller or a frame
+    could assert a different sender. Coordinator replies (round-2
+    request, result) leave through ``frame_for(signer_id, wire)``,
+    encrypted on that signer's channel; the signer id there selects
+    a destination connection, it asserts nothing about a sender.
+
+    Frame-level rejection (tamper/replay/reorder/injection) raises
+    ``FrameRejected`` before the coordinator sees anything, leaving
+    the session undisturbed; coordinator-level rejection/abort
+    semantics are exactly ``coordinator.py``'s.
+    """
+
+    def __init__(self, signing_coordinator, identity, roster):
+        if not isinstance(
+            signing_coordinator, coordinator.SigningCoordinator
+        ):
+            raise AuthTransportError(
+                "signing_coordinator must be a coordinator.SigningCoordinator"
+            )
+        self._coordinator = signing_coordinator
+        self._endpoint = AuthEndpoint(identity, roster)
+        self._channels = {}  # authenticated signer_id -> channel
+
+    @property
+    def coordinator(self):
+        return self._coordinator
+
+    @property
+    def endpoint(self):
+        return self._endpoint
+
+    @property
+    def connected_signer_ids(self):
+        return tuple(sorted(self._channels))
+
+    def channel_for(self, signer_id):
+        """Established channel to a signer, or None."""
+        return self._channels.get(signer_id)
+
+    def begin_handshake(self, hello, ephemeral_secret=None, aux_rand=None):
+        """Answer a signer's hello; return (pending, response flight)."""
+        pending = self._endpoint.respond(
+            hello, ephemeral_secret=ephemeral_secret, aux_rand=aux_rand
+        )
+        return pending, pending.response
+
+    def finish_handshake(self, pending, confirm):
+        """Verify a confirm; return (channel, finished frame).
+
+        Registers the channel under its authenticated peer id. An
+        impersonator's confirm raises ``HandshakeError`` here and
+        registers nothing, so it has no connection on which to
+        inject a commitment or partial.
+        """
+        if not isinstance(pending, ResponderHandshake):
+            raise AuthTransportError("pending must come from begin_handshake")
+        channel, finished = pending.accept_confirm(confirm)
+        existing = self._channels.get(channel.peer_id)
+        if existing is not None and not existing.closed:
+            channel.close()
+            raise AuthTransportError(
+                f"signer {channel.peer_id} already has a live channel; "
+                "close it before reconnecting"
+            )
+        self._channels[channel.peer_id] = channel
+        return channel, finished
+
+    def receive_frame(self, channel, frame):
+        """Decrypt one frame and feed the coordinator.
+
+        Returns the coordinator's reply wire bytes (round-2 request
+        or result) or ``None``, exactly as
+        ``SigningCoordinator.receive`` does. The authenticated
+        signer id is the channel's handshake-derived peer id.
+        """
+        if self._channels.get(getattr(channel, "peer_id", None)) is not channel:
+            raise AuthTransportError(
+                "frame arrived on a channel this coordinator did not "
+                "establish; refusing to attribute it to any signer"
+            )
+        wire = channel.receive(frame)
+        return self._coordinator.receive(channel.peer_id, wire)
+
+    def frame_for(self, signer_id, wire):
+        """Encrypt coordinator reply wire bytes for one signer."""
+        channel = self._channels.get(signer_id)
+        if channel is None:
+            raise AuthTransportError(
+                f"no established channel to signer {signer_id}"
+            )
+        return channel.send(wire)
+
+
+class AuthenticatedParticipant:
+    """A ``SigningParticipant`` speaking over one authenticated channel.
+
+    The participant initiates the handshake to the coordinator
+    (participant ``COORDINATOR_ID`` by default) and must complete it
+    -- including verifying the coordinator's identity against the
+    pinned roster -- before any commitment frame can be produced, so
+    a forged coordinator cannot collect commitments or partials.
+    Round-2 requests and results arrive as frames and are decrypted
+    on the channel; the participant's own binding/digest checks in
+    ``coordinator.py`` still run on the plaintext wire bytes.
+    """
+
+    def __init__(self, participant, identity, roster,
+                 coordinator_id=COORDINATOR_ID):
+        if not isinstance(participant, coordinator.SigningParticipant):
+            raise AuthTransportError(
+                "participant must be a coordinator.SigningParticipant"
+            )
+        if identity.participant_id != participant.signer_id:
+            raise AuthTransportError(
+                "identity participant id must equal the participant's "
+                "signer id"
+            )
+        self._participant = participant
+        self._endpoint = AuthEndpoint(identity, roster)
+        self._coordinator_id = coordinator_id
+        self._pending = None
+        self._channel = None
+
+    @property
+    def participant(self):
+        return self._participant
+
+    @property
+    def endpoint(self):
+        return self._endpoint
+
+    @property
+    def signer_id(self):
+        return self._participant.signer_id
+
+    @property
+    def channel(self):
+        """Established channel to the coordinator, or None."""
+        return self._channel
+
+    def begin_handshake(self, context_id=None, ephemeral_secret=None):
+        """Start the handshake to the coordinator; return the hello."""
+        if self._pending is not None or self._channel is not None:
+            raise AuthTransportError("handshake already started")
+        self._pending = self._endpoint.initiate(
+            self._coordinator_id,
+            context_id=context_id,
+            ephemeral_secret=ephemeral_secret,
+        )
+        return self._pending.hello
+
+    def accept_response(self, response, aux_rand=None):
+        """Verify the coordinator flight; return the confirm flight."""
+        if self._pending is None:
+            raise AuthTransportError("begin_handshake first")
+        return self._pending.accept_response(response, aux_rand=aux_rand)
+
+    def accept_finished(self, finished_frame):
+        """Verify the finished frame; the channel is now established."""
+        if self._pending is None:
+            raise AuthTransportError("begin_handshake first")
+        self._channel = self._pending.accept_finished(finished_frame)
+        self._pending = None
+        return self._channel
+
+    def _require_channel(self):
+        if self._channel is None:
+            raise AuthTransportError(
+                "no established channel; complete the handshake first"
+            )
+        return self._channel
+
+    def commitment_frame(self):
+        """Round-1 commitment wire bytes as an authenticated frame."""
+        return self._require_channel().send(
+            self._participant.commitment_wire()
+        )
+
+    def receive_round2_frame(self, frame):
+        """Decrypt a round-2 request frame; return the partial frame.
+
+        A forged request fails either frame authentication or the
+        participant's own checks, without burning the nonce pair.
+        """
+        channel = self._require_channel()
+        wire = channel.receive(frame)
+        return channel.send(self._participant.receive_round2(wire))
+
+    def receive_result_frame(self, frame):
+        """Decrypt a result frame; return the result wire bytes."""
+        return self._require_channel().receive(frame)

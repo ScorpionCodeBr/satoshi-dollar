@@ -76,8 +76,8 @@ attestation: `s*G == R + e*P == T(m)` (spec §4.2/§5.3, tested).
   commitment) before signing, so a forged request is refused without
   burning the nonce pair. The transport-authenticated sender id is
   an explicit parameter on every receive call — authentication
-  itself (mTLS/Noise in production) is the transport's job, not
-  implemented here.
+  itself is the transport's job, prototyped in `auth_transport.py`
+  below (mTLS/Noise or an audited equivalent in production).
 - `dkg_transport.py` — transport-agnostic DKG session layer, the
   DKG counterpart of `coordinator.py`: a strict canonical wire codec
   (same fail-closed discipline) for the round 1 commitment
@@ -107,6 +107,29 @@ attestation: `s*G == R + e*P == T(m)` (spec §4.2/§5.3, tested).
   through the `dkg` Feldman path. The transport-authenticated
   sender id is an explicit parameter on every receive call, as in
   `coordinator.py`.
+- `auth_transport.py` — the authenticated transport itself, over an
+  emulated in-memory pipe (labelled emulation, not sockets/TLS/
+  Noise): long-term BIP340 identity keypairs pinned per participant
+  id in a roster (coordinator = 0, signers 1..7) with a roster
+  digest; a four-flight mutual-authentication handshake (hello,
+  response, confirm, finished) in which each side signs the
+  handshake transcript — binding roster digest, fresh context id,
+  both ids in initiator/responder roles, and both ephemeral ECDH
+  keys — and verifies the peer against the *pinned* roster key for
+  the claimed id, so impersonation (another id, or a valid key not
+  pinned for that id) fails and there is no unauthenticated
+  fallback; directional HKDF-SHA256 channel keys bound to the
+  transcript; framed messages encrypted+MACed (encrypt-then-MAC,
+  verify before decrypt) with strict per-direction sequence numbers,
+  so replay, duplication, reordering, tampering, truncation, and
+  cross-channel/cross-session injection fail closed without
+  disturbing the channel; sender identity derived from the
+  handshake (`channel.peer_id`), never from a caller-supplied field
+  (frames carry no sender field at all); an adversarial emulated
+  relay that can drop/duplicate/hold/tamper frames; and a signing
+  adapter (`AuthenticatedCoordinator`/`AuthenticatedParticipant`)
+  that feeds `coordinator.py` the handshake-derived signer id
+  without changing its semantics.
 - `tests/test_frost.py` — unittest suite (thresholds and subsets,
   tier separation, forged 4-of-5 aggregate, tampered partial/share,
   swapped commitment, nonce-reuse refusal, deterministic vector,
@@ -155,6 +178,19 @@ attestation: `s*G == R + e*P == T(m)` (spec §4.2/§5.3, tested).
   relabel, wrong vault/`P0`/oracle set, `default` evidence,
   below-threshold and non-designated signer sets, tampered
   signature/`R`/announcement).
+- `tests/test_auth_transport.py` — authenticated transport suite
+  (roster digest/validation, honest handshake both directions,
+  impersonation by unpinned key / another participant's key / wrong
+  roster / unknown id, tampered response/confirm/finished, replayed
+  flights, malformed flights and ephemeral-reuse refusal; frame
+  roundtrip, tamper/replay/reorder/truncation/cross-session and
+  cross-direction injection failing closed with the channel
+  undisturbed, emulated-relay drop/duplicate/tamper/hold; and a full
+  normal 5-of-7 signing session over authenticated channels through
+  the relay, plus an impersonator claiming a selected signer, an
+  authenticated non-selected signer claiming a selected id, and
+  relay replay/tamper of partials, none of which disturbs the
+  session before it completes BIP340-verifiably).
 
 Run: `python3 -m unittest discover -s prototype/frost/tests -v`
 (from the repo root; the pure-Python affine arithmetic is slow, so
@@ -224,9 +260,11 @@ tests; the defaults are secure randomness.
   the coordinator routes ciphertext it cannot decrypt (it retains
   only share wire hashes), so it is a single point for liveness,
   not safety, and its "complete" means routed, not accepted by
-  recipients. But nothing here moves bytes between machines or
-  authenticates a sender: identity binding is the transport's job
-  (mTLS/Noise in production), the share encryption is a custom
+  recipients. Sender authentication is prototyped in
+  `auth_transport.py` over an emulated in-memory relay (below), but
+  it is not yet wired into the DKG session layer, and nothing here
+  moves bytes between machines: production identity binding is
+  mTLS/Noise or an audited equivalent, the share encryption is a custom
   unaudited composition (ephemeral ECDH + HKDF-SHA256 +
   encrypt-then-MAC), and there is no complaint/disqualification
   round: a recipient falsely claiming a bad share still cannot be
@@ -243,16 +281,26 @@ tests; the defaults are secure randomness.
   ciphersuite) with its DKG, real transport, constant-time
   arithmetic, and reviewed nonce generation. The affine pure-Python
   arithmetic here is neither constant-time nor fast.
-- **Session coordinator, but no network or authenticated
-  transport.** `coordinator.py` coordinates one signing session
-  over wire bytes and handles dropout by deadline expiry naming the
-  missing signers, but nothing here moves bytes between machines or
-  authenticates a sender: the coordinator trusts the
-  transport-authenticated sender id it is handed and only checks it
-  against the claimed signer id, so a deployment must bind signer
-  ids to real transport identities (mTLS/Noise) or equivocation
-  attribution is meaningless. (The DKG session layer in
-  `dkg_transport.py` has the same abstract-transport limit.)
+- **Authenticated transport over an emulated network, not a real
+  deployment.** `auth_transport.py` now builds the authentication
+  `coordinator.py` assumed: pinned identity roster, mutual
+  transcript-signing handshake, and sequenced encrypt-then-MAC
+  channels whose sender id comes from the handshake, proven
+  end-to-end on a full signing session through an adversarial
+  emulated relay. But the network is emulated in-memory — no
+  sockets, TLS, or Noise, no framing/retransmission/timeout or
+  connection management between machines — and the composition is
+  custom and unaudited (ephemeral ECDH + HKDF-SHA256 + HMAC
+  keystream/MAC + BIP340 transcript signatures, pure Python, not
+  constant-time); production needs an audited transport. Identity
+  key provisioning, rotation, and revocation are deployment work:
+  the roster is pinned in code here, and a compromised identity key
+  is that participant until the roster changes. The DKG session
+  layer (`dkg_transport.py`) is not yet wired over these channels,
+  though the generic channel carries its bytes the same way.
+  `coordinator.py` itself still trusts the authenticated sender id
+  it is handed — the adapter is what makes that id
+  handshake-derived instead of caller-asserted.
   The coordinator is a single point for liveness, not safety: it
   holds only public data and partials, never shares or nonce
   secrets, so it cannot forge a signature, but it can stall or

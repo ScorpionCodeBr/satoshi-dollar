@@ -2304,12 +2304,26 @@ share hashes, round 1 proofs verified on receipt, identifiable
 abort on equivocation or an invalid round 1, rejection of
 replayed/misbound junk without disturbing the session, deadline
 expiry naming missing participants, and a participant endpoint that
-refuses a forged transcript without burning or revealing shares).
+refuses a forged transcript without burning or revealing shares), and
+the authenticated transport itself over an emulated in-memory relay
+(`prototype/frost/auth_transport.py`: pinned BIP340 identity roster,
+four-flight mutual-authentication handshake signing a transcript
+bound to roster digest/context/both ids/both ephemeral keys and
+verified against the pinned key for the claimed id — impersonation
+fails, no unauthenticated fallback — directional HKDF channel keys,
+sequenced encrypt-then-MAC frames failing closed on
+replay/reorder/tamper/truncation/cross-session injection, sender id
+derived from the handshake, and a full normal 5-of-7 signing session
+driven over those channels through an adversarial relay that
+drops/duplicates/holds/tampers frames).
 Spec: DLC_ORACLE_SPEC.md §5.1/§5.3. Honest limits
 recorded there and in `prototype/frost/README.md`: designated-set
 outcome liveness (only the announced `t` signers can sign a tier's
-outcome), in-memory burns and session state, no network or
-authenticated transport itself (both coordinators are single
+outcome), in-memory burns and session state, authenticated transport
+only over an emulated in-memory relay — no real network deployment
+(no sockets/TLS/Noise), identity-key provisioning/rotation/revocation
+is deployment work, and the DKG session layer is not yet wired over
+the authenticated channels (both coordinators are single
 points for liveness, not safety — they cannot forge or decrypt,
 but can stall or censor a session; a false bad-share claim in the
 DKG remains unadjudicated), custom
