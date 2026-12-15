@@ -720,6 +720,25 @@ def cmd_sample(_args):
         sys.exit(f"only {len(prices)} sources answered, need at least 3")
     price, kept, discarded, fallback = oracle.attested_median(prices)
     now = int(time.time())
+    # The writer must not poison its own evidence file (premise
+    # check 2026-12-14): two `sample` runs inside one second (cron
+    # plus a manual run) appended two rows at the same ts, and the
+    # loader then refused every signing until a hand edit; a row
+    # already at or after `now` (duplicate, or a future-dated row
+    # from a clock step) refuses the append instead. Appending onto
+    # a file the loader already refuses is refused too -- rebuild
+    # it with `bootstrap`, never pile new evidence on bad rows.
+    try:
+        existing = _load_samples_with_sources()
+    except SystemExit as exc:
+        sys.exit(f"REFUSE TO SAMPLE: existing {SAMPLES_FILE} is "
+                 f"not signable ({exc}); rebuild it with "
+                 f"`bootstrap` first")
+    if existing and existing[-1][0] >= now:
+        sys.exit(f"REFUSE TO SAMPLE: {SAMPLES_FILE} already holds "
+                 f"a sample at ts={existing[-1][0]}, not before "
+                 f"now={now}; one timestamp carries exactly one "
+                 f"median price")
     row = {
         "ts": now,
         "median_usd": price,
@@ -742,6 +761,21 @@ def cmd_bootstrap(args):
     if found is None:
         sys.exit(f"no fully covered 60-minute window in {len(samples)} medians")
     start, end, window = found
+    # A fully covered window is not necessarily a usable one
+    # (premise check 2026-12-14): venues serving a stale or
+    # future-dated candle payload produced a complete window a
+    # day old, and bootstrap replaced good live samples with it
+    # -- evidence destroyed for a window no attestation could
+    # ever sign (the verifier's freshness bound is the same
+    # 10 minutes, and a future twap_end refuses outright).
+    # Refuse before touching the file, leaving samples intact.
+    now = int(time.time())
+    if end > now or now - end > oracle.FRESHNESS_SECONDS:
+        sys.exit(f"REFUSE TO BOOTSTRAP: latest fully covered "
+                 f"window ends at {end}, {now - end}s from now; "
+                 f"a signable window must end within "
+                 f"{oracle.FRESHNESS_SECONDS}s and not in the "
+                 f"future -- existing samples left intact")
     by_ts = {e["ts"]: e for e in evidence if not e.get("skipped")}
     rows = []
     for ts, price in window:

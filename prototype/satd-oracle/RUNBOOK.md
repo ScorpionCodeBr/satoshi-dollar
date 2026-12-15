@@ -29,7 +29,13 @@ never holds funds and cannot move them.
   fully covered 60-minute window** (`latest_full_window`), because the
   feeds rarely line up at the edges — one source lags a few minutes.
   The bootstrap is labelled `source: candle-bootstrap` in the samples
-  file; it is real exchange data, not synthetic prices.
+  file; it is real exchange data, not synthetic prices. A window
+  ending more than 10 minutes ago, or in the future, refuses before
+  touching the file — stale candles never replace good live samples
+  with a window no attestation could sign. Likewise `sample` refuses
+  when a row already sits at or after the current second, so two runs
+  in one second cannot append a duplicate timestamp the loader would
+  refuse forever (2026-12-14).
 - Every sample row carries source provenance (live rows: kept
   prices under `sources` plus `discarded` names; bootstrap rows:
   present names under `sources`). Signing derives the attested

@@ -1657,7 +1657,9 @@ class TestSamplesWriteGate(unittest.TestCase):
                 with open(victim) as f:
                     self.assertEqual(f.read(), "IMPORTANT\n")
 
-                window = [(1000 + i, 90000.0) for i in range(61)]
+                import time as _time
+                base = int(_time.time()) - 120
+                window = [(base + i, 90000.0) for i in range(61)]
                 evidence = [{
                     "ts": ts,
                     "sources": ["coinbase", "kraken", "bitstamp"],
@@ -1685,7 +1687,7 @@ class TestSamplesWriteGate(unittest.TestCase):
                 # A non-finite price refuses before touching disk.
                 with open(samples, "rb") as f:
                     before = f.read()
-                bad = [(1000 + i, float("nan")) for i in range(61)]
+                bad = [(base + i, float("nan")) for i in range(61)]
                 oracle.fetch_minute_medians = \
                     lambda minutes: (bad, evidence)
                 with self.assertRaises(ValueError):
@@ -1698,6 +1700,71 @@ class TestSamplesWriteGate(unittest.TestCase):
                 oracle.fetch_spot_all = original_spot
                 oracle.fetch_minute_medians = original_candles
                 oracle.latest_full_window = original_window
+
+
+class TestSampleWriterFreshnessGate(unittest.TestCase):
+    def test_writers_never_poison_or_destroy_samples(self):
+        # Premise check 2026-12-14: bootstrap replaced good live
+        # samples with a complete but day-old candle window no
+        # attestation could sign, and two `sample` runs in one
+        # second appended a duplicate ts the loader then refused
+        # forever. Both writers now refuse, file intact.
+        import tempfile
+        import time as _time
+        import types
+
+        import attest
+        with tempfile.TemporaryDirectory() as tmp:
+            samples = os.path.join(tmp, "samples.jsonl")
+            now = int(_time.time())
+            end = (now // 60) * 60 - 60
+            good = "".join(json.dumps({
+                "ts": end - 3600 + i * 60, "median_usd": 90000.0,
+                "sources": {"coinbase": 90000.0, "kraken": 90000.0,
+                            "bitstamp": 90000.0},
+                "discarded": [], "fallback": False}) + "\n"
+                for i in range(61))
+            with open(samples, "w") as f:
+                f.write(good)
+            original_file = attest.SAMPLES_FILE
+            original_spot = oracle.fetch_spot_all
+            original_candles = oracle.fetch_minute_medians
+            attest.SAMPLES_FILE = samples
+            try:
+                for stale_end in (end - 86400, end + 86400):
+                    stale = [(stale_end - 3600 + i * 60, 50000.0)
+                             for i in range(61)]
+                    evidence = [{
+                        "ts": ts,
+                        "sources": ["coinbase", "kraken", "bitstamp"],
+                        "discarded": [], "fallback": False,
+                    } for ts, _price in stale]
+                    oracle.fetch_minute_medians = \
+                        lambda minutes, s=stale, e=evidence: (s, e)
+                    with self.assertRaises(SystemExit):
+                        attest.cmd_bootstrap(
+                            types.SimpleNamespace(minutes=60))
+                    with open(samples) as f:
+                        self.assertEqual(f.read(), good)
+
+                oracle.fetch_spot_all = lambda: (
+                    {"coinbase": 90000.0, "kraken": 90010.0,
+                     "bitstamp": 89990.0}, {})
+                attest.cmd_sample(None)
+                with open(samples, "rb") as f:
+                    before = f.read()
+                # Same-second second run: refused, not appended.
+                with self.assertRaises(SystemExit):
+                    attest.cmd_sample(None)
+                with open(samples, "rb") as f:
+                    self.assertEqual(f.read(), before)
+                # And the file the writer left still loads.
+                self.assertEqual(
+                    len(attest._load_samples_with_sources()), 62)
+            finally:
+                attest.SAMPLES_FILE = original_file
+                oracle.fetch_spot_all = original_spot
+                oracle.fetch_minute_medians = original_candles
 
 
 class TestOracleBoundaryGate(unittest.TestCase):
