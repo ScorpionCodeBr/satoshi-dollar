@@ -55,6 +55,22 @@ pub const SATS_PER_BTC: u64 = 100_000_000;
 /// per-side collateral is dust can never fund.
 pub const P2TR_DUST_SATS: u64 = 330;
 
+/// Smallest per-side collateral whose whole CET grid can relay.
+/// The binding output is not the funding output (`C` itself) but
+/// the cap CET's user share: at the 2.0x cap the user is owed
+/// `round_half_up(M / 2P0)`, about `C / 2`, and `cet_outputs`
+/// refuses a user output at or below dust at any fee. That share
+/// clears dust exactly when `C >= 661`: `C = floor(M / P0)` in
+/// sats, so `C >= 661` puts the cap share at 331 or more, while
+/// `C <= 660` puts it at 330 or less. Premise check 2026-12-15:
+/// terms and the ledger's `propose` refused only `C <= 330`, so a
+/// 500-sat vault validated, proposed, and funded cleanly while
+/// its cap CET (user 250 sats) could never be built — the grid
+/// cannot be pre-signed whole, and a settlement at the cap has
+/// no relayable exit, only the refund timelock returning `C`
+/// per side instead of the cap split.
+pub const MIN_COLLATERAL_SATS: u64 = 2 * P2TR_DUST_SATS + 1;
+
 /// Largest per-side collateral: the vault total `2 * C` cannot
 /// exceed the 21M BTC money supply.
 pub const MAX_COLLATERAL_SATS: u64 = 21_000_000 * SATS_PER_BTC / 2;
@@ -108,9 +124,10 @@ impl VaultTerms {
     /// price, notional, and creation time. Returns an error on a
     /// zero price or notional, party keys sharing an x-coordinate
     /// (identical or a negation pair -- one secret controls both
-    /// halves of the 2-of-2, premise check 2026-12-14), collateral at
-    /// or below the P2TR dust limit (its funding output could never
-    /// relay), or collateral beyond the money supply.
+    /// halves of the 2-of-2, premise check 2026-12-14), collateral
+    /// below `MIN_COLLATERAL_SATS` (the cap CET's user share would
+    /// be dust and could never relay), or collateral beyond the
+    /// money supply.
     pub fn new(
         user_pubkey: [u8; 33],
         hp_pubkey: [u8; 33],
@@ -135,8 +152,8 @@ impl VaultTerms {
             return Err("user and HP keys share an x-coordinate (identical or negation pair); one secret controls both halves of the 2-of-2");
         }
         let collateral = collateral_for(mint_cents, p0_cents);
-        if collateral <= P2TR_DUST_SATS as u128 {
-            return Err("collateral per side is at or below the P2TR dust limit; the funding output could never relay");
+        if collateral < MIN_COLLATERAL_SATS as u128 {
+            return Err("collateral per side is too small: the cap CET user share (about C/2) would be at or below the P2TR dust limit, so the cap CET could never relay");
         }
         if collateral > MAX_COLLATERAL_SATS as u128 {
             return Err("collateral per side exceeds half the 21M BTC money supply");
@@ -181,8 +198,8 @@ impl VaultTerms {
             return Err("user and HP keys share an x-coordinate (identical or negation pair); one secret controls both halves of the 2-of-2");
         }
         let collateral = collateral_for(self.mint_cents, self.p0_cents);
-        if collateral <= P2TR_DUST_SATS as u128 {
-            return Err("collateral per side is at or below the P2TR dust limit; the funding output could never relay");
+        if collateral < MIN_COLLATERAL_SATS as u128 {
+            return Err("collateral per side is too small: the cap CET user share (about C/2) would be at or below the P2TR dust limit, so the cap CET could never relay");
         }
         if collateral > MAX_COLLATERAL_SATS as u128 {
             return Err("collateral per side exceeds half the 21M BTC money supply");
@@ -415,6 +432,27 @@ pub(crate) mod tests {
         // $0.10 at $90,000 locks 111 sats a side: below the P2TR
         // dust limit, so the funding output could never relay.
         assert!(VaultTerms::new(USER_PK, HP_PK, 9_000_000, 10, 1_700_000_000).is_err());
+        // Premise check 2026-12-15: collateral above dust is not
+        // enough. $0.45 at $90,000 locks 500 sats a side -- the
+        // funding output relays, but the cap CET's user share is
+        // 250 sats, at or below dust, so `cet_outputs` refuses
+        // that CET at any fee and the grid cannot be pre-signed
+        // whole. The exact boundary is C = 661 (cap share 331);
+        // at C = 660 the cap share is exactly the 330-sat dust
+        // limit. P0 = $1,000,000 makes mint cents equal sats.
+        assert!(VaultTerms::new(USER_PK, HP_PK, 9_000_000, 45, 1_700_000_000).is_err());
+        assert!(VaultTerms::new(USER_PK, HP_PK, 100_000_000, 660, 1_700_000_000).is_err());
+        let smallest =
+            VaultTerms::new(USER_PK, HP_PK, 100_000_000, 661, 1_700_000_000).expect("C = 661");
+        assert_eq!(smallest.collateral_sats, MIN_COLLATERAL_SATS);
+        assert!(smallest.validate().is_ok());
+        let cap = crate::cet::cet_payout(&smallest, 300).expect("cap CET");
+        assert_eq!(cap.user_sats, P2TR_DUST_SATS + 1);
+        // Edited terms re-deriving to a too-small collateral
+        // refuse in `validate` too, not only at construction.
+        let mut edited = smallest.clone();
+        edited.mint_cents = 660;
+        assert!(edited.validate().is_err(), "edited to C = 660");
         // A notional whose collateral exceeds the money supply
         // must not truncate through the u128 -> u64 cast into a
         // plausible-looking lock.

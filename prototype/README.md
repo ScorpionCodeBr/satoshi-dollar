@@ -283,8 +283,10 @@ prototype/
   fields allowed the same. Derived fields now re-derive from the
   primitives before funding, signing, verification, activation,
   settlement, roll, or a fund draw in both implementations;
-  `status()` flags `terms_mismatch_vaults`; dust collateral
-  (≤330 sats/side) is refused at proposal. WP5 itself still needs
+  `status()` flags `terms_mismatch_vaults`; collateral below the
+  661-sat minimum (≤660 sats/side, whose cap CET user share would
+  be at or below the 330-sat P2TR dust limit) is refused at
+  proposal. WP5 itself still needs
   faucet coins.
 - **Trigger gate: done 2026-12-13** (`cli/ledger.py`
   `_require_trigger`, 45 CLI tests). No gate checked why a vault

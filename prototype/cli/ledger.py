@@ -100,6 +100,15 @@ TRANSITIONS = {
 
 
 P2TR_DUST_SATS = 330
+# Smallest per-side collateral whose whole CET grid can relay
+# (mirrors satd-vault terms.rs::MIN_COLLATERAL_SATS). The binding
+# output is the cap CET's user share, round_half_up(M / 2P0) --
+# about C/2 -- which clears dust exactly when C >= 661. Premise
+# check 2026-12-15: propose refused only C <= 330, so a 500-sat
+# vault proposed and funded cleanly while its cap CET (user 250
+# sats) could never be built by the Rust signer -- no relayable
+# exit at the cap, only the refund timelock.
+MIN_COLLATERAL_SATS = 2 * P2TR_DUST_SATS + 1
 # The vault total 2*C cannot exceed the 21M BTC money supply.
 MAX_COLLATERAL_SATS = 21_000_000 * SATS_PER_BTC // 2
 # Vault terms are big-endian u64 in the vault-id preimage (spec
@@ -812,7 +821,7 @@ class Ledger:
         if mismatches:
             return mismatches
         c_sats = collateral_sats(mint, p0)
-        if c_sats <= P2TR_DUST_SATS or c_sats > MAX_COLLATERAL_SATS:
+        if c_sats < MIN_COLLATERAL_SATS or c_sats > MAX_COLLATERAL_SATS:
             mismatches.append("collateral_sats_per_side")
         expected = {
             "vault_id": oracle.vault_id(
@@ -1727,7 +1736,7 @@ class Ledger:
                     v for v in self.data.get("vaults", {}).values()
                     if isinstance(v, dict)
                     and v.get("rolled_from") == vault.get("vault_id")]
-                fail_closed = new_lock <= P2TR_DUST_SATS or (
+                fail_closed = new_lock < MIN_COLLATERAL_SATS or (
                     hp_diff > 0 and len(terminal_events) == 3)
                 if fail_closed:
                     detail["fail_closed"] = True
@@ -1750,7 +1759,7 @@ class Ledger:
                                 "hp_topup_needed_sats": hp_diff,
                                 "hp_available_topup_sats": available,
                                 "new_lock_sats_per_side": new_lock} \
-                            or not (new_lock <= P2TR_DUST_SATS or (
+                            or not (new_lock < MIN_COLLATERAL_SATS or (
                                 is_int(available)
                                 and available < hp_diff)):
                         mismatches.append("roll_fail_closed")
@@ -2568,11 +2577,13 @@ class Ledger:
         if vid in self.data["vaults"]:
             raise LedgerError(f"vault already exists: {vid}")
         c_sats = collateral_sats(mint_cents, p0_cents)
-        if c_sats <= P2TR_DUST_SATS:
+        if c_sats < MIN_COLLATERAL_SATS:
             raise LedgerError(
-                f"collateral per side {c_sats} sats is at or below "
-                f"the P2TR dust limit {P2TR_DUST_SATS}; the funding "
-                "output could never relay")
+                f"collateral per side {c_sats} sats is below the "
+                f"{MIN_COLLATERAL_SATS}-sat minimum; the cap CET "
+                "user share (about C/2) would be at or below the "
+                f"P2TR dust limit {P2TR_DUST_SATS}, so the cap CET "
+                "could never relay")
         if c_sats > MAX_COLLATERAL_SATS:
             raise LedgerError(
                 "collateral per side exceeds half the 21M BTC "
@@ -3371,7 +3382,7 @@ class Ledger:
                 "hp_available_topup_sats must be a non-negative "
                 f"integer or None, not {hp_available_topup_sats!r}")
         fail_closed = (
-            new_lock_sats <= P2TR_DUST_SATS
+            new_lock_sats < MIN_COLLATERAL_SATS
             or new_lock_sats > MAX_COLLATERAL_SATS
             or (hp_diff_sats > 0
                 and hp_available_topup_sats is not None

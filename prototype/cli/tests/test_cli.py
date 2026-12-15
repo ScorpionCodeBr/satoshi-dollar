@@ -2120,6 +2120,33 @@ class TestTermsRederivation(unittest.TestCase):
                         p0_cents=P0_CENTS, created_at=CREATED)
         self.assertEqual(led.status()["vaults"], [])
         self.assertEqual(led.status()["terms_mismatch_vaults"], [])
+        # Premise check 2026-12-15: collateral above dust is not
+        # enough. $0.45 at $90,000 locks 500 sats a side -- the
+        # funding output relays, but the cap CET's user share is
+        # 250 sats, at or below dust, so the Rust signer refuses
+        # that CET at any fee and the grid cannot be pre-signed
+        # whole. The exact boundary is C = 661 (cap share 331);
+        # at C = 660 the cap share is exactly the dust limit.
+        # P0 = $1,000,000 makes mint cents equal sats.
+        for mint_cents, p0_cents in ((45, P0_CENTS),
+                                     (660, 100_000_000)):
+            with self.assertRaises(ledger_mod.LedgerError):
+                led.propose(user_pubkey33=USER_PK, hp_pubkey33=HP_PK,
+                            oracle_pubkey32=ORACLE_PK,
+                            mint_cents=mint_cents, p0_cents=p0_cents,
+                            created_at=CREATED)
+        self.assertEqual(led.status()["vaults"], [])
+        vault = led.propose(user_pubkey33=USER_PK, hp_pubkey33=HP_PK,
+                            oracle_pubkey32=ORACLE_PK, mint_cents=661,
+                            p0_cents=100_000_000, created_at=CREATED)
+        self.assertEqual(vault["collateral_sats_per_side"],
+                         ledger_mod.MIN_COLLATERAL_SATS)
+        cap = ledger_mod.cet_for_price(661, 100_000_000,
+                                       vault["total_sats"],
+                                       200_000_000)
+        self.assertEqual(cap["user_sats"],
+                         ledger_mod.P2TR_DUST_SATS + 1)
+        self.assertEqual(led.status()["terms_mismatch_vaults"], [])
 
 
 class TestFundingRecordRederivation(unittest.TestCase):
