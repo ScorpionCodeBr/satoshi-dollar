@@ -819,18 +819,22 @@ redeem staying open is the invariant.
   Filesystem aliasing/replacement is refused before ownership
   is taken and again on every write: a hard-linked
   state/anchor/lock file (`st_nlink != 1`, an alias carrying a
-  different owner lock over the same inode) and a parent or
+  different owner lock over the same inode), a parent or
   ancestor directory writable by group/others without the
   sticky bit (another local user could replace the mode-0600
   files, or rename the whole state tree aside and substitute
-  their own) fail closed; keep durable state in a mode-0700
-  directory under ancestors only this user can write (a
-  sticky 1777 directory like `/tmp` is allowed at any level,
-  since only an entry's owner may unlink/rename it there, but
-  names are visible and not-yet-created names can be
+  their own), and a parent or ancestor directory owned by
+  neither the process's effective user nor root (mode bits do
+  not bind a directory's owner) fail closed; keep durable
+  state in a mode-0700 directory owned by this user under
+  ancestors only this user (or root) owns and only this user
+  can write (a sticky 1777 directory like `/tmp`, owned by
+  root, is allowed at any level, since only an entry's owner
+  or the trusted directory owner may unlink/rename it there,
+  but names are visible and not-yet-created names can be
   squatted). The flock is advisory: cooperating processes
-  only, no direct-edit (same user), directory-ownership,
-  stale-copy, or NFS/multi-host exclusion.
+  only, no direct-edit (same user), stale-copy, or
+  NFS/multi-host exclusion.
   Provisioning, revocation, and agreement on which rotation
   chain is current remain deployment work
   (post-v1.0, §9), as does a truly external witness against

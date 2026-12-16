@@ -60,9 +60,19 @@ Semantics, deliberately narrow:
   ``/tmp``) stays allowed at any level, because the sticky
   bit restricts unlink/rename of an entry to its owner (and
   the directory owner), so another local user cannot replace
-  entries this process owns there. Mode 0700 (or any mode not
-  writable by group/others) remains the recommendation; the
-  check is the floor, not the goal.
+  entries this process owns there. Ownership is checked too:
+  every directory in the chain must be owned by this
+  process's effective user or by root. Mode bits alone do
+  not bind a directory's owner, who can always change the
+  mode, rename entries in it (the sticky bit does not stop
+  the directory owner), or -- for an ancestor -- rename the
+  whole state tree aside, so a chain passing through another
+  user's directory is refused even when every mode looks
+  safe; root-owned ancestors (``/``, ``/home``, a sticky
+  ``/tmp``) stay allowed because root is trusted either way.
+  Mode 0700 (or any mode not writable by group/others)
+  remains the recommendation; the check is the floor, not
+  the goal.
 - A forked child does not inherit ownership: the registry
   records the holding pid, a child that tries to acquire sees
   the inherited entry, drops its inherited descriptor copy
@@ -88,16 +98,16 @@ exactly like a restored backup. The directory
 chain is checked at open/create and again on every write-lock
 acquisition, but check-then-use races remain (a directory
 made writable, or the tree renamed, between the check and the
-use is caught at the next check, not retroactively),
-directory ownership is not compared with the process user --
-a directory owned by another user who can therefore change
-its mode or, in a sticky directory, unlink entries in it is
-still trusted -- and a sticky shared directory still exposes
+use is caught at the next check, not retroactively; the
+ownership check trusts root-owned directories and the
+effective user, so a process running with a different
+effective user than the state owner refuses until the tree
+is chowned), and a sticky shared directory still exposes
 file names and lets others squat on not-yet-created
 state/lock names (denial of service, not silent
-substitution). Directory ownership and name confidentiality
-therefore remain part of the trusted computing base, as
-documented in ``roster_state.py``. It is an exclusion
+substitution). Name confidentiality therefore remains part
+of the trusted computing base, as documented in
+``roster_state.py``. It is an exclusion
 mechanism for honest concurrent operators -- the split-brain
 accident -- not a security boundary against a hostile writer
 running as the same user. POSIX only: without ``fcntl``
@@ -136,8 +146,10 @@ class OwnerLockError(ValueError):
     Either another process already owns the state file, or the
     owner lock itself could not be held safely (no ``fcntl``,
     a symlink or non-regular lock path, a missing directory,
-    a hard-linked state/lock file, or a group/other-writable
-    non-sticky parent or ancestor directory). Nothing was read or written.
+    a hard-linked state/lock file, a group/other-writable
+    non-sticky parent or ancestor directory, or a parent or
+    ancestor directory owned by neither this process's
+    effective user nor root). Nothing was read or written.
     """
 
 
@@ -181,12 +193,17 @@ def check_state_directory(state_path, description):
     exclusion one level up. Sticky writable directories
     (1777, like ``/tmp``) are allowed at any level because
     only an entry's owner (or the directory owner) may
-    unlink/rename it there. The chain is walked on the
-    resolved (symlink-free) parent path, each directory
-    checked via ``fstat`` on an opened descriptor so the
-    directory checked is the one the path resolves into.
-    Directory ownership is still not compared with the
-    process user (module docstring: it remains in the TCB).
+    unlink/rename it there. Every directory in the chain
+    must additionally be owned by this process's effective
+    user or by root: a directory's owner can change its mode
+    and rename entries in it regardless of the mode bits
+    (the sticky bit does not bind the directory owner), so
+    another user's directory anywhere in the chain could
+    substitute the state tree even with every mode safe.
+    The chain is walked on the resolved (symlink-free)
+    parent path, each directory checked via ``fstat`` on an
+    opened descriptor so the directory checked is the one
+    the path resolves into.
     """
     parent = os.path.dirname(state_path) or "."
     resolved_parent = os.path.realpath(parent)
@@ -199,6 +216,10 @@ def check_state_directory(state_path, description):
             break
         current = ancestor
     flags = os.O_RDONLY | getattr(os, "O_DIRECTORY", 0)
+    # POSIX only in practice (durable state refuses without
+    # fcntl); where there is no effective uid the ownership
+    # comparison has nothing to compare against.
+    effective_uid = os.geteuid() if hasattr(os, "geteuid") else None
     for index, directory in enumerate(chain):
         try:
             fd = os.open(directory, flags)
@@ -224,6 +245,30 @@ def check_state_directory(state_path, description):
             raise OwnerLockError(
                 f"{description} directory {directory!r} is not "
                 "a directory; refusing"
+            )
+        if effective_uid is not None and info.st_uid not in (
+            0, effective_uid
+        ):
+            # The directory owner can chmod it and rename
+            # entries in it whatever the mode bits say (the
+            # sticky bit does not bind the directory owner),
+            # so another user's directory in the chain could
+            # substitute the state tree under safe-looking
+            # modes. Root-owned ancestors stay allowed: root
+            # is trusted either way.
+            where = (
+                "directory" if index == 0 else "ancestor directory"
+            )
+            raise OwnerLockError(
+                f"{description} {where} {directory!r} is owned "
+                f"by uid {info.st_uid}, neither this process's "
+                f"effective user (uid {effective_uid}) nor root; "
+                "refusing -- that user could rename the state "
+                "tree aside and substitute their own despite "
+                "the mode-0600 state and lock files. Keep "
+                "durable state under directories owned by this "
+                "user (mode 0700 recommended for the state "
+                "directory itself) or by root"
             )
         if info.st_mode & 0o022 and not info.st_mode & stat.S_ISVTX:
             if index == 0:

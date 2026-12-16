@@ -409,19 +409,22 @@ attestation: `s*G == R + e*P == T(m)` (spec §4.2/§5.3, tested).
   replacement are refused before ownership is taken and again
   on every write: a state/anchor/owner-lock/write-lock file
   with `st_nlink != 1` (a hard-linked alias would carry a
-  different owner lock over the same inode) and a parent or
+  different owner lock over the same inode), a parent or
   ancestor directory writable by group/others without the
   sticky bit (another local user could replace the mode-0600
   files, or rename the whole state tree aside and substitute
-  their own) both fail closed, leaving files byte-identical;
-  a sticky writable directory (1777, like `/tmp`) remains
-  allowed at any level because only an entry's owner may
-  unlink/rename it there, and mode 0700 remains the
-  recommendation. Honest limits: flock is advisory -- it
-  binds cooperating processes using this package, not direct
-  file edits as the same user, lock-file deletion/replacement
-  by its owner, directory ownership (not compared with the
-  process user), check-then-use races between checks, a stale
+  their own), and a parent or ancestor directory owned by
+  neither the process's effective user nor root (mode bits do
+  not bind a directory's owner) all fail closed, leaving
+  files byte-identical; a sticky writable directory (1777,
+  like `/tmp`) owned by this user or root remains allowed at
+  any level because only an entry's owner (or the trusted
+  directory owner) may unlink/rename it there, and mode 0700
+  remains the recommendation. Honest limits: flock is
+  advisory -- it binds cooperating processes using this
+  package, not direct file edits as the same user, lock-file
+  deletion/replacement by its owner, check-then-use races
+  between checks, a stale
   hard link/copy left behind by an
   atomic-replace write (indistinguishable from a restored
   backup; the anchor is the defense), or another host sharing

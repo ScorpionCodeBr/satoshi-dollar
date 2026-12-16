@@ -49,13 +49,17 @@ existing in-process behavior. Filesystem aliasing/replacement
 is refused before ownership is taken and again on every
 write: a store, owner-lock, or write-lock file with
 ``st_nlink != 1`` (a hard-linked alias would carry a different
-owner lock over the same inode) and a parent or ancestor
+owner lock over the same inode), a parent or ancestor
 directory writable by group/others without the sticky bit
 (another local user could replace the mode-0600 files, or
-rename the whole state tree aside and substitute their own)
-both fail closed; a sticky writable directory (1777, like
-``/tmp``) remains allowed at any level because only an
-entry's owner may unlink/rename it there, and mode 0700
+rename the whole state tree aside and substitute their own),
+and a parent or ancestor directory owned by neither this
+process's effective user nor root (mode bits do not bind a
+directory's owner, who can chmod it and rename entries in
+it) all fail closed; a sticky writable directory (1777, like
+``/tmp``) owned by this user or root remains allowed at any
+level because only an entry's owner (or the trusted
+directory owner) may unlink/rename it there, and mode 0700
 remains the recommendation.
 
 Load re-verifies everything: the genesis roster is rebuilt and

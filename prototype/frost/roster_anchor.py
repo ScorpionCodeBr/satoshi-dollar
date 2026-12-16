@@ -144,11 +144,13 @@ Honest limits, recorded rather than papered over:
   shares the file from another host over NFS or a similar
   network filesystem. The hard-link/directory checks close
   live aliasing and replacement by another local user through
-  the parent and ancestor directories; they do not check
-  directory ownership, and a stale hard
+  the parent and ancestor directories (writable non-sticky
+  directories, and directories owned by neither the process's
+  effective user nor root, refuse); a stale hard
   link/copy left behind by an atomic-replace write is
-  indistinguishable from a restored backup, so the directory
-  tree remains in the TCB.
+  indistinguishable from a restored backup, and name
+  confidentiality in a sticky shared directory remains in
+  the TCB.
 - Fork detection records that two chains claim the anchored
   epoch; it does not choose between them. Agreement on which
   chain is current remains deployment work, exactly as in

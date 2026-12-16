@@ -24,7 +24,11 @@ parent or ancestor directory refused (another local user
 could replace the mode-0600 files, or rename the whole state
 tree aside and substitute their own), a sticky writable
 directory or ancestor allowed (only the owner may unlink
-there), and refusals leaving every file byte-identical. Deterministic
+there), a parent or ancestor directory owned by neither the
+process's effective user nor root refused even under safe
+modes (its owner could rename the tree aside; the sticky bit
+does not bind the directory owner), and refusals leaving
+every file byte-identical. Deterministic
 identity/coefficient/nonce material is a test fixture only.
 """
 
@@ -458,6 +462,21 @@ class FilesystemAliasingTests(DurableOwnerLockFixture):
         os.chmod(path, mode)
         return path
 
+    def chown_to_other(self, path):
+        # Hand ``path`` to a uid that is neither this process's
+        # effective user nor root. Only a privileged process
+        # can do that; where chown is not permitted the
+        # ownership tests skip rather than fake the filesystem.
+        other_uid = 65534 if os.geteuid() != 65534 else 65533
+        try:
+            os.chown(path, other_uid, -1)
+        except (PermissionError, OSError) as exc:
+            self.skipTest(
+                f"cannot chown to another uid here: {exc}"
+            )
+        self.assertEqual(os.stat(path).st_uid, other_uid)
+        return other_uid
+
     def test_hard_linked_state_refused_under_both_names(self):
         store = RosterStateStore.create(self.state_path, self.roster)
         store.close()
@@ -672,6 +691,80 @@ class FilesystemAliasingTests(DurableOwnerLockFixture):
         state_path = os.path.join(inner, "roster-state.json")
         store = RosterStateStore.create(state_path, self.roster)
         store.close()
+        reopened = RosterStateStore.open(state_path)
+        self.assertEqual(reopened.epoch, 0)
+        reopened.close()
+
+    def test_other_owned_parent_dir_refuses_create(self):
+        # Mode bits do not bind a directory's owner, who can
+        # chmod it and rename entries in it, so a parent owned
+        # by another user refuses even at mode 0755 (not
+        # group/other-writable), before anything is created.
+        directory = self.make_dir("other-owned", 0o755)
+        self.chown_to_other(directory)
+        state_path = os.path.join(directory, "roster-state.json")
+        with self.assertRaisesRegex(
+            RosterStateError, "owned by uid"
+        ):
+            RosterStateStore.create(state_path, self.roster)
+        self.assertEqual(os.listdir(directory), [])
+        anchor_path = os.path.join(directory, "roster-anchor.json")
+        with self.assertRaisesRegex(
+            RosterAnchorError, "owned by uid"
+        ):
+            RosterAnchor.create_for_genesis(anchor_path, self.roster)
+        self.assertEqual(os.listdir(directory), [])
+        # Restoring ownership to this user restores the flow.
+        os.chown(directory, os.geteuid(), -1)
+        os.chmod(directory, 0o700)
+        store = RosterStateStore.create(state_path, self.roster)
+        store.close()
+
+    def test_other_owned_ancestor_refuses_create(self):
+        # The state directory itself is private (0700) and ours,
+        # but an ancestor owned by another user would let that
+        # user rename the whole tree aside and substitute
+        # their own, whatever the modes say.
+        ancestor = self.make_dir("other-owned-ancestor", 0o755)
+        inner = os.path.join(ancestor, "private")
+        os.mkdir(inner)
+        os.chmod(inner, 0o700)
+        self.chown_to_other(ancestor)
+        state_path = os.path.join(inner, "roster-state.json")
+        with self.assertRaisesRegex(
+            RosterStateError, "ancestor directory.*owned by uid"
+        ):
+            RosterStateStore.create(state_path, self.roster)
+        self.assertEqual(os.listdir(inner), [])
+        anchor_path = os.path.join(inner, "roster-anchor.json")
+        with self.assertRaisesRegex(
+            RosterAnchorError, "ancestor directory.*owned by uid"
+        ):
+            RosterAnchor.create_for_genesis(anchor_path, self.roster)
+        self.assertEqual(os.listdir(inner), [])
+        os.chown(ancestor, os.geteuid(), -1)
+        store = RosterStateStore.create(state_path, self.roster)
+        store.close()
+
+    def test_other_owned_sticky_dir_refuses_open_byte_identical(self):
+        # A sticky directory owned by this user (or root, like
+        # /tmp) is allowed, but the sticky bit does not bind
+        # the directory owner, so the same directory handed to
+        # another user refuses on open, byte-identical.
+        directory = self.make_dir("sticky-other-owned", 0o1777)
+        state_path = os.path.join(directory, "roster-state.json")
+        store = RosterStateStore.create(state_path, self.roster)
+        store.close()
+        before = self.file_bytes(state_path)
+        self.chown_to_other(directory)
+        try:
+            with self.assertRaisesRegex(
+                RosterStateError, "owned by uid"
+            ):
+                RosterStateStore.open(state_path)
+        finally:
+            os.chown(directory, os.geteuid(), -1)
+        self.assertEqual(self.file_bytes(state_path), before)
         reopened = RosterStateStore.open(state_path)
         self.assertEqual(reopened.epoch, 0)
         reopened.close()

@@ -6,6 +6,42 @@ contract exists, and no real funds have ever been involved. Dates
 are commit dates; details live in the linked documents and in git
 history.
 
+## 2026-12-16 — Post-v1.0 hardening: directory-ownership resistance for durable roster state
+
+- The directory-ownership limit recorded in the entry below
+  is closed in code: `check_state_directory` now also
+  refuses when the parent or any ancestor directory is owned
+  by neither the process's effective user nor root. Mode
+  bits do not bind a directory's owner, who can chmod it and
+  rename entries in it whatever the mode says -- the sticky
+  bit does not bind the directory owner either -- so another
+  user's directory anywhere in the chain could have renamed
+  the private state tree aside and substituted their own
+  under safe-looking modes, defeating the mode-0600 files
+  and the owner lock. Root-owned ancestors (`/`, `/home`, a
+  sticky `/tmp`) stay allowed because root is trusted either
+  way, and a sticky directory owned by this user stays
+  allowed. The check runs before ownership is taken and
+  again on every write-lock acquisition, refusals leave
+  every file byte-identical, and restoring ownership to this
+  user restores the legitimate flow. `endpoint=None`
+  in-memory behavior is unchanged. 3 new tests with real
+  filesystem operations (frost suite 354; they skip where
+  chown to another uid is not permitted): other-owned parent
+  and other-owned ancestor refused on create for store and
+  anchor with nothing created, other-owned sticky directory
+  refused on open byte-identical. Honest limits: flock stays
+  advisory (cooperating processes only; direct edits or
+  lock-file deletion/replacement by the same user and
+  NFS/multi-host sharing are not excluded); the ownership
+  check trusts root-owned directories and the effective
+  user, check-then-use races between checks remain, name
+  confidentiality/squatting in a sticky shared directory
+  remains, and a stale hard link/copy left behind by an
+  atomic-replace write is still indistinguishable from a
+  restored backup -- the monotonic anchor / external genesis
+  pin is the defense, as before.
+
 ## 2026-12-16 — Post-v1.0 hardening: ancestor-directory resistance for durable roster state
 
 - The ancestor limit recorded in the entry below is narrowed
