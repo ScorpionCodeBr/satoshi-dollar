@@ -259,6 +259,20 @@ attestation: `s*G == R + e*P == T(m)` (spec §4.2/§5.3, tested).
   keepalive, no junk-frame rate limiting beyond the size cap and
   deadlines, and identity provisioning/rotation/revocation remain
   deployment work.
+- `reshare.py` — proactive resharing core (post-v1.0): same
+  participants, threshold, and group key; each dealer contributes a
+  zero-constant delta polynomial (commitments only for j>=1, so the
+  group secret cannot shift), subshares Feldman-verified, bad dealers
+  disqualified by evidence-carrying complaint with reveals capped
+  below threshold-1 (at threshold-1 the zero constant reconstructs
+  the delta and the session aborts fail-closed), qualified set of at
+  least threshold required, contributions bound to a session id
+  hashing the old sharing and epoch (replay across epochs/tiers
+  refused), new public parameters derivable from public data alone.
+  In-process message exchange like `dkg.py`; subshares must ride the
+  authenticated confidential channels on a real transport (next
+  slice), and old-share deletion is unprovable -- resharing only
+  bounds a per-epoch adversary.
 - `tests/test_frost.py` — unittest suite (thresholds and subsets,
   tier separation, forged 4-of-5 aggregate, tampered partial/share,
   swapped commitment, nonce-reuse refusal, deterministic vector,
@@ -409,6 +423,12 @@ attestation: `s*G == R + e*P == T(m)` (spec §4.2/§5.3, tested).
   closed; and a full normal 5-of-7 signing session whose every
   handshake flight and wire message travels over sockets, the
   result BIP340-verified by every participant).
+
+- `tests/test_reshare.py` — resharing suite (same group key with new
+  shares signing, independent delta arithmetic, threshold-sized
+  dealer subset, second epoch, disqualification and false complaints,
+  reveal-cap abort, too-few-qualified abort, replay/duplicate/
+  non-participant refusals).
 
 Run: `python3 -m unittest discover -s prototype/frost/tests -v`
 (from the repo root; the pure-Python affine arithmetic is slow, so

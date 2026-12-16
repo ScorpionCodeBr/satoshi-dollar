@@ -6,6 +6,17 @@ contract exists, and no real funds have ever been involved. Dates
 are commit dates; details live in the linked documents and in git
 history.
 
+## 2026-12-16 — Post-v1.0 hardening: proactive share resharing
+
+- `prototype/frost/reshare.py`: in-process proactive resharing core
+  for the threshold oracle -- same participants, threshold, and group
+  key, shares refreshed by zero-constant delta polynomials with
+  Feldman-verified subshares, evidence-carrying complaints with a
+  reveal cap below threshold-1, qualified-set minimum, and
+  epoch/sharing-bound session ids refusing replay. 16 new tests
+  (frost suite 237). Transport wiring over the authenticated channels
+  is the next slice; old-share deletion remains unprovable.
+
 ## 2026-12-16 — v1.0 closed (design + prototypes)
 
 - Owner accepted the smaller-notional Signet leg as satisfying
