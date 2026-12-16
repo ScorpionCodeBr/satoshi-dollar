@@ -6,6 +6,23 @@ contract exists, and no real funds have ever been involved. Dates
 are commit dates; details live in the linked documents and in git
 history.
 
+## 2026-12-16 — Post-v1.0 hardening: identity-key roster rotation
+
+- `prototype/frost/roster_rotation.py`: a participant hands its id
+  to a fresh identity key with a certificate signed by both the
+  old pinned key (authorization) and the new key (possession)
+  under distinct role tags, binding epoch (genesis 0, +1 per
+  certificate), participant id, both keys, predecessor roster
+  digest, and the full successor roster (same participant set,
+  exactly one key changed, successor digest recomputed); chains
+  verify from a pinned genesis roster with a strict canonical
+  wire form. 14 new tests (frost suite 263), including the new
+  key handshaking under the same id while the old key is refused.
+  Rotation proves continuity, not legitimacy: a compromised old
+  key rotates to the attacker just as validly, a lost key cannot
+  rotate (no revocation/recovery, by design), and agreement on
+  which chain is current remains deployment work.
+
 ## 2026-12-16 — Post-v1.0 hardening: resharing over authenticated channels
 
 - `prototype/frost/reshare_transport.py`: the resharing core wired

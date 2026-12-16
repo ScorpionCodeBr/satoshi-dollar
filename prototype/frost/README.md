@@ -257,8 +257,8 @@ attestation: `s*G == R + e*P == T(m)` (spec §4.2/§5.3, tested).
   around a custom unaudited composition — not production
   transport: no TLS/Noise, no retransmission/reconnection/
   keepalive, no junk-frame rate limiting beyond the size cap and
-  deadlines, and identity provisioning/rotation/revocation remain
-  deployment work.
+  deadlines, and identity provisioning/revocation remain
+  deployment work (rotation certificates: `roster_rotation.py`).
 - `reshare.py` — proactive resharing core (post-v1.0): same
   participants, threshold, and group key; each dealer contributes a
   zero-constant delta polynomial (commitments only for j>=1, so the
@@ -289,6 +289,22 @@ attestation: `s*G == R + e*P == T(m)` (spec §4.2/§5.3, tested).
   once a participant sends its digest. Full participation is
   required to derive -- one offline participant stalls the epoch,
   safely, since the old sharing stays valid.
+- `roster_rotation.py` — identity-key rotation for the pinned
+  roster (post-v1.0): a participant hands its id to a fresh identity
+  key with a certificate signed by both the old pinned key
+  (authorization) and the new key (possession) under distinct role
+  tags, binding epoch (genesis 0, +1 per certificate), participant
+  id, both keys, predecessor roster digest, and the full successor
+  roster (same participant set, exactly one key changed, successor
+  digest recomputed). Chains verify from a pinned genesis roster;
+  replay/gap/reorder, membership changes, key aliasing, and forged
+  or reflected signatures fail closed. After applying, the new key
+  handshakes under the same id and the old key is refused like an
+  impersonator. Rotation proves continuity, not legitimacy: a
+  compromised old key rotates to the attacker just as validly, a
+  lost key cannot rotate (no revocation/recovery certificate, by
+  design), and agreement on which chain is current is deployment
+  work.
 - `tests/test_frost.py` — unittest suite (thresholds and subsets,
   tier separation, forged 4-of-5 aggregate, tampered partial/share,
   swapped commitment, nonce-reuse refusal, deterministic vector,
@@ -453,6 +469,12 @@ attestation: `s*G == R + e*P == T(m)` (spec §4.2/§5.3, tested).
   impersonation/misaddressed/wrong-session/replay refusals,
   partial-transcript and missing-digest refusals, threshold-2
   reveal-cap abort).
+- `tests/test_roster_rotation.py` — roster-rotation suite (apply
+  changing only the named key, new key handshaking while the old
+  key is refused, chains from genesis, double rotation, replay/
+  gap/reorder, other-roster, forged/reflected signatures, tampered
+  fields, membership/aliasing refusals, strict wire round-trip,
+  mixed-epoch handshake refusal).
 
 Run: `python3 -m unittest discover -s prototype/frost/tests -v`
 (from the repo root; the pure-Python affine arithmetic is slow, so
@@ -576,10 +598,12 @@ tests; the defaults are secure randomness.
   the composition is custom and unaudited (ephemeral ECDH +
   HKDF-SHA256 + HMAC keystream/MAC + BIP340 transcript signatures,
   pure Python, not constant-time); production needs an audited
-  transport. Identity key provisioning, rotation, and revocation
-  are deployment work: the roster is pinned in code here, and a
-  compromised identity key is that participant until the roster
-  changes. The DKG session
+  transport. Identity key provisioning and revocation are
+  deployment work: the roster is pinned in code here, rotation
+  certificates (`roster_rotation.py`) hand an id to a fresh key
+  with both keys signing, but a compromised identity key can
+  rotate to the attacker just as validly -- it is that participant
+  until the roster is re-pinned out of band. The DKG session
   layer (`dkg_transport.py`) is now wired over these channels, but
   `coordinator.py` and `dkg_transport.py` themselves still trust
   the authenticated sender id they are handed — the adapters are
