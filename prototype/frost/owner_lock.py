@@ -70,9 +70,28 @@ Semantics, deliberately narrow:
   user's directory is refused even when every mode looks
   safe; root-owned ancestors (``/``, ``/home``, a sticky
   ``/tmp``) stay allowed because root is trusted either way.
-  Mode 0700 (or any mode not writable by group/others)
-  remains the recommendation; the check is the floor, not
-  the goal.
+  The durable files themselves are ownership-checked too: an
+  existing state/anchor file, owner-lock file, or short
+  write-lock file whose ``st_uid`` is not exactly this
+  process's effective user refuses (``lstat`` before opening
+  an existing name -- a foreign file may not even open, under
+  ``fs.protected_regular`` or mode 0600 -- and ``fstat`` on
+  the opened descriptor, before any ``fchmod``/``flock``).
+  Root-owned files are *not* exempt here, unlike
+  directories: a lock
+  inode owned by another user can be unlinked/replaced by
+  that user at will (the sticky bit does not bind the file
+  owner) and cannot be ``fchmod``-ed to 0600 by this process,
+  so squatting ``<state>.owner.lock`` or ``<state>.lock``
+  world-writable in a sticky shared directory would otherwise
+  defeat the exclusion or fail with a raw ``PermissionError``
+  instead of this package's fail-closed error; likewise a
+  foreign-owned state/anchor file was not written by this
+  user and is refused explicitly, not only indirectly via
+  its mode or an open failure. A root process (effective uid
+  0) matches root-owned files exactly. Mode 0700 (or any
+  mode not writable by group/others) remains the
+  recommendation; the check is the floor, not the goal.
 - A forked child does not inherit ownership: the registry
   records the holding pid, a child that tries to acquire sees
   the inherited entry, drops its inherited descriptor copy
@@ -99,13 +118,15 @@ chain is checked at open/create and again on every write-lock
 acquisition, but check-then-use races remain (a directory
 made writable, or the tree renamed, between the check and the
 use is caught at the next check, not retroactively; the
-ownership check trusts root-owned directories and the
+ownership checks trust root-owned directories and the
 effective user, so a process running with a different
 effective user than the state owner refuses until the tree
 is chowned), and a sticky shared directory still exposes
 file names and lets others squat on not-yet-created
 state/lock names (denial of service, not silent
-substitution). Name confidentiality therefore remains part
+substitution: a squatted name that exists is refused as
+foreign-owned, never adopted, but only the operator can
+clear it). Name confidentiality therefore remains part
 of the trusted computing base, as documented in
 ``roster_state.py``. It is an exclusion
 mechanism for honest concurrent operators -- the split-brain
@@ -131,6 +152,7 @@ __all__ = [
     "OwnerLock",
     "check_state_directory",
     "refuse_hard_linked",
+    "refuse_foreign_owned",
 ]
 
 # lock_path -> [fd, reference count, holding pid]. One entry per
@@ -146,10 +168,12 @@ class OwnerLockError(ValueError):
     Either another process already owns the state file, or the
     owner lock itself could not be held safely (no ``fcntl``,
     a symlink or non-regular lock path, a missing directory,
-    a hard-linked state/lock file, a group/other-writable
-    non-sticky parent or ancestor directory, or a parent or
-    ancestor directory owned by neither this process's
-    effective user nor root). Nothing was read or written.
+    a hard-linked state/lock file, a state/anchor/lock file
+    owned by a uid other than this process's effective user,
+    a group/other-writable non-sticky parent or ancestor
+    directory, or a parent or ancestor directory owned by
+    neither this process's effective user nor root). Nothing
+    was read or written.
     """
 
 
@@ -176,6 +200,52 @@ def refuse_hard_linked(info, path, description):
             "cross-process ownership. Remove the extra hard "
             "link(s) (keep exactly one name for the file), "
             "then retry"
+        )
+
+
+def refuse_foreign_owned(info, path, description):
+    """Refuse a durable file not owned by the effective user.
+
+    ``info`` is an ``fstat``/``lstat`` result for ``path``; the
+    callers pass ``fstat`` of the opened descriptor wherever
+    they hold one, so the inode checked is the inode used,
+    and additionally ``lstat`` an existing state/lock name
+    before opening it, so a foreign-owned file that cannot
+    even be opened (mode 0600 under another uid, or
+    ``fs.protected_regular`` in a sticky directory) still
+    refuses explicitly as foreign-owned. The match is exact:
+    root-owned files are not exempt, unlike directories in
+    :func:`check_state_directory`,
+    because the lock semantics require owning the lock inode:
+    its owner can unlink/replace it at will (the sticky bit
+    does not bind the file owner), defeating cross-process
+    exclusion, and a non-owner cannot ``fchmod`` it to 0600,
+    which would otherwise surface as a raw ``PermissionError``
+    for a world-writable squatted lock name instead of this
+    package's fail-closed error. A foreign-owned state/anchor
+    file likewise was not written by this user. A root
+    process has effective uid 0 and matches root-owned files.
+    Where there is no effective uid (non-POSIX, where durable
+    state refuses without ``fcntl`` anyway) the comparison
+    has nothing to compare against and is skipped, as in
+    :func:`check_state_directory`.
+    """
+    if not hasattr(os, "geteuid"):
+        return
+    effective_uid = os.geteuid()
+    if info.st_uid != effective_uid:
+        raise OwnerLockError(
+            f"{description} file {path!r} is owned by uid "
+            f"{info.st_uid}, not this process's effective "
+            f"user (uid {effective_uid}); refusing -- a lock "
+            "inode owned by another user can be unlinked or "
+            "replaced by that user at will (the sticky bit "
+            "does not bind the file owner), defeating "
+            "cross-process ownership, and a foreign-owned "
+            "state file was not written by this user. Remove "
+            "the foreign-owned file (for example a squatted "
+            "lock name in a shared directory), chown it to "
+            "this user, or run as the owning user, then retry"
         )
 
 
@@ -300,16 +370,19 @@ def check_state_directory(state_path, description):
 
 
 def _check_existing_state_file(state_path, description):
-    """Refuse a hard-linked existing state file, before locking.
+    """Refuse a hard-linked/foreign-owned state file, pre-lock.
 
     A missing file is fine (creation takes the name
-    exclusively later). The link count is read with ``fstat``
-    on the opened descriptor and the inode is compared with
-    the ``lstat`` that classified the path, so a file swapped
-    in between refuses instead of being checked in place of
-    the file that will be used. A symlink or non-regular file
-    refuses here too, so no caller can reach the lock with
-    one; nothing is read beyond metadata.
+    exclusively later). Ownership is checked on the ``lstat``
+    first, so a foreign-owned file this process cannot even
+    open (mode 0600 under another uid) refuses explicitly as
+    foreign-owned rather than as a bare open failure, and
+    again with ``fstat`` on the opened descriptor; the inode
+    is compared with the ``lstat`` that classified the path,
+    so a file swapped in between refuses instead of being
+    checked in place of the file that will be used. A symlink
+    or non-regular file refuses here too, so no caller can
+    reach the lock with one; nothing is read beyond metadata.
     """
     try:
         before = os.lstat(state_path)
@@ -330,13 +403,14 @@ def _check_existing_state_file(state_path, description):
             f"{description} path {state_path!r} is not a "
             "regular file; refusing"
         )
+    refuse_foreign_owned(before, state_path, description)
     flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0)
     try:
         fd = os.open(state_path, flags)
     except OSError as exc:
         raise OwnerLockError(
             f"cannot open {description} file {state_path!r} "
-            f"to verify it has a single hard link: {exc}; "
+            f"to verify its ownership and hard links: {exc}; "
             "refusing"
         ) from exc
     try:
@@ -351,6 +425,7 @@ def _check_existing_state_file(state_path, description):
             "it was being checked; refusing -- retry once the "
             "directory is quiet"
         )
+    refuse_foreign_owned(info, state_path, description)
     refuse_hard_linked(info, state_path, description)
 
 
@@ -432,12 +507,18 @@ class OwnerLock:
             entry = _REGISTRY.get(self._lock_path)
             if entry is not None and entry[2] == os.getpid():
                 # The held owner-lock inode must still have a
-                # single name; a hard link added since
-                # acquisition refuses this open instead of
-                # silently sharing ownership over an aliased
-                # lock file.
+                # single name and still belong to this user; a
+                # hard link added, or the file chowned away,
+                # since acquisition refuses this open instead
+                # of silently sharing ownership over an aliased
+                # or foreign-owned lock file.
+                held = os.fstat(entry[0])
+                refuse_foreign_owned(
+                    held, self._lock_path,
+                    f"{description} owner lock",
+                )
                 refuse_hard_linked(
-                    os.fstat(entry[0]), self._lock_path,
+                    held, self._lock_path,
                     f"{description} owner lock",
                 )
                 entry[1] += 1
@@ -473,6 +554,26 @@ class OwnerLock:
                 f"{self._description} owner lock path "
                 f"{self._lock_path!r} is a symlink; refusing"
             )
+        # An existing lock name is ownership-checked before it
+        # is opened: a foreign-owned squat may not even open
+        # (fs.protected_regular in a sticky directory, or mode
+        # 0600), and must refuse explicitly as foreign-owned,
+        # never be adopted. The fstat check after opening is
+        # the authoritative one for the inode actually used.
+        try:
+            existing = os.lstat(self._lock_path)
+        except FileNotFoundError:
+            existing = None
+        except OSError as exc:
+            raise OwnerLockError(
+                f"cannot stat {self._description} owner lock "
+                f"{self._lock_path!r}: {exc}; refusing"
+            ) from exc
+        if existing is not None and stat.S_ISREG(existing.st_mode):
+            refuse_foreign_owned(
+                existing, self._lock_path,
+                f"{self._description} owner lock",
+            )
         flags = os.O_RDWR | os.O_CREAT | getattr(os, "O_NOFOLLOW", 0)
         try:
             fd = os.open(self._lock_path, flags, 0o600)
@@ -489,6 +590,14 @@ class OwnerLock:
                     f"{self._lock_path!r} is not a regular file; "
                     "refusing"
                 )
+            # Foreign-owned before fchmod: a squatted
+            # world-writable lock name opens fine but fchmod
+            # would raise a raw PermissionError, and the
+            # squatter could unlink/replace the inode at will.
+            refuse_foreign_owned(
+                info, self._lock_path,
+                f"{self._description} owner lock",
+            )
             refuse_hard_linked(
                 info, self._lock_path,
                 f"{self._description} owner lock",

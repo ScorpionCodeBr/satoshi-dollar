@@ -27,7 +27,11 @@ directory or ancestor allowed (only the owner may unlink
 there), a parent or ancestor directory owned by neither the
 process's effective user nor root refused even under safe
 modes (its owner could rename the tree aside; the sticky bit
-does not bind the directory owner), and refusals leaving
+does not bind the directory owner), a foreign-owned
+state/anchor/owner-lock/write-lock file refused explicitly
+(a world-writable squatted lock name in a sticky directory
+would otherwise defeat the exclusion or fail with a raw
+``PermissionError`` at ``fchmod``), and refusals leaving
 every file byte-identical. Deterministic
 identity/coefficient/nonce material is a test fixture only.
 """
@@ -55,6 +59,7 @@ from auth_transport import (  # noqa: E402
     generate_identity,
 )
 from coordinator import SigningParticipant  # noqa: E402
+from owner_lock import OwnerLock, OwnerLockError  # noqa: E402
 from roster_anchor import RosterAnchor, RosterAnchorError  # noqa: E402
 from roster_rotation import create_rotation_certificate  # noqa: E402
 from roster_state import (  # noqa: E402
@@ -598,7 +603,9 @@ class FilesystemAliasingTests(DurableOwnerLockFixture):
         finally:
             os.chmod(self.state_dir, 0o700)
             os.chmod(self.anchor_dir, 0o700)
-        self.assertEqual(self.file_bytes(self.state_path), state_before)
+        self.assertEqual(
+            self.file_bytes(self.state_path), state_before
+        )
         self.assertEqual(
             self.file_bytes(self.anchor_path), anchor_before
         )
@@ -768,6 +775,172 @@ class FilesystemAliasingTests(DurableOwnerLockFixture):
         reopened = RosterStateStore.open(state_path)
         self.assertEqual(reopened.epoch, 0)
         reopened.close()
+
+    def plant_foreign(self, path, data=b"squatted"):
+        with open(path, "wb") as handle:
+            handle.write(data)
+        os.chmod(path, 0o666)
+        other_uid = self.chown_to_other(path)
+        return other_uid
+
+    def test_foreign_owned_owner_lock_squat_refused(self):
+        # In a sticky shared directory another local user can
+        # squat the owner-lock name world-writable: the lock
+        # inode would be theirs to unlink/replace at will (the
+        # sticky bit does not bind the file owner), and
+        # fchmod to 0600 would fail with a raw PermissionError.
+        # Acquisition must refuse with the package's
+        # fail-closed error and create/change nothing.
+        directory = self.make_dir("sticky-squat", 0o1777)
+        state_path = os.path.join(directory, "roster-state.json")
+        squat = state_path + ".owner.lock"
+        other_uid = self.plant_foreign(squat)
+        with self.assertRaisesRegex(OwnerLockError, "owned by uid"):
+            OwnerLock(state_path, "roster state")
+        with self.assertRaisesRegex(
+            RosterStateError, "owned by uid"
+        ):
+            RosterStateStore.create(state_path, self.roster)
+        self.assertFalse(os.path.exists(state_path))
+        self.assertEqual(
+            os.listdir(directory), ["roster-state.json.owner.lock"]
+        )
+        self.assertEqual(self.file_bytes(squat), b"squatted")
+        self.assertEqual(
+            stat.S_IMODE(os.stat(squat).st_mode), 0o666
+        )
+        self.assertEqual(os.stat(squat).st_uid, other_uid)
+        anchor_path = os.path.join(directory, "roster-anchor.json")
+        anchor_squat = anchor_path + ".owner.lock"
+        self.plant_foreign(anchor_squat)
+        with self.assertRaisesRegex(
+            RosterAnchorError, "owned by uid"
+        ):
+            RosterAnchor.create_for_genesis(anchor_path, self.roster)
+        self.assertFalse(os.path.exists(anchor_path))
+        self.assertEqual(self.file_bytes(anchor_squat), b"squatted")
+        # Clearing the squatted names restores the flow.
+        os.unlink(squat)
+        os.unlink(anchor_squat)
+        store = RosterStateStore.create(state_path, self.roster)
+        store.close()
+
+    def test_foreign_owned_write_lock_refused(self):
+        # Same squat on the short write-lock names: create
+        # refuses before any state/anchor file exists (the
+        # owner-lock file an attempt may create is the only
+        # new file, as before), and a write lock chowned away
+        # after opening refuses the next acquisition.
+        state_squat = self.state_path + ".lock"
+        other_uid = self.plant_foreign(state_squat)
+        with self.assertRaisesRegex(
+            RosterStateError, "owned by uid"
+        ):
+            RosterStateStore.create(self.state_path, self.roster)
+        self.assertFalse(os.path.exists(self.state_path))
+        self.assertEqual(self.file_bytes(state_squat), b"squatted")
+        self.assertEqual(os.stat(state_squat).st_uid, other_uid)
+        anchor_squat = self.anchor_path + ".lock"
+        self.plant_foreign(anchor_squat)
+        with self.assertRaisesRegex(
+            RosterAnchorError, "owned by uid"
+        ):
+            RosterAnchor.create_for_genesis(
+                self.anchor_path, self.roster
+            )
+        self.assertFalse(os.path.exists(self.anchor_path))
+        self.assertEqual(self.file_bytes(anchor_squat), b"squatted")
+        os.unlink(state_squat)
+        os.unlink(anchor_squat)
+        anchor = RosterAnchor.create_for_genesis(
+            self.anchor_path, self.roster
+        )
+        self.chown_to_other(anchor_squat)
+        try:
+            with self.assertRaisesRegex(
+                RosterAnchorError, "owned by uid"
+            ):
+                anchor.check(
+                    0, anchor.roster_digest, anchor.chain_digest,
+                    genesis_digest=self.roster.digest,
+                )
+        finally:
+            os.chown(anchor_squat, os.geteuid(), -1)
+        self.assertEqual(
+            anchor.check(
+                0, anchor.roster_digest, anchor.chain_digest,
+                genesis_digest=self.roster.digest,
+            ),
+            0,
+        )
+        anchor.close()
+
+    def test_foreign_owned_state_and_anchor_refused_on_open(self):
+        # A state/anchor file owned by another uid was not
+        # written by this user; open/create refuse explicitly
+        # as foreign-owned (not only via mode/open failure),
+        # byte-identical, and restoring ownership restores
+        # the legitimate flow.
+        store = RosterStateStore.create(self.state_path, self.roster)
+        store.close()
+        anchor = RosterAnchor.create_for_genesis(
+            self.anchor_path, self.roster
+        )
+        anchor.close()
+        state_before = self.file_bytes(self.state_path)
+        anchor_before = self.file_bytes(self.anchor_path)
+        self.chown_to_other(self.state_path)
+        self.chown_to_other(self.anchor_path)
+        try:
+            with self.assertRaisesRegex(
+                RosterStateError, "owned by uid"
+            ):
+                RosterStateStore.open(self.state_path)
+            with self.assertRaisesRegex(
+                RosterStateError, "owned by uid"
+            ):
+                RosterStateStore.create(
+                    self.state_path, self.roster
+                )
+            with self.assertRaisesRegex(
+                RosterAnchorError, "owned by uid"
+            ):
+                RosterAnchor.open(self.anchor_path)
+        finally:
+            os.chown(self.state_path, os.geteuid(), -1)
+            os.chown(self.anchor_path, os.geteuid(), -1)
+        self.assertEqual(
+            self.file_bytes(self.state_path), state_before
+        )
+        self.assertEqual(
+            self.file_bytes(self.anchor_path), anchor_before
+        )
+        reopened = RosterStateStore.open(self.state_path)
+        self.assertEqual(reopened.epoch, 0)
+        reopened.close()
+        reopened_anchor = RosterAnchor.open(self.anchor_path)
+        self.assertEqual(reopened_anchor.epoch, 0)
+        reopened_anchor.close()
+
+    def test_owner_lock_chowned_while_open_refuses_second_open(self):
+        # Same-process sharing must not bypass the check: the
+        # held owner-lock inode chowned to another uid refuses
+        # a second open instead of silently sharing ownership
+        # over a foreign-owned lock file.
+        store = RosterStateStore.create(self.state_path, self.roster)
+        lock_path = self.state_path + ".owner.lock"
+        self.chown_to_other(lock_path)
+        try:
+            with self.assertRaisesRegex(
+                RosterStateError, "owned by uid"
+            ):
+                RosterStateStore.open(self.state_path)
+        finally:
+            os.chown(lock_path, os.geteuid(), -1)
+        self.assertEqual(store.epoch, 0)
+        second = RosterStateStore.open(self.state_path)
+        second.close()
+        store.close()
 
     def test_private_0700_dir_still_works(self):
         os.chmod(self.state_dir, 0o700)

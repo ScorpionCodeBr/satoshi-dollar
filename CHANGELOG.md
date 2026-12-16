@@ -6,6 +6,54 @@ contract exists, and no real funds have ever been involved. Dates
 are commit dates; details live in the linked documents and in git
 history.
 
+## 2026-12-16 — Post-v1.0 hardening: durable-file ownership resistance for roster state
+
+- Directory-chain ownership was checked (entry below), but
+  the durable files themselves were not: no `st_uid` check
+  existed on the state/anchor files, the owner-lock file, or
+  the short write-lock files. In a sticky shared directory
+  another local user could squat `<state>.owner.lock` (or
+  `<state>.lock`) world-writable -- the lock inode would be
+  theirs to unlink/replace at will (the sticky bit does not
+  bind the file owner), defeating cross-process exclusion,
+  or `fchmod` to 0600 would fail with a raw
+  `PermissionError` instead of the package's fail-closed
+  error; a foreign-owned state/anchor file was caught only
+  indirectly, via its mode or an open failure. A shared
+  `refuse_foreign_owned` helper in `owner_lock.py` now
+  refuses any state/anchor/owner-lock/write-lock file whose
+  `st_uid` is not exactly the process's effective user
+  (root-owned files are not exempt, unlike directories,
+  because `fchmod`/`flock` semantics require owning the lock
+  inode; a root process matches root-owned files), checked
+  via `lstat` before opening an existing name (a foreign
+  file may not even open, under `fs.protected_regular` or
+  mode 0600) and via `fstat` on the opened descriptor at
+  every touch point: existing-state check before ownership,
+  owner-lock acquisition and same-process sharing, every
+  write-lock acquisition, and the state/anchor load path.
+  Refusals are fail-closed and byte-identical, and
+  `endpoint=None` in-memory behavior is unchanged. 4 new
+  tests with real filesystem operations (frost suite 358;
+  they skip where chown to another uid is not permitted):
+  foreign-owned owner-lock squat in a sticky directory
+  refused with `OwnerLockError` and nothing created/changed,
+  foreign-owned write locks refused on create and on
+  re-acquisition, foreign-owned state/anchor refused on
+  open/create byte-identical, held owner lock chowned away
+  refusing a same-process second open. Honest limits: flock
+  stays advisory (cooperating processes only; direct edits
+  or lock-file deletion/replacement by the same user and
+  NFS/multi-host sharing are not excluded); check-then-use
+  races between checks remain, name
+  confidentiality/squatting denial of service on
+  not-yet-created names in a sticky shared directory remains
+  (a squatted name that exists now refuses, never adopted,
+  but only the operator can clear it), and a stale hard
+  link/copy left behind by an atomic-replace write is still
+  indistinguishable from a restored backup -- the monotonic
+  anchor / external genesis pin is the defense, as before.
+
 ## 2026-12-16 — Post-v1.0 hardening: directory-ownership resistance for durable roster state
 
 - The directory-ownership limit recorded in the entry below

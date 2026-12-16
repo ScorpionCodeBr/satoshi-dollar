@@ -89,14 +89,27 @@ ownership, preserving the existing in-process behavior.
 Filesystem aliasing/replacement is refused before ownership
 is taken and again on every write: an anchor, owner-lock, or
 write-lock file with ``st_nlink != 1`` (a hard-linked alias
-would carry a different owner lock over the same inode) and
-a parent or ancestor directory writable by group/others
-without the sticky bit (another local user could replace the
-mode-0600 files, or rename the whole anchor tree aside and
-substitute their own) both fail closed; a sticky writable
-directory (1777, like ``/tmp``) remains allowed at any level
-because only an entry's owner may unlink/rename it there,
-and mode 0700 remains the recommendation. Every ``observe``/``check`` re-reads
+would carry a different owner lock over the same inode), an
+anchor, owner-lock, or write-lock file owned by a uid other
+than this process's effective user, exactly (root-owned
+files are not exempt: a lock inode owned by another user can
+be unlinked/replaced by that user at will, sticky bit or
+not, and cannot be ``fchmod``-ed to 0600 here, so a
+world-writable squatted lock name in a sticky shared
+directory refuses with this package's error instead of a raw
+``PermissionError`` or a defeated exclusion; a foreign-owned
+anchor file was not written by this user), a parent or
+ancestor directory writable by group/others without the
+sticky bit (another local user could replace the mode-0600
+files, or rename the whole anchor tree aside and substitute
+their own), and a parent or ancestor directory owned by
+neither this process's effective user nor root (mode bits do
+not bind a directory's owner) all fail closed; a sticky
+writable directory (1777, like ``/tmp``) owned by this user
+or root remains allowed at any level because only an
+entry's owner (or the trusted directory owner) may
+unlink/rename it there, and mode 0700 remains the
+recommendation. Every ``observe``/``check`` re-reads
 the file under the lock and requires it to match this object's
 state exactly, so a live object detects the file being rolled
 back or moved by another writer instead of blessing it.
@@ -142,15 +155,18 @@ Honest limits, recorded rather than papered over:
   package, not a process that edits the file directly as the
   same user, deletes or replaces a lock file as its owner, or
   shares the file from another host over NFS or a similar
-  network filesystem. The hard-link/directory checks close
-  live aliasing and replacement by another local user through
+  network filesystem. The hard-link, file-ownership, and
+  directory checks close live aliasing, foreign-owned
+  anchor/lock files (a squatted lock name refuses, never
+  adopted), and replacement by another local user through
   the parent and ancestor directories (writable non-sticky
   directories, and directories owned by neither the process's
-  effective user nor root, refuse); a stale hard
-  link/copy left behind by an atomic-replace write is
-  indistinguishable from a restored backup, and name
-  confidentiality in a sticky shared directory remains in
-  the TCB.
+  effective user nor root, refuse); check-then-use races
+  between checks, a stale hard link/copy left behind by an
+  atomic-replace write (indistinguishable from a restored
+  backup), and name confidentiality / squatting denial of
+  service on not-yet-created names in a sticky shared
+  directory remain in the TCB.
 - Fork detection records that two chains claim the anchored
   epoch; it does not choose between them. Agreement on which
   chain is current remains deployment work, exactly as in
@@ -183,6 +199,7 @@ from owner_lock import (  # noqa: E402
     OwnerLock,
     OwnerLockError,
     check_state_directory,
+    refuse_foreign_owned,
     refuse_hard_linked,
 )
 from roster_rotation import chain_digest  # noqa: E402
@@ -352,6 +369,27 @@ class _AnchorLock:
                 f"roster anchor lock path {self._lock_path!r} is a "
                 "symlink; refusing"
             )
+        # An existing lock name is ownership-checked before it
+        # is opened (a foreign-owned squat may not even open:
+        # fs.protected_regular in a sticky directory, or mode
+        # 0600); the fstat check after opening is authoritative
+        # for the inode actually used.
+        try:
+            existing = os.lstat(self._lock_path)
+        except FileNotFoundError:
+            existing = None
+        except OSError as exc:
+            raise RosterAnchorError(
+                f"cannot stat roster anchor lock "
+                f"{self._lock_path!r}: {exc}; refusing"
+            ) from exc
+        if existing is not None and stat.S_ISREG(existing.st_mode):
+            try:
+                refuse_foreign_owned(
+                    existing, self._lock_path, "roster anchor lock"
+                )
+            except OwnerLockError as exc:
+                raise RosterAnchorError(str(exc)) from exc
         flags = os.O_RDWR | os.O_CREAT | getattr(os, "O_NOFOLLOW", 0)
         try:
             fd = os.open(self._lock_path, flags, 0o600)
@@ -368,6 +406,14 @@ class _AnchorLock:
                     "a regular file; refusing"
                 )
             try:
+                # Foreign-owned before fchmod: a squatted
+                # world-writable lock name opens fine but
+                # fchmod would raise a raw PermissionError,
+                # and the squatter could unlink/replace the
+                # inode at will.
+                refuse_foreign_owned(
+                    info, self._lock_path, "roster anchor lock"
+                )
                 refuse_hard_linked(
                     info, self._lock_path, "roster anchor lock"
                 )
@@ -468,6 +514,10 @@ def _load_anchor_file(anchor_path):
         info = os.fstat(fd)
         if not stat.S_ISREG(info.st_mode):
             raise corrupt("not a regular file")
+        try:
+            refuse_foreign_owned(info, anchor_path, "roster anchor")
+        except OwnerLockError as exc:
+            raise corrupt(str(exc)) from exc
         if info.st_nlink != 1:
             raise corrupt(
                 f"has {info.st_nlink} hard links; a hard-linked "

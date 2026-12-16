@@ -819,7 +819,13 @@ redeem staying open is the invariant.
   Filesystem aliasing/replacement is refused before ownership
   is taken and again on every write: a hard-linked
   state/anchor/lock file (`st_nlink != 1`, an alias carrying a
-  different owner lock over the same inode), a parent or
+  different owner lock over the same inode), a
+  state/anchor/lock file owned by a uid other than the
+  process's effective user, exactly (root-owned files are not
+  exempt: a squatted lock inode is the squatter's to
+  unlink/replace at will, sticky bit or not, and cannot be
+  `fchmod`-ed to 0600 by this process, so it refuses with the
+  package's fail-closed error, never adopted), a parent or
   ancestor directory writable by group/others without the
   sticky bit (another local user could replace the mode-0600
   files, or rename the whole state tree aside and substitute
@@ -832,9 +838,10 @@ redeem staying open is the invariant.
   root, is allowed at any level, since only an entry's owner
   or the trusted directory owner may unlink/rename it there,
   but names are visible and not-yet-created names can be
-  squatted). The flock is advisory: cooperating processes
-  only, no direct-edit (same user), stale-copy, or
-  NFS/multi-host exclusion.
+  squatted -- denial of service only, cleared by the
+  operator). The flock is advisory: cooperating processes
+  only, no direct-edit (same user), check-then-use race,
+  stale-copy, or NFS/multi-host exclusion.
   Provisioning, revocation, and agreement on which rotation
   chain is current remain deployment work
   (post-v1.0, §9), as does a truly external witness against

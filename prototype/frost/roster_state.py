@@ -49,14 +49,23 @@ existing in-process behavior. Filesystem aliasing/replacement
 is refused before ownership is taken and again on every
 write: a store, owner-lock, or write-lock file with
 ``st_nlink != 1`` (a hard-linked alias would carry a different
-owner lock over the same inode), a parent or ancestor
-directory writable by group/others without the sticky bit
-(another local user could replace the mode-0600 files, or
-rename the whole state tree aside and substitute their own),
-and a parent or ancestor directory owned by neither this
-process's effective user nor root (mode bits do not bind a
-directory's owner, who can chmod it and rename entries in
-it) all fail closed; a sticky writable directory (1777, like
+owner lock over the same inode), a store, owner-lock, or
+write-lock file owned by a uid other than this process's
+effective user, exactly (root-owned files are not exempt: a
+lock inode owned by another user can be unlinked/replaced by
+that user at will, sticky bit or not, and cannot be
+``fchmod``-ed to 0600 here, so a world-writable squatted lock
+name in a sticky shared directory refuses with this package's
+error instead of a raw ``PermissionError`` or a defeated
+exclusion; a foreign-owned store file was not written by
+this user), a parent or ancestor directory writable by
+group/others without the sticky bit (another local user
+could replace the mode-0600 files, or rename the whole state
+tree aside and substitute their own), and a parent or
+ancestor directory owned by neither this process's effective
+user nor root (mode bits do not bind a directory's owner,
+who can chmod it and rename entries in it) all fail closed;
+a sticky writable directory (1777, like
 ``/tmp``) owned by this user or root remains allowed at any
 level because only an entry's owner (or the trusted
 directory owner) may unlink/rename it there, and mode 0700
@@ -133,9 +142,19 @@ Honest limits, recorded rather than papered over:
   one endpoint's adopted chain durable, it does not make peers
   agree. The write lock and the owner lock are advisory: they
   bind cooperating processes opening the state through this
-  package, not a process that edits the files directly,
-  deletes or replaces a lock file, or shares the files from
-  another host over NFS or a similar network filesystem.
+  package, not a process that edits the files directly as the
+  same user, deletes or replaces a lock file as its owner, or
+  shares the files from another host over NFS or a similar
+  network filesystem. The hard-link, file-ownership, and
+  directory checks close live aliasing, foreign-owned
+  state/lock files (a squatted lock name refuses, never
+  adopted), and replacement by another local user through
+  the parent and ancestor directories; check-then-use races
+  between checks, a stale hard link/copy left behind by an
+  atomic-replace write (indistinguishable from a restored
+  backup), and name confidentiality / squatting denial of
+  service on not-yet-created names in a sticky shared
+  directory remain.
 - The chain is stored and re-verified in full on every load
   (capped at ``_MAX_CERTIFICATES`` certificates and
   ``_MAX_STATE_BYTES`` bytes), so load cost grows with the
@@ -176,6 +195,7 @@ from owner_lock import (  # noqa: E402
     OwnerLock,
     OwnerLockError,
     check_state_directory,
+    refuse_foreign_owned,
     refuse_hard_linked,
 )
 from roster_rotation import (  # noqa: E402
@@ -325,6 +345,27 @@ class _StateLock:
                 f"roster state lock path {self._lock_path!r} is a "
                 "symlink; refusing"
             )
+        # An existing lock name is ownership-checked before it
+        # is opened (a foreign-owned squat may not even open:
+        # fs.protected_regular in a sticky directory, or mode
+        # 0600); the fstat check after opening is authoritative
+        # for the inode actually used.
+        try:
+            existing = os.lstat(self._lock_path)
+        except FileNotFoundError:
+            existing = None
+        except OSError as exc:
+            raise RosterStateError(
+                f"cannot stat roster state lock "
+                f"{self._lock_path!r}: {exc}; refusing"
+            ) from exc
+        if existing is not None and stat.S_ISREG(existing.st_mode):
+            try:
+                refuse_foreign_owned(
+                    existing, self._lock_path, "roster state lock"
+                )
+            except OwnerLockError as exc:
+                raise RosterStateError(str(exc)) from exc
         flags = os.O_RDWR | os.O_CREAT | getattr(os, "O_NOFOLLOW", 0)
         try:
             fd = os.open(self._lock_path, flags, 0o600)
@@ -341,6 +382,14 @@ class _StateLock:
                     "a regular file; refusing"
                 )
             try:
+                # Foreign-owned before fchmod: a squatted
+                # world-writable lock name opens fine but
+                # fchmod would raise a raw PermissionError,
+                # and the squatter could unlink/replace the
+                # inode at will.
+                refuse_foreign_owned(
+                    info, self._lock_path, "roster state lock"
+                )
                 refuse_hard_linked(
                     info, self._lock_path, "roster state lock"
                 )
@@ -453,6 +502,10 @@ def _load_state_file(store_path, expected_genesis_digest=None):
         info = os.fstat(fd)
         if not stat.S_ISREG(info.st_mode):
             raise corrupt("not a regular file")
+        try:
+            refuse_foreign_owned(info, store_path, "roster state")
+        except OwnerLockError as exc:
+            raise corrupt(str(exc)) from exc
         if info.st_nlink != 1:
             raise corrupt(
                 f"has {info.st_nlink} hard links; a hard-linked "
