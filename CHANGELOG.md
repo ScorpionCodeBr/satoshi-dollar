@@ -6,6 +6,33 @@ contract exists, and no real funds have ever been involved. Dates
 are commit dates; details live in the linked documents and in git
 history.
 
+## 2026-12-16 — Post-v1.0 hardening: opt-in junk-frame budget
+
+- The socket transport recorded "no junk-frame rate limiting" as
+  an honest limit: a peer could send rejected frames forever and
+  the connection stayed open (bounded only by the frame-size cap
+  and the read deadline). `socket_transport.py` now offers an
+  opt-in budget, `max_consecutive_rejected_frames`, on `connect`,
+  `listen`/`SocketListener.accept` (an accept value of `None`
+  inherits the listener default), and directly constructed
+  `SocketConnection`s. When the consecutive-rejected-frame streak
+  reaches the budget, the socket and channel close and
+  `SocketTransportError` is raised, chained from the
+  `FrameRejected` that exhausted it; an accepted frame resets
+  the streak (an attacker without the session keys cannot
+  produce one, so the streak counts junk since the last honest
+  frame). Adapter callers on the `receive_frame` path report
+  verdicts via `record_frame_rejected` / `record_frame_accepted`
+  so the same budget applies there. Invalid budgets (non-integer,
+  boolean, zero, negative) are refused before any socket opens
+  or handshake begins. Honest limits, recorded not claimed:
+  opt-in only -- the default `None` is unlimited and preserves
+  the previous behavior exactly; consecutive-count only, no
+  time-window rate limiting; adapter-path frames count only if
+  the caller reports verdicts; still loopback-only, no TLS/Noise,
+  retransmission, reconnection, or keepalive -- not production
+  transport. 2 new tests (frost suite 402).
+
 ## 2026-12-16 — Post-v1.0 hardening: evidence/outcome over TCP sockets
 
 - The DKG socket round recorded the evidence and outcome adapters

@@ -7,7 +7,8 @@ proves the same flights and frames over real loopback TCP sockets
 (127.0.0.1, ephemeral ports): length-prefixed framing, exact reads
 over partial/coalesced segments, deadlines, fail-closed teardown,
 impersonation/wrong-roster refusal, tamper/replay rejection through
-a byte-flipping proxy, a full normal 5-of-7 signing session, a
+a byte-flipping proxy, the opt-in consecutive-rejected-frame
+(junk-frame) budget, a full normal 5-of-7 signing session, a
 full normal 5-of-7 DKG session (complaint/reveal broadcasts and
 all-participant verdict-digest agreement included), a full normal
 5-of-7 attestation v2 evidence round, and a full normal 5-of-7
@@ -178,23 +179,43 @@ class SocketFixture(unittest.TestCase):
         self.assertFalse(thread.is_alive(), "worker thread did not finish")
         return box
 
-    def make_listener(self, timeout=HANDSHAKE_TIMEOUT):
-        listener = listen((LOOPBACK, 0), timeout=timeout)
+    def make_listener(self, timeout=HANDSHAKE_TIMEOUT,
+                      max_consecutive_rejected_frames=None):
+        listener = listen(
+            (LOOPBACK, 0), timeout=timeout,
+            max_consecutive_rejected_frames=(
+                max_consecutive_rejected_frames
+            ),
+        )
         self._cleanup.append(listener.close)
         return listener
 
-    def establish_pair(self, timeout=HANDSHAKE_TIMEOUT):
+    def establish_pair(self, timeout=HANDSHAKE_TIMEOUT,
+                       client_max_consecutive_rejected_frames=None,
+                       server_max_consecutive_rejected_frames=None,
+                       listener_max_consecutive_rejected_frames=None):
         """One established signer-1 <-> coordinator-0 socket pair."""
-        listener = self.make_listener(timeout=timeout)
+        listener = self.make_listener(
+            timeout=timeout,
+            max_consecutive_rejected_frames=(
+                listener_max_consecutive_rejected_frames
+            ),
+        )
         server_ephemeral = self.ephemeral_secret()
         thread, box = in_thread(lambda: listener.accept(
             self.endpoint(0), timeout=timeout,
             ephemeral_secret=server_ephemeral, aux_rand=AUX_ZERO,
+            max_consecutive_rejected_frames=(
+                server_max_consecutive_rejected_frames
+            ),
         ))
         client = connect(
             listener.address, self.endpoint(1), 0, timeout=timeout,
             context_id=self.context_id(),
             ephemeral_secret=self.ephemeral_secret(), aux_rand=AUX_ZERO,
+            max_consecutive_rejected_frames=(
+                client_max_consecutive_rejected_frames
+            ),
         )
         self.join_thread(thread, box)
         self.assertNotIn("error", box, repr(box.get("error")))
@@ -1655,6 +1676,153 @@ class EvidenceOutcomeSocketTests(SocketFixture):
             self.tier_pubkeys, **OUTCOME_POLICY,
         )
         self.assertTrue(verdict.accepted, verdict)
+
+
+class JunkFrameBudgetTests(SocketFixture):
+    """Opt-in consecutive-rejected-frame budget (junk-frame cap)."""
+
+    JUNK = b"j" * 64  # no valid magic/MAC: always FrameRejected
+
+    def test_budget_enforced_over_loopback_via_receive_message(self):
+        # Server budget 3, set as the listener default and inherited
+        # by accept(); the client keeps the default (unlimited).
+        client, server = self.establish_pair(
+            listener_max_consecutive_rejected_frames=3,
+        )
+        self.assertEqual(server.max_consecutive_rejected_frames, 3)
+        self.assertIsNone(client.max_consecutive_rejected_frames)
+        self.assertEqual(server.rejected_frame_streak, 0)
+
+        # Below the budget, rejections keep FrameRejected semantics:
+        # connection and sequence state undisturbed.
+        for expected_streak in (1, 2):
+            client.send_frame(self.JUNK)
+            with self.assertRaises(FrameRejected):
+                server.receive_message()
+            self.assertEqual(
+                server.rejected_frame_streak, expected_streak
+            )
+            self.assertFalse(server.closed)
+
+        # An accepted frame resets the streak.
+        client.send_message(b"honest")
+        self.assertEqual(server.receive_message(), b"honest")
+        self.assertEqual(server.rejected_frame_streak, 0)
+        self.assertFalse(server.closed)
+
+        # Three consecutive junk frames exhaust the budget: the
+        # first two are plain rejections, the third closes the
+        # connection and raises SocketTransportError chained from
+        # the FrameRejected that exhausted it.
+        for expected_streak in (1, 2):
+            client.send_frame(self.JUNK)
+            with self.assertRaises(FrameRejected):
+                server.receive_message()
+            self.assertEqual(
+                server.rejected_frame_streak, expected_streak
+            )
+            self.assertFalse(server.closed)
+        client.send_frame(self.JUNK)
+        with self.assertRaises(SocketTransportError) as caught:
+            server.receive_message()
+        self.assertIsInstance(caught.exception.__cause__, FrameRejected)
+        self.assertIn(
+            "max_consecutive_rejected_frames", str(caught.exception)
+        )
+        self.assertEqual(server.rejected_frame_streak, 3)
+        self.assertTrue(server.closed)
+
+        # The peer sees the teardown as EOF and fails closed too.
+        with self.assertRaises(SocketTransportError):
+            client.receive_message()
+        self.assertTrue(client.closed)
+
+    def test_budget_validation_and_adapter_verdict_reporting(self):
+        # Invalid budgets are refused before any socket is opened
+        # or any handshake begins: connect() needs no server here,
+        # listen() binds nothing, accept() accepts nothing, and the
+        # SocketConnection constructor validates before its other
+        # arguments.
+        for bad in (0, -1, True, 1.5, "3"):
+            with self.assertRaises(SocketTransportError) as caught:
+                connect(
+                    (LOOPBACK, 0), self.endpoint(1), 0,
+                    max_consecutive_rejected_frames=bad,
+                )
+            self.assertIn(
+                "max_consecutive_rejected_frames",
+                str(caught.exception),
+            )
+            with self.assertRaises(SocketTransportError):
+                listen(
+                    (LOOPBACK, 0),
+                    max_consecutive_rejected_frames=bad,
+                )
+            with self.assertRaises(SocketTransportError):
+                SocketConnection(
+                    object(), object(),
+                    max_consecutive_rejected_frames=bad,
+                )
+        listener = self.make_listener()
+        with self.assertRaises(SocketTransportError):
+            listener.accept(
+                self.endpoint(0), max_consecutive_rejected_frames=0,
+            )
+
+        # Server budget 2 via accept(); client default unlimited.
+        client, server = self.establish_pair(
+            server_max_consecutive_rejected_frames=2,
+        )
+        self.assertEqual(server.max_consecutive_rejected_frames, 2)
+        self.assertIsNone(client.max_consecutive_rejected_frames)
+
+        # Default unlimited: verdict reporting still counts the
+        # streak (observability) but never closes the connection.
+        for expected_streak in range(1, 6):
+            self.assertEqual(
+                client.record_frame_rejected(), expected_streak
+            )
+            self.assertFalse(client.closed)
+        self.assertEqual(client.record_frame_accepted(), 0)
+        self.assertEqual(client.rejected_frame_streak, 0)
+        self.assertFalse(client.closed)
+
+        # Adapter path: frames arrive via receive_frame and the
+        # caller reports each authentication verdict.
+        client.send_frame(self.JUNK)
+        self.assertEqual(server.receive_frame(), self.JUNK)
+        self.assertEqual(server.record_frame_rejected(), 1)
+        self.assertFalse(server.closed)
+
+        honest = client.channel.send(b"honest")
+        client.send_frame(honest)
+        self.assertEqual(
+            server.channel.receive(server.receive_frame()), b"honest"
+        )
+        self.assertEqual(server.record_frame_accepted(), 0)
+        self.assertEqual(server.rejected_frame_streak, 0)
+        self.assertFalse(server.closed)
+
+        # The second consecutive rejected verdict reaches the
+        # budget of 2: the connection closes and the report raises.
+        client.send_frame(self.JUNK)
+        self.assertEqual(server.receive_frame(), self.JUNK)
+        self.assertEqual(server.record_frame_rejected(), 1)
+        self.assertFalse(server.closed)
+        client.send_frame(self.JUNK)
+        self.assertEqual(server.receive_frame(), self.JUNK)
+        with self.assertRaises(SocketTransportError) as caught:
+            server.record_frame_rejected()
+        self.assertIn(
+            "max_consecutive_rejected_frames", str(caught.exception)
+        )
+        self.assertTrue(server.closed)
+
+        # Verdict reporting on a closed connection is refused.
+        with self.assertRaises(SocketTransportError):
+            server.record_frame_rejected()
+        with self.assertRaises(SocketTransportError):
+            server.record_frame_accepted()
 
 
 if __name__ == "__main__":

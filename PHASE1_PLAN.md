@@ -2384,7 +2384,10 @@ inputs carried by the signing request (a deployment participant
 must check them against its own authoritative state), authenticated transport
 over loopback-proven TCP framing but no production network
 deployment (no TLS/Noise, retransmission, reconnection, or
-junk-frame rate limiting beyond the frame-size cap and deadlines;
+junk-frame limiting beyond the frame-size cap and deadlines
+except an opt-in consecutive-rejected-frame budget
+(`max_consecutive_rejected_frames`, default unlimited, no
+time-window limiting);
 custom unaudited composition), identity-key
 provisioning/rotation/revocation is deployment work (the coordinators are single
 points for liveness, not safety — they cannot forge, substitute

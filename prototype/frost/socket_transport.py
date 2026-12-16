@@ -43,10 +43,26 @@ connection teardown -- is exercised instead of emulated:
   and sequence state undisturbed -- the length prefix was consumed
   exactly, so the stream stays framed and an honest retransmission
   of the expected frame can still succeed. A deployment that
-  prefers to drop a connection on the first bad frame can close it
-  in its ``FrameRejected`` handler; this layer does not decide
-  that policy, and it applies no rate limiting to junk frames
-  beyond the frame-size cap and the read deadline.
+  prefers to drop a connection on bad frames can opt in to a
+  junk-frame budget: ``max_consecutive_rejected_frames`` (on
+  ``connect``, ``listen``/``SocketListener.accept``, or a directly
+  constructed ``SocketConnection``) caps how many consecutive
+  rejected frames one connection tolerates; when the streak
+  reaches the budget the socket and channel are closed and
+  ``SocketTransportError`` is raised, chained from the
+  ``FrameRejected`` that exhausted it. An accepted frame resets
+  the streak -- an attacker without the session keys cannot
+  produce an accepted frame, so in practice the streak counts
+  junk since the last honest frame. The default is ``None``:
+  unlimited rejected frames, connection undisturbed, exactly the
+  behavior above; the policy stays the deployment's choice.
+  Adapter callers who authenticate frames outside
+  ``receive_message`` report each verdict with
+  ``record_frame_rejected`` / ``record_frame_accepted`` so the
+  same budget applies on the ``receive_frame`` path. Beyond the
+  frame-size cap, the read deadline, and this opt-in budget,
+  there is no junk-frame rate limiting (in particular no
+  time-window limiting).
 
 API shape: ``listen(address)`` returns a ``SocketListener`` whose
 ``accept(endpoint)`` runs the responder side of the full mutual
@@ -72,8 +88,13 @@ provisioning (a durable, rotated ``AuthEndpoint`` -- roster-state
 store, monotonic anchor, adopted rotation certificates -- composes
 directly, since this layer takes the endpoint object; provisioning
 and revocation remain deployment work), no retransmission,
-reconnection, keepalive, or connection pooling, no junk-frame
-rate limiting. The signing, DKG (complaint-round and
+reconnection, keepalive, or connection pooling. Junk-frame
+limiting is the opt-in consecutive-rejected-frame budget above
+only: the default is unlimited, there is no time-window rate
+limiting, and on the adapter (``receive_frame``) path frames
+count only if the caller reports verdicts via
+``record_frame_rejected`` / ``record_frame_accepted``. The
+signing, DKG (complaint-round and
 verdict-digest broadcasts included), evidence, and outcome
 adapters are all driven over loopback sockets in tests -- the
 evidence commitment frame and the outcome partial frame each
@@ -96,6 +117,7 @@ from auth_transport import (
     AuthEndpoint,
     AuthTransportError,
     AuthenticatedChannel,
+    FrameRejected,
 )
 
 __all__ = [
@@ -146,6 +168,17 @@ def _check_timeout(timeout):
     if not math.isfinite(timeout) or timeout <= 0:
         raise SocketTransportError("timeout must be positive and finite")
     return timeout
+
+
+def _check_max_consecutive_rejected_frames(value):
+    if value is None:
+        return None
+    if isinstance(value, bool) or not isinstance(value, int) or value < 1:
+        raise SocketTransportError(
+            "max_consecutive_rejected_frames must be None (unlimited) "
+            "or a positive integer"
+        )
+    return value
 
 
 def _check_address(address):
@@ -313,7 +346,12 @@ class SocketConnection:
     thread per connection, or external locking.
     """
 
-    def __init__(self, sock, channel, timeout=DEFAULT_TIMEOUT_SECONDS):
+    def __init__(self, sock, channel, timeout=DEFAULT_TIMEOUT_SECONDS,
+                 max_consecutive_rejected_frames=None):
+        max_consecutive_rejected_frames = \
+            _check_max_consecutive_rejected_frames(
+                max_consecutive_rejected_frames
+            )
         _check_socket_like(sock)
         if not isinstance(channel, AuthenticatedChannel):
             raise SocketTransportError(
@@ -324,6 +362,9 @@ class SocketConnection:
         self._sock = sock
         self._channel = channel
         self._timeout = _check_timeout(timeout)
+        self._max_consecutive_rejected_frames = \
+            max_consecutive_rejected_frames
+        self._rejected_frame_streak = 0
         self._closed = False
 
     @property
@@ -347,6 +388,16 @@ class SocketConnection:
     @property
     def closed(self):
         return self._closed
+
+    @property
+    def max_consecutive_rejected_frames(self):
+        """Opt-in junk-frame budget; ``None`` means unlimited."""
+        return self._max_consecutive_rejected_frames
+
+    @property
+    def rejected_frame_streak(self):
+        """Consecutive rejected frames since the last accepted one."""
+        return self._rejected_frame_streak
 
     @property
     def timeout(self):
@@ -422,17 +473,71 @@ class SocketConnection:
         frame = self._channel.send(plaintext)
         self.send_frame(frame)
 
+    def record_frame_rejected(self):
+        """Report one frame the caller rejected; return the streak.
+
+        For adapter callers who authenticate frames outside
+        ``receive_message`` (the ``receive_frame`` path): each
+        rejected verdict increments the consecutive-rejected-frame
+        streak. Without a budget the streak is observability only
+        and never closes the connection. With a
+        ``max_consecutive_rejected_frames`` budget, the verdict
+        that reaches it closes the socket and channel and raises
+        ``SocketTransportError`` instead of returning. Raises
+        ``SocketTransportError`` if the connection is already
+        closed.
+        """
+        self._require_open()
+        self._rejected_frame_streak += 1
+        budget = self._max_consecutive_rejected_frames
+        if budget is not None and self._rejected_frame_streak >= budget:
+            streak = self._rejected_frame_streak
+            self.close()
+            raise SocketTransportError(
+                f"junk-frame budget exhausted: {streak} consecutive "
+                f"rejected frames reached the "
+                f"max_consecutive_rejected_frames budget of {budget}; "
+                f"connection closed"
+            )
+        return self._rejected_frame_streak
+
+    def record_frame_accepted(self):
+        """Report one accepted frame; reset the streak and return 0.
+
+        The adapter-path counterpart of ``record_frame_rejected``.
+        Raises ``SocketTransportError`` if the connection is
+        already closed.
+        """
+        self._require_open()
+        self._rejected_frame_streak = 0
+        return 0
+
     def receive_message(self):
         """Receive, verify, and decrypt one plaintext message.
 
         A tampered/replayed/reordered frame raises ``FrameRejected``
         and leaves the connection and sequence state undisturbed, so
         an honest retransmission of the expected frame can still
-        succeed. A socket/framing failure (EOF, truncation,
-        oversized length, timeout) closes the connection.
+        succeed -- unless a ``max_consecutive_rejected_frames``
+        budget was opted into and this rejection exhausts it, in
+        which case the connection is closed and
+        ``SocketTransportError`` is raised, chained from the
+        ``FrameRejected``. An accepted frame resets the
+        rejected-frame streak. A socket/framing failure (EOF,
+        truncation, oversized length, timeout) closes the
+        connection.
         """
         frame = self.receive_frame()
-        return self._channel.receive(frame)
+        try:
+            plaintext = self._channel.receive(frame)
+        except FrameRejected as rejected:
+            try:
+                self.record_frame_rejected()
+            except SocketTransportError as exhausted:
+                raise exhausted from rejected
+            raise
+        self.record_frame_accepted()
+        return plaintext
 
 
 def connect_socket(address, timeout=DEFAULT_TIMEOUT_SECONDS):
@@ -460,7 +565,8 @@ def connect_socket(address, timeout=DEFAULT_TIMEOUT_SECONDS):
 
 def connect(address, endpoint, peer_id,
             timeout=DEFAULT_TIMEOUT_SECONDS,
-            context_id=None, ephemeral_secret=None, aux_rand=None):
+            context_id=None, ephemeral_secret=None, aux_rand=None,
+            max_consecutive_rejected_frames=None):
     """Connect and run the initiator side of the mutual handshake.
 
     Returns a ``SocketConnection`` only after the responder has
@@ -470,7 +576,14 @@ def connect(address, endpoint, peer_id,
     raises; there is no unauthenticated fallback. ``context_id``,
     ``ephemeral_secret``, and ``aux_rand`` may be injected for
     deterministic tests only.
+    ``max_consecutive_rejected_frames`` is the opt-in junk-frame
+    budget for the returned connection (``None``, the default, is
+    unlimited); it is validated before any socket is opened.
     """
+    max_consecutive_rejected_frames = \
+        _check_max_consecutive_rejected_frames(
+            max_consecutive_rejected_frames
+        )
     if not isinstance(endpoint, AuthEndpoint):
         raise SocketTransportError("endpoint must be an AuthEndpoint")
     timeout = _check_timeout(timeout)
@@ -490,7 +603,10 @@ def connect(address, endpoint, peer_id,
     except BaseException:
         _close_quietly(sock)
         raise
-    return SocketConnection(sock, channel, timeout=timeout)
+    return SocketConnection(
+        sock, channel, timeout=timeout,
+        max_consecutive_rejected_frames=max_consecutive_rejected_frames,
+    )
 
 
 class SocketListener:
@@ -505,10 +621,17 @@ class SocketListener:
     adapter-driven handshakes.
     """
 
-    def __init__(self, sock, timeout=DEFAULT_TIMEOUT_SECONDS):
+    def __init__(self, sock, timeout=DEFAULT_TIMEOUT_SECONDS,
+                 max_consecutive_rejected_frames=None):
+        max_consecutive_rejected_frames = \
+            _check_max_consecutive_rejected_frames(
+                max_consecutive_rejected_frames
+            )
         _check_socket_like(sock)
         self._sock = sock
         self._timeout = _check_timeout(timeout)
+        self._max_consecutive_rejected_frames = \
+            max_consecutive_rejected_frames
         self._closed = False
 
     @property
@@ -519,6 +642,11 @@ class SocketListener:
     @property
     def closed(self):
         return self._closed
+
+    @property
+    def max_consecutive_rejected_frames(self):
+        """Default junk-frame budget for accepted connections."""
+        return self._max_consecutive_rejected_frames
 
     def __enter__(self):
         return self
@@ -550,7 +678,8 @@ class SocketListener:
         return sock
 
     def accept(self, endpoint, timeout=None,
-               ephemeral_secret=None, aux_rand=None):
+               ephemeral_secret=None, aux_rand=None,
+               max_consecutive_rejected_frames=None):
         """Accept one connection and run the responder handshake.
 
         The initiator identity is whatever the handshake proves
@@ -560,7 +689,20 @@ class SocketListener:
         claimed initiator, all close the connection and raise
         ``HandshakeError``. ``ephemeral_secret`` and ``aux_rand``
         may be injected for deterministic tests only.
+        ``max_consecutive_rejected_frames`` is the opt-in junk-frame
+        budget for the returned connection; ``None`` (the default)
+        inherits the listener's budget from ``listen`` -- so an
+        explicit unlimited cannot override a listener budget here;
+        construct the ``SocketConnection`` directly for that. The
+        budget is validated before the handshake begins.
         """
+        max_consecutive_rejected_frames = \
+            _check_max_consecutive_rejected_frames(
+                max_consecutive_rejected_frames
+            )
+        if max_consecutive_rejected_frames is None:
+            max_consecutive_rejected_frames = \
+                self._max_consecutive_rejected_frames
         if not isinstance(endpoint, AuthEndpoint):
             raise SocketTransportError("endpoint must be an AuthEndpoint")
         timeout = self._timeout if timeout is None else _check_timeout(timeout)
@@ -580,17 +722,29 @@ class SocketListener:
                 channel.close()
             _close_quietly(sock)
             raise
-        return SocketConnection(sock, channel, timeout=timeout)
+        return SocketConnection(
+            sock, channel, timeout=timeout,
+            max_consecutive_rejected_frames=max_consecutive_rejected_frames,
+        )
 
 
-def listen(address, backlog=16, timeout=DEFAULT_TIMEOUT_SECONDS):
+def listen(address, backlog=16, timeout=DEFAULT_TIMEOUT_SECONDS,
+           max_consecutive_rejected_frames=None):
     """Bind and listen on ``address``; return a ``SocketListener``.
 
     Port 0 picks an ephemeral port, readable as ``listener.address``
     (the loopback tests use exactly that). ``timeout`` is the
     default deadline for accept and for each handshake flight and
     framed read/write on accepted connections.
+    ``max_consecutive_rejected_frames`` is the default opt-in
+    junk-frame budget inherited by accepted connections (``None``,
+    the default, is unlimited); it is validated before any socket
+    is opened.
     """
+    max_consecutive_rejected_frames = \
+        _check_max_consecutive_rejected_frames(
+            max_consecutive_rejected_frames
+        )
     address = _check_address(address)
     timeout = _check_timeout(timeout)
     if isinstance(backlog, bool) or not isinstance(backlog, int) \
@@ -603,4 +757,7 @@ def listen(address, backlog=16, timeout=DEFAULT_TIMEOUT_SECONDS):
             f"listen on {address[0]}:{address[1]} failed: {exc}"
         ) from exc
     sock.settimeout(timeout)
-    return SocketListener(sock, timeout=timeout)
+    return SocketListener(
+        sock, timeout=timeout,
+        max_consecutive_rejected_frames=max_consecutive_rejected_frames,
+    )

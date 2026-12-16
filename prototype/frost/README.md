@@ -303,8 +303,11 @@ attestation: `s*G == R + e*P == T(m)` (spec §4.2/§5.3, tested).
   Loopback-proven prototype framing
   around a custom unaudited composition — not production
   transport: no TLS/Noise, no retransmission/reconnection/
-  keepalive, no junk-frame rate limiting beyond the size cap and
-  deadlines, and identity provisioning/revocation remain
+  keepalive, junk-frame limiting only as an opt-in
+  consecutive-rejected-frame budget
+  (`max_consecutive_rejected_frames`; default unlimited, no
+  time-window limiting) beyond the size cap and deadlines, and
+  identity provisioning/revocation remain
   deployment work (rotation certificates: `roster_rotation.py`).
 - `reshare.py` — proactive resharing core (post-v1.0): same
   participants, threshold, and group key; each dealer contributes a
@@ -894,8 +897,12 @@ tests; the defaults are secure randomness.
   and a byte-flipping/replaying proxy. But this is still not
   production transport:
   no TLS or Noise, no retransmission, reconnection, keepalive, or
-  connection management beyond deadlines and close, no junk-frame
-  rate limiting beyond the frame-size cap and read deadline, no
+  connection management beyond deadlines and close, junk-frame
+  limiting only as an opt-in consecutive-rejected-frame budget
+  (`max_consecutive_rejected_frames`, default unlimited, no
+  time-window limiting; adapter callers must report verdicts via
+  `record_frame_rejected`/`record_frame_accepted` for frames to
+  count) beyond the frame-size cap and read deadline, no
   multi-machine or hostile-network testing beyond loopback, and
   the composition is custom and unaudited (ephemeral ECDH +
   HKDF-SHA256 + HMAC keystream/MAC + BIP340 transcript signatures,
