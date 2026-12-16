@@ -90,12 +90,13 @@ Filesystem aliasing/replacement is refused before ownership
 is taken and again on every write: an anchor, owner-lock, or
 write-lock file with ``st_nlink != 1`` (a hard-linked alias
 would carry a different owner lock over the same inode) and
-a parent directory writable by group/others without the
-sticky bit (another local user could replace the mode-0600
-files) both fail closed; a sticky writable directory (1777,
-like ``/tmp``) remains allowed because only a file's owner
-may unlink it there, and mode 0700 remains the
-recommendation. Every ``observe``/``check`` re-reads
+a parent or ancestor directory writable by group/others
+without the sticky bit (another local user could replace the
+mode-0600 files, or rename the whole anchor tree aside and
+substitute their own) both fail closed; a sticky writable
+directory (1777, like ``/tmp``) remains allowed at any level
+because only an entry's owner may unlink/rename it there,
+and mode 0700 remains the recommendation. Every ``observe``/``check`` re-reads
 the file under the lock and requires it to match this object's
 state exactly, so a live object detects the file being rolled
 back or moved by another writer instead of blessing it.
@@ -143,8 +144,8 @@ Honest limits, recorded rather than papered over:
   shares the file from another host over NFS or a similar
   network filesystem. The hard-link/directory checks close
   live aliasing and replacement by another local user through
-  the immediate parent directory; they do not check ancestor
-  directories or directory ownership, and a stale hard
+  the parent and ancestor directories; they do not check
+  directory ownership, and a stale hard
   link/copy left behind by an atomic-replace write is
   indistinguishable from a restored backup, so the directory
   tree remains in the TCB.

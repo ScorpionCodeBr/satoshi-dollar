@@ -20,10 +20,11 @@ endpoints creating no lock files at all. A second slice
 covers filesystem aliasing/replacement resistance with real
 filesystem operations: hard-linked state/anchor/lock files
 refused under either name, a group/other-writable non-sticky
-parent directory refused (another local user could replace
-the mode-0600 files), a sticky writable directory allowed
-(only the owner may unlink there), and refusals leaving
-every file byte-identical. Deterministic
+parent or ancestor directory refused (another local user
+could replace the mode-0600 files, or rename the whole state
+tree aside and substitute their own), a sticky writable
+directory or ancestor allowed (only the owner may unlink
+there), and refusals leaving every file byte-identical. Deterministic
 identity/coefficient/nonce material is a test fixture only.
 """
 
@@ -604,6 +605,76 @@ class FilesystemAliasingTests(DurableOwnerLockFixture):
         reopened_anchor = RosterAnchor.open(anchor_path)
         self.assertEqual(reopened_anchor.epoch, 0)
         reopened_anchor.close()
+
+    def test_writable_non_sticky_ancestor_refuses_create(self):
+        # The state directory itself is private (0700), but a
+        # group/other-writable non-sticky ancestor would let
+        # another local user rename the whole tree aside and
+        # substitute their own, so create refuses before any
+        # state or lock file exists.
+        for mode in (0o770, 0o777):
+            ancestor = self.make_dir(f"ancestor-{mode:o}", mode)
+            inner = os.path.join(ancestor, "private")
+            os.mkdir(inner)
+            os.chmod(inner, 0o700)
+            state_path = os.path.join(inner, "roster-state.json")
+            with self.assertRaisesRegex(
+                RosterStateError, "ancestor directory"
+            ):
+                RosterStateStore.create(state_path, self.roster)
+            self.assertEqual(os.listdir(inner), [])
+            anchor_path = os.path.join(inner, "roster-anchor.json")
+            with self.assertRaisesRegex(
+                RosterAnchorError, "ancestor directory"
+            ):
+                RosterAnchor.create_for_genesis(
+                    anchor_path, self.roster
+                )
+            self.assertEqual(os.listdir(inner), [])
+            # Fixing the ancestor mode restores the flow.
+            os.chmod(ancestor, 0o700)
+            store = RosterStateStore.create(state_path, self.roster)
+            store.close()
+
+    def test_writable_non_sticky_ancestor_refuses_open(self):
+        ancestor = self.make_dir("ancestor-open", 0o700)
+        inner = os.path.join(ancestor, "private")
+        os.mkdir(inner)
+        os.chmod(inner, 0o700)
+        state_path = os.path.join(inner, "roster-state.json")
+        store = RosterStateStore.create(state_path, self.roster)
+        store.close()
+        before = self.file_bytes(state_path)
+        os.chmod(ancestor, 0o777)
+        try:
+            with self.assertRaisesRegex(
+                RosterStateError, "ancestor directory"
+            ):
+                RosterStateStore.open(state_path)
+        finally:
+            os.chmod(ancestor, 0o700)
+        self.assertEqual(self.file_bytes(state_path), before)
+        reopened = RosterStateStore.open(state_path)
+        self.assertEqual(reopened.epoch, 0)
+        reopened.close()
+
+    def test_sticky_writable_ancestor_allowed(self):
+        # A sticky ancestor (1777, like /tmp) only lets an
+        # entry's owner rename/unlink it, so a private state
+        # directory under one is allowed.
+        ancestor = self.make_dir("ancestor-sticky", 0o1777)
+        self.assertTrue(
+            os.stat(ancestor).st_mode & stat.S_ISVTX
+        )
+        inner = os.path.join(ancestor, "private")
+        os.mkdir(inner)
+        os.chmod(inner, 0o700)
+        state_path = os.path.join(inner, "roster-state.json")
+        store = RosterStateStore.create(state_path, self.roster)
+        store.close()
+        reopened = RosterStateStore.open(state_path)
+        self.assertEqual(reopened.epoch, 0)
+        reopened.close()
 
     def test_private_0700_dir_still_works(self):
         os.chmod(self.state_dir, 0o700)

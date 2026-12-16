@@ -6,6 +6,40 @@ contract exists, and no real funds have ever been involved. Dates
 are commit dates; details live in the linked documents and in git
 history.
 
+## 2026-12-16 — Post-v1.0 hardening: ancestor-directory resistance for durable roster state
+
+- The ancestor limit recorded in the entry below is narrowed
+  in code: `check_state_directory` now walks the resolved
+  parent path up to the filesystem root and refuses if the
+  parent *or any ancestor* directory is writable by group or
+  others without the sticky bit. A writable non-sticky
+  ancestor would have let another local user rename the
+  whole private (0700) state directory aside and substitute
+  their own tree, defeating the mode-0600 files and the
+  owner lock one level up. A sticky writable directory
+  (1777, like `/tmp`) remains allowed at any level -- only
+  an entry's owner may unlink/rename it there -- and mode
+  0700 for the state directory under user-only-writable
+  ancestors remains the recommendation. The check runs
+  before ownership is taken and again on every write-lock
+  acquisition, refusals leave every file byte-identical, and
+  fixing the ancestor mode restores the legitimate flow.
+  `endpoint=None` in-memory behavior is unchanged. 3 new
+  tests with real filesystem operations (frost suite 351):
+  writable non-sticky ancestor (0770/0777) refused on create
+  for store and anchor with nothing created, refused on open
+  byte-identical, sticky writable ancestor allowed. Honest
+  limits: flock stays advisory (cooperating processes only;
+  direct edits or lock-file deletion/replacement by the same
+  user and NFS/multi-host sharing are not excluded);
+  directory ownership is still not compared with the process
+  user, check-then-use races between checks remain, name
+  confidentiality/squatting in a sticky shared directory
+  remains, and a stale hard link/copy left behind by an
+  atomic-replace write is still indistinguishable from a
+  restored backup -- the monotonic anchor / external genesis
+  pin is the defense, as before.
+
 ## 2026-12-16 — Post-v1.0 hardening: filesystem aliasing/replacement resistance for durable roster state
 
 - The advisory-lock limits recorded in the entry below are

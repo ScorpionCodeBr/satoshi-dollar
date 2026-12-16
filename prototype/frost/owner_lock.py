@@ -47,17 +47,22 @@ Semantics, deliberately narrow:
   existing state file, owner-lock file, or short write-lock
   file whose ``st_nlink`` is not exactly 1 refuses (checked
   with ``fstat`` on the opened descriptor, so the file checked
-  is the file used). Likewise a parent directory writable by
-  group or others *without* the sticky bit refuses: any local
-  user with that write access could unlink and replace the
-  mode-0600 state and lock files despite their permissions,
-  defeating the exclusion without ever holding the lock. A
-  sticky writable directory (mode 1777, like ``/tmp``) stays
-  allowed, because the sticky bit restricts unlink/rename of
-  a file to its owner (and the directory owner), so another
-  local user cannot replace files this process owns there.
-  Mode 0700 (or any mode not writable by group/others) remains
-  the recommendation; the check is the floor, not the goal.
+  is the file used). Likewise a parent *or ancestor* directory
+  writable by group or others *without* the sticky bit
+  refuses: any local user with write access to the parent
+  could unlink and replace the mode-0600 state and lock files
+  despite their permissions, and write access to any ancestor
+  lets them rename the whole state directory aside and
+  substitute their own tree -- either way defeating the
+  exclusion without ever holding the lock. The chain is
+  walked on the resolved parent path up to the filesystem
+  root. A sticky writable directory (mode 1777, like
+  ``/tmp``) stays allowed at any level, because the sticky
+  bit restricts unlink/rename of an entry to its owner (and
+  the directory owner), so another local user cannot replace
+  entries this process owns there. Mode 0700 (or any mode not
+  writable by group/others) remains the recommendation; the
+  check is the floor, not the goal.
 - A forked child does not inherit ownership: the registry
   records the holding pid, a child that tries to acquire sees
   the inherited entry, drops its inherited descriptor copy
@@ -79,16 +84,19 @@ copy: a hard link (or plain copy) made earlier and then left
 behind when an atomic-replace write moves the state path to a
 new inode is a stale-but-valid file under another name, which
 only the monotonic anchor / external genesis pin can catch,
-exactly like a restored backup. Only the immediate parent
-directory is checked: a writable non-sticky *ancestor*
-directory still lets another local user rename the whole
-state directory aside and substitute its own, directory
-ownership is not compared with the process user, and a sticky
-shared directory still exposes file names and lets others
-squat on not-yet-created state/lock names (denial of service,
-not silent substitution). The state directory and its
-ancestors therefore remain part of the trusted computing
-base, for confidentiality of names as well as integrity, as
+exactly like a restored backup. The directory
+chain is checked at open/create and again on every write-lock
+acquisition, but check-then-use races remain (a directory
+made writable, or the tree renamed, between the check and the
+use is caught at the next check, not retroactively),
+directory ownership is not compared with the process user --
+a directory owned by another user who can therefore change
+its mode or, in a sticky directory, unlink entries in it is
+still trusted -- and a sticky shared directory still exposes
+file names and lets others squat on not-yet-created
+state/lock names (denial of service, not silent
+substitution). Directory ownership and name confidentiality
+therefore remain part of the trusted computing base, as
 documented in ``roster_state.py``. It is an exclusion
 mechanism for honest concurrent operators -- the split-brain
 accident -- not a security boundary against a hostile writer
@@ -129,7 +137,7 @@ class OwnerLockError(ValueError):
     owner lock itself could not be held safely (no ``fcntl``,
     a symlink or non-regular lock path, a missing directory,
     a hard-linked state/lock file, or a group/other-writable
-    non-sticky parent directory). Nothing was read or written.
+    non-sticky parent or ancestor directory). Nothing was read or written.
     """
 
 
@@ -160,52 +168,90 @@ def refuse_hard_linked(info, path, description):
 
 
 def check_state_directory(state_path, description):
-    """Refuse an unsafe parent directory for durable state.
+    """Refuse an unsafe directory chain for durable state.
 
-    The parent must exist and must not be writable by group or
-    others unless it has the sticky bit: in a writable
-    non-sticky directory another local user can unlink and
-    replace the mode-0600 state/lock files despite their
-    permissions. Sticky writable directories (1777, like
-    ``/tmp``) are allowed because only a file's owner (or the
-    directory owner) may unlink/rename it there. Checked via
-    ``fstat`` on an opened directory descriptor so the
+    The parent directory must exist, and neither it nor any
+    ancestor directory up to the filesystem root may be
+    writable by group or others unless it has the sticky bit:
+    in a writable non-sticky parent another local user can
+    unlink and replace the mode-0600 state/lock files despite
+    their permissions, and in a writable non-sticky ancestor
+    they can rename the whole state directory aside and
+    substitute their own tree, which defeats the same
+    exclusion one level up. Sticky writable directories
+    (1777, like ``/tmp``) are allowed at any level because
+    only an entry's owner (or the directory owner) may
+    unlink/rename it there. The chain is walked on the
+    resolved (symlink-free) parent path, each directory
+    checked via ``fstat`` on an opened descriptor so the
     directory checked is the one the path resolves into.
-    Ancestor directories and directory ownership are not
-    checked (module docstring: they remain in the TCB).
+    Directory ownership is still not compared with the
+    process user (module docstring: it remains in the TCB).
     """
     parent = os.path.dirname(state_path) or "."
+    resolved_parent = os.path.realpath(parent)
+    chain = []
+    current = resolved_parent
+    while True:
+        chain.append(current)
+        ancestor = os.path.dirname(current)
+        if ancestor == current:
+            break
+        current = ancestor
     flags = os.O_RDONLY | getattr(os, "O_DIRECTORY", 0)
-    try:
-        fd = os.open(parent, flags)
-    except OSError as exc:
-        raise OwnerLockError(
-            f"{description} directory {parent!r} does not "
-            "exist or cannot be opened; create it (mode 0700 "
-            f"recommended) before creating a {description} -- "
-            f"the store does not create directories implicitly "
-            f"({exc})"
-        ) from exc
-    try:
-        info = os.fstat(fd)
-    finally:
-        os.close(fd)
-    if not stat.S_ISDIR(info.st_mode):
-        raise OwnerLockError(
-            f"{description} directory {parent!r} is not a "
-            "directory; refusing"
-        )
-    if info.st_mode & 0o022 and not info.st_mode & stat.S_ISVTX:
-        raise OwnerLockError(
-            f"{description} directory {parent!r} is writable "
-            f"by group or others (mode "
-            f"{stat.S_IMODE(info.st_mode):04o}) without the "
-            "sticky bit; refusing -- another local user could "
-            "unlink and replace the state and lock files "
-            "despite their mode 0600. Use a directory only "
-            "this user can write (mode 0700 recommended), or "
-            "a sticky shared directory (mode 1777)"
-        )
+    for index, directory in enumerate(chain):
+        try:
+            fd = os.open(directory, flags)
+        except OSError as exc:
+            if index == 0:
+                raise OwnerLockError(
+                    f"{description} directory {parent!r} does "
+                    "not exist or cannot be opened; create it "
+                    "(mode 0700 recommended) before creating a "
+                    f"{description} -- the store does not "
+                    f"create directories implicitly ({exc})"
+                ) from exc
+            raise OwnerLockError(
+                f"{description} ancestor directory "
+                f"{directory!r} cannot be opened to verify it "
+                f"is safe for durable state ({exc}); refusing"
+            ) from exc
+        try:
+            info = os.fstat(fd)
+        finally:
+            os.close(fd)
+        if not stat.S_ISDIR(info.st_mode):
+            raise OwnerLockError(
+                f"{description} directory {directory!r} is not "
+                "a directory; refusing"
+            )
+        if info.st_mode & 0o022 and not info.st_mode & stat.S_ISVTX:
+            if index == 0:
+                raise OwnerLockError(
+                    f"{description} directory {parent!r} is "
+                    "writable by group or others (mode "
+                    f"{stat.S_IMODE(info.st_mode):04o}) without "
+                    "the sticky bit; refusing -- another local "
+                    "user could unlink and replace the state "
+                    "and lock files despite their mode 0600. "
+                    "Use a directory only this user can write "
+                    "(mode 0700 recommended), or a sticky "
+                    "shared directory (mode 1777)"
+                )
+            raise OwnerLockError(
+                f"{description} ancestor directory "
+                f"{directory!r} is writable by group or "
+                f"others (mode "
+                f"{stat.S_IMODE(info.st_mode):04o}) without "
+                "the sticky bit; refusing -- another local "
+                "user could rename the state directory aside "
+                "and substitute their own tree despite the "
+                "mode-0600 state and lock files. Keep durable "
+                "state under ancestors only this user can "
+                "write (mode 0700 recommended for the state "
+                "directory itself), or under a sticky shared "
+                "directory (mode 1777)"
+            )
 
 
 def _check_existing_state_file(state_path, description):
