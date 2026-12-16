@@ -928,14 +928,32 @@ only the tier key, and checks `s*G == T(m)`; a relabelled tier,
 wrong step, or tampered `R`/`s` rejects. The fallback outcome
 records `cet_locktime = maturity_at + 72h` (§5.5), enforced by the
 fallback CET's `nLockTime`, not by the signature; the stress tier
-remains a booking/policy rule, not an L1 gate (§5.1). It is still
-an in-process prototype — collected shares and nonce pairs in one
-process, durable burns only via the opt-in store above, custom
-unaudited crypto — and it is not wired into Phase 1 signing. (The §5.1
-session coordinator coordinates a generic FROST signing session
-over wire bytes; the outcome announcement/burn state above is not
-yet carried by it; the authenticated transport of §5.1 is
-emulated-relay only and does not yet carry outcome state.)
+remains a booking/policy rule, not an L1 gate (§5.1). The distributed
+form is now wired over the §5.1 authenticated channels (recorded
+2026-12-15, `AuthenticatedOutcomeCoordinator` /
+`AuthenticatedOutcomeParticipant` in
+`prototype/frost/auth_transport.py`): each designated signer holds
+only its own share and per-step nonce pairs and publishes only
+commitments, the coordinator (public data only, no share or nonce
+pair) aggregates the identical announcement, every designated
+participant independently verifies the price evidence (tier match,
+v2 verification, `default` refused, step derivation) before
+burning its step — durably first with its opt-in per-signer burn
+store — and partials travel only on handshake-authenticated
+channels with sender identity from the handshake, verified on
+receipt with identifiable abort; identical re-release,
+conflicting-outcome refusal, and burned-step-never-re-signs hold
+per participant, and the outcome is byte-identical to the
+in-process signer's for the same announcement, evidence, and nonce
+pairs. Honest limits: the in-process signer over collected shares
+remains the local path; the transport is emulated-relay only (no
+sockets/TLS/Noise, custom unaudited composition, identity
+provisioning/rotation/revocation is deployment work, the
+coordinator is liveness only); burns are durable only via the
+opt-in store above; the signing request carries the policy inputs
+each participant verifies evidence against, which a deployment
+participant must check against its own authoritative vault state
+and wall clock; and it is not wired into Phase 1 signing.
 
 ### 5.4 Circuit breaker (automatic, no human in the loop)
 

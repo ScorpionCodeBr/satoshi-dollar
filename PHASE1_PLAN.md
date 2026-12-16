@@ -2334,17 +2334,31 @@ channel, only selected signers get registered channels, the
 coordinator cannot substitute or forge a partial for a signer who
 did not send it, and the result is byte-identical to the
 in-process collected-setup signer for the same fields and nonce
-pairs).
+pairs; and threshold outcome signing wired over the same channels
+-- each designated signer holds only its own share and per-step
+nonce pairs and publishes only commitments, the coordinator
+(public data only) aggregates the identical announcement, every
+designated participant independently verifies the price evidence
+before burning its step (durably first with its opt-in per-signer
+burn store), partials are verified on receipt with identifiable
+abort, identical re-release and conflicting-outcome refusal hold
+per participant, and the outcome is byte-identical to the
+in-process signer's for the same announcement, evidence, and
+nonce pairs).
 Spec: DLC_ORACLE_SPEC.md §5.1/§5.3. Honest limits
 recorded there and in `prototype/frost/README.md`: designated-set
 outcome liveness (only the announced `t` signers can sign a tier's
 outcome), durable outcome burns only via the opt-in burn store
-(in-memory otherwise) and in-memory session state, authenticated transport
+(per-announcement in-process, per-signer in the outcome adapter;
+in-memory otherwise) and in-memory session state, outcome policy
+inputs carried by the signing request (a deployment participant
+must check them against its own authoritative state), authenticated transport
 only over an emulated in-memory relay — no real network deployment
 (no sockets/TLS/Noise), identity-key provisioning/rotation/revocation
-is deployment work (both coordinators are single
-points for liveness, not safety — they cannot forge or decrypt,
-but can stall or censor a session; a false bad-share claim in the
+is deployment work (the coordinators are single
+points for liveness, not safety — they cannot forge, substitute
+a partial/outcome, or decrypt, but can stall or censor a session;
+a false bad-share claim in the
 DKG remains unadjudicated), custom
 unaudited crypto, stress tier as booking/policy rule, fallback
 locktime enforced by the CET `nLockTime`. Nothing is deployed, no

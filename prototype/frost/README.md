@@ -73,7 +73,14 @@ attestation: `s*G == R + e*P == T(m)` (spec §4.2/§5.3, tested).
   closed. Announcement
   derivation uses Jacobian coordinates for public point arithmetic
   (cross-checked against `bip340.py`); signing still runs through
-  `frost.Signer`/`frost.aggregate`.
+  `frost.Signer`/`frost.aggregate`. The share-independent pieces
+  are shared with the distributed outcome adapter in
+  `auth_transport.py`: `build_outcome_announcement` (announcement
+  derivation from public commitments only),
+  `verified_outcome_evidence_or_refuse` (the evidence gate every
+  signer runs before burning), `assemble_outcome_v2` (the outcome
+  dict), and `OutcomeBurnRecord` (one signer's burn/release
+  record, same opt-in durable store).
 - `coordinator.py` — transport-agnostic signing-session coordination:
   a strict canonical wire codec (sorted-key JSON bytes; duplicate
   keys, unknown fields, floats, bad hex, trailing data, and any
@@ -187,7 +194,42 @@ attestation: `s*G == R + e*P == T(m)` (spec §4.2/§5.3, tested).
   hash and selected set and verifies under the pinned tier key.
   The selected set is fixed per session (any-`t`-of-7 flexibility
   in choosing it, recovery by fresh session with fresh nonce
-  pairs); outcome signing's designated announced set is unchanged.
+  pairs); and an outcome adapter
+  (`AuthenticatedOutcomeCoordinator` /
+  `AuthenticatedOutcomeParticipant`) that wires threshold outcome
+  signing over the same channels: each designated signer holds
+  only its own share and its own per-step nonce pairs and
+  publishes only commitments, the coordinator (public data only,
+  no share and no nonce pair) aggregates them into the identical
+  announcement the in-process creator derives for the same pairs,
+  and each participant accepts the announcement only after
+  rebuilding it from its commitments (`R_m`/`T(m)` recomputed for
+  every step) and checking its own commitments. The signing
+  request carries the price evidence plus the policy inputs
+  (breaker/maturity/quorum/`now`; tier keys stay pinned at
+  construction), and every designated participant independently
+  runs the exact `verified_outcome_evidence_or_refuse` gate (tier
+  match, `verify_attestation_v2`, `default` refused, step
+  derivation) before burning or signing, so unverified evidence
+  burns nothing. A participant burns its step before producing
+  its partial (durably first with its opt-in per-signer burn
+  store), pins the first outcome it partials for, and never
+  re-signs a burned step: an identical re-request after release
+  re-releases the recorded outcome byte-identically without
+  re-signing, a conflicting outcome is refused, and a
+  burned-but-unreleased step never signs again. Only designated
+  signers get registered channels, sender attribution is
+  `channel.peer_id`, the coordinator verifies each partial on
+  receipt (invalid partial or equivocation aborts naming the
+  signer), and the completed outcome is assembled and
+  self-verified through `verify_outcome_v2` before release,
+  byte-identical to the in-process signer's for the same
+  announcement, evidence, and nonce pairs. Outcome wire messages
+  are strict canonical JSON binding session, tier, group key,
+  announcement fingerprint, step, and outcome message, so frames
+  cannot be replayed across announcements, steps, or sessions.
+  The designated announced set and its liveness tradeoff are
+  unchanged.
 - `tests/test_frost.py` — unittest suite (thresholds and subsets,
   tier separation, forged 4-of-5 aggregate, tampered partial/share,
   swapped commitment, nonce-reuse refusal, deterministic vector,
@@ -296,6 +338,32 @@ attestation: `s*G == R + e*P == T(m)` (spec §4.2/§5.3, tested).
   completion rejected; equivocating round 1 over an authenticated
   channel aborting naming the participant; adapter constructor and
   unestablished-channel validation failing closed).
+- `tests/test_auth_outcome_transport.py` — outcome-signing-over-
+  authenticated-channels suite (full normal 5-of-7 announcement
+  and outcome round driven only through authenticated channels
+  over the emulated relay, announcement and outcome byte-identical
+  to the in-process collected-setup path for the same nonce pairs
+  and accepted by the unchanged verifier; structural proof the
+  coordinator holds no share/nonce pair and each participant only
+  its own; an impersonator with an unpinned key and one with
+  another participant's roster key claiming a designated signer,
+  authenticated non-designated peers, and a forged coordinator all
+  refused without disturbing the session or burning anything; an
+  authenticated signer claiming another signer's id in a partial
+  rejected because sender identity comes from the handshake, an
+  invalid partial aborting naming its signer, and a bogus
+  substituted result refused by the participant; relay
+  duplication/tamper/drop/hold/reorder of commitment,
+  announcement, request, and partial frames failing closed with
+  honest retransmission recovering; default/wrong-tier/stale
+  evidence and a coordinator-claimed step refused at the
+  participant with nothing burned, then the honest request
+  signing; identical re-release byte-identical and conflicting
+  outcomes refused at both sides; a burned-but-unreleased step
+  never re-signing, including across a restart with the
+  per-participant durable burn store; announcement equivocation
+  aborting and a substituted announcement refused; adapter
+  constructor and strict wire-codec validation failing closed).
 
 Run: `python3 -m unittest discover -s prototype/frost/tests -v`
 (from the repo root; the pure-Python affine arithmetic is slow, so
@@ -396,8 +464,9 @@ tests; the defaults are secure randomness.
   transcript-signing handshake, and sequenced encrypt-then-MAC
   channels whose sender id comes from the handshake, proven
   end-to-end on a full signing session, a full normal 5-of-7 DKG,
-  and a full normal 5-of-7 attestation v2 evidence round through
-  an adversarial emulated relay. But the network is
+  a full normal 5-of-7 attestation v2 evidence round, and a full
+  normal 5-of-7 outcome announcement/signing round through an
+  adversarial emulated relay. But the network is
   emulated in-memory — no
   sockets, TLS, or Noise, no framing/retransmission/timeout or
   connection management between machines — and the composition is
@@ -411,13 +480,18 @@ tests; the defaults are secure randomness.
   `coordinator.py` and `dkg_transport.py` themselves still trust
   the authenticated sender id they are handed — the adapters are
   what make that id handshake-derived instead of caller-asserted.
-  Both coordinators are single points for liveness, not safety: the
-  signing coordinator holds only public data and partials, never
-  shares or nonce secrets, so it cannot forge a signature, and the
-  DKG coordinator holds public round 1 data and share wire hashes,
-  never a transport secret, share, or polynomial, so it cannot
-  decrypt a share or forge a contribution; either can stall or
-  censor a session. Participants must verify the round-2 digest and
+  All coordinators are single points for liveness, not safety: the
+  signing and outcome coordinators hold only public data and
+  partials, never shares or nonce secrets, so they cannot forge a
+  signature, a partial, or an outcome, and the DKG coordinator
+  holds public round 1 data and share wire hashes, never a
+  transport secret, share, or polynomial, so it cannot decrypt a
+  share or forge a contribution; any of them can stall or censor
+  a session. The outcome signing request carries the policy
+  inputs each participant verifies evidence against; a deployment
+  participant must check them against its own authoritative vault
+  state and wall clock rather than trusting the coordinator's
+  values. Participants must verify the round-2 digest and
   their own published commitment before signing, and the DKG
   transcript (including their own published commitment) before
   producing shares (the participant endpoints do), and recovery
@@ -437,8 +511,9 @@ tests; the defaults are secure randomness.
   network / custom-composition / identity-provisioning limit above.
   A verified v2 attestation still unlocks no CET by itself: the
   outcome attestation (`outcome_v2.py`) is a separate signed
-  object, and its designated-set liveness tradeoff is unchanged by
-  the evidence wiring. The verifier also judges
+  object, now also wired over the same channels by the outcome
+  adapter, and its designated-set liveness tradeoff is unchanged
+  by either wiring. The verifier also judges
   freshness/breaker/maturity/quorum against caller-supplied state
   and checks the price domain only when `P0` is supplied; it does
   not fetch prices or recompute the TWAP.
@@ -451,17 +526,23 @@ tests; the defaults are secure randomness.
   designated signer strands that tier's grid (another tier's grid
   or the refund path remains). Production must choose between this
   liveness trade, subset-indexed announcements/CET grids, or another
-  threshold-DLC construction. The state object still holds every
-  designated signer's nonce pairs in one process (a deployment keeps
-  each pair with its own oracle). Burns are durable only when the
-  caller opts into the per-announcement burn store
-  (`burn_store_path` / `restore_outcome_v2_state`): then the nonce
+  threshold-DLC construction. The in-process state object still
+  holds every designated signer's nonce pairs in one process; the
+  outcome adapter in `auth_transport.py` is the distributed path
+  (each designated signer holds only its own share and pairs, the
+  coordinator only public data), subject to every emulated-network
+  / custom-composition / identity-provisioning limit above. Burns
+  are durable only when the caller opts into the burn store
+  (per-announcement in-process, per-signer in the adapter;
+  `burn_store_path` / `restore_outcome_v2_state`): then the nonce
   burn is fsynced before any partial exists, the release record is
   fsynced before the outcome is returned, racing signers serialize
   on an advisory lock, and a restart re-releases byte-identically,
   refuses conflicting outcomes, and keeps a step burned without a
   release burned. Without the store, burns are in-memory only and a
-  restart forgets them. Remaining honest limits of the store: its
+  restart forgets them -- in the adapter that means a restarted
+  participant must never be re-supplied the same nonce pairs
+  without its burn record. Remaining honest limits of the store: its
   checksum is tamper detection, not authentication — a writer who
   recomputes it, or restores an older valid store file, can roll
   burns back undetectably from the file alone (the generation

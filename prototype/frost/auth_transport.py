@@ -125,9 +125,48 @@ instead of assumed:
   set semantics): price evidence keeps any-``t``-of-7 flexibility
   in choosing the set per session, but a stalled session recovers
   as a fresh session with a possibly different set and fresh nonce
-  pairs, never an in-session subset fallback. This changes nothing
-  about outcome signing: its designated announced set and liveness
-  tradeoff (``outcome_v2.py``) are unchanged.
+  pairs, never an in-session subset fallback.
+- **Outcome-signing adapter.** ``AuthenticatedOutcomeCoordinator``
+  and ``AuthenticatedOutcomeParticipant`` wire the threshold
+  outcome attestation (``outcome_v2.py``, spec sections 4.2/5.3)
+  over the same channels, replacing the collected-setup in-process
+  path for distributed signing. Announcement: each designated
+  signer generates its own per-step nonce pairs, holds only its
+  own share and pairs, and publishes only commitments on its own
+  authenticated channel; the coordinator (public data only, no
+  share and no nonce pair) aggregates them through
+  ``outcome_v2.build_outcome_announcement`` into the identical
+  ``OutcomeAnnouncement`` the in-process creator derives for the
+  same pairs, and each participant accepts the announcement only
+  after rebuilding it from its commitments (``R_m``/``T(m)``
+  recomputed for every step) and checking its own commitments.
+  Signing: the coordinator sends the price evidence plus the
+  policy inputs (breaker, maturity, quorum, ``now``; tier keys
+  stay pinned at construction, never wire-supplied) and every
+  designated participant independently runs the exact
+  ``outcome_v2.verified_outcome_evidence_or_refuse`` gate -- tier
+  match, ``verify_attestation_v2``, ``default`` refused, step
+  derivation -- before burning or signing, so unverified evidence
+  burns nothing. A participant burns its step (durably first,
+  when its opt-in per-signer burn store is configured) before
+  producing its partial, pins the first outcome it partials for,
+  and never re-signs a burned step: an identical re-request after
+  release re-releases the recorded outcome byte-identically
+  without re-signing, a conflicting outcome is refused, and a
+  burned-but-unreleased step never signs again. Only designated
+  signers get registered channels; sender attribution is
+  ``channel.peer_id``, never the wire-claimed signer id; the
+  coordinator verifies each partial against that signer's
+  verification share on receipt (invalid partial or equivocation
+  aborts naming the signer), aggregates, and self-verifies
+  through ``verify_outcome_v2`` before releasing a result that is
+  byte-identical to the in-process signer's for the same
+  announcement, evidence, and nonce pairs. Wire messages are
+  strict canonical JSON binding session, tier, group key,
+  announcement fingerprint, step, and outcome message, so frames
+  cannot be replayed across announcements, steps, or sessions.
+  The designated announced set and its liveness tradeoff are
+  unchanged: only the announced ``t`` signers can sign.
 
 Honest limits: this is a custom, unaudited crypto composition
 (ephemeral secp256k1 ECDH reusing ``frost.bip340`` point arithmetic,
@@ -151,8 +190,17 @@ coordinator holds public round 1 data, share wire hashes, and its
 own identity/channel keys, but no transport secret, share, or
 polynomial, so it cannot decrypt a share or forge a contribution,
 and its completion still means shares were submitted, not that
-recipients accepted them. Any of them can stall or censor a
-session.
+recipients accepted them; the outcome coordinator holds public
+announcement data, evidence, and partials, but no share or nonce
+pair, so it cannot forge a partial or an outcome, and each
+designated participant's burns are durable only when it opts into
+its per-signer burn store (in-memory otherwise, with the store's
+checksum/rollback limits from ``outcome_v2.py``). The outcome
+signing request carries the policy inputs the participant verifies
+evidence against; a deployment participant must check them against
+its own authoritative vault state and wall clock rather than
+trusting the coordinator's values. Any coordinator can stall or
+censor a session.
 There is still no complaint/disqualification round: wiring the DKG
 over authenticated channels attributes a bad-share claim to an
 authenticated reporter, but the claim itself remains unadjudicated
@@ -165,8 +213,10 @@ Signet/test design only -- no mainnet keys, no real funds, no token.
 
 from __future__ import annotations
 
+import copy
 import hashlib
 import hmac
+import json
 import secrets
 from dataclasses import dataclass, field
 
@@ -174,6 +224,7 @@ import attestation_v2
 import coordinator
 import dkg_transport
 import frost
+import outcome_v2
 
 _bip340 = frost.bip340
 _N = frost._N
@@ -197,6 +248,15 @@ __all__ = [
     "AuthenticatedDkgParticipant",
     "AuthenticatedEvidenceCoordinator",
     "AuthenticatedEvidenceParticipant",
+    "AuthenticatedOutcomeCoordinator",
+    "AuthenticatedOutcomeParticipant",
+    "encode_outcome_announcement_commitments",
+    "encode_outcome_announcement",
+    "encode_outcome_signing_request",
+    "encode_outcome_partial",
+    "encode_outcome_re_release",
+    "encode_outcome_result",
+    "decode_outcome_message",
     "COORDINATOR_ID",
     "MAX_PLAINTEXT_BYTES",
 ]
@@ -2703,3 +2763,2024 @@ class AuthenticatedEvidenceParticipant:
         self._attestation = attestation
         self._accepted_result_wire = bytes(wire)
         return _copy_attestation(attestation)
+
+
+# ---------------------------------------------------------------------------
+# Outcome-signing adapter (outcome_v2.py over authenticated channels).
+#
+# Wire codec first: strict canonical JSON, mirroring coordinator.py.
+# Every message binds version, type, session id, tier, and group
+# pubkey; signing-phase messages additionally bind the announcement
+# fingerprint, CET step, and outcome message, so a frame cannot be
+# replayed across announcements, steps, or sessions even if it is
+# re-framed on a fresh channel. Decoding fails closed on duplicate
+# keys, unknown/missing fields, floats, booleans where integers
+# belong, bad or uppercase hex, out-of-bounds values, trailing
+# data, and any non-canonical encoding.
+# ---------------------------------------------------------------------------
+
+_OUTCOME_WIRE_VERSION = 1
+_TYPE_OUTCOME_COMMITMENTS = "outcome_announcement_commitments"
+_TYPE_OUTCOME_ANNOUNCEMENT = "outcome_announcement"
+_TYPE_OUTCOME_REQUEST = "outcome_signing_request"
+_TYPE_OUTCOME_PARTIAL = "outcome_partial"
+_TYPE_OUTCOME_RE_RELEASE = "outcome_re_release"
+_TYPE_OUTCOME_RESULT = "outcome_result"
+
+_OUTCOME_COMMON_FIELDS = {
+    "version", "type", "session_id", "tier", "group_pubkey", "payload",
+}
+_OUTCOME_FIELDS_BY_TYPE = {
+    _TYPE_OUTCOME_COMMITMENTS: _OUTCOME_COMMON_FIELDS | {"signer_id"},
+    _TYPE_OUTCOME_ANNOUNCEMENT: _OUTCOME_COMMON_FIELDS,
+    _TYPE_OUTCOME_REQUEST: _OUTCOME_COMMON_FIELDS,
+    _TYPE_OUTCOME_PARTIAL: _OUTCOME_COMMON_FIELDS | {"signer_id"},
+    _TYPE_OUTCOME_RE_RELEASE: _OUTCOME_COMMON_FIELDS | {"signer_id"},
+    _TYPE_OUTCOME_RESULT: _OUTCOME_COMMON_FIELDS,
+}
+_OUTCOME_PAYLOAD_FIELDS_BY_TYPE = {
+    _TYPE_OUTCOME_COMMITMENTS: {
+        "vault_id", "p0_usd_cents", "signer_ids", "steps",
+        "commitments",
+    },
+    _TYPE_OUTCOME_ANNOUNCEMENT: {
+        "announcement", "announcement_fingerprint",
+    },
+    _TYPE_OUTCOME_REQUEST: {
+        "announcement_fingerprint", "signer_ids", "evidence",
+        "breaker_active", "maturity_at", "quorum_reached_within_24h",
+        "now", "cet_step", "attested_price_usd_cents",
+        "outcome_message",
+    },
+    _TYPE_OUTCOME_PARTIAL: {
+        "announcement_fingerprint", "cet_step", "outcome_message",
+        "value",
+    },
+    _TYPE_OUTCOME_RE_RELEASE: {
+        "announcement_fingerprint", "cet_step", "outcome_message",
+        "outcome",
+    },
+    _TYPE_OUTCOME_RESULT: {
+        "announcement_fingerprint", "cet_step", "outcome_message",
+        "outcome",
+    },
+}
+_EVIDENCE_WIRE_FIELDS = {
+    "version", "oracle_set_id", "vault_id", "attestation_type",
+    "threshold_tier", "price_usd_cents", "twap_window_seconds",
+    "twap_start", "twap_end", "sources", "signature",
+}
+_OUTCOME_DICT_FIELDS = {
+    "version", "oracle_set_id", "threshold_tier", "vault_id",
+    "p0_usd_cents", "attested_price_usd_cents", "cet_step",
+    "price_bps", "grid_price_usd_cents", "outcome_message",
+    "group_nonce", "adaptor_point", "signer_ids", "cet_locktime",
+    "signature", "adaptation_secret",
+}
+_OUTCOME_HEX_DIGITS = frozenset("0123456789abcdef")
+_MAX_WIRE_TIMESTAMP = 2**63 - 1
+_MAX_WIRE_CENTS = 2**64 - 1
+
+
+def _outcome_check_hex(value, byte_length, what):
+    if (
+        not isinstance(value, str)
+        or len(value) != 2 * byte_length
+        or any(char not in _OUTCOME_HEX_DIGITS for char in value)
+    ):
+        raise coordinator.WireError(
+            f"{what} must be {2 * byte_length} lowercase hex characters"
+        )
+    return value
+
+
+def _outcome_check_int(value, what, low, high):
+    if not _is_int(value) or not low <= value <= high:
+        raise coordinator.WireError(
+            f"{what} must be an integer in [{low}, {high}]"
+        )
+    return value
+
+
+def _outcome_check_signer_ids(value, what="signer_ids"):
+    if not isinstance(value, list) or not 1 <= len(value) <= frost.ORACLE_COUNT:
+        raise coordinator.WireError(
+            f"{what} must be a list of 1..{frost.ORACLE_COUNT} signer ids"
+        )
+    for signer_id in value:
+        _outcome_check_int(
+            signer_id, f"{what} entry", 1, frost.ORACLE_COUNT
+        )
+    if value != sorted(value) or len(set(value)) != len(value):
+        raise coordinator.WireError(
+            f"{what} must be sorted and distinct"
+        )
+    return value
+
+
+def _outcome_check_steps(value):
+    if not isinstance(value, list) or not 1 <= len(value) <= outcome_v2.CET_COUNT:
+        raise coordinator.WireError(
+            f"steps must be a list of 1..{outcome_v2.CET_COUNT} CET steps"
+        )
+    for step in value:
+        _outcome_check_int(step, "steps entry", 0, outcome_v2.CET_COUNT - 1)
+    if value != sorted(value) or len(set(value)) != len(value):
+        raise coordinator.WireError("steps must be sorted and distinct")
+    return value
+
+
+def _validate_evidence_wire(evidence):
+    """Strict shape of a signed attestation v2 dict on the wire.
+
+    Shape only: policy, tier, vault, price domain, and signature
+    are judged by ``verify_attestation_v2`` through the outcome
+    evidence gate, never by the codec.
+    """
+    if not isinstance(evidence, dict) or set(evidence) != _EVIDENCE_WIRE_FIELDS:
+        raise coordinator.WireError(
+            "evidence fields must be exactly the attestation v2 field set"
+        )
+    _outcome_check_int(evidence["version"], "evidence version", 2, 2)
+    _outcome_check_hex(evidence["oracle_set_id"], 32, "evidence oracle_set_id")
+    _outcome_check_hex(evidence["vault_id"], 32, "evidence vault_id")
+    for field in ("attestation_type", "threshold_tier"):
+        value = evidence[field]
+        if (
+            not isinstance(value, str)
+            or not 1 <= len(value) <= 32
+            or any(not 33 <= ord(char) <= 126 for char in value)
+        ):
+            raise coordinator.WireError(
+                f"evidence {field} must be a short printable string"
+            )
+    _outcome_check_int(
+        evidence["price_usd_cents"], "evidence price_usd_cents",
+        1, _MAX_WIRE_CENTS,
+    )
+    _outcome_check_int(
+        evidence["twap_window_seconds"], "evidence twap_window_seconds",
+        1, 86_400,
+    )
+    _outcome_check_int(
+        evidence["twap_start"], "evidence twap_start", 0, _MAX_WIRE_TIMESTAMP
+    )
+    _outcome_check_int(
+        evidence["twap_end"], "evidence twap_end", 0, _MAX_WIRE_TIMESTAMP
+    )
+    sources = evidence["sources"]
+    if not isinstance(sources, list) or not 1 <= len(sources) <= 16:
+        raise coordinator.WireError("evidence sources must be a short list")
+    for source in sources:
+        if (
+            not isinstance(source, str)
+            or not 1 <= len(source) <= 64
+            or any(not 33 <= ord(char) <= 126 for char in source)
+        ):
+            raise coordinator.WireError(
+                "evidence sources must be short printable strings"
+            )
+    if sources != sorted(sources) or len(set(sources)) != len(sources):
+        raise coordinator.WireError(
+            "evidence sources must be sorted and distinct (canonical form)"
+        )
+    _outcome_check_hex(evidence["signature"], 64, "evidence signature")
+    return evidence
+
+
+def _validate_outcome_dict_wire(outcome):
+    """Strict shape of an outcome dict on the wire (shape only)."""
+    if not isinstance(outcome, dict) or set(outcome) != _OUTCOME_DICT_FIELDS:
+        raise coordinator.WireError(
+            "outcome fields must be exactly the attested field set"
+        )
+    _outcome_check_int(outcome["version"], "outcome version", 2, 2)
+    _outcome_check_hex(outcome["oracle_set_id"], 32, "outcome oracle_set_id")
+    if outcome["threshold_tier"] not in frost.TIER_THRESHOLDS:
+        raise coordinator.WireError("outcome threshold_tier is unknown")
+    _outcome_check_hex(outcome["vault_id"], 32, "outcome vault_id")
+    _outcome_check_int(
+        outcome["p0_usd_cents"], "outcome p0_usd_cents", 1, _MAX_WIRE_CENTS
+    )
+    _outcome_check_int(
+        outcome["attested_price_usd_cents"],
+        "outcome attested_price_usd_cents", 1, _MAX_WIRE_CENTS,
+    )
+    _outcome_check_int(
+        outcome["cet_step"], "outcome cet_step", 0, outcome_v2.CET_COUNT - 1
+    )
+    _outcome_check_int(
+        outcome["price_bps"], "outcome price_bps",
+        outcome_v2.RANGE_MIN_BPS, 20_000,
+    )
+    _outcome_check_int(
+        outcome["grid_price_usd_cents"], "outcome grid_price_usd_cents",
+        1, _MAX_WIRE_CENTS,
+    )
+    _outcome_check_hex(outcome["outcome_message"], 32, "outcome_message")
+    _outcome_check_hex(outcome["group_nonce"], 32, "outcome group_nonce")
+    _outcome_check_hex(outcome["adaptor_point"], 33, "outcome adaptor_point")
+    _outcome_check_signer_ids(outcome["signer_ids"], "outcome signer_ids")
+    locktime = outcome["cet_locktime"]
+    if locktime is not None:
+        _outcome_check_int(locktime, "outcome cet_locktime", 1, _MAX_WIRE_TIMESTAMP)
+    _outcome_check_hex(outcome["signature"], 64, "outcome signature")
+    _outcome_check_hex(
+        outcome["adaptation_secret"], 32, "outcome adaptation_secret"
+    )
+    return outcome
+
+
+def _validate_outcome_message(message):
+    if not isinstance(message, dict):
+        raise coordinator.WireError("outcome wire message must be an object")
+    message_type = message.get("type")
+    if message_type not in _OUTCOME_FIELDS_BY_TYPE:
+        raise coordinator.WireError(
+            f"unknown outcome wire message type {message_type!r}"
+        )
+    if set(message) != _OUTCOME_FIELDS_BY_TYPE[message_type]:
+        raise coordinator.WireError(
+            f"{message_type} message fields must be exactly "
+            f"{sorted(_OUTCOME_FIELDS_BY_TYPE[message_type])}"
+        )
+    _outcome_check_int(
+        message["version"], "wire version",
+        _OUTCOME_WIRE_VERSION, _OUTCOME_WIRE_VERSION,
+    )
+    _outcome_check_hex(message["session_id"], 32, "session_id")
+    if message["tier"] not in frost.TIER_THRESHOLDS:
+        raise coordinator.WireError(f"unknown tier {message['tier']!r}")
+    _outcome_check_hex(message["group_pubkey"], 32, "group_pubkey")
+    if "signer_id" in message:
+        _outcome_check_int(
+            message["signer_id"], "signer_id", 1, frost.ORACLE_COUNT
+        )
+    payload = message["payload"]
+    if not isinstance(payload, dict) or set(payload) != (
+        _OUTCOME_PAYLOAD_FIELDS_BY_TYPE[message_type]
+    ):
+        raise coordinator.WireError(
+            f"{message_type} payload fields must be exactly "
+            f"{sorted(_OUTCOME_PAYLOAD_FIELDS_BY_TYPE[message_type])}"
+        )
+    if message_type == _TYPE_OUTCOME_COMMITMENTS:
+        _outcome_check_hex(payload["vault_id"], 32, "vault_id")
+        _outcome_check_int(
+            payload["p0_usd_cents"], "p0_usd_cents", 1, _MAX_WIRE_CENTS
+        )
+        _outcome_check_signer_ids(payload["signer_ids"])
+        steps = _outcome_check_steps(payload["steps"])
+        commitments = payload["commitments"]
+        if not isinstance(commitments, list) or len(commitments) != len(steps):
+            raise coordinator.WireError(
+                "commitments must carry exactly one entry per announced step"
+            )
+        for entry, step in zip(commitments, steps):
+            if not isinstance(entry, dict) or set(entry) != {
+                "cet_step", "hiding", "binding",
+            }:
+                raise coordinator.WireError(
+                    "commitment entries must have exactly "
+                    "cet_step/hiding/binding"
+                )
+            if entry["cet_step"] != step or not _is_int(entry["cet_step"]):
+                raise coordinator.WireError(
+                    "commitment entries must be in announced-step order"
+                )
+            _outcome_check_hex(entry["hiding"], 33, "hiding commitment")
+            _outcome_check_hex(entry["binding"], 33, "binding commitment")
+    elif message_type == _TYPE_OUTCOME_ANNOUNCEMENT:
+        _outcome_check_hex(
+            payload["announcement_fingerprint"], 32,
+            "announcement_fingerprint",
+        )
+        try:
+            parsed = outcome_v2.outcome_announcement_from_dict(
+                payload["announcement"]
+            )
+        except outcome_v2.OutcomeV2Error as exc:
+            raise coordinator.WireError(
+                f"announcement does not parse strictly: {exc}"
+            ) from exc
+        if parsed.to_dict() != payload["announcement"]:
+            raise coordinator.WireError(
+                "announcement is not in canonical form (lowercase "
+                "hex, sorted signer ids and steps)"
+            )
+    elif message_type == _TYPE_OUTCOME_REQUEST:
+        _outcome_check_hex(
+            payload["announcement_fingerprint"], 32,
+            "announcement_fingerprint",
+        )
+        _outcome_check_signer_ids(payload["signer_ids"])
+        _validate_evidence_wire(payload["evidence"])
+        for field in ("breaker_active", "quorum_reached_within_24h"):
+            if not isinstance(payload[field], bool):
+                raise coordinator.WireError(f"{field} must be a boolean")
+        _outcome_check_int(
+            payload["maturity_at"], "maturity_at", 0, _MAX_WIRE_TIMESTAMP
+        )
+        _outcome_check_int(payload["now"], "now", 0, _MAX_WIRE_TIMESTAMP)
+        _outcome_check_int(
+            payload["cet_step"], "cet_step", 0, outcome_v2.CET_COUNT - 1
+        )
+        _outcome_check_int(
+            payload["attested_price_usd_cents"],
+            "attested_price_usd_cents", 1, _MAX_WIRE_CENTS,
+        )
+        _outcome_check_hex(payload["outcome_message"], 32, "outcome_message")
+    elif message_type == _TYPE_OUTCOME_PARTIAL:
+        _outcome_check_hex(
+            payload["announcement_fingerprint"], 32,
+            "announcement_fingerprint",
+        )
+        _outcome_check_int(
+            payload["cet_step"], "cet_step", 0, outcome_v2.CET_COUNT - 1
+        )
+        _outcome_check_hex(payload["outcome_message"], 32, "outcome_message")
+        _outcome_check_hex(payload["value"], 32, "partial value")
+        if int(payload["value"], 16) >= _N:
+            raise coordinator.WireError(
+                "partial value must be an integer in [0, n-1]"
+            )
+    else:  # re-release and result carry a full outcome dict
+        _outcome_check_hex(
+            payload["announcement_fingerprint"], 32,
+            "announcement_fingerprint",
+        )
+        _outcome_check_int(
+            payload["cet_step"], "cet_step", 0, outcome_v2.CET_COUNT - 1
+        )
+        _outcome_check_hex(payload["outcome_message"], 32, "outcome_message")
+        _validate_outcome_dict_wire(payload["outcome"])
+        if payload["outcome"]["cet_step"] != payload["cet_step"]:
+            raise coordinator.WireError(
+                "outcome cet_step does not match the message cet_step"
+            )
+        if payload["outcome"]["outcome_message"] != payload["outcome_message"]:
+            raise coordinator.WireError(
+                "outcome outcome_message does not match the message"
+            )
+    return message
+
+
+def _outcome_canonical_bytes(message):
+    return json.dumps(
+        message, sort_keys=True, separators=(",", ":"), ensure_ascii=True
+    ).encode("ascii")
+
+
+def _encode_outcome_message(message):
+    return _outcome_canonical_bytes(_validate_outcome_message(message))
+
+
+def decode_outcome_message(wire):
+    """Decode and strictly validate outcome wire bytes; return the dict.
+
+    Fail closed (``coordinator.WireError``) on anything malformed or
+    non-canonical: trailing data, duplicate keys, unknown/missing
+    fields, floats, booleans where integers belong, bad hex,
+    out-of-bounds values, whitespace, unsorted keys.
+    """
+    if not isinstance(wire, (bytes, bytearray)):
+        raise coordinator.WireError("outcome wire message must be bytes")
+    wire = bytes(wire)
+    try:
+        text = wire.decode("ascii")
+    except UnicodeDecodeError as exc:
+        raise coordinator.WireError(
+            "outcome wire message must be ASCII"
+        ) from exc
+
+    def reject_float(value):
+        raise coordinator.WireError(
+            f"floats are not allowed in outcome wire messages: {value!r}"
+        )
+
+    def reject_constant(value):
+        raise coordinator.WireError(
+            f"non-finite numbers are not allowed: {value!r}"
+        )
+
+    def without_duplicates(pairs):
+        result = {}
+        for key, value in pairs:
+            if key in result:
+                raise coordinator.WireError(
+                    f"duplicate key {key!r} in outcome wire message"
+                )
+            result[key] = value
+        return result
+
+    decoder = json.JSONDecoder(
+        object_pairs_hook=without_duplicates,
+        parse_float=reject_float,
+        parse_constant=reject_constant,
+    )
+    try:
+        message, end = decoder.raw_decode(text)
+    except coordinator.WireError:
+        raise
+    except (json.JSONDecodeError, RecursionError) as exc:
+        raise coordinator.WireError(
+            f"malformed outcome wire message: {exc}"
+        ) from exc
+    if end != len(text):
+        raise coordinator.WireError("trailing data after outcome wire message")
+    _validate_outcome_message(message)
+    if _outcome_canonical_bytes(message) != wire:
+        raise coordinator.WireError(
+            "outcome wire message is not in canonical encoding"
+        )
+    return message
+
+
+def _outcome_base_message(message_type, session_id, tier, group_pubkey):
+    for what, value in (
+        ("session_id", session_id), ("group_pubkey", group_pubkey),
+    ):
+        if not isinstance(value, bytes) or len(value) != 32:
+            raise AuthTransportError(f"{what} must be exactly 32 bytes")
+    if tier not in frost.TIER_THRESHOLDS:
+        raise AuthTransportError(f"unknown tier {tier!r}")
+    return {
+        "version": _OUTCOME_WIRE_VERSION,
+        "type": message_type,
+        "session_id": session_id.hex(),
+        "tier": tier,
+        "group_pubkey": group_pubkey.hex(),
+    }
+
+
+def encode_outcome_announcement_commitments(
+    session_id, tier, group_pubkey, signer_id, *, vault_id,
+    p0_cents, signer_ids, steps, commitments,
+):
+    """Wire bytes for one designated signer's announcement commitments.
+
+    ``commitments`` maps each announced step to that signer's
+    ``frost.NonceCommitment`` -- public points only, never the
+    nonce pairs behind them.
+    """
+    message = _outcome_base_message(
+        _TYPE_OUTCOME_COMMITMENTS, session_id, tier, group_pubkey
+    )
+    message["signer_id"] = signer_id
+    message["payload"] = {
+        "vault_id": vault_id,
+        "p0_usd_cents": p0_cents,
+        "signer_ids": list(signer_ids),
+        "steps": list(steps),
+        "commitments": [
+            {
+                "cet_step": step,
+                "hiding": commitments[step].hiding.hex(),
+                "binding": commitments[step].binding.hex(),
+            }
+            for step in steps
+        ],
+    }
+    return _encode_outcome_message(message)
+
+
+def encode_outcome_announcement(
+    session_id, tier, group_pubkey, announcement, fingerprint,
+):
+    """Wire bytes carrying the aggregated public announcement."""
+    message = _outcome_base_message(
+        _TYPE_OUTCOME_ANNOUNCEMENT, session_id, tier, group_pubkey
+    )
+    message["payload"] = {
+        "announcement": copy.deepcopy(announcement),
+        "announcement_fingerprint": fingerprint,
+    }
+    return _encode_outcome_message(message)
+
+
+def encode_outcome_signing_request(
+    session_id, tier, group_pubkey, *, fingerprint, signer_ids,
+    evidence, breaker_active, maturity_at, quorum_reached_within_24h,
+    now, cet_step, attested_price_cents, outcome_message,
+):
+    """Wire bytes for the coordinator's outcome signing request.
+
+    Carries the price evidence and the policy inputs each
+    participant independently verifies it against; the tier keys
+    themselves stay pinned at construction and never travel.
+    """
+    message = _outcome_base_message(
+        _TYPE_OUTCOME_REQUEST, session_id, tier, group_pubkey
+    )
+    message["payload"] = {
+        "announcement_fingerprint": fingerprint,
+        "signer_ids": list(signer_ids),
+        "evidence": copy.deepcopy(evidence),
+        "breaker_active": breaker_active,
+        "maturity_at": maturity_at,
+        "quorum_reached_within_24h": quorum_reached_within_24h,
+        "now": now,
+        "cet_step": cet_step,
+        "attested_price_usd_cents": attested_price_cents,
+        "outcome_message": outcome_message.hex(),
+    }
+    return _encode_outcome_message(message)
+
+
+def encode_outcome_partial(
+    session_id, tier, group_pubkey, partial, *, fingerprint,
+    cet_step, outcome_message,
+):
+    """Wire bytes for one designated signer's outcome partial."""
+    if not isinstance(partial, frost.PartialSignature):
+        raise AuthTransportError("partial must be a PartialSignature value")
+    if not _is_int(partial.value) or not 0 <= partial.value < _N:
+        raise AuthTransportError("partial value must be an integer in [0, n-1]")
+    message = _outcome_base_message(
+        _TYPE_OUTCOME_PARTIAL, session_id, tier, group_pubkey
+    )
+    message["signer_id"] = partial.signer_id
+    message["payload"] = {
+        "announcement_fingerprint": fingerprint,
+        "cet_step": cet_step,
+        "outcome_message": outcome_message.hex(),
+        "value": partial.value.to_bytes(32, "big").hex(),
+    }
+    return _encode_outcome_message(message)
+
+
+def _encode_outcome_with_outcome(
+    message_type, session_id, tier, group_pubkey, *, fingerprint,
+    outcome, signer_id=None,
+):
+    message = _outcome_base_message(
+        message_type, session_id, tier, group_pubkey
+    )
+    if signer_id is not None:
+        message["signer_id"] = signer_id
+    message["payload"] = {
+        "announcement_fingerprint": fingerprint,
+        "cet_step": outcome["cet_step"],
+        "outcome_message": outcome["outcome_message"],
+        "outcome": copy.deepcopy(outcome),
+    }
+    return _encode_outcome_message(message)
+
+
+def encode_outcome_re_release(
+    session_id, tier, group_pubkey, signer_id, *, fingerprint, outcome,
+):
+    """Wire bytes for a participant's identical-outcome re-release."""
+    return _encode_outcome_with_outcome(
+        _TYPE_OUTCOME_RE_RELEASE, session_id, tier, group_pubkey,
+        fingerprint=fingerprint, outcome=outcome, signer_id=signer_id,
+    )
+
+
+def encode_outcome_result(
+    session_id, tier, group_pubkey, *, fingerprint, outcome,
+):
+    """Wire bytes for the coordinator's completed outcome result."""
+    return _encode_outcome_with_outcome(
+        _TYPE_OUTCOME_RESULT, session_id, tier, group_pubkey,
+        fingerprint=fingerprint, outcome=outcome,
+    )
+
+
+
+def _prepare_outcome_session(*, tier, public, tier_pubkeys, signer_ids,
+                             vault_id, p0_cents, steps, session_id,
+                             coordinator_id, roster):
+    """Validate one outcome session's shared public parameters.
+
+    Returns ``(designated, steps, vault_id, oracle_set_id)`` with
+    the designated set and steps sorted and the vault id in
+    lowercase canonical form. Every refusal is fail-closed before
+    any channel, commitment, or partial exists.
+    """
+    if tier not in frost.TIER_THRESHOLDS:
+        raise AuthTransportError(f"unknown tier {tier!r}")
+    # Validates the pinned key set (distinct tier keys etc.) and
+    # derives the commitment; never caller-claimed.
+    oracle_set_id = attestation_v2.tier_oracle_set_id(tier_pubkeys)
+    if not isinstance(public, frost.GroupPublic):
+        raise AuthTransportError(
+            "public must be a frost.GroupPublic value (public "
+            "parameters only; shares stay with their signers)"
+        )
+    if public.threshold != frost.TIER_THRESHOLDS[tier]:
+        raise AuthTransportError(
+            f"public threshold {public.threshold} does not match the "
+            f"{tier} tier threshold {frost.TIER_THRESHOLDS[tier]}"
+        )
+    if public.group_pubkey != tier_pubkeys[tier]:
+        raise AuthTransportError(
+            f"public group pubkey does not match the pinned {tier} "
+            "tier pubkey; refusing to announce/sign a tier label "
+            "with another tier's key"
+        )
+    if tuple(public.participant_ids) != tuple(
+        range(1, frost.ORACLE_COUNT + 1)
+    ):
+        raise AuthTransportError(
+            f"public participants must be exactly signer ids "
+            f"1..{frost.ORACLE_COUNT}"
+        )
+    if not isinstance(signer_ids, (list, tuple)) or not all(
+        _is_int(signer_id) for signer_id in signer_ids
+    ):
+        raise AuthTransportError(
+            "signer_ids must be a list or tuple of integer ids"
+        )
+    designated = tuple(sorted(signer_ids))
+    if len(set(designated)) != len(designated) or not set(designated) <= set(
+        range(1, frost.ORACLE_COUNT + 1)
+    ):
+        raise AuthTransportError(
+            f"designated signer ids must be distinct ids within "
+            f"1..{frost.ORACLE_COUNT}"
+        )
+    if len(designated) != frost.TIER_THRESHOLDS[tier]:
+        raise AuthTransportError(
+            f"the designated {tier} signer set must be exactly the "
+            f"tier threshold ({frost.TIER_THRESHOLDS[tier]} signers): "
+            "R_m is derived from the whole commitment list, so "
+            "every announced signer must sign and a larger set only "
+            "loses liveness"
+        )
+    if (
+        not isinstance(vault_id, str)
+        or len(vault_id) != 64
+        or any(char not in _OUTCOME_HEX_DIGITS | set("ABCDEF")
+               for char in vault_id)
+    ):
+        raise AuthTransportError("vault_id must be 64 hex chars")
+    vault_id = vault_id.lower()
+    if not _is_int(p0_cents) or not 0 < p0_cents <= _MAX_WIRE_CENTS:
+        raise AuthTransportError("p0_cents must be a positive u64 integer")
+    if steps is None:
+        announced_steps = tuple(range(outcome_v2.CET_COUNT))
+    else:
+        if not isinstance(steps, (list, tuple)) or not steps or not all(
+            _is_int(step) for step in steps
+        ):
+            raise AuthTransportError(
+                "steps must be a non-empty list of integer CET steps"
+            )
+        if len(set(steps)) != len(steps):
+            raise AuthTransportError("duplicate CET step in steps")
+        for step in steps:
+            if not 0 <= step < outcome_v2.CET_COUNT:
+                raise AuthTransportError(
+                    f"CET step {step} outside 0..{outcome_v2.CET_COUNT - 1}"
+                )
+        announced_steps = tuple(sorted(steps))
+    if not isinstance(session_id, bytes) or len(session_id) != 32:
+        raise AuthTransportError("session_id must be exactly 32 bytes")
+    _check_participant_id(coordinator_id, "coordinator_id")
+    if coordinator_id in designated:
+        raise AuthTransportError(
+            "coordinator id must not be a designated signer"
+        )
+    if not isinstance(roster, Roster):
+        raise AuthTransportError("roster must be a Roster value")
+    if coordinator_id not in roster:
+        raise AuthTransportError(
+            f"coordinator {coordinator_id} is not in the roster; "
+            "refusing an unpinned coordinator identity"
+        )
+    unpinned = [signer_id for signer_id in designated
+                if signer_id not in roster]
+    if unpinned:
+        raise AuthTransportError(
+            f"designated signer(s) {unpinned} are not in the "
+            "roster; refusing unpinned signer identities"
+        )
+    return designated, announced_steps, vault_id, oracle_set_id
+
+
+def _validate_announcement_for_session(announcement, *, tier, public,
+                                       tier_pubkeys, designated,
+                                       vault_id, p0_cents, steps,
+                                       oracle_set_id):
+    """Parse an announcement and prove it is this session's.
+
+    Structural parse, binding to the session parameters (oracle
+    set, tier, vault, ``P0``, designated set, announced steps),
+    and a full rebuild from the step commitments, so every
+    ``R_m``/``T(m)`` is recomputed rather than trusted. Returns the
+    ``OutcomeAnnouncement``; refusals raise ``OutcomeV2Error``.
+    """
+    if isinstance(announcement, dict):
+        parsed = outcome_v2.outcome_announcement_from_dict(announcement)
+    elif isinstance(announcement, outcome_v2.OutcomeAnnouncement):
+        parsed = outcome_v2.outcome_announcement_from_dict(
+            announcement.to_dict()
+        )
+    else:
+        raise outcome_v2.OutcomeV2Error(
+            "announcement must be an OutcomeAnnouncement or its dict."
+        )
+    if (
+        parsed.oracle_set_id != oracle_set_id.hex()
+        or parsed.threshold_tier != tier
+        or parsed.vault_id != vault_id
+        or parsed.p0_usd_cents != p0_cents
+        or parsed.signer_ids != designated
+        or tuple(entry.cet_step for entry in parsed.steps) != steps
+    ):
+        raise outcome_v2.OutcomeV2Error(
+            "announcement does not bind this session's oracle set, "
+            "tier, vault, P0, designated signer set, and announced "
+            "steps; refusing it."
+        )
+    rebuilt = outcome_v2.build_outcome_announcement(
+        tier=tier,
+        public=public,
+        signer_ids=designated,
+        tier_pubkeys=tier_pubkeys,
+        vault_id=vault_id,
+        p0_cents=p0_cents,
+        commitments_by_step={
+            entry.cet_step: {
+                commitment.signer_id: commitment
+                for commitment in entry.commitments()
+            }
+            for entry in parsed.steps
+        },
+    )
+    if rebuilt.to_dict() != parsed.to_dict():
+        raise outcome_v2.OutcomeV2Error(
+            "announcement group nonces/adaptor points do not "
+            "recompute from its nonce commitments; refusing it."
+        )
+    return parsed
+
+
+class AuthenticatedOutcomeCoordinator:
+    """Threshold outcome signing over authenticated channels.
+
+    The coordinator side of the distributed outcome signer. It is
+    constructed from public data only -- the tier's
+    ``frost.GroupPublic`` parameters, the pinned tier keys, the
+    designated signer set (exactly the tier threshold), the vault,
+    ``P0``, the announced steps (the full 0..300 grid by default),
+    and a session id identifying this announcement/signing session
+    -- and holds no share and no nonce pair, so it cannot forge a
+    partial or an outcome; it is a single point for liveness only.
+    An existing public ``announcement`` may be supplied instead of
+    collecting commitments again (coordinator restart); it is
+    validated and rebuilt from its commitments before use.
+
+    Designated signers initiate handshakes to the coordinator
+    endpoint; only designated signers get registered channels (one
+    live channel per signer): an impersonator fails the handshake
+    confirm and registers nothing, and a fully authenticated
+    roster peer outside the designated set is refused registration.
+    Application frames enter through ``receive_frame(channel,
+    frame)``: choosing the channel object is connection routing,
+    and the signer id attributed is ``channel.peer_id`` from the
+    handshake -- a wire message claiming another signer is
+    rejected with the session undisturbed. Announcement
+    commitments aggregate into the announcement (returned as wire
+    bytes to broadcast with ``frame_for``); ``begin_signing``
+    verifies the price evidence itself, then returns the signing
+    request wire bytes (or ``None`` when the identical outcome was
+    already released and ``outcome`` carries it byte-identically;
+    a conflicting outcome is refused). Partials are verified
+    against the sender's verification share on receipt: an invalid
+    partial or an equivocating signer aborts identifiably
+    (``coordinator.SessionAborted`` naming the signer), exact
+    duplicates are idempotent, and misbound/replayed junk is
+    rejected without disturbing the session. On completion the
+    aggregate is assembled through
+    ``outcome_v2.assemble_outcome_v2`` and self-verified through
+    ``verify_outcome_v2`` before the result wire is handed out; a
+    participant's identical-outcome re-release frame is likewise
+    verified before it completes the session. Retransmission after
+    a dropped frame means resending the exact frame bytes.
+    """
+
+    def __init__(self, *, tier, public, tier_pubkeys, signer_ids,
+                 vault_id, p0_cents, session_id, identity, roster,
+                 steps=None, coordinator_id=COORDINATOR_ID,
+                 announcement=None):
+        if not isinstance(identity, Identity):
+            raise AuthTransportError("identity must be an Identity value")
+        _check_participant_id(coordinator_id, "coordinator_id")
+        if identity.participant_id != coordinator_id:
+            raise AuthTransportError(
+                "identity participant id must equal the coordinator id"
+            )
+        designated, announced_steps, vault_id, oracle_set_id = (
+            _prepare_outcome_session(
+                tier=tier, public=public, tier_pubkeys=tier_pubkeys,
+                signer_ids=signer_ids, vault_id=vault_id,
+                p0_cents=p0_cents, steps=steps, session_id=session_id,
+                coordinator_id=coordinator_id, roster=roster,
+            )
+        )
+        self._endpoint = AuthEndpoint(identity, roster)
+        self._channels = {}  # authenticated signer_id -> channel
+        self._tier = tier
+        self._public = public
+        self._tier_pubkeys = dict(tier_pubkeys)
+        self._designated = designated
+        self._vault_id = vault_id
+        self._p0_cents = p0_cents
+        self._steps = announced_steps
+        self._session_id = session_id
+        self._oracle_set_id = oracle_set_id
+        self._commitment_wires = {}  # signer_id -> accepted wire bytes
+        self._commitments = {}  # signer_id -> {step: NonceCommitment}
+        self._announcement = None
+        self._fingerprint = None
+        self._request = None  # current signing request record
+        self._partials = {}  # signer_id -> PartialSignature
+        self._partial_wires = {}  # signer_id -> accepted wire bytes
+        self._outcome = None
+        self._result_wire = None
+        self._culprit_signer_id = None
+        self._failure_reason = None
+        self._state = "collecting_announcement_commitments"
+        if announcement is not None:
+            parsed = _validate_announcement_for_session(
+                announcement, tier=tier, public=public,
+                tier_pubkeys=self._tier_pubkeys, designated=designated,
+                vault_id=vault_id, p0_cents=p0_cents,
+                steps=announced_steps, oracle_set_id=oracle_set_id,
+            )
+            self._set_announcement(parsed)
+
+    # -- read-only session view -------------------------------------------
+
+    @property
+    def endpoint(self):
+        return self._endpoint
+
+    @property
+    def tier(self):
+        return self._tier
+
+    @property
+    def session_id(self):
+        return self._session_id
+
+    @property
+    def designated_signer_ids(self):
+        return self._designated
+
+    @property
+    def connected_signer_ids(self):
+        return tuple(sorted(self._channels))
+
+    @property
+    def state(self):
+        return self._state
+
+    @property
+    def missing_signers(self):
+        if self._state == "collecting_announcement_commitments":
+            return tuple(
+                signer_id for signer_id in self._designated
+                if signer_id not in self._commitments
+            )
+        if self._state == "collecting_partials":
+            return tuple(
+                signer_id for signer_id in self._designated
+                if signer_id not in self._partials
+            )
+        return ()
+
+    @property
+    def announcement(self):
+        """The aggregated public announcement dict, or None."""
+        if self._announcement is None:
+            return None
+        return self._announcement.to_dict()
+
+    @property
+    def announcement_fingerprint(self):
+        return self._fingerprint
+
+    @property
+    def outcome(self):
+        """The released outcome dict once complete, else None."""
+        return copy.deepcopy(self._outcome)
+
+    @property
+    def culprit_signer_id(self):
+        return self._culprit_signer_id
+
+    @property
+    def failure_reason(self):
+        return self._failure_reason
+
+    def channel_for(self, signer_id):
+        """Established channel to a designated signer, or None."""
+        return self._channels.get(signer_id)
+
+    def _set_announcement(self, announcement):
+        self._announcement = announcement
+        self._fingerprint = outcome_v2.outcome_announcement_fingerprint(
+            announcement
+        )
+        self._state = "announced"
+
+    def _announcement_wire(self):
+        return encode_outcome_announcement(
+            self._session_id, self._tier, self._public.group_pubkey,
+            self._announcement.to_dict(), self._fingerprint,
+        )
+
+    def _result_wire_bytes(self):
+        if self._result_wire is None:
+            self._result_wire = encode_outcome_result(
+                self._session_id, self._tier, self._public.group_pubkey,
+                fingerprint=self._fingerprint, outcome=self._outcome,
+            )
+        return self._result_wire
+
+    def _abort_naming(self, signer_id, detail):
+        self._state = "aborted"
+        self._culprit_signer_id = signer_id
+        self._failure_reason = f"signer {signer_id}: {detail}"
+        raise coordinator.SessionAborted(signer_id, detail)
+
+    # -- handshake ---------------------------------------------------------
+
+    def begin_handshake(self, hello, ephemeral_secret=None, aux_rand=None):
+        """Answer a designated signer's hello; return (pending, response)."""
+        pending = self._endpoint.respond(
+            hello, ephemeral_secret=ephemeral_secret, aux_rand=aux_rand
+        )
+        return pending, pending.response
+
+    def finish_handshake(self, pending, confirm):
+        """Verify a confirm; return (channel, finished frame).
+
+        Registers the channel under its authenticated peer id. An
+        impersonator's confirm raises ``HandshakeError`` and
+        registers nothing. A peer that authenticates as an id
+        outside the designated set is refused registration
+        (channel closed, ``AuthTransportError``).
+        """
+        if not isinstance(pending, ResponderHandshake):
+            raise AuthTransportError("pending must come from begin_handshake")
+        channel, finished = pending.accept_confirm(confirm)
+        if channel.peer_id not in self._designated:
+            channel.close()
+            raise AuthTransportError(
+                f"authenticated peer {channel.peer_id} is not a "
+                "designated signer in this outcome session; "
+                "refusing to register a channel it could inject "
+                "commitments or partials on"
+            )
+        existing = self._channels.get(channel.peer_id)
+        if existing is not None and not existing.closed:
+            channel.close()
+            raise AuthTransportError(
+                f"signer {channel.peer_id} already has a live "
+                "channel; close it before reconnecting"
+            )
+        self._channels[channel.peer_id] = channel
+        return channel, finished
+
+    def frame_for(self, signer_id, wire):
+        """Encrypt coordinator wire bytes for one designated signer."""
+        channel = self._channels.get(signer_id)
+        if channel is None:
+            raise AuthTransportError(
+                f"no established channel to signer {signer_id}"
+            )
+        return channel.send(wire)
+
+    # -- signing request ---------------------------------------------------
+
+    def begin_signing(self, *, evidence, breaker_active, maturity_at,
+                      quorum_reached_within_24h, now):
+        """Verify evidence and issue the signing request wire bytes.
+
+        The coordinator runs the same evidence gate participants
+        run, before any request exists: unverified, wrong-tier, or
+        ``default`` evidence and an unannounced step refuse with
+        ``OutcomeV2Error`` and nothing is sent. Returns the request
+        wire bytes to send to every designated signer with
+        ``frame_for``. Once an outcome is released, an identical
+        re-request returns ``None`` with ``outcome`` carrying the
+        recorded outcome byte-identically (nothing re-signs), and a
+        different outcome is refused as conflicting. Once a partial
+        for one outcome is in, a different outcome is likewise
+        refused: the designated signers who partialed have burned
+        that step.
+        """
+        if self._state == "aborted":
+            raise coordinator.MessageRejected(
+                f"session aborted: {self._failure_reason}"
+            )
+        if self._announcement is None:
+            raise AuthTransportError(
+                "no announcement yet; collect every designated "
+                "signer's commitments first"
+            )
+        price, step = outcome_v2.verified_outcome_evidence_or_refuse(
+            self._announcement, evidence, self._tier_pubkeys,
+            breaker_active=breaker_active, maturity_at=maturity_at,
+            quorum_reached_within_24h=quorum_reached_within_24h,
+            now=now,
+        )
+        if self._announcement.step_announcement(step) is None:
+            raise outcome_v2.OutcomeV2Error(
+                f"CET step {step} was not announced for this "
+                "tier/vault; no CET was adaptor-signed under an "
+                "outcome point for it."
+            )
+        if self._outcome is not None:
+            if (
+                self._outcome["cet_step"] == step
+                and self._outcome["attested_price_usd_cents"] == price
+            ):
+                return None
+            raise outcome_v2.OutcomeV2Error(
+                "an outcome was already released for this "
+                f"tier/vault (step {self._outcome['cet_step']} at "
+                f"{self._outcome['attested_price_usd_cents']} "
+                "cents); a second, different outcome is a "
+                "conflicting attestation and is refused -- only "
+                "the identical outcome re-releases (spec sections "
+                "4.2/5.4)."
+            )
+        if self._partials and self._request is not None and (
+            self._request["cet_step"] != step
+            or self._request["attested_price_cents"] != price
+        ):
+            raise outcome_v2.OutcomeV2Error(
+                "partials are already collected for step "
+                f"{self._request['cet_step']} at "
+                f"{self._request['attested_price_cents']} cents; "
+                "those designated signers have burned that step, "
+                "so a different outcome is refused."
+            )
+        message = outcome_v2.outcome_message_v2(
+            oracle_set_id=self._oracle_set_id,
+            tier=self._tier,
+            vault_id=bytes.fromhex(self._vault_id),
+            p0_cents=self._p0_cents,
+            step=step,
+        )
+        wire = encode_outcome_signing_request(
+            self._session_id, self._tier, self._public.group_pubkey,
+            fingerprint=self._fingerprint,
+            signer_ids=self._designated,
+            evidence=evidence,
+            breaker_active=breaker_active,
+            maturity_at=maturity_at,
+            quorum_reached_within_24h=quorum_reached_within_24h,
+            now=now,
+            cet_step=step,
+            attested_price_cents=price,
+            outcome_message=message,
+        )
+        self._request = {
+            "evidence": copy.deepcopy(evidence),
+            "breaker_active": breaker_active,
+            "maturity_at": maturity_at,
+            "quorum_reached_within_24h": quorum_reached_within_24h,
+            "now": now,
+            "cet_step": step,
+            "attested_price_cents": price,
+            "outcome_message": message,
+            "wire": wire,
+        }
+        self._state = "collecting_partials"
+        return wire
+
+    # -- receive path ------------------------------------------------------
+
+    def receive_frame(self, channel, frame):
+        """Decrypt one frame and feed the outcome session.
+
+        Returns the announcement wire bytes once every designated
+        commitment is in, the result wire bytes once the outcome
+        completes (or on an exact duplicate after completion), else
+        ``None``. The attributed signer is ``channel.peer_id``.
+        Frame-level rejection raises ``FrameRejected`` before the
+        session sees anything; misbound or misattributed messages
+        raise ``coordinator.MessageRejected`` with the session
+        undisturbed; an invalid partial or equivocation aborts
+        identifiably naming the signer.
+        """
+        if self._channels.get(getattr(channel, "peer_id", None)) is not channel:
+            raise AuthTransportError(
+                "frame arrived on a channel this coordinator did not "
+                "establish; refusing to attribute it to any signer"
+            )
+        wire = channel.receive(frame)
+        message = decode_outcome_message(wire)
+        if self._state == "aborted":
+            raise coordinator.MessageRejected(
+                f"session aborted: {self._failure_reason}"
+            )
+        if (
+            message["session_id"] != self._session_id.hex()
+            or message["tier"] != self._tier
+            or message["group_pubkey"] != self._public.group_pubkey.hex()
+        ):
+            raise coordinator.MessageRejected(
+                "message is bound to a different session/tier/group "
+                "key (replay or cross-session confusion)"
+            )
+        if message["type"] == _TYPE_OUTCOME_COMMITMENTS:
+            return self._receive_commitments(channel.peer_id, wire, message)
+        if message["type"] == _TYPE_OUTCOME_PARTIAL:
+            return self._receive_partial(channel.peer_id, wire, message)
+        if message["type"] == _TYPE_OUTCOME_RE_RELEASE:
+            return self._receive_re_release(channel.peer_id, wire, message)
+        raise coordinator.MessageRejected(
+            f"coordinator does not accept {message['type']} messages"
+        )
+
+    def _check_sender(self, peer_id, message):
+        if message["signer_id"] != peer_id:
+            raise coordinator.MessageRejected(
+                f"transport-authenticated sender {peer_id} does not "
+                f"match claimed signer_id {message['signer_id']}; "
+                "sender identity comes from the handshake, never "
+                "from the wire"
+            )
+
+    def _receive_commitments(self, peer_id, wire, message):
+        self._check_sender(peer_id, message)
+        payload = message["payload"]
+        if (
+            payload["vault_id"] != self._vault_id
+            or payload["p0_usd_cents"] != self._p0_cents
+            or tuple(payload["signer_ids"]) != self._designated
+            or tuple(payload["steps"]) != self._steps
+        ):
+            raise coordinator.MessageRejected(
+                "announcement commitments are bound to a different "
+                "vault/P0/designated set/step grid than this session"
+            )
+        commitments = {}
+        points = set()
+        for entry in payload["commitments"]:
+            hiding = bytes.fromhex(entry["hiding"])
+            binding = bytes.fromhex(entry["binding"])
+            for label, encoded in (("hiding", hiding), ("binding", binding)):
+                try:
+                    frost._decode_point(
+                        encoded,
+                        f"{label} commitment of signer {peer_id} "
+                        f"at step {entry['cet_step']}",
+                    )
+                except frost.FrostError as exc:
+                    raise coordinator.MessageRejected(str(exc)) from exc
+                if encoded in points:
+                    raise coordinator.MessageRejected(
+                        "a nonce commitment point repeats within "
+                        f"signer {peer_id}'s submission; reused "
+                        "nonce material leaks the signer's share"
+                    )
+                points.add(encoded)
+            if hiding == binding:
+                raise coordinator.MessageRejected(
+                    f"signer {peer_id} at step {entry['cet_step']} "
+                    "reuses one point as both hiding and binding "
+                    "commitment"
+                )
+            commitments[entry["cet_step"]] = frost.NonceCommitment(
+                signer_id=peer_id, hiding=hiding, binding=binding
+            )
+        if self._announcement is not None:
+            # The announcement is fixed: an exact resubmission of
+            # the announced commitments is idempotent, anything
+            # else is rejected without disturbing signing.
+            for step in self._steps:
+                announced = {
+                    commitment.signer_id: commitment
+                    for commitment in self._announcement
+                    .step_announcement(step).commitments()
+                }[peer_id]
+                if commitments[step] != announced:
+                    raise coordinator.MessageRejected(
+                        "announcement is already fixed and these "
+                        "commitments differ from the announced ones"
+                    )
+            return self._announcement_wire()
+        existing_wire = self._commitment_wires.get(peer_id)
+        if existing_wire is not None:
+            if existing_wire == wire:
+                return None
+            self._abort_naming(
+                peer_id,
+                "equivocating announcement commitments (a second, "
+                "different commitment set for the same announcement)",
+            )
+        for other_id, other in self._commitments.items():
+            for commitment in other.values():
+                if (
+                    commitment.hiding in points
+                    or commitment.binding in points
+                ):
+                    raise coordinator.MessageRejected(
+                        "a nonce commitment point repeats across "
+                        f"signers {other_id} and {peer_id}; reused "
+                        "nonce material leaks a share"
+                    )
+        self._commitment_wires[peer_id] = wire
+        self._commitments[peer_id] = commitments
+        if len(self._commitments) < len(self._designated):
+            return None
+        try:
+            announcement = outcome_v2.build_outcome_announcement(
+                tier=self._tier,
+                public=self._public,
+                signer_ids=self._designated,
+                tier_pubkeys=self._tier_pubkeys,
+                vault_id=self._vault_id,
+                p0_cents=self._p0_cents,
+                commitments_by_step={
+                    step: {
+                        signer_id: self._commitments[signer_id][step]
+                        for signer_id in self._designated
+                    }
+                    for step in self._steps
+                },
+            )
+        except outcome_v2.OutcomeV2Error as exc:
+            self._state = "aborted"
+            self._failure_reason = (
+                f"announcement derivation refused: {exc}"
+            )
+            raise AuthTransportError(self._failure_reason) from exc
+        self._set_announcement(announcement)
+        return self._announcement_wire()
+
+    def _check_signing_binding(self, peer_id, message):
+        self._check_sender(peer_id, message)
+        if self._announcement is None or self._request is None:
+            raise coordinator.MessageRejected(
+                "no signing request is open in this session"
+            )
+        payload = message["payload"]
+        if (
+            payload["announcement_fingerprint"] != self._fingerprint
+            or payload["cet_step"] != self._request["cet_step"]
+            or payload["outcome_message"]
+            != self._request["outcome_message"].hex()
+        ):
+            raise coordinator.MessageRejected(
+                "message is bound to a different announcement/step/"
+                "outcome message than the open signing request "
+                "(replay across announcements or steps)"
+            )
+
+    def _receive_partial(self, peer_id, wire, message):
+        self._check_signing_binding(peer_id, message)
+        existing_wire = self._partial_wires.get(peer_id)
+        if existing_wire is not None:
+            if existing_wire == wire:
+                return (
+                    self._result_wire_bytes()
+                    if self._state == "complete" else None
+                )
+            if self._state == "complete":
+                raise coordinator.MessageRejected(
+                    "outcome is already released; a different "
+                    "partial cannot substitute it"
+                )
+            self._abort_naming(
+                peer_id,
+                "equivocating partial (a second, different partial "
+                "for the same outcome step)",
+            )
+        if self._state == "complete":
+            raise coordinator.MessageRejected(
+                "outcome is already released; no further partial "
+                "is accepted"
+            )
+        partial = frost.PartialSignature(
+            signer_id=peer_id,
+            value=int(message["payload"]["value"], 16),
+        )
+        commitments = self._announcement.step_announcement(
+            self._request["cet_step"]
+        ).commitments()
+        try:
+            valid = frost.verify_partial(
+                self._public, self._request["outcome_message"],
+                commitments, partial,
+            )
+        except frost.FrostError as exc:
+            raise coordinator.MessageRejected(str(exc)) from exc
+        if not valid:
+            self._abort_naming(
+                peer_id,
+                "invalid partial signature for the announced "
+                "outcome step",
+            )
+        self._partials[peer_id] = partial
+        self._partial_wires[peer_id] = wire
+        if len(self._partials) < len(self._designated):
+            return None
+        signature = frost.aggregate(
+            self._public, self._request["outcome_message"],
+            commitments,
+            [self._partials[signer_id] for signer_id in self._designated],
+        )
+        outcome = outcome_v2.assemble_outcome_v2(
+            self._announcement,
+            price_cents=self._request["attested_price_cents"],
+            step=self._request["cet_step"],
+            maturity_at=self._request["maturity_at"],
+            signature=signature,
+        )
+        verdict = outcome_v2.verify_outcome_v2(
+            self._announcement, outcome, self._request["evidence"],
+            self._tier_pubkeys,
+            breaker_active=self._request["breaker_active"],
+            maturity_at=self._request["maturity_at"],
+            quorum_reached_within_24h=self._request[
+                "quorum_reached_within_24h"
+            ],
+            now=self._request["now"],
+        )
+        if not verdict.accepted:
+            self._state = "aborted"
+            self._failure_reason = (
+                "completed aggregate does not verify as this "
+                f"session's outcome ({verdict.reason}): "
+                f"{verdict.detail}"
+            )
+            raise AuthTransportError(self._failure_reason)
+        self._outcome = outcome
+        self._state = "complete"
+        return self._result_wire_bytes()
+
+    def _receive_re_release(self, peer_id, wire, message):
+        self._check_signing_binding(peer_id, message)
+        outcome = message["payload"]["outcome"]
+        if (
+            outcome["attested_price_usd_cents"]
+            != self._request["attested_price_cents"]
+        ):
+            raise coordinator.MessageRejected(
+                "re-released outcome price does not match the open "
+                "signing request"
+            )
+        if self._state == "complete":
+            if outcome == self._outcome:
+                return self._result_wire_bytes()
+            raise coordinator.MessageRejected(
+                "outcome is already released; a different "
+                "re-release cannot substitute it"
+            )
+        verdict = outcome_v2.verify_outcome_v2(
+            self._announcement, outcome, self._request["evidence"],
+            self._tier_pubkeys,
+            breaker_active=self._request["breaker_active"],
+            maturity_at=self._request["maturity_at"],
+            quorum_reached_within_24h=self._request[
+                "quorum_reached_within_24h"
+            ],
+            now=self._request["now"],
+        )
+        if not verdict.accepted:
+            raise coordinator.MessageRejected(
+                "re-released outcome does not verify against this "
+                f"session's announcement and evidence "
+                f"({verdict.reason}): {verdict.detail}"
+            )
+        self._outcome = copy.deepcopy(outcome)
+        self._state = "complete"
+        return self._result_wire_bytes()
+
+
+
+class AuthenticatedOutcomeParticipant:
+    """One designated signer's outcome endpoint over an authenticated
+    channel.
+
+    The participant is constructed with only its own ``frost.Share``
+    and its own per-step nonce pairs (generated fresh from
+    ``secrets`` by default; ``nonce_pairs_by_step`` injects
+    ``{step: (hiding, binding)}`` for exactly the announced steps,
+    for deterministic tests only -- each participant receives only
+    its own pairs, and injected values must be distinct across its
+    steps) plus the same public session parameters the coordinator
+    was constructed with. It publishes only commitments, accepts
+    the announcement only after rebuilding it from its commitments
+    and checking its own, and independently verifies the price
+    evidence in every signing request through
+    ``outcome_v2.verified_outcome_evidence_or_refuse`` before
+    burning or signing: wrong-tier, unverified, stale, or
+    ``default`` evidence, and any request misbound to another
+    session/announcement/step/message, refuses with nothing
+    burned. The step burns before the partial is produced --
+    durably first when ``burn_store_path`` configures this
+    signer's own opt-in burn store (one file per signer per
+    announcement, attached when the announcement is accepted;
+    ``burn_store_must_exist`` refuses a missing store on restart
+    instead of silently un-burning) -- and the first outcome
+    partialed for is pinned: an identical re-request after release
+    re-releases the recorded outcome byte-identically without
+    re-signing, a conflicting outcome is refused, and a
+    burned-but-unreleased step never signs again (recovery is
+    retransmitting the exact partial frame, another tier's grid,
+    the refund path, or a fresh announcement -- never a retry
+    under the burned pair). A result is accepted only if it binds
+    this session/announcement/step/message, matches the verified
+    request, and passes ``verify_outcome_v2``; the release is then
+    recorded (durably, when configured) before it is handed out.
+
+    The participant initiates the handshake to the coordinator and
+    must complete it -- including verifying the coordinator's
+    identity against the pinned roster -- before any commitment
+    frame can be produced, so a forged coordinator cannot collect
+    commitments or partials. A failed handshake attempt is
+    terminal and cleared, so recovery is a fresh ``begin_handshake``
+    with a fresh context and ephemeral keys.
+    """
+
+    def __init__(self, *, tier, public, tier_pubkeys, signer_ids,
+                 vault_id, p0_cents, session_id, share, identity,
+                 roster, steps=None, coordinator_id=COORDINATOR_ID,
+                 nonce_pairs_by_step=None, burn_store_path=None,
+                 burn_store_must_exist=False, announcement=None):
+        if not isinstance(identity, Identity):
+            raise AuthTransportError("identity must be an Identity value")
+        if not isinstance(share, frost.Share):
+            raise AuthTransportError(
+                "share must be a frost.Share value holding only "
+                "this signer's own share"
+            )
+        if identity.participant_id != share.signer_id:
+            raise AuthTransportError(
+                "identity participant id must equal the share's signer id"
+            )
+        designated, announced_steps, vault_id, oracle_set_id = (
+            _prepare_outcome_session(
+                tier=tier, public=public, tier_pubkeys=tier_pubkeys,
+                signer_ids=signer_ids, vault_id=vault_id,
+                p0_cents=p0_cents, steps=steps, session_id=session_id,
+                coordinator_id=coordinator_id, roster=roster,
+            )
+        )
+        if share.signer_id not in designated:
+            raise AuthTransportError(
+                f"signer {share.signer_id} is not in the designated "
+                "signer set for this outcome session"
+            )
+        if not frost.verify_share(share, public.commitments):
+            raise AuthTransportError(
+                f"share of signer {share.signer_id} fails Feldman "
+                "verification against the tier public parameters"
+            )
+        # Only this signer's own nonce pairs, one per announced
+        # step, values distinct across its steps.
+        nonce_pairs = {}
+        seen_values = set()
+        if nonce_pairs_by_step is not None:
+            if not isinstance(nonce_pairs_by_step, dict) or (
+                set(nonce_pairs_by_step) != set(announced_steps)
+            ):
+                raise AuthTransportError(
+                    "nonce_pairs_by_step must map exactly the "
+                    "announced steps to this signer's own pairs"
+                )
+        for step in announced_steps:
+            if nonce_pairs_by_step is not None:
+                try:
+                    pair = outcome_v2._check_nonce_pair(
+                        nonce_pairs_by_step[step],
+                        f"nonce pair of signer {share.signer_id} "
+                        f"at step {step}",
+                    )
+                except outcome_v2.OutcomeV2Error as exc:
+                    raise AuthTransportError(str(exc)) from exc
+            else:
+                while True:
+                    pair = (
+                        secrets.randbelow(_N - 1) + 1,
+                        secrets.randbelow(_N - 1) + 1,
+                    )
+                    if pair[0] != pair[1] and not (
+                        seen_values & set(pair)
+                    ):
+                        break
+            if seen_values & set(pair):
+                raise AuthTransportError(
+                    "nonce values must be distinct across every "
+                    "step; a reused nonce pair leaks the signer's "
+                    "share"
+                )
+            seen_values.update(pair)
+            nonce_pairs[step] = pair
+        self._endpoint = AuthEndpoint(identity, roster)
+        self._coordinator_id = coordinator_id
+        self._pending = None
+        self._channel = None
+        self._tier = tier
+        self._public = public
+        self._tier_pubkeys = dict(tier_pubkeys)
+        self._designated = designated
+        self._vault_id = vault_id
+        self._p0_cents = p0_cents
+        self._steps = announced_steps
+        self._session_id = session_id
+        self._oracle_set_id = oracle_set_id
+        self._share = share
+        self._nonce_pairs = nonce_pairs
+        self._commitments = {
+            step: outcome_v2.outcome_nonce_commitment(
+                share.signer_id, nonce_pairs[step]
+            )
+            for step in announced_steps
+        }
+        self._burn_store_path = burn_store_path
+        self._burn_store_must_exist = burn_store_must_exist
+        self._announcement = None
+        self._fingerprint = None
+        self._burn_record = None
+        self._pending_outcome = None  # (step, price) first partialed for
+        self._last_request = None  # last verified signing request
+        if announcement is not None:
+            self._accept_announcement(announcement)
+
+    # -- read-only session view -------------------------------------------
+
+    @property
+    def endpoint(self):
+        return self._endpoint
+
+    @property
+    def signer_id(self):
+        return self._share.signer_id
+
+    @property
+    def channel(self):
+        """Established channel to the coordinator, or None."""
+        return self._channel
+
+    @property
+    def tier(self):
+        return self._tier
+
+    @property
+    def session_id(self):
+        return self._session_id
+
+    @property
+    def designated_signer_ids(self):
+        return self._designated
+
+    @property
+    def announcement(self):
+        """The accepted public announcement dict, or None."""
+        if self._announcement is None:
+            return None
+        return self._announcement.to_dict()
+
+    @property
+    def announcement_fingerprint(self):
+        return self._fingerprint
+
+    @property
+    def burned_steps(self):
+        if self._burn_record is None:
+            return ()
+        return self._burn_record.burned_steps
+
+    @property
+    def released_outcome(self):
+        if self._burn_record is None:
+            return None
+        return self._burn_record.released_outcome
+
+    @property
+    def has_signed(self):
+        return bool(self.burned_steps)
+
+    # -- handshake ---------------------------------------------------------
+
+    def begin_handshake(self, context_id=None, ephemeral_secret=None):
+        """Start the handshake to the coordinator; return the hello."""
+        if self._pending is not None or self._channel is not None:
+            raise AuthTransportError("handshake already started")
+        self._pending = self._endpoint.initiate(
+            self._coordinator_id,
+            context_id=context_id,
+            ephemeral_secret=ephemeral_secret,
+        )
+        return self._pending.hello
+
+    def accept_response(self, response, aux_rand=None):
+        """Verify the coordinator flight; return the confirm flight.
+
+        A forged coordinator (unpinned key, or another
+        participant's key claimed as the coordinator) fails here,
+        before any commitment exists; the attempt is cleared so
+        the honest handshake can proceed as a fresh attempt.
+        """
+        if self._pending is None:
+            raise AuthTransportError("begin_handshake first")
+        try:
+            return self._pending.accept_response(
+                response, aux_rand=aux_rand
+            )
+        except HandshakeError:
+            self._pending = None
+            raise
+
+    def accept_finished(self, finished_frame):
+        """Verify the finished frame; the channel is now established."""
+        if self._pending is None:
+            raise AuthTransportError("begin_handshake first")
+        try:
+            self._channel = self._pending.accept_finished(finished_frame)
+        except HandshakeError:
+            self._pending = None
+            raise
+        self._pending = None
+        return self._channel
+
+    def _require_channel(self):
+        if self._channel is None:
+            raise AuthTransportError(
+                "no established channel; complete the handshake first"
+            )
+        return self._channel
+
+    def _check_message_binding(self, message):
+        if (
+            message["session_id"] != self._session_id.hex()
+            or message["tier"] != self._tier
+            or message["group_pubkey"] != self._public.group_pubkey.hex()
+        ):
+            raise coordinator.MessageRejected(
+                "message is bound to a different session/tier/group "
+                "key (replay or cross-session confusion)"
+            )
+
+    # -- announcement ------------------------------------------------------
+
+    def announcement_commitments_frame(self):
+        """Own per-step nonce commitments as an authenticated frame.
+
+        Public points only: the nonce pairs behind them never
+        leave this participant.
+        """
+        return self._require_channel().send(
+            encode_outcome_announcement_commitments(
+                self._session_id, self._tier,
+                self._public.group_pubkey, self.signer_id,
+                vault_id=self._vault_id,
+                p0_cents=self._p0_cents,
+                signer_ids=self._designated,
+                steps=self._steps,
+                commitments=self._commitments,
+            )
+        )
+
+    def _accept_announcement(self, announcement):
+        parsed = _validate_announcement_for_session(
+            announcement, tier=self._tier, public=self._public,
+            tier_pubkeys=self._tier_pubkeys,
+            designated=self._designated, vault_id=self._vault_id,
+            p0_cents=self._p0_cents, steps=self._steps,
+            oracle_set_id=self._oracle_set_id,
+        )
+        for step in self._steps:
+            announced = {
+                commitment.signer_id: commitment
+                for commitment in parsed.step_announcement(
+                    step
+                ).commitments()
+            }[self.signer_id]
+            if announced != self._commitments[step]:
+                raise outcome_v2.OutcomeV2Error(
+                    "announcement does not carry this signer's own "
+                    f"nonce commitment at step {step}; refusing an "
+                    "announcement this signer cannot sign under."
+                )
+        if self._announcement is not None:
+            if parsed.to_dict() != self._announcement.to_dict():
+                raise coordinator.MessageRejected(
+                    "a different announcement was already accepted "
+                    "for this session; refusing to substitute it"
+                )
+            return self._announcement.to_dict()
+        # Attach this signer's burn record (durable when
+        # configured) before the announcement is accepted, so no
+        # partial can ever precede its burn record.
+        burn_record = outcome_v2.OutcomeBurnRecord(
+            parsed,
+            burn_store_path=self._burn_store_path,
+            tier_pubkey=self._tier_pubkeys[self._tier],
+            create_if_absent=not self._burn_store_must_exist,
+        )
+        self._announcement = parsed
+        self._fingerprint = outcome_v2.outcome_announcement_fingerprint(
+            parsed
+        )
+        self._burn_record = burn_record
+        return parsed.to_dict()
+
+    def receive_announcement_frame(self, frame):
+        """Decrypt and accept the announcement frame; return its dict.
+
+        The announcement must bind this session and recompute from
+        its commitments, and must carry this signer's own
+        commitments; anything else is refused and nothing is
+        accepted or burned. An exact retransmission (re-framed)
+        returns the same dict.
+        """
+        wire = self._require_channel().receive(frame)
+        message = decode_outcome_message(wire)
+        self._check_message_binding(message)
+        if message["type"] != _TYPE_OUTCOME_ANNOUNCEMENT:
+            raise coordinator.MessageRejected(
+                "expected an outcome announcement message"
+            )
+        announcement = message["payload"]["announcement"]
+        fingerprint = outcome_v2.outcome_announcement_fingerprint(
+            announcement
+        )
+        if message["payload"]["announcement_fingerprint"] != fingerprint:
+            raise coordinator.MessageRejected(
+                "announcement fingerprint does not match the "
+                "announcement it carries"
+            )
+        try:
+            return self._accept_announcement(announcement)
+        except outcome_v2.OutcomeV2Error as exc:
+            raise coordinator.MessageRejected(str(exc)) from exc
+
+    # -- signing -----------------------------------------------------------
+
+    def receive_signing_request_frame(self, frame):
+        """Decrypt a signing request; return the partial frame.
+
+        Evidence is verified independently before anything burns
+        (see the class docstring); refusals raise
+        ``OutcomeV2Error`` (evidence/burn rules) or
+        ``coordinator.MessageRejected`` (misbound request) with
+        nothing burned, so an honest request can still be signed.
+        An identical re-request after release returns a re-release
+        frame carrying the recorded outcome byte-identically,
+        without re-signing.
+        """
+        wire = self._require_channel().receive(frame)
+        message = decode_outcome_message(wire)
+        self._check_message_binding(message)
+        if message["type"] != _TYPE_OUTCOME_REQUEST:
+            raise coordinator.MessageRejected(
+                "expected an outcome signing request message"
+            )
+        if self._announcement is None:
+            raise coordinator.MessageRejected(
+                "no announcement accepted yet; refusing to sign "
+                "under an announcement this signer never verified"
+            )
+        payload = message["payload"]
+        if (
+            payload["announcement_fingerprint"] != self._fingerprint
+            or tuple(payload["signer_ids"]) != self._designated
+        ):
+            raise coordinator.MessageRejected(
+                "signing request is bound to a different "
+                "announcement/designated set than the accepted one"
+            )
+        evidence = payload["evidence"]
+        policy = {
+            "breaker_active": payload["breaker_active"],
+            "maturity_at": payload["maturity_at"],
+            "quorum_reached_within_24h": payload[
+                "quorum_reached_within_24h"
+            ],
+            "now": payload["now"],
+        }
+        # The evidence gate runs before any burn check that could
+        # consume anything, exactly as in-process signing orders it.
+        price, step = outcome_v2.verified_outcome_evidence_or_refuse(
+            self._announcement, evidence, self._tier_pubkeys, **policy
+        )
+        step_announcement = self._announcement.step_announcement(step)
+        if step_announcement is None:
+            raise outcome_v2.OutcomeV2Error(
+                f"CET step {step} was not announced for this "
+                "tier/vault; no CET was adaptor-signed under an "
+                "outcome point for it."
+            )
+        outcome_message = outcome_v2.outcome_message_v2(
+            oracle_set_id=self._oracle_set_id,
+            tier=self._tier,
+            vault_id=bytes.fromhex(self._vault_id),
+            p0_cents=self._p0_cents,
+            step=step,
+        )
+        if (
+            payload["cet_step"] != step
+            or payload["attested_price_usd_cents"] != price
+            or payload["outcome_message"] != outcome_message.hex()
+        ):
+            raise coordinator.MessageRejected(
+                "signing request claims a different step/price/"
+                "outcome message than the verified evidence "
+                "derives; refusing to sign a coordinator-claimed "
+                "outcome"
+            )
+        request_record = {
+            "evidence": copy.deepcopy(evidence),
+            "cet_step": step,
+            "attested_price_cents": price,
+            "outcome_message": outcome_message,
+            **policy,
+        }
+        with self._burn_record.locked(self._tier_pubkeys[self._tier]):
+            released = self._burn_record.released_outcome
+            if released is not None:
+                if (
+                    released["cet_step"] == step
+                    and released["attested_price_usd_cents"] == price
+                ):
+                    verdict = outcome_v2.verify_outcome_v2(
+                        self._announcement, released, evidence,
+                        self._tier_pubkeys, **policy,
+                    )
+                    if not verdict.accepted:
+                        raise outcome_v2.OutcomeV2Error(
+                            "recorded released outcome does not "
+                            f"verify ({verdict.reason}): "
+                            f"{verdict.detail} Refusing to "
+                            "re-release it; nothing was signed."
+                        )
+                    self._last_request = request_record
+                    return self._channel.send(
+                        encode_outcome_re_release(
+                            self._session_id, self._tier,
+                            self._public.group_pubkey, self.signer_id,
+                            fingerprint=self._fingerprint,
+                            outcome=released,
+                        )
+                    )
+                raise outcome_v2.OutcomeV2Error(
+                    "an outcome was already released for this "
+                    f"tier/vault (step {released['cet_step']} at "
+                    f"{released['attested_price_usd_cents']} cents); "
+                    "a second, different outcome is a conflicting "
+                    "attestation and is refused -- only the "
+                    "identical outcome re-releases (spec sections "
+                    "4.2/5.4)."
+                )
+            burned = self._burn_record.burned_steps
+            if self._pending_outcome is not None and (
+                self._pending_outcome != (step, price)
+            ):
+                raise outcome_v2.OutcomeV2Error(
+                    "this signer already produced a partial for "
+                    f"step {self._pending_outcome[0]} at "
+                    f"{self._pending_outcome[1]} cents and that "
+                    "outcome may already be released; a different "
+                    "outcome is a conflicting attestation and is "
+                    "refused."
+                )
+            if step in burned:
+                raise outcome_v2.OutcomeV2Error(
+                    f"step {step}'s nonce pair is already burned "
+                    "without a recorded release; it must never "
+                    "sign again (two partials under one pair leak "
+                    "the signer's share). Retransmit the exact "
+                    "partial frame, or recover via another tier's "
+                    "grid, the refund path, or a fresh "
+                    "announcement/vault."
+                )
+            if burned and self._pending_outcome is None:
+                # Restarted with a durable burn but no release
+                # record and no memory of which outcome was
+                # partialed for: any new outcome could conflict
+                # with the unknown pending one. Fail closed.
+                raise outcome_v2.OutcomeV2Error(
+                    "this signer has a burned step without a "
+                    "recorded release and no memory of the outcome "
+                    "it partialed for; refusing to sign any outcome "
+                    "that could conflict with it."
+                )
+            signer = frost.Signer(
+                self._public, self._share,
+                nonce_pair=self._nonce_pairs[step],
+            )
+            announced_own = {
+                commitment.signer_id: commitment
+                for commitment in step_announcement.commitments()
+            }[self.signer_id]
+            if signer.commitment() != announced_own:
+                raise outcome_v2.OutcomeV2Error(
+                    "this signer's nonce pair does not reproduce "
+                    f"the announced commitment at step {step}; "
+                    "refusing to sign under unannounced nonce "
+                    "material (nothing burned)."
+                )
+            # Burn before the partial exists; durable first when a
+            # burn store is configured. A persist failure raises
+            # here with the burn standing and no partial produced.
+            self._burn_record.burn_step(step)
+            self._pending_outcome = (step, price)
+            self._last_request = request_record
+            partial = signer.sign(
+                outcome_message, step_announcement.commitments()
+            )
+            return self._channel.send(
+                encode_outcome_partial(
+                    self._session_id, self._tier,
+                    self._public.group_pubkey, partial,
+                    fingerprint=self._fingerprint,
+                    cet_step=step,
+                    outcome_message=outcome_message,
+                )
+            )
+
+    def receive_result_frame(self, frame):
+        """Decrypt a result frame; return the accepted outcome dict.
+
+        The result must bind this session/announcement/step/
+        message, match the verified signing request, and pass
+        ``verify_outcome_v2`` against that request's evidence and
+        policy inputs; a coordinator-substituted outcome is
+        refused and nothing is recorded. The release is recorded
+        (durably, when configured) before the outcome is handed
+        out; an exact retransmission (re-framed) returns the same
+        dict and heals a failed release persist.
+        """
+        wire = self._require_channel().receive(frame)
+        message = decode_outcome_message(wire)
+        self._check_message_binding(message)
+        if message["type"] != _TYPE_OUTCOME_RESULT:
+            raise coordinator.MessageRejected(
+                "expected an outcome result message"
+            )
+        if self._announcement is None:
+            raise coordinator.MessageRejected(
+                "no announcement accepted yet; refusing a result "
+                "for an announcement this signer never verified"
+            )
+        payload = message["payload"]
+        if payload["announcement_fingerprint"] != self._fingerprint:
+            raise coordinator.MessageRejected(
+                "result is bound to a different announcement than "
+                "the accepted one"
+            )
+        outcome = payload["outcome"]
+        released = self._burn_record.released_outcome
+        if released is not None:
+            if outcome != released:
+                raise coordinator.MessageRejected(
+                    "a different result after a recorded release "
+                    "cannot substitute it"
+                )
+            with self._burn_record.locked(self._tier_pubkeys[self._tier]):
+                # Heal a release persist that failed earlier.
+                self._burn_record.record_release(outcome)
+            return copy.deepcopy(released)
+        if self._last_request is None:
+            raise coordinator.MessageRejected(
+                "result arrived without a verified signing request "
+                "from this signer; refusing to accept an outcome "
+                "it never partialed for"
+            )
+        if (
+            payload["cet_step"] != self._last_request["cet_step"]
+            or payload["outcome_message"]
+            != self._last_request["outcome_message"].hex()
+            or outcome["attested_price_usd_cents"]
+            != self._last_request["attested_price_cents"]
+        ):
+            raise coordinator.MessageRejected(
+                "result does not match the verified signing "
+                "request's step/price/outcome message"
+            )
+        verdict = outcome_v2.verify_outcome_v2(
+            self._announcement, outcome, self._last_request["evidence"],
+            self._tier_pubkeys,
+            breaker_active=self._last_request["breaker_active"],
+            maturity_at=self._last_request["maturity_at"],
+            quorum_reached_within_24h=self._last_request[
+                "quorum_reached_within_24h"
+            ],
+            now=self._last_request["now"],
+        )
+        if not verdict.accepted:
+            raise coordinator.MessageRejected(
+                "result does not verify as this session's outcome "
+                f"({verdict.reason}): {verdict.detail}"
+            )
+        with self._burn_record.locked(self._tier_pubkeys[self._tier]):
+            recorded = self._burn_record.released_outcome
+            if recorded is not None and recorded != outcome:
+                raise coordinator.MessageRejected(
+                    "a different outcome was already recorded as "
+                    "released; refusing to substitute it"
+                )
+            self._burn_record.record_release(outcome)
+        return copy.deepcopy(outcome)
