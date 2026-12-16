@@ -298,8 +298,9 @@ attestation: `s*G == R + e*P == T(m)` (spec §4.2/§5.3, tested).
   `send_frame`/`receive_frame` for adapter callers); the
   `auth_transport` adapters compose by wrapping their established
   channel in a `SocketConnection` after exchanging flights with
-  `write_framed`/`read_framed`, which is how the signing and DKG
-  sessions below are driven over sockets. Loopback-proven prototype framing
+  `write_framed`/`read_framed`, which is how the signing, DKG,
+  evidence, and outcome sessions below are driven over sockets.
+  Loopback-proven prototype framing
   around a custom unaudited composition — not production
   transport: no TLS/Noise, no retransmission/reconnection/
   keepalive, no junk-frame rate limiting beyond the size cap and
@@ -661,7 +662,19 @@ attestation: `s*G == R + e*P == T(m)` (spec §4.2/§5.3, tested).
   accepted on honest retransmission), and all-participant
   verdict-digest agreement before finalization -- deriving the
   in-process shares/public parameters and signing
-  BIP340-verifiably).
+  BIP340-verifiably; a full normal 5-of-7 attestation v2 evidence
+  round over sockets -- commitments, round-2 request, partials,
+  and result, one commitment frame byte-flipped in transit by the
+  proxy, rejected undisturbed, then accepted on honest
+  retransmission -- byte-identical to the in-process signer and
+  accepted by the unchanged verifier; and a full normal 5-of-7
+  outcome announcement/signing round over sockets -- announcement
+  commitments and broadcast, signing request, partials, and
+  result, one partial frame byte-flipped in transit by the proxy,
+  rejected with the coordinator undisturbed and the signer's step
+  staying burned, then accepted on honest retransmission without
+  re-signing -- announcement and outcome byte-identical to the
+  in-process path and accepted by the unchanged verifier).
 
 - `tests/test_reshare.py` — resharing suite (same group key with new
   shares signing, independent delta arithmetic, threshold-sized
@@ -820,9 +833,8 @@ tests; the defaults are secure randomness.
   real TCP by `socket_transport.py` (below): a full normal 5-of-7
   DKG, complaint/reveal broadcasts and verdict-digest agreement
   included, is driven over loopback sockets in tests, alongside
-  the signing session; the evidence and outcome adapters compose
-  through the same framing but are still proven only over the
-  emulated in-memory relay. Production identity binding is
+  the signing session and the evidence and outcome adapters
+  (below). Production identity binding is
   mTLS/Noise or an audited equivalent with provisioned identity
   keys, the share encryption and the channel composition are
   custom unaudited compositions (ephemeral ECDH + HKDF-SHA256 +
@@ -874,13 +886,13 @@ tests; the defaults are secure randomness.
   exact reads/writes over partial/coalesced segments, whole-frame
   deadlines, fail-closed teardown — proven on loopback
   (127.0.0.1, ephemeral ports) including full normal 5-of-7
-  signing and DKG sessions over sockets (the DKG including
-  complaint/reveal and verdict-digest broadcasts, one complaint
-  frame byte-flipped in transit by the proxy and recovered by
-  honest retransmission) and a byte-flipping/replaying proxy;
-  the evidence and outcome adapters compose through the same
-  `SocketConnection` wrapping but are not yet driven over sockets
-  in tests. But this is still not production transport:
+  signing, DKG, evidence, and outcome sessions over sockets (the
+  DKG including complaint/reveal and verdict-digest broadcasts;
+  one complaint, one evidence commitment, and one outcome
+  partial frame byte-flipped in transit by the proxy, each
+  rejected fail-closed and recovered by honest retransmission)
+  and a byte-flipping/replaying proxy. But this is still not
+  production transport:
   no TLS or Noise, no retransmission, reconnection, keepalive, or
   connection management beyond deadlines and close, no junk-frame
   rate limiting beyond the frame-size cap and read deadline, no

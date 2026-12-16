@@ -620,11 +620,13 @@ witnesses; that the oracle attested the CET's step remains the
   verifies through the unchanged section 5.3 verifier. Honest
   limits: custom
   unaudited composition in pure Python (not constant-time);
-  loopback-proven TCP socket framing now carries the signing and
-  DKG adapters in tests (complaint/reveal and verdict-digest
-  broadcasts included), while the evidence and outcome adapters
-  remain emulated-relay only and production connection
-  management (TLS/Noise, reconnection, provisioning) is
+  loopback-proven TCP socket framing now carries the signing,
+  DKG (complaint/reveal and verdict-digest broadcasts included),
+  evidence, and outcome adapters in tests -- an evidence
+  commitment frame and an outcome partial frame each additionally
+  proven byte-flipped in transit, rejected fail-closed, and
+  accepted on honest retransmission -- while production
+  connection management (TLS/Noise, reconnection, provisioning) is
   deployment work, as are
   identity-key provisioning and revocation (rotation
   certificates signed by both keys are adopted by endpoints only
@@ -879,8 +881,10 @@ handshake-authenticated channel, only selected signers get
 registered channels, and the coordinator cannot substitute or
 forge a partial for a signer who did not send it — proven
 byte-identical to the in-process signer for the same fields and
-nonce pairs, through an adversarial emulated relay (emulated
-relay only, not a real network deployment; custom unaudited
+nonce pairs, through an adversarial emulated relay and over
+loopback TCP sockets (loopback-proven framing only, not a real
+network deployment -- no TLS/Noise, retransmission, or
+reconnection; custom unaudited
 composition; identity provisioning/revocation and agreement on
 the current rotation chain are deployment work, rotation
 certificates being adopted by endpoints only between sessions
@@ -985,8 +989,10 @@ conflicting-outcome refusal, and burned-step-never-re-signs hold
 per participant, and the outcome is byte-identical to the
 in-process signer's for the same announcement, evidence, and nonce
 pairs. Honest limits: the in-process signer over collected shares
-remains the local path; the transport is emulated-relay only (no
-sockets/TLS/Noise, custom unaudited composition, identity
+remains the local path; the transport is proven over an
+adversarial emulated relay and loopback TCP sockets (loopback
+only -- no TLS/Noise, retransmission, or reconnection, custom
+unaudited composition, identity
 provisioning/revocation and agreement on the current rotation
 chain are deployment work, rotation certificates being adopted
 by endpoints only between sessions and persisted durably with

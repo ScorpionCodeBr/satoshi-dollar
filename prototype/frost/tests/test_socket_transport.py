@@ -7,10 +7,12 @@ proves the same flights and frames over real loopback TCP sockets
 (127.0.0.1, ephemeral ports): length-prefixed framing, exact reads
 over partial/coalesced segments, deadlines, fail-closed teardown,
 impersonation/wrong-roster refusal, tamper/replay rejection through
-a byte-flipping proxy, a full normal 5-of-7 signing session and a
+a byte-flipping proxy, a full normal 5-of-7 signing session, a
 full normal 5-of-7 DKG session (complaint/reveal broadcasts and
-all-participant verdict-digest agreement included) whose every wire
-message travels over sockets. Deterministic
+all-participant verdict-digest agreement included), a full normal
+5-of-7 attestation v2 evidence round, and a full normal 5-of-7
+outcome announcement/signing round whose every wire message
+travels over sockets. Deterministic
 identity/ephemeral/context material is a test fixture only. The
 pure-Python handshake is slow, so each test establishes as few
 connections as the property allows.
@@ -28,9 +30,12 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "satd-oracle"))
 
+import attestation_v2  # noqa: E402
 import auth_transport  # noqa: E402
 import bip340  # noqa: E402
 import coordinator  # noqa: E402
+import frost  # noqa: E402
+import outcome_v2  # noqa: E402
 import socket_transport  # noqa: E402
 from auth_transport import (  # noqa: E402
     AuthEndpoint,
@@ -38,6 +43,10 @@ from auth_transport import (  # noqa: E402
     AuthenticatedCoordinator,
     AuthenticatedDkgCoordinator,
     AuthenticatedDkgParticipant,
+    AuthenticatedEvidenceCoordinator,
+    AuthenticatedEvidenceParticipant,
+    AuthenticatedOutcomeCoordinator,
+    AuthenticatedOutcomeParticipant,
     AuthenticatedParticipant,
     FrameRejected,
     HandshakeError,
@@ -1151,6 +1160,501 @@ class DkgSessionSocketTests(SocketFixture):
         self.assertTrue(bip340.schnorr_verify(
             finalized[1][1].group_pubkey, MESSAGE_HASH, signature
         ))
+
+
+EVIDENCE_SELECTED = (1, 2, 3, 4, 5)
+EVIDENCE_MATURITY = 1_796_000_000
+EVIDENCE_END = EVIDENCE_MATURITY - 3600
+EVIDENCE_NOW = EVIDENCE_END + 60
+EVIDENCE_VAULT_ID = "cd" * 32
+EVIDENCE_SOURCES = ["binance", "coinbase", "kraken", "bitstamp"]
+OUTCOME_STEPS = (99, 100, 101)
+OUTCOME_POLICY = dict(
+    breaker_active=False,
+    maturity_at=EVIDENCE_MATURITY,
+    quorum_reached_within_24h=False,
+    now=EVIDENCE_NOW,
+)
+
+
+def evidence_nonce_pairs(seed, signer_ids=EVIDENCE_SELECTED):
+    return {
+        signer_id: (seed * 1_000_003 + signer_id * 7_919 + 11,
+                    seed * 2_000_003 + signer_id * 104_729 + 17)
+        for signer_id in signer_ids
+    }
+
+
+def outcome_nonce_pairs(seed):
+    """Deterministic announced pairs, distinct per signer/step."""
+    return {
+        step: {
+            signer_id: (
+                500_000 + seed * 10_000_019 + step * 10_007
+                + signer_id * 101,
+                900_000 + seed * 20_000_033 + step * 20_011
+                + signer_id * 103,
+            )
+            for signer_id in EVIDENCE_SELECTED
+        }
+        for step in OUTCOME_STEPS
+    }
+
+
+class EvidenceOutcomeSocketTests(SocketFixture):
+    """Evidence and outcome adapters over loopback TCP sockets.
+
+    Mirrors ``DkgSessionSocketTests``: one thread drives both ends
+    of each connection in turn (TCP buffering holds each flight
+    until the driver reads it), handshake flights travel via
+    ``write_framed`` / ``read_framed`` on raw sockets, and each
+    adapter's established channel is wrapped in a
+    ``SocketConnection`` driven with ``send_frame`` /
+    ``receive_frame``, so sender identity is the handshake-derived
+    ``channel.peer_id`` on every frame. One signer's connection in
+    each session additionally crosses the byte-flipping
+    ``FramedProxy``: the tampered frame is rejected fail-closed
+    with the session undisturbed, and the honest retransmission of
+    the exact frame bytes is then accepted. Results must be
+    byte-identical to the in-process signers for the same fields
+    and nonce pairs and verify through the unchanged verifiers.
+    """
+
+    # Sequential driver, as in the DKG socket test: this deadline
+    # is pure headroom for a loaded machine, never synchronization.
+    TIMEOUT = 30.0
+
+    @classmethod
+    def setUpClass(cls):
+        super().setUpClass()
+        # Small deterministic coefficients, as in the evidence and
+        # outcome relay suites; only the normal tier signs here,
+        # the other tier keys exist so oracle_set_id pins a real
+        # three-tier set.
+        cls.setups = {
+            "normal": frost.dealer_setup(
+                5, coefficients=[101, 103, 107, 109, 113]
+            ),
+            "stress": frost.dealer_setup(
+                6, coefficients=[124, 211, 223, 227, 229, 233]
+            ),
+            "fallback": frost.dealer_setup(
+                4, coefficients=[201, 211, 223, 227]
+            ),
+        }
+        cls.tier_pubkeys = {
+            tier: setup.group_pubkey
+            for tier, setup in cls.setups.items()
+        }
+
+    def setUp(self):
+        super().setUp()
+        self.connections = {}  # (local_id, peer_id) -> SocketConnection
+
+    def wrap(self, local_id, peer_id, sock, channel):
+        connection = SocketConnection(sock, channel, timeout=self.TIMEOUT)
+        self.assertEqual(connection.local_id, local_id)
+        self.assertEqual(connection.peer_id, peer_id)
+        self.connections[(local_id, peer_id)] = connection
+        self._cleanup.append(connection.close)
+        return connection
+
+    def deliver(self, sender_id, recipient_id, frame):
+        """Send one adapter frame over its socket; return it as read."""
+        self.connections[(sender_id, recipient_id)].send_frame(frame)
+        return self.connections[(recipient_id, sender_id)].receive_frame()
+
+    def connect_to_coordinator(self, coordinator_side, participant,
+                               listener, address=None):
+        signer_id = participant.signer_id
+        sock = connect_socket(address or listener.address,
+                              timeout=self.TIMEOUT)
+        self._cleanup.append(sock.close)
+        hello = participant.begin_handshake(
+            context_id=self.context_id(),
+            ephemeral_secret=self.ephemeral_secret(),
+        )
+        write_framed(sock, hello, timeout=self.TIMEOUT)
+        accepted = listener.accept_socket(timeout=self.TIMEOUT)
+        self._cleanup.append(accepted.close)
+        pending, response = coordinator_side.begin_handshake(
+            read_framed(accepted, timeout=self.TIMEOUT),
+            ephemeral_secret=self.ephemeral_secret(),
+            aux_rand=AUX_ZERO,
+        )
+        write_framed(accepted, response, timeout=self.TIMEOUT)
+        confirm = participant.accept_response(
+            read_framed(sock, timeout=self.TIMEOUT), aux_rand=AUX_ZERO
+        )
+        write_framed(sock, confirm, timeout=self.TIMEOUT)
+        channel, finished = coordinator_side.finish_handshake(
+            pending, read_framed(accepted, timeout=self.TIMEOUT)
+        )
+        write_framed(accepted, finished, timeout=self.TIMEOUT)
+        participant.accept_finished(
+            read_framed(sock, timeout=self.TIMEOUT)
+        )
+        # Sender identity on both ends is handshake-derived.
+        self.assertEqual(channel.peer_id, signer_id)
+        self.assertEqual(participant.channel.peer_id, 0)
+        self.wrap(signer_id, 0, sock, participant.channel)
+        self.wrap(0, signer_id, accepted, channel)
+
+    def connect_all(self, coordinator_side, participants, listener,
+                    proxied_signer=None, proxy=None):
+        for signer_id in EVIDENCE_SELECTED:
+            self.connect_to_coordinator(
+                coordinator_side, participants[signer_id], listener,
+                address=(proxy.address
+                         if signer_id == proxied_signer else None),
+            )
+        self.assertEqual(
+            coordinator_side.connected_signer_ids, EVIDENCE_SELECTED
+        )
+        for signer_id in EVIDENCE_SELECTED:
+            self.assertEqual(
+                coordinator_side.channel_for(signer_id).peer_id,
+                signer_id,
+            )
+
+    def evidence_fields(self, price_cents, p0_cents):
+        return dict(
+            vault_id=EVIDENCE_VAULT_ID,
+            attestation_type="settlement",
+            price_usd_cents=price_cents,
+            twap_window_seconds=3600,
+            twap_start=EVIDENCE_END - 3600,
+            twap_end=EVIDENCE_END,
+            sources=list(reversed(EVIDENCE_SOURCES)),
+            breaker_active=False,
+            maturity_at=EVIDENCE_MATURITY,
+            quorum_reached_within_24h=False,
+            now=EVIDENCE_NOW,
+            p0_cents=p0_cents,
+        )
+
+    def test_evidence_round_over_sockets(self):
+        seed = 71
+        price, p0 = 9_000_000, 12_000_000
+        fields = self.evidence_fields(price, p0)
+        session_id = hashlib.sha256(
+            b"SATD socket evidence session"
+        ).digest()
+        pairs = evidence_nonce_pairs(seed)
+        coordinator_side = AuthenticatedEvidenceCoordinator(
+            tier="normal",
+            public=self.setups["normal"].public,
+            tier_pubkeys=self.tier_pubkeys,
+            signer_ids=EVIDENCE_SELECTED,
+            session_id=session_id,
+            deadline=2_000.0,
+            clock=lambda: 1_000.0,
+            identity=self.identities[0],
+            roster=self.roster,
+            **fields,
+        )
+        participants = {
+            signer_id: AuthenticatedEvidenceParticipant(
+                tier="normal",
+                public=self.setups["normal"].public,
+                tier_pubkeys=self.tier_pubkeys,
+                signer_ids=EVIDENCE_SELECTED,
+                session_id=session_id,
+                signer=self.setups["normal"].signer(
+                    signer_id, nonce_pair=pairs[signer_id]
+                ),
+                identity=self.identities[signer_id],
+                roster=self.roster,
+                **fields,
+            )
+            for signer_id in EVIDENCE_SELECTED
+        }
+
+        # Signer 2 connects through the byte-flipping proxy, which
+        # tampers its third client->server unit: hello, confirm,
+        # then the commitment frame.
+        listener = self.make_listener(timeout=self.TIMEOUT)
+        proxy = FramedProxy(
+            listener.address, tamper_client_frame=3, timeout=180.0
+        )
+        self._cleanup.append(proxy.close)
+        self.connect_all(
+            coordinator_side, participants, listener,
+            proxied_signer=2, proxy=proxy,
+        )
+        self.assertEqual(coordinator_side.state, "collecting_commitments")
+        self.assertEqual(
+            coordinator_side.missing_signers, EVIDENCE_SELECTED
+        )
+        unsigned = coordinator_side.unsigned_attestation
+        for participant in participants.values():
+            self.assertEqual(participant.unsigned_attestation, unsigned)
+            self.assertEqual(
+                participant.message_hash, coordinator_side.message_hash
+            )
+
+        round2_wire = None
+        for signer_id in EVIDENCE_SELECTED:
+            commitment_frame = participants[signer_id].commitment_frame()
+            frame = self.deliver(signer_id, 0, commitment_frame)
+            if signer_id == 2:
+                # Byte-flipped in transit: rejected fail-closed,
+                # session undisturbed, then the honest
+                # retransmission of the exact frame bytes is
+                # accepted on the same connection.
+                with self.assertRaises(FrameRejected):
+                    coordinator_side.receive_frame(
+                        coordinator_side.channel_for(signer_id), frame
+                    )
+                self.assertEqual(
+                    coordinator_side.missing_signers, (2, 3, 4, 5)
+                )
+                self.assertFalse(participants[2].has_signed)
+                frame = self.deliver(signer_id, 0, commitment_frame)
+            reply = coordinator_side.receive_frame(
+                coordinator_side.channel_for(signer_id), frame
+            )
+            if reply is not None:
+                round2_wire = reply
+        self.assertIsNotNone(round2_wire)
+        self.assertEqual(coordinator_side.state, "collecting_partials")
+
+        result_wire = None
+        for signer_id in EVIDENCE_SELECTED:
+            frame = self.deliver(
+                0, signer_id,
+                coordinator_side.frame_for(signer_id, round2_wire),
+            )
+            partial_frame = participants[
+                signer_id
+            ].receive_round2_frame(frame)
+            self.assertTrue(participants[signer_id].has_signed)
+            frame = self.deliver(signer_id, 0, partial_frame)
+            reply = coordinator_side.receive_frame(
+                coordinator_side.channel_for(signer_id), frame
+            )
+            if reply is not None:
+                result_wire = reply
+        self.assertIsNotNone(result_wire)
+        self.assertEqual(coordinator_side.state, "complete")
+        self.assertEqual(coordinator_side.missing_signers, ())
+
+        attestation = coordinator_side.attestation
+        self.assertIsNotNone(attestation)
+        for signer_id in EVIDENCE_SELECTED:
+            frame = self.deliver(
+                0, signer_id,
+                coordinator_side.frame_for(signer_id, result_wire),
+            )
+            accepted = participants[signer_id].receive_result_frame(frame)
+            self.assertEqual(accepted, attestation)
+
+        # Byte-identical to the in-process collected-setup signer
+        # for the same fields and nonce pairs, and accepted by the
+        # unchanged verifier.
+        in_process = attestation_v2.sign_attestation_v2(
+            tier="normal",
+            setup=self.setups["normal"],
+            signer_ids=EVIDENCE_SELECTED,
+            tier_pubkeys=self.tier_pubkeys,
+            nonce_pairs=pairs,
+            **fields,
+        )
+        self.assertEqual(attestation, in_process)
+        verdict = attestation_v2.verify_attestation_v2(
+            attestation,
+            self.tier_pubkeys,
+            breaker_active=False,
+            maturity_at=EVIDENCE_MATURITY,
+            quorum_reached_within_24h=False,
+            now=EVIDENCE_NOW,
+            expected_vault_id=EVIDENCE_VAULT_ID,
+            p0_cents=p0,
+        )
+        self.assertTrue(verdict.accepted, verdict)
+        self.assertEqual(verdict.reason, "accepted_normal")
+
+    def test_outcome_round_over_sockets(self):
+        seed = 72
+        p0 = 9_000_000  # step 100 grid price == P0
+        session_id = hashlib.sha256(
+            b"SATD socket outcome session"
+        ).digest()
+        pairs = outcome_nonce_pairs(seed)
+        evidence = attestation_v2.sign_attestation_v2(
+            tier="normal",
+            setup=self.setups["normal"],
+            signer_ids=EVIDENCE_SELECTED,
+            tier_pubkeys=self.tier_pubkeys,
+            nonce_pairs=evidence_nonce_pairs(73),
+            **self.evidence_fields(p0, p0),
+        )
+        coordinator_side = AuthenticatedOutcomeCoordinator(
+            tier="normal",
+            public=self.setups["normal"].public,
+            tier_pubkeys=self.tier_pubkeys,
+            signer_ids=EVIDENCE_SELECTED,
+            vault_id=EVIDENCE_VAULT_ID,
+            p0_cents=p0,
+            steps=OUTCOME_STEPS,
+            session_id=session_id,
+            identity=self.identities[0],
+            roster=self.roster,
+        )
+        participants = {
+            signer_id: AuthenticatedOutcomeParticipant(
+                tier="normal",
+                public=self.setups["normal"].public,
+                tier_pubkeys=self.tier_pubkeys,
+                signer_ids=EVIDENCE_SELECTED,
+                vault_id=EVIDENCE_VAULT_ID,
+                p0_cents=p0,
+                steps=OUTCOME_STEPS,
+                session_id=session_id,
+                share=self.setups["normal"].share(signer_id),
+                identity=self.identities[signer_id],
+                roster=self.roster,
+                nonce_pairs_by_step={
+                    step: pairs[step][signer_id]
+                    for step in OUTCOME_STEPS
+                },
+            )
+            for signer_id in EVIDENCE_SELECTED
+        }
+
+        # Signer 5 connects through the byte-flipping proxy, which
+        # tampers its fourth client->server unit: hello, confirm,
+        # announcement commitments, then the outcome partial.
+        listener = self.make_listener(timeout=self.TIMEOUT)
+        proxy = FramedProxy(
+            listener.address, tamper_client_frame=4, timeout=180.0
+        )
+        self._cleanup.append(proxy.close)
+        self.connect_all(
+            coordinator_side, participants, listener,
+            proxied_signer=5, proxy=proxy,
+        )
+        self.assertEqual(
+            coordinator_side.state,
+            "collecting_announcement_commitments",
+        )
+        self.assertEqual(
+            coordinator_side.missing_signers, EVIDENCE_SELECTED
+        )
+
+        announcement_wire = None
+        for signer_id in EVIDENCE_SELECTED:
+            frame = self.deliver(
+                signer_id, 0,
+                participants[signer_id]
+                .announcement_commitments_frame(),
+            )
+            reply = coordinator_side.receive_frame(
+                coordinator_side.channel_for(signer_id), frame
+            )
+            if reply is not None:
+                announcement_wire = reply
+        self.assertIsNotNone(announcement_wire)
+        self.assertEqual(coordinator_side.state, "announced")
+        announcement = coordinator_side.announcement
+        for signer_id in EVIDENCE_SELECTED:
+            frame = self.deliver(
+                0, signer_id,
+                coordinator_side.frame_for(signer_id, announcement_wire),
+            )
+            accepted = participants[
+                signer_id
+            ].receive_announcement_frame(frame)
+            self.assertEqual(accepted, announcement)
+            self.assertEqual(participants[signer_id].burned_steps, ())
+
+        # Identical announcement to the in-process creator for the
+        # same nonce pairs.
+        state = outcome_v2.create_outcome_announcement(
+            tier="normal",
+            setup=self.setups["normal"],
+            signer_ids=EVIDENCE_SELECTED,
+            tier_pubkeys=self.tier_pubkeys,
+            vault_id=EVIDENCE_VAULT_ID,
+            p0_cents=p0,
+            steps=list(OUTCOME_STEPS),
+            nonce_pairs_by_step=pairs,
+        )
+        self.assertEqual(announcement, state.announcement.to_dict())
+        self.assertEqual(
+            coordinator_side.announcement_fingerprint,
+            outcome_v2.outcome_announcement_fingerprint(announcement),
+        )
+
+        request_wire = coordinator_side.begin_signing(
+            evidence=evidence, **OUTCOME_POLICY
+        )
+        self.assertIsNotNone(request_wire)
+        result_wire = None
+        for signer_id in EVIDENCE_SELECTED:
+            frame = self.deliver(
+                0, signer_id,
+                coordinator_side.frame_for(signer_id, request_wire),
+            )
+            partial_frame = participants[
+                signer_id
+            ].receive_signing_request_frame(frame)
+            self.assertEqual(
+                participants[signer_id].burned_steps, (100,)
+            )
+            frame = self.deliver(signer_id, 0, partial_frame)
+            if signer_id == 5:
+                # Byte-flipped in transit: rejected fail-closed
+                # with the coordinator undisturbed (signer 5's
+                # step stays burned -- it signed honestly), then
+                # the honest retransmission of the exact partial
+                # frame bytes completes the round. No re-signing.
+                with self.assertRaises(FrameRejected):
+                    coordinator_side.receive_frame(
+                        coordinator_side.channel_for(signer_id), frame
+                    )
+                self.assertEqual(coordinator_side.missing_signers, (5,))
+                self.assertIsNone(coordinator_side.outcome)
+                self.assertEqual(participants[5].burned_steps, (100,))
+                frame = self.deliver(signer_id, 0, partial_frame)
+            reply = coordinator_side.receive_frame(
+                coordinator_side.channel_for(signer_id), frame
+            )
+            if reply is not None:
+                result_wire = reply
+        self.assertIsNotNone(result_wire)
+        self.assertEqual(coordinator_side.state, "complete")
+        outcome = coordinator_side.outcome
+        self.assertIsNotNone(outcome)
+        for signer_id in EVIDENCE_SELECTED:
+            frame = self.deliver(
+                0, signer_id,
+                coordinator_side.frame_for(signer_id, result_wire),
+            )
+            accepted = participants[signer_id].receive_result_frame(frame)
+            self.assertEqual(accepted, outcome)
+            self.assertEqual(
+                participants[signer_id].released_outcome, outcome
+            )
+
+        # Byte-identical to the in-process outcome signer for the
+        # same announcement, evidence, and nonce pairs, and
+        # accepted by the unchanged verifier.
+        in_process = outcome_v2.sign_outcome_v2(
+            state,
+            setup=self.setups["normal"],
+            signer_ids=EVIDENCE_SELECTED,
+            evidence=evidence,
+            tier_pubkeys=self.tier_pubkeys,
+            **OUTCOME_POLICY,
+        )
+        self.assertEqual(outcome, in_process)
+        self.assertEqual(outcome["cet_step"], 100)
+        verdict = outcome_v2.verify_outcome_v2(
+            announcement, outcome, evidence,
+            self.tier_pubkeys, **OUTCOME_POLICY,
+        )
+        self.assertTrue(verdict.accepted, verdict)
 
 
 if __name__ == "__main__":

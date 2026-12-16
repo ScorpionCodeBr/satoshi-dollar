@@ -2368,9 +2368,12 @@ whole-frame deadlines, fail-closed teardown on EOF/truncation/
 oversized length/timeout, no plaintext fallback, sender identity
 still handshake-derived; loopback-proven including a full normal
 5-of-7 signing session over sockets and a byte-flipping/replaying
-proxy, with the DKG/evidence/outcome adapters composing through
-the same connection wrapping but not yet driven over sockets in
-tests).
+proxy, and full normal 5-of-7 DKG (complaint/reveal and
+verdict-digest broadcasts included), evidence, and outcome
+sessions driven over sockets through the same connection
+wrapping, with a complaint, an evidence commitment, and an
+outcome partial frame each byte-flipped in transit by the proxy,
+rejected fail-closed, and accepted on honest retransmission).
 Spec: DLC_ORACLE_SPEC.md §5.1/§5.3. Honest limits
 recorded there and in `prototype/frost/README.md`: designated-set
 outcome liveness (only the announced `t` signers can sign a tier's

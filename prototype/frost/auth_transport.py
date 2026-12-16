@@ -223,7 +223,9 @@ pure Python -- neither constant-time nor fast -- and production needs
 an audited transport (Noise/mTLS) with reviewed key handling. This
 module's own pipe is an emulated in-memory relay;
 ``socket_transport.py`` adds loopback-proven TCP framing, deadlines,
-and fail-closed teardown around the same bytes, but retransmission,
+and fail-closed teardown around the same bytes (the signing, DKG,
+evidence, and outcome adapters are all driven over loopback
+sockets in tests), but retransmission,
 reconnection, and production connection management remain deployment
 work, as do identity-key provisioning and revocation (the roster
 is pinned in code here; who pins it, and how a compromised

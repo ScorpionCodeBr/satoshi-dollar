@@ -6,6 +6,33 @@ contract exists, and no real funds have ever been involved. Dates
 are commit dates; details live in the linked documents and in git
 history.
 
+## 2026-12-16 — Post-v1.0 hardening: evidence/outcome over TCP sockets
+
+- The DKG socket round recorded the evidence and outcome adapters
+  as composing through the same `SocketConnection` framing but
+  proven only over the emulated relay. This round closes that
+  gap: a full normal 5-of-7 attestation v2 evidence round and a
+  full normal 5-of-7 outcome announcement/signing round now run
+  over loopback sockets end to end through the documented adapter
+  composition (handshake flights via `write_framed`/`read_framed`,
+  established channels wrapped in `SocketConnection`, sender
+  identity handshake-derived on every frame) -- evidence
+  commitments, round-2 request, partials, and result byte-identical
+  to the in-process signer and accepted by the unchanged verifier;
+  outcome announcement commitments and broadcast, signing
+  request, partials, and result with announcement and outcome
+  byte-identical to the in-process path and accepted by the
+  unchanged verifier. One evidence commitment frame and one
+  outcome partial frame cross the byte-flipping proxy and are
+  tampered in transit: each is rejected fail-closed with the
+  session undisturbed (the outcome signer's step stays burned --
+  it signed honestly) and then accepted on honest retransmission
+  of the exact frame bytes, without re-signing. Honest limits,
+  recorded not claimed: loopback only, still no TLS/Noise,
+  retransmission, reconnection, keepalive, or connection
+  management -- not production transport. 2 new tests (frost
+  suite 400).
+
 ## 2026-12-16 — Post-v1.0 hardening: DKG session over TCP sockets
 
 - The socket-transport round drove the signing session over real
