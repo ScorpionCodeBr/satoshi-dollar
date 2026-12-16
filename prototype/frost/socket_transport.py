@@ -34,7 +34,8 @@ connection teardown -- is exercised instead of emulated:
   terminal: the socket and the channel are closed and
   ``SocketTransportError`` is raised. There is no resynchronization
   scan and no plaintext or unauthenticated fallback of any kind;
-  recovery is a fresh connection and a fresh handshake.
+  recovery is a fresh connection and a fresh handshake (for a
+  ``connect``-created connection, ``reconnect()`` below).
 - **Authentication failures keep ``auth_transport`` semantics.** A
   failed handshake closes the socket and establishes nothing. A
   channel frame that fails MAC or sequence verification (tampered,
@@ -101,6 +102,31 @@ connection teardown -- is exercised instead of emulated:
   are closed and ``SocketTransportError`` is raised. The
   effective setting is readable as ``connection.keepalive``
   (``None``, ``True``, or the tuning tuple).
+- **Manual reconnection.** A connection created by ``connect``
+  remembers its dial target (address, endpoint, pinned
+  ``peer_id``) and its effective options (timeout, junk-frame
+  budget, junk-frame rate limit, keepalive). Once it is closed --
+  by ``close()`` or by any terminal failure above -- the caller
+  may invoke ``reconnect()`` to dial the same address again and
+  run a fresh mutual handshake, returning a *new*
+  ``SocketConnection``; the old object stays closed. The fresh
+  handshake still pins the same ``peer_id`` (a different peer
+  answering fails authentication as usual), uses fresh session
+  keys and restarted sequences, and never reuses injected
+  deterministic handshake material (``context_id`` /
+  ``ephemeral_secret`` / ``aux_rand`` are not retained). Nothing
+  carries over: the retained last frame, retransmission and
+  junk-frame counters, and rate-limit window history all start
+  empty, and nothing is automatically resent -- the application
+  decides what to send on the new session, and whether a message
+  sent just before the failure was delivered is ambiguous
+  (at-most-once vs at-least-once is the application's problem).
+  ``reconnect()`` on a still-open connection is refused and
+  leaves it undisturbed; accepted and directly constructed
+  connections have no dial target and refuse clearly. A failed
+  reconnect (peer down, handshake failure) raises
+  ``SocketTransportError``, leaves no half-open socket, keeps
+  the old connection closed, and may simply be retried.
 
 API shape: ``listen(address)`` returns a ``SocketListener`` whose
 ``accept(endpoint)`` runs the responder side of the full mutual
@@ -127,8 +153,17 @@ There is no TLS or Noise and no certificate or identity
 provisioning (a durable, rotated ``AuthEndpoint`` -- roster-state
 store, monotonic anchor, adopted rotation certificates -- composes
 directly, since this layer takes the endpoint object; provisioning
-and revocation remain deployment work), no reconnection
-or connection pooling. Keepalive is the opt-in above only: off by
+and revocation remain deployment work), and no
+connection pooling. Reconnection is the manual primitive above
+only: ``connect``-created connections only (accepted and
+directly constructed connections cannot reconnect), caller-driven
+with no automatic or background reconnection, no backoff or
+retry loop, and no session resumption or replay -- a reconnect
+is a fresh TCP connection and a fresh handshake with new keys
+and restarted sequences, nothing is resent automatically, and
+delivery of anything sent before the failure stays ambiguous
+for the application to resolve. Keepalive is the opt-in above
+only: off by
 default, kernel probes only (no application-level heartbeat, so a
 live kernel with a wedged peer process still looks alive), tuning
 only where the platform exposes ``TCP_KEEPIDLE`` /
@@ -222,7 +257,8 @@ class SocketTransportError(AuthTransportError):
     EOF, truncation, an oversized or zero length prefix, a timeout,
     a reset, or use of a closed connection all land here. The
     failure is terminal for that connection: recovery is a fresh
-    connection and a fresh handshake, never resynchronization.
+    connection and a fresh handshake (``reconnect()`` on a closed
+    ``connect``-created connection), never resynchronization.
     """
 
 
@@ -407,6 +443,38 @@ def _check_address(address):
     return address
 
 
+def _check_reconnect_target(value):
+    """Normalize a remembered dial target, or raise.
+
+    ``None`` (accepted and directly constructed connections) stays
+    ``None``: no dial target is known, so ``reconnect()`` refuses.
+    Otherwise the value must be the ``(address, endpoint,
+    peer_id)`` triple ``connect`` dialed, strictly validated so a
+    malformed target is refused at construction, before any
+    socket is touched, instead of at reconnect time.
+    """
+    if value is None:
+        return None
+    if not isinstance(value, tuple) or len(value) != 3:
+        raise SocketTransportError(
+            "_reconnect_target must be None or an "
+            "(address, endpoint, peer_id) tuple"
+        )
+    address, endpoint, peer_id = value
+    address = _check_address(address)
+    if not isinstance(endpoint, AuthEndpoint):
+        raise SocketTransportError(
+            "_reconnect_target endpoint must be an AuthEndpoint"
+        )
+    if isinstance(peer_id, bool) or not isinstance(peer_id, int) \
+            or not 0 <= peer_id <= 0xFFFFFFFF:
+        raise SocketTransportError(
+            "_reconnect_target peer_id must be an integer in "
+            "[0, 2^32 - 1]"
+        )
+    return (address, endpoint, peer_id)
+
+
 def _check_socket_like(sock, what="socket"):
     for method in ("send", "recv", "settimeout", "close"):
         if not callable(getattr(sock, method, None)):
@@ -552,15 +620,19 @@ class SocketConnection:
     full mutual handshake, or directly around a channel an
     ``auth_transport`` adapter established over a raw socket. The
     peer identity is ``channel.peer_id`` from the handshake; nothing
-    on the wire can assert a different sender. Not thread-safe: one
-    thread per connection, or external locking.
+    on the wire can assert a different sender. A ``connect``-created
+    connection additionally remembers its dial target, so once
+    closed it can ``reconnect()`` manually (see that method);
+    accepted and directly constructed connections cannot. Not
+    thread-safe: one thread per connection, or external locking.
     """
 
     def __init__(self, sock, channel, timeout=DEFAULT_TIMEOUT_SECONDS,
                  max_consecutive_rejected_frames=None,
                  rejected_frame_rate_limit=None,
                  keepalive=None,
-                 _clock=time.monotonic):
+                 _clock=time.monotonic,
+                 _reconnect_target=None):
         max_consecutive_rejected_frames = \
             _check_max_consecutive_rejected_frames(
                 max_consecutive_rejected_frames
@@ -570,6 +642,7 @@ class SocketConnection:
         )
         keepalive = _check_keepalive(keepalive)
         _clock = _check_clock(_clock)
+        _reconnect_target = _check_reconnect_target(_reconnect_target)
         _check_socket_like(sock)
         if not isinstance(channel, AuthenticatedChannel):
             raise SocketTransportError(
@@ -577,6 +650,19 @@ class SocketConnection:
             )
         if channel.closed:
             raise SocketTransportError("channel is already closed")
+        if _reconnect_target is not None:
+            # The remembered target must describe this very
+            # connection: reconnecting must never silently dial a
+            # different peer or act for a different local identity
+            # than the handshake established.
+            _address, endpoint, peer_id = _reconnect_target
+            if peer_id != channel.peer_id \
+                    or endpoint.participant_id != channel.local_id:
+                raise SocketTransportError(
+                    "_reconnect_target does not match the channel: "
+                    "endpoint/peer_id must be the local/peer "
+                    "identities the handshake established"
+                )
         timeout = _check_timeout(timeout)
         # Apply keepalive only after every other argument has
         # validated, so a refused construction never mutates the
@@ -613,6 +699,14 @@ class SocketConnection:
         # close(). The counter counts successful resends only.
         self._last_frame = None
         self._last_frame_retransmissions = 0
+        # Dial target remembered by connect() for manual
+        # reconnect(): (address, endpoint, peer_id), or None for
+        # accepted / directly constructed connections. The
+        # effective options reconnect() reuses are read from this
+        # connection at reconnect time (timeout may have been
+        # adjusted via its setter); injected deterministic
+        # handshake material is deliberately not retained.
+        self._reconnect_target = _reconnect_target
         self._closed = False
 
     @property
@@ -636,6 +730,19 @@ class SocketConnection:
     @property
     def closed(self):
         return self._closed
+
+    @property
+    def can_reconnect(self):
+        """Whether a dial target is remembered for ``reconnect()``.
+
+        ``True`` only for connections created by ``connect`` (or
+        returned by ``reconnect`` itself); accepted and directly
+        constructed connections have no known dial target or
+        pinned peer to redial and are ``False``. This says
+        nothing about the current state: ``reconnect()`` still
+        refuses while the connection is open.
+        """
+        return self._reconnect_target is not None
 
     @property
     def max_consecutive_rejected_frames(self):
@@ -730,6 +837,84 @@ class SocketConnection:
         self._closed = True
         self._channel.close()
         _close_quietly(self._sock)
+
+    def reconnect(self):
+        """Manually reconnect to the same peer; return a new connection.
+
+        Only for a closed connection created by ``connect`` (or
+        returned by an earlier ``reconnect``): it dials the
+        remembered address again and runs a fresh mutual
+        handshake with the remembered endpoint, still pinning the
+        same ``peer_id`` -- a different peer answering fails
+        authentication as usual -- reusing this connection's
+        effective options (current ``timeout``, junk-frame budget,
+        junk-frame rate limit, keepalive). The returned
+        ``SocketConnection`` is a new object with fresh session
+        keys and restarted sequences; this connection stays
+        closed. Injected deterministic handshake material
+        (``context_id`` / ``ephemeral_secret`` / ``aux_rand``) is
+        not retained or reused, and the endpoint is used as it
+        currently stands (a roster rotation adopted between
+        sessions applies to the fresh handshake).
+
+        No replay: the retained last frame, retransmission and
+        junk-frame counters, and rate-limit window history do not
+        carry over, and nothing is automatically resent. The
+        application decides what to send on the new session;
+        whether a message sent just before the failure was
+        delivered is ambiguous, so at-most-once vs at-least-once
+        delivery is the application's problem. There is no
+        automatic or background reconnection, no backoff or
+        retry loop, and no connection pooling -- this is a manual
+        primitive only.
+
+        Raises ``SocketTransportError`` if this connection has no
+        remembered dial target (accepted or directly constructed:
+        no address or pinned peer is known to redial), if it is
+        still open (refused undisturbed -- close it first), or if
+        the reconnect attempt fails (peer down, framing, timeout,
+        or handshake failure, chained as the cause): failure is
+        fail-closed, leaves no half-open socket, keeps this
+        connection closed, and ``reconnect()`` may simply be
+        retried.
+        """
+        if self._reconnect_target is None:
+            raise SocketTransportError(
+                "cannot reconnect: this connection was accepted or "
+                "directly constructed, so no dial target or pinned "
+                "peer is known; only connect()-created connections "
+                "can reconnect"
+            )
+        if not self._closed:
+            raise SocketTransportError(
+                "cannot reconnect: connection is still open; "
+                "close it first"
+            )
+        address, endpoint, peer_id = self._reconnect_target
+        try:
+            return connect(
+                address, endpoint, peer_id, timeout=self._timeout,
+                max_consecutive_rejected_frames=(
+                    self._max_consecutive_rejected_frames
+                ),
+                rejected_frame_rate_limit=(
+                    self._rejected_frame_rate_limit
+                ),
+                keepalive=self._keepalive,
+                _clock=self._clock,
+            )
+        except SocketTransportError:
+            raise
+        except AuthTransportError as exc:
+            # Handshake/authentication failure (including a
+            # different peer answering): connect() has already
+            # closed the fresh socket; surface it as the socket
+            # layer's terminal error, chained, so a failed
+            # reconnect is uniformly SocketTransportError.
+            raise SocketTransportError(
+                f"reconnect to peer {peer_id} at "
+                f"{address[0]}:{address[1]} failed: {exc}"
+            ) from exc
 
     def _require_open(self):
         if self._closed:
@@ -1017,7 +1202,12 @@ def connect(address, endpoint, peer_id,
     tuning, or an ``(idle_seconds, interval_seconds,
     probe_count)`` tuple). All three are validated before any
     socket is opened. ``_clock`` is a test seam for the
-    rate-limit window (see ``SocketConnection``).
+    rate-limit window (see ``SocketConnection``). The returned
+    connection remembers ``address``, ``endpoint``, and
+    ``peer_id`` (plus its effective options) so that, once
+    closed, ``reconnect()`` can manually redial the same pinned
+    peer with a fresh handshake; injected ``context_id`` /
+    ``ephemeral_secret`` / ``aux_rand`` are not retained.
     """
     max_consecutive_rejected_frames = \
         _check_max_consecutive_rejected_frames(
@@ -1053,6 +1243,7 @@ def connect(address, endpoint, peer_id,
         rejected_frame_rate_limit=rejected_frame_rate_limit,
         keepalive=keepalive,
         _clock=_clock,
+        _reconnect_target=(address, endpoint, peer_id),
     )
 
 

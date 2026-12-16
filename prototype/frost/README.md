@@ -302,7 +302,15 @@ attestation: `s*G == R + e*P == T(m)` (spec §4.2/§5.3, tested).
   evidence, and outcome sessions below are driven over sockets.
   Loopback-proven prototype framing
   around a custom unaudited composition — not production
-  transport: no TLS/Noise, no reconnection, keepalive only as an
+  transport: no TLS/Noise, reconnection only as a manual
+  primitive (a closed `connect`-created connection can
+  `reconnect()` to the same pinned peer -- fresh TCP
+  connection and fresh handshake, new keys, restarted
+  sequences, effective options reused, nothing resent
+  automatically and pre-failure delivery ambiguous;
+  accepted/directly constructed connections cannot, and there
+  is no automatic/background reconnection, backoff, pooling,
+  or session resumption/replay), keepalive only as an
   opt-in (`keepalive=True` for `SO_KEEPALIVE` with OS-default
   tuning, or `keepalive=(idle_seconds, interval_seconds,
   probe_count)` for `TCP_KEEPIDLE`/`TCP_KEEPINTVL`/`TCP_KEEPCNT`
@@ -312,7 +320,8 @@ attestation: `s*G == R + e*P == T(m)` (spec §4.2/§5.3, tested).
   `accept` with explicit override including `False` for off,
   kernel probes only with no application-level heartbeat, and a
   dead peer surfaces only after idle + interval x probe_count
-  as a fail-closed socket error, with no reconnection),
+  as a fail-closed socket error; keepalive itself neither
+  reconnects nor replays anything),
   retransmission only as a manual last-frame primitive
   (`SocketConnection` retains an immutable copy of the last
   frame successfully handed to the socket, `send_message`
@@ -925,8 +934,15 @@ tests; the defaults are secure randomness.
   rejected fail-closed and recovered by honest retransmission)
   and a byte-flipping/replaying proxy. But this is still not
   production transport:
-  no TLS or Noise, no reconnection or
-  connection management beyond deadlines, close, and opt-in TCP
+  no TLS or Noise, no connection management beyond
+  deadlines, close, manual reconnection of a closed
+  `connect`-created connection (`reconnect()`: fresh handshake
+  to the same pinned peer, new keys and restarted sequences,
+  nothing resent automatically, pre-failure delivery
+  ambiguous; no automatic/background reconnection, backoff,
+  pooling, or session resumption/replay, and
+  accepted/directly constructed connections cannot
+  reconnect), and opt-in TCP
   keepalive (`keepalive=True` for OS-default tuning or a tuned
   `(idle_seconds, interval_seconds, probe_count)` tuple where
   the platform exposes `TCP_KEEPIDLE`/`TCP_KEEPINTVL`/

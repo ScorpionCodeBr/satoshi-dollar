@@ -228,8 +228,13 @@ evidence, and outcome adapters are all driven over loopback
 sockets in tests), but retransmission beyond a manual
 last-frame primitive (`SocketConnection.resend_last_frame()` --
 no ACK/NACK protocol, no automatic retransmission, no
-multi-frame buffer), reconnection, and production connection
-management remain deployment
+multi-frame buffer), reconnection beyond a manual
+primitive (``SocketConnection.reconnect()`` on a closed
+``connect``-created connection: fresh handshake to the same
+pinned peer, nothing resent automatically; no automatic or
+background reconnection, backoff, pooling, or session
+resumption), and production connection management remain
+deployment
 work, as do identity-key provisioning and revocation (the roster
 is pinned in code here; who pins it, and how a compromised
 identity key is replaced, is an operational decision this module

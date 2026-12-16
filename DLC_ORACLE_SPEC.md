@@ -626,8 +626,12 @@ witnesses; that the oracle attested the CET's step remains the
   commitment frame and an outcome partial frame each additionally
   proven byte-flipped in transit, rejected fail-closed, and
   accepted on honest retransmission -- while production
-  connection management (TLS/Noise, reconnection, provisioning) is
-  deployment work, as are
+  connection management (TLS/Noise, provisioning;
+  reconnection only as a manual `reconnect()` of a closed
+  connect-created connection -- fresh handshake to the same
+  pinned peer, nothing resent automatically, no
+  automatic/background reconnection, backoff, pooling, or
+  session resumption) is deployment work, as are
   identity-key provisioning and revocation (rotation
   certificates signed by both keys are adopted by endpoints only
   between sessions and, with the durable roster-state store and
@@ -883,8 +887,12 @@ forge a partial for a signer who did not send it — proven
 byte-identical to the in-process signer for the same fields and
 nonce pairs, through an adversarial emulated relay and over
 loopback TCP sockets (loopback-proven framing only, not a real
-network deployment -- no TLS/Noise or
-reconnection, retransmission only as a manual last-frame
+network deployment -- no TLS/Noise, reconnection only as a
+manual `reconnect()` of a closed connect-created connection
+(fresh handshake to the same pinned peer, nothing resent
+automatically; no automatic/background reconnection, backoff,
+pooling, or session resumption/replay), retransmission only
+as a manual last-frame
 primitive (`resend_last_frame()`; no ACK/NACK protocol, no
 automatic retransmission, no multi-frame buffer); custom unaudited
 composition; identity provisioning/revocation and agreement on
@@ -993,9 +1001,14 @@ in-process signer's for the same announcement, evidence, and nonce
 pairs. Honest limits: the in-process signer over collected shares
 remains the local path; the transport is proven over an
 adversarial emulated relay and loopback TCP sockets (loopback
-only -- no TLS/Noise or reconnection, retransmission only as a
-manual last-frame primitive (`resend_last_frame()`; no ACK/NACK
-protocol, no automatic retransmission, no multi-frame buffer),
+only -- no TLS/Noise, reconnection only as a manual
+`reconnect()` of a closed connect-created connection (fresh
+handshake to the same pinned peer, nothing resent
+automatically; no automatic/background reconnection, backoff,
+pooling, or session resumption/replay), retransmission only
+as a manual last-frame primitive (`resend_last_frame()`; no
+ACK/NACK protocol, no automatic retransmission, no
+multi-frame buffer),
 custom unaudited composition, identity
 provisioning/revocation and agreement on the current rotation
 chain are deployment work, rotation certificates being adopted

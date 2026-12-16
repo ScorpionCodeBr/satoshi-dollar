@@ -2383,8 +2383,12 @@ in-memory otherwise) and in-memory session state, outcome policy
 inputs carried by the signing request (a deployment participant
 must check them against its own authoritative state), authenticated transport
 over loopback-proven TCP framing but no production network
-deployment (no TLS/Noise, reconnection, or
-junk-frame limiting beyond the frame-size cap and deadlines
+deployment (no TLS/Noise, reconnection only as a manual
+`reconnect()` of a closed connect-created connection -- fresh
+handshake to the same pinned peer, nothing resent
+automatically, no automatic/background reconnection, backoff,
+pooling, or session resumption -- or junk-frame limiting
+beyond the frame-size cap and deadlines
 except two opt-in limits -- a consecutive-rejected-frame budget
 (`max_consecutive_rejected_frames`) and a sliding time-window
 rate limit (`rejected_frame_rate_limit=(max_rejected_frames,

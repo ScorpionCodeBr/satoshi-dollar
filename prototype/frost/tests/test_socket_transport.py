@@ -8,7 +8,8 @@ proves the same flights and frames over real loopback TCP sockets
 over partial/coalesced segments, deadlines, fail-closed teardown,
 impersonation/wrong-roster refusal, tamper/replay rejection through
 a byte-flipping proxy, the manual last-frame retransmission
-primitive (``resend_last_frame``), the opt-in
+primitive (``resend_last_frame``), manual reconnection of a
+closed ``connect``-created connection (``reconnect``), the opt-in
 consecutive-rejected-frame
 (junk-frame) budget and sliding time-window junk-frame rate
 limit, the opt-in TCP keepalive, a full normal 5-of-7 signing
@@ -2396,6 +2397,270 @@ class KeepaliveTests(SocketFixture):
             SocketConnection(fake, channel, keepalive=True)
         self.assertTrue(fake.closed)
         self.assertTrue(channel.closed)
+
+
+class ReconnectionTests(SocketFixture):
+    """Manual reconnection of closed connect()-created connections."""
+
+    def establish(self, listener, client_options=None):
+        """One signer-1 <-> coordinator-0 pair on ``listener``."""
+        server_ephemeral = self.ephemeral_secret()
+        thread, box = in_thread(lambda: listener.accept(
+            self.endpoint(0), timeout=HANDSHAKE_TIMEOUT,
+            ephemeral_secret=server_ephemeral,
+        ))
+        client = connect(
+            listener.address, self.endpoint(1), 0,
+            timeout=HANDSHAKE_TIMEOUT, context_id=self.context_id(),
+            ephemeral_secret=self.ephemeral_secret(),
+            **(client_options or {}),
+        )
+        self.join_thread(thread, box)
+        self.assertNotIn("error", box, repr(box.get("error")))
+        server = box["result"]
+        self._cleanup.append(client.close)
+        self._cleanup.append(server.close)
+        return client, server
+
+    def reconnect_pair(self, listener, client, server_endpoint=None):
+        """Accept on ``listener`` while ``client`` reconnects."""
+        server_ephemeral = self.ephemeral_secret()
+        endpoint = server_endpoint or self.endpoint(0)
+        thread, box = in_thread(lambda: listener.accept(
+            endpoint, timeout=HANDSHAKE_TIMEOUT,
+            ephemeral_secret=server_ephemeral,
+        ))
+        new_client = client.reconnect()
+        self.join_thread(thread, box)
+        self.assertNotIn("error", box, repr(box.get("error")))
+        new_server = box["result"]
+        self._cleanup.append(new_client.close)
+        self._cleanup.append(new_server.close)
+        return new_client, new_server
+
+    def in_memory_channel(self):
+        """One established channel without sockets (direct wrap)."""
+        initiator = self.endpoint(1).initiate(
+            0, context_id=self.context_id(),
+            ephemeral_secret=self.ephemeral_secret(),
+        )
+        responder = self.endpoint(0).respond(
+            initiator.hello, ephemeral_secret=self.ephemeral_secret(),
+            aux_rand=AUX_ZERO,
+        )
+        confirm = initiator.accept_response(
+            responder.response, aux_rand=AUX_ZERO
+        )
+        responder_channel, finished = responder.accept_confirm(confirm)
+        initiator_channel = initiator.accept_finished(finished)
+        responder_channel.close()
+        return initiator_channel
+
+    def test_reconnect_after_peer_close_fresh_session_no_replay(self):
+        listener = self.make_listener()
+        client, server = self.establish(listener, client_options=dict(
+            max_consecutive_rejected_frames=3,
+            rejected_frame_rate_limit=(3, 60.0),
+            keepalive=True,
+        ))
+        self.assertTrue(client.can_reconnect)
+        self.assertFalse(server.can_reconnect)
+
+        # Build up per-connection state that must not carry over:
+        # a retained last frame, one retransmission (rejected by
+        # the peer as a replay), and one junk frame on the client
+        # (streak and rate-limit window both at 1).
+        old_frame = client.channel.send(b"before failure")
+        client.send_frame(old_frame)
+        self.assertEqual(server.receive_message(), b"before failure")
+        client.resend_last_frame()
+        self.assertEqual(client.last_frame_retransmissions, 1)
+        with self.assertRaises(FrameRejected):
+            server.receive_message()
+        server.send_frame(b"junk junk junk")
+        with self.assertRaises(FrameRejected):
+            client.receive_message()
+        self.assertEqual(client.rejected_frame_streak, 1)
+        self.assertEqual(client.rejected_frames_in_window, 1)
+        self.assertTrue(client.has_last_frame)
+        # An adjusted timeout is part of the effective options.
+        client.timeout = 12.0
+        old_transcript = client.transcript_hash
+
+        # Peer vanishes: the next receive fails closed, and the
+        # closed client can then manually reconnect on the same
+        # listener address.
+        server.close()
+        with self.assertRaises(SocketTransportError):
+            client.receive_message()
+        self.assertTrue(client.closed)
+        self.assertFalse(client.has_last_frame)
+
+        new_client, new_server = self.reconnect_pair(listener, client)
+        self.assertIsNot(new_client, client)
+        self.assertTrue(client.closed)  # old object stays closed
+        self.assertTrue(new_client.can_reconnect)
+        self.assertEqual(new_client.local_id, 1)
+        self.assertEqual(new_client.peer_id, 0)
+        self.assertEqual(new_server.peer_id, 1)
+        # Fresh handshake: new transcript, sequences restarted.
+        self.assertNotEqual(new_client.transcript_hash, old_transcript)
+        self.assertEqual(
+            new_client.transcript_hash, new_server.transcript_hash
+        )
+        # Sequences restart exactly as on any fresh handshake
+        # (the responder's finished frame consumes its send
+        # sequence 0, hence 1/1 on that side).
+        self.assertEqual(new_client.channel.next_send_sequence, 0)
+        self.assertEqual(new_client.channel.next_receive_sequence, 1)
+        self.assertEqual(new_server.channel.next_send_sequence, 1)
+        self.assertEqual(new_server.channel.next_receive_sequence, 0)
+        # No replay of retained state: counters and history empty,
+        # nothing was resent automatically (the first frames on
+        # the new session are the ones sent below).
+        self.assertFalse(new_client.has_last_frame)
+        self.assertEqual(new_client.last_frame_retransmissions, 0)
+        self.assertEqual(new_client.rejected_frame_streak, 0)
+        self.assertEqual(new_client.rejected_frames_in_window, 0)
+        # Effective options carried over exactly.
+        self.assertEqual(new_client.timeout, 12.0)
+        self.assertEqual(new_client.max_consecutive_rejected_frames, 3)
+        self.assertEqual(
+            new_client.rejected_frame_rate_limit, (3, 60.0)
+        )
+        self.assertIs(new_client.keepalive, True)
+
+        new_client.send_message(b"after reconnect")
+        self.assertEqual(
+            new_server.receive_message(), b"after reconnect"
+        )
+        new_server.send_message(b"welcome back")
+        self.assertEqual(new_client.receive_message(), b"welcome back")
+
+        # A frame from the old session replayed on the new one is
+        # rejected undisturbed; the honest next message (sequence
+        # state untouched by the replay) is still accepted.
+        new_client.send_frame(old_frame)
+        with self.assertRaises(FrameRejected):
+            new_server.receive_message()
+        new_client.send_message(b"honest next")
+        self.assertEqual(new_server.receive_message(), b"honest next")
+
+    def test_reconnect_refused_while_open_and_without_dial_target(self):
+        client, server = self.establish_pair()
+        self.assertTrue(client.can_reconnect)
+        self.assertFalse(server.can_reconnect)
+
+        # Still open: refused, connection undisturbed.
+        with self.assertRaises(SocketTransportError) as caught:
+            client.reconnect()
+        self.assertIn("still open", str(caught.exception))
+        self.assertFalse(client.closed)
+        client.send_message(b"still open")
+        self.assertEqual(server.receive_message(), b"still open")
+        server.send_message(b"undisturbed")
+        self.assertEqual(client.receive_message(), b"undisturbed")
+
+        # Accepted connection: no dial target is known, refused
+        # clearly even once closed.
+        server.close()
+        with self.assertRaises(SocketTransportError) as caught:
+            server.reconnect()
+        self.assertIn("accepted or directly constructed",
+                      str(caught.exception))
+        client.close()
+
+        # Directly constructed connection: same refusal. A
+        # malformed or channel-mismatched remembered target is
+        # refused at construction, before the socket is touched,
+        # leaving channel and socket usable.
+        channel = self.in_memory_channel()
+        sock, peer_sock = socket.socketpair()
+        self._cleanup.append(sock.close)
+        self._cleanup.append(peer_sock.close)
+        for bad_target in (
+            "dial", ((LOOPBACK, 0),), ((LOOPBACK, 0), object(), 0),
+            ((LOOPBACK, 0), self.endpoint(1), True),
+            ((LOOPBACK, 0), self.endpoint(1), -1),
+            # Peer/endpoint do not match the established channel.
+            ((LOOPBACK, 0), self.endpoint(1), 2),
+            ((LOOPBACK, 0), self.endpoint(2), 0),
+        ):
+            with self.assertRaises(SocketTransportError):
+                SocketConnection(
+                    sock, channel, _reconnect_target=bad_target
+                )
+            self.assertFalse(channel.closed)
+        direct = SocketConnection(sock, channel)
+        self._cleanup.append(direct.close)
+        self.assertFalse(direct.can_reconnect)
+        direct.close()
+        with self.assertRaises(SocketTransportError) as caught:
+            direct.reconnect()
+        self.assertIn("accepted or directly constructed",
+                      str(caught.exception))
+
+    def test_reconnect_to_dead_peer_fails_closed_and_retry_succeeds(self):
+        listener = self.make_listener()
+        address = listener.address
+        client, server = self.establish(listener)
+        client.send_message(b"before outage")
+        self.assertEqual(server.receive_message(), b"before outage")
+
+        # Peer and listener both go away: reconnect fails closed,
+        # the old connection stays closed, and retrying is
+        # possible (and fails the same way while still dead).
+        client.close()
+        server.close()
+        listener.close()
+        for _attempt in range(2):
+            with self.assertRaises(SocketTransportError):
+                client.reconnect()
+            self.assertTrue(client.closed)
+
+        # The peer returns on the same address: the same closed
+        # connection now reconnects successfully.
+        listener2 = listen(address, timeout=HANDSHAKE_TIMEOUT)
+        self._cleanup.append(listener2.close)
+        self.assertEqual(listener2.address, address)
+        new_client, new_server = self.reconnect_pair(listener2, client)
+        self.assertEqual(new_client.peer_id, 0)
+        new_client.send_message(b"peer is back")
+        self.assertEqual(new_server.receive_message(), b"peer is back")
+        new_server.send_message(b"back indeed")
+        self.assertEqual(new_client.receive_message(), b"back indeed")
+
+    def test_reconnect_refuses_impersonator_then_retry_succeeds(self):
+        listener = self.make_listener()
+        client, server = self.establish(listener)
+        client.send_message(b"genuine peer")
+        self.assertEqual(server.receive_message(), b"genuine peer")
+        client.close()
+        server.close()
+
+        # A different key answering for the pinned peer_id fails
+        # the fresh handshake; the failure surfaces as
+        # SocketTransportError chained from the HandshakeError,
+        # and the old connection stays closed and retryable.
+        server_ephemeral = self.ephemeral_secret()
+        thread, box = in_thread(lambda: listener.accept(
+            self.endpoint(0, identity=self.attacker_coordinator),
+            timeout=HANDSHAKE_TIMEOUT,
+            ephemeral_secret=server_ephemeral,
+        ))
+        with self.assertRaises(SocketTransportError) as caught:
+            client.reconnect()
+        self.assertIsInstance(caught.exception.__cause__, HandshakeError)
+        self.join_thread(thread, box)
+        self.assertIsInstance(box.get("error"), SocketTransportError)
+        self.assertTrue(client.closed)
+
+        # The genuine peer answers the retry: same pinned peer_id,
+        # messages flow on the fresh session.
+        new_client, new_server = self.reconnect_pair(listener, client)
+        self.assertEqual(new_client.peer_id, 0)
+        new_client.send_message(b"genuine again")
+        self.assertEqual(new_server.receive_message(), b"genuine again")
 
 
 if __name__ == "__main__":

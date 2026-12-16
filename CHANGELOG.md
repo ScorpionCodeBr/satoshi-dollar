@@ -6,6 +6,39 @@ contract exists, and no real funds have ever been involved. Dates
 are commit dates; details live in the linked documents and in git
 history.
 
+## 2026-12-16 — Post-v1.0 hardening: manual socket reconnection
+
+- The socket transport recorded "no reconnection" as an honest
+  limit: a closed or failed connection could only be recovered
+  by the caller re-dialing and re-handshaking by hand.
+  `connect()` now remembers the dial target (address, endpoint,
+  pinned `peer_id`) and the connection's effective options
+  (timeout, junk-frame budget, junk-frame rate limit,
+  keepalive), and a closed `connect`-created connection offers
+  `reconnect()`: it dials the same address, runs a fresh mutual
+  handshake still pinning the same `peer_id` (an impersonator
+  answering fails authentication, chained as the cause), and
+  returns a new `SocketConnection` with fresh session keys and
+  restarted sequences; the old object stays closed, and
+  injected deterministic handshake material is never retained
+  or reused. `reconnect()` while still open is refused
+  undisturbed, and accepted or directly constructed
+  connections -- no dial target or pinned peer known -- refuse
+  clearly (`can_reconnect` reports which). A failed reconnect
+  (peer down, handshake failure) raises `SocketTransportError`,
+  leaves no half-open socket, and may simply be retried. No
+  replay: the retained last frame, retransmission and
+  junk-frame counters, and rate-limit window history do not
+  carry over, and nothing is automatically resent. Honest
+  limits, recorded not claimed: manual primitive only -- no
+  automatic or background reconnection, no backoff or retry
+  loop, no connection pooling, no session resumption or
+  replay; whether a message sent just before the failure was
+  delivered is ambiguous, so at-most-once vs at-least-once is
+  the application's problem; still loopback-only, no
+  TLS/Noise -- not production transport. 4 new tests (frost
+  suite 414).
+
 ## 2026-12-16 — Post-v1.0 hardening: opt-in TCP keepalive
 
 - The socket transport recorded "no keepalive" as an honest
