@@ -72,11 +72,18 @@ Honest limits, recorded rather than papered over:
 - Nothing here provisions keys: generating the new secret, storing
   it, and destroying the old one remain operational duties, and
   old-key destruction is unprovable, as with reshared shares.
-- Endpoint adoption is in-memory only: ``AuthEndpoint`` persists
-  nothing, so rolling an endpoint back to saved pre-rotation
-  state revives the pre-rotation roster (and identity). A
-  deployment that persists endpoint state must persist an adopted
-  rotation atomically with it; no such persistence exists here.
+- Endpoint adoption is durable only when the endpoint opts into
+  the roster-state store (``roster_state.py``): the genesis
+  roster, the full accepted certificate chain, and the epoch are
+  persisted atomically before an adoption takes effect in memory,
+  and restore re-verifies the chain from genesis, refusing a
+  retired identity. Without a store, adoption is in-memory only
+  and rolling an endpoint back to saved pre-rotation state
+  revives the pre-rotation roster (and identity). Even with a
+  store, rolling the whole store file back to an older valid
+  state revives the pre-rotation roster -- that needs an
+  external monotonic anchor, still post-v1.0 -- and the identity
+  private key is never persisted by the store.
 
 Custom unaudited prototype cryptography, like the rest of this
 package. No token, no deployment, no real funds.

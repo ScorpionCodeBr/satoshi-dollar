@@ -308,13 +308,36 @@ attestation: `s*G == R + e*P == T(m)` (spec §4.2/§5.3, tested).
   while rotating another participant refuses one. After adoption,
   handshakes pin the successor roster: the new key handshakes
   under the same id, the old key is refused like an impersonator,
-  and mixed-epoch peers fail. Adoption is in-memory only, so
-  rolling an endpoint back to saved pre-rotation state revives
-  the pre-rotation roster. Rotation proves continuity, not
+  and mixed-epoch peers fail. Adoption is in-memory only unless
+  the endpoint opts into the durable roster-state store below.
+  Rotation proves continuity, not
   legitimacy: a compromised old key rotates to the attacker just
   as validly, a lost key cannot rotate (no revocation/recovery
   certificate, by design), and agreement on which chain is
   current is deployment work.
+- `roster_state.py` — durable roster-rotation state (post-v1.0):
+  an endpoint that opts in persists the pinned genesis roster,
+  the full accepted certificate chain, and the current epoch in
+  one strict canonical JSON envelope (exact fields, duplicate
+  keys/wrong types refused, checksum, size cap), written like
+  the outcome burn store (temp file in the same directory, mode
+  0600, fsync, atomic rename, directory fsync, symlink refusal,
+  advisory lock). `apply_roster_rotation` persists the new
+  certificate atomically before the in-memory adoption takes
+  effect; a persistence failure changes nothing and the old
+  roster stays in force. Restore re-verifies the whole chain
+  from genesis (any tamper/gap/reorder/forged certificate fails
+  closed, never a silent reset to genesis) and refuses an
+  identity that does not match the current roster pin, so a
+  retired key cannot resurrect an endpoint; a missing file
+  refuses (only explicit genesis creation writes one, and it
+  refuses to overwrite). Honest limits: rolling the whole file
+  back to an older valid state still revives the pre-rotation
+  roster (external monotonic anchor remains post-v1.0), the
+  genesis in the file is a trust root (pin its digest out of
+  band via `expected_genesis_digest`; store-directory write
+  access is part of the TCB), and the identity private key is
+  never persisted by the store.
 - `tests/test_frost.py` — unittest suite (thresholds and subsets,
   tier separation, forged 4-of-5 aggregate, tampered partial/share,
   swapped commitment, nonce-reuse refusal, deterministic vector,
@@ -494,6 +517,15 @@ attestation: `s*G == R + e*P == T(m)` (spec §4.2/§5.3, tested).
   two-rotation chain, refusal during an in-flight handshake and
   with an open channel, mixed-epoch refusal, constructor epoch
   for a directly pinned successor roster).
+- `tests/test_roster_state.py` — durable roster-state suite
+  (genesis/one-rotation/two-rotation round-trips restoring the
+  correct epoch and roster, restored endpoint handshaking with
+  the new key and refusing the old, tampered/truncated/
+  extra-field/duplicate-key/reordered/genesis-swapped files
+  failing closed, injected persistence failure leaving the
+  in-memory roster and old key in force, identity-mismatch and
+  missing-file restore refusals, symlink refusal, mode 0600,
+  divergent-writer refusal).
 
 Run: `python3 -m unittest discover -s prototype/frost/tests -v`
 (from the repo root; the pure-Python affine arithmetic is slow, so
@@ -623,9 +655,15 @@ tests; the defaults are secure randomness.
   with both keys signing and endpoints adopt them only between
   sessions, but a compromised identity key can rotate to the
   attacker just as validly -- it is that participant until the
-  roster is re-pinned out of band -- and adoption is in-memory
-  only, so an endpoint rolled back to pre-rotation state revives
-  the pre-rotation roster. The DKG session
+  roster is re-pinned out of band. Adoption is durable only for
+  endpoints that opt into the roster-state store
+  (`roster_state.py`, persisted before it takes effect and
+  re-verified from genesis on restore); without it adoption is
+  in-memory only and an endpoint rolled back to pre-rotation
+  state revives the pre-rotation roster, and even with it
+  rolling the whole store file back to an older valid state
+  does the same (external monotonic anchor remains post-v1.0).
+  The DKG session
   layer (`dkg_transport.py`) is now wired over these channels, but
   `coordinator.py` and `dkg_transport.py` themselves still trust
   the authenticated sender id they are handed — the adapters are

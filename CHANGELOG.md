@@ -6,6 +6,35 @@ contract exists, and no real funds have ever been involved. Dates
 are commit dates; details live in the linked documents and in git
 history.
 
+## 2026-12-16 — Post-v1.0 hardening: durable roster-rotation state
+
+- `prototype/frost/roster_state.py`: an endpoint that opts in
+  persists the pinned genesis roster, the full accepted
+  rotation-certificate chain, and the current epoch in one
+  strict canonical JSON envelope (exact fields, duplicate
+  keys/wrong types refused, checksum, size cap), written with
+  the outcome burn store's discipline (temp file in the same
+  directory, mode 0600, fsync, atomic rename, directory fsync,
+  symlink refusal, advisory lock).
+  `AuthEndpoint.apply_roster_rotation` with a store attached
+  persists the new certificate atomically before the in-memory
+  adoption takes effect -- a persistence failure changes nothing
+  and the old roster stays in force -- and restore
+  (`restore_endpoint` / `AuthEndpoint.from_roster_store`)
+  re-verifies the whole chain from genesis and refuses an
+  identity that does not match the current roster pin, so a
+  retired key cannot resurrect an endpoint. A missing file
+  refuses (only explicit genesis creation writes one, refusing
+  to overwrite), tampered/truncated/reordered/genesis-swapped
+  files fail closed, and a divergent writer refuses instead of
+  overwriting. 12 new tests (frost suite 285). Honest limits:
+  rolling the whole file back to an older valid state still
+  revives the pre-rotation roster (external monotonic anchor
+  remains post-v1.0), the genesis in the file is a trust root
+  (pin `expected_genesis_digest` out of band), the identity
+  private key is never persisted, and endpoints without a store
+  keep the previous in-memory-only behavior.
+
 ## 2026-12-16 — Post-v1.0 hardening: roster rotation adopted by live endpoints
 
 - `AuthEndpoint.apply_roster_rotation`

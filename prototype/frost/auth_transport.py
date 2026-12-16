@@ -188,10 +188,17 @@ sessions via ``AuthEndpoint.apply_roster_rotation``, but that
 proves continuity, not legitimacy: a compromised old key rotates
 to the attacker just as validly, a lost key cannot rotate, there
 is no revocation or membership change, and agreement on which
-certificate chain is current is deployment work. Endpoint state
-(including the local ephemeral-reuse guard and any adopted roster
-epoch) is in-memory only, so rolling an endpoint back to saved
-pre-rotation state revives the pre-rotation roster. The
+certificate chain is current is deployment work. Adopted roster
+state is durable only when the endpoint opts into the roster-state
+store (``roster_state.py``): then each adopted certificate is
+persisted atomically before it takes effect in memory and restore
+re-verifies the chain from genesis, but rolling the whole store
+file back to an older valid state still revives the pre-rotation
+roster (an external monotonic anchor remains post-v1.0 work) and
+the identity secret is never persisted. Without a store, endpoint
+state (including the local ephemeral-reuse guard and any adopted
+roster epoch) is in-memory only, so rolling an endpoint back to
+saved pre-rotation state revives the pre-rotation roster. The
 coordinators remain single points for liveness, not safety: the
 signing coordinator (and the evidence coordinator built on it)
 holds only public data and partials and now also
@@ -890,9 +897,21 @@ class AuthEndpoint:
     ``apply_roster_rotation`` adopts a verified successor roster
     (and, for a self-rotation, the successor identity) between
     sessions; see its docstring for the rules and honest limits.
+
+    ``roster_store`` optionally attaches a durable roster-state
+    store (``roster_state.RosterStateStore``, accepted duck-typed
+    because that module imports this one): its current roster and
+    epoch must match ``roster``/``roster_epoch`` exactly, and
+    ``apply_roster_rotation`` then persists each adopted
+    certificate through the store before the in-memory adoption
+    takes effect. Prefer ``from_roster_store`` (or the
+    ``roster_state`` create/restore helpers), which also require
+    the identity to match the stored roster pin. Without a store,
+    adoption is in-memory only, exactly as before.
     """
 
-    def __init__(self, identity, roster, roster_epoch=0):
+    def __init__(self, identity, roster, roster_epoch=0,
+                 roster_store=None):
         if not isinstance(identity, Identity):
             raise AuthTransportError("identity must be an Identity value")
         if not isinstance(roster, Roster):
@@ -903,9 +922,36 @@ class AuthEndpoint:
             raise AuthTransportError(
                 "roster_epoch must be an integer in [0, 2^64 - 1]"
             )
+        if roster_store is not None:
+            store_roster = getattr(roster_store, "roster", None)
+            store_epoch = getattr(roster_store, "epoch", None)
+            if (
+                not isinstance(store_roster, Roster)
+                or not _is_int(store_epoch)
+                or not callable(
+                    getattr(roster_store, "append_certificate", None)
+                )
+            ):
+                raise AuthTransportError(
+                    "roster_store must be a roster_state."
+                    "RosterStateStore (roster, epoch, and "
+                    "append_certificate)"
+                )
+            if store_epoch != roster_epoch or not hmac.compare_digest(
+                store_roster.digest, roster.digest
+            ):
+                raise AuthTransportError(
+                    "roster_store state (epoch "
+                    f"{store_epoch}) does not match the roster/"
+                    f"epoch this endpoint pins (epoch "
+                    f"{roster_epoch}); refusing to bind an endpoint "
+                    "to a store holding a different chain -- "
+                    "restore the endpoint from the store instead"
+                )
         self._identity = identity
         self._roster = roster
         self._roster_epoch = roster_epoch
+        self._roster_store = roster_store
         self._used_ephemeral_pubkeys = set()
         # Weak registries of the handshakes/channels this endpoint
         # established, so rotation adoption can refuse to run
@@ -927,6 +973,55 @@ class AuthEndpoint:
     def roster_epoch(self):
         """Epoch of the pinned roster (genesis 0, +1 per rotation)."""
         return self._roster_epoch
+
+    @property
+    def roster_store(self):
+        """Attached durable roster-state store, or None (in-memory)."""
+        return self._roster_store
+
+    @classmethod
+    def from_roster_store(cls, identity, roster_store):
+        """Endpoint restored from a durable roster-state store.
+
+        The roster and epoch come from the store's verified chain
+        (see ``roster_state.py``), and unlike plain construction
+        the identity must match the current roster pin for its
+        participant id: a retired pre-rotation secret, a wrong
+        secret, or an id outside the roster refuses construction
+        instead of resurrecting an endpoint that cannot (or must
+        no longer) authenticate. The store stays attached, so
+        later rotations persist before they adopt.
+        """
+        if not isinstance(identity, Identity):
+            raise AuthTransportError("identity must be an Identity value")
+        store_roster = getattr(roster_store, "roster", None)
+        store_epoch = getattr(roster_store, "epoch", None)
+        if not isinstance(store_roster, Roster) or not _is_int(
+            store_epoch
+        ):
+            raise AuthTransportError(
+                "roster_store must be a roster_state.RosterStateStore"
+            )
+        if identity.participant_id not in store_roster:
+            raise AuthTransportError(
+                f"identity participant {identity.participant_id} is "
+                "not in the stored roster; refusing to construct "
+                "the endpoint"
+            )
+        if not hmac.compare_digest(
+            store_roster.pubkey_for(identity.participant_id),
+            identity.pubkey,
+        ):
+            raise AuthTransportError(
+                "identity key does not match the stored roster pin "
+                f"for participant {identity.participant_id} (a "
+                "retired pre-rotation key, or the wrong secret); "
+                "refusing to construct the endpoint"
+            )
+        return cls(
+            identity, store_roster, roster_epoch=store_epoch,
+            roster_store=roster_store,
+        )
 
     def _register_handshake(self, handshake):
         self._handshakes.add(handshake)
@@ -982,6 +1077,14 @@ class AuthEndpoint:
         impersonator's, and a peer still on the previous epoch
         fails the handshake on roster digest.
 
+        When a durable roster-state store is attached
+        (``roster_state.py``), the certificate is persisted
+        through it atomically *before* the in-memory adoption
+        takes effect: if persistence fails, the error propagates,
+        nothing changes in memory, and the old roster remains in
+        force. Without a store, adoption is in-memory only, as
+        before.
+
         Honest limits: rotation proves continuity, not legitimacy
         -- whoever holds the old secret (including an attacker who
         compromised it) can rotate the id to any key, so recovery
@@ -990,11 +1093,15 @@ class AuthEndpoint:
         there is no revocation and no membership change here.
         Agreement on which certificate chain is current
         (distribution, ordering, fork choice) is deployment work.
-        Endpoint state is in-memory only and nothing is persisted
-        here, so rolling this endpoint back to saved pre-rotation
-        state revives the pre-rotation roster and identity; a
-        deployment that persists endpoint state must persist an
-        adopted rotation atomically with it.
+        Without a store, endpoint state is in-memory only, so
+        rolling this endpoint back to saved pre-rotation state
+        revives the pre-rotation roster and identity. With a
+        store, the adopted chain survives restart and restore
+        re-verifies it from genesis, but rolling the whole store
+        file back to an older valid state still revives the
+        pre-rotation roster (that needs an external monotonic
+        anchor; see ``roster_state.py``), and the identity secret
+        itself is never persisted by the store.
         """
         # Imported here, not at module level: roster_rotation
         # imports this module for Roster/Identity, so a top-level
@@ -1043,8 +1150,23 @@ class AuthEndpoint:
                 "endpoint's identity on another participant's "
                 "rotation"
             )
-        # All checks passed; swap together, nothing above mutated
-        # endpoint state.
+        # All checks passed. With a store attached, persist the
+        # extended chain first: a persistence failure propagates
+        # with nothing mutated, so the old roster stays in force
+        # in memory and on disk. Only then swap together.
+        if self._roster_store is not None:
+            stored_roster, stored_epoch = (
+                self._roster_store.append_certificate(certificate)
+            )
+            if stored_epoch != new_epoch or not hmac.compare_digest(
+                stored_roster.digest, successor.digest
+            ):
+                raise AuthTransportError(
+                    "roster store persisted a different successor "
+                    "than the certificate verified here; refusing "
+                    "to adopt in memory -- discard this endpoint "
+                    "and restore it from the store"
+                )
         if certificate.participant_id == self.participant_id:
             self._identity = new_identity
         self._roster = successor
