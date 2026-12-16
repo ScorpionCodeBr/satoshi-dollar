@@ -6,6 +6,21 @@ contract exists, and no real funds have ever been involved. Dates
 are commit dates; details live in the linked documents and in git
 history.
 
+## 2026-12-16 — Post-v1.0 hardening: doc test counts enforced
+
+- `scripts/check_docs.py` let the frost test count drift four tests
+  behind the suite (both READMEs claimed 428, the loader counted
+  432) while still exiting 0: frost was warning-only, the
+  Portuguese README table was never parsed, and the Python
+  `prototype/cli` / `prototype/satd-oracle` suites were reported
+  unchecked. Every Python suite in the component table is now a
+  hard check in both languages ("(N tests)" and "(N testes)"), the
+  stale frost counts are corrected to 432, and
+  `tests/test_check_docs.py` pins the enforcement (3 new tests).
+  Honest limit: the Rust `prototype/satd-vault` count remains
+  reported unchecked, since this script counts Python unittest
+  suites only.
+
 ## 2026-12-16 — Post-v1.0 hardening: opt-in pool health check
 
 - The connection pool recorded "no health-check ping on

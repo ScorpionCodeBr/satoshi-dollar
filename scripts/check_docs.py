@@ -9,11 +9,14 @@ Verifies, using only the standard library and no network:
    skipped; ``#fragment``/``?query`` suffixes are stripped before the
    existence check. Links inside fenced code blocks and inline code
    spans are ignored, so examples in code do not count as links.
-2. The test counts claimed in the README.md component table match the
-   actual ``unittest`` loader counts for ``tests/``,
-   ``prototype/engine/tests``, and ``prototype/keeper/tests``.
-   The ``prototype/frost`` count is reported as a warning only, never
-   a failure, because that component changes concurrently. Counts for
+2. The test counts claimed in the README.md and README.pt-BR.md
+   component tables match the actual ``unittest`` loader counts for
+   every Python suite in the table (``tests/`` per file,
+   ``prototype/engine/tests``, ``prototype/keeper/tests``,
+   ``prototype/frost/tests``, ``prototype/cli/tests``, and
+   ``prototype/satd-oracle/tests``). A stale count in either language
+   is a failure, never a warning: the frost count once drifted four
+   tests behind the suite while this check still exited 0. Counts for
    non-Python components (e.g. the Rust ``prototype/satd-vault``) are
    reported as unchecked, not silently passed. Note that counting via
    the unittest loader imports the test modules, exactly as running
@@ -41,13 +44,16 @@ from urllib.parse import unquote
 COUNT_CHECKS = {
     "tests/test_simulate.py": ("tests", "test_simulate.py"),
     "tests/test_signet_env.py": ("tests", "test_signet_env.py"),
+    "tests/test_check_docs.py": ("tests", "test_check_docs.py"),
     "prototype/engine": ("prototype/engine/tests", None),
     "prototype/keeper": ("prototype/keeper/tests", None),
-}
-# Reported, never failed: this component changes concurrently.
-WARNING_ONLY = {
     "prototype/frost": ("prototype/frost/tests", None),
+    "prototype/cli": ("prototype/cli/tests", None),
+    "prototype/satd-oracle": ("prototype/satd-oracle/tests", None),
 }
+# Both language editions of the component table are checked; the
+# Portuguese table claims counts as "(N testes)".
+README_FILES = ("README.md", "README.pt-BR.md")
 REQUIRED_LINKED_DOCS = ("OPERATIONS.md", "SECURITY.md", "CHANGELOG.md")
 
 INLINE_LINK = re.compile(
@@ -56,7 +62,7 @@ REFERENCE_DEF = re.compile(r"^\s{0,3}\[[^\]]+\]:\s*(<[^>]+>|\S+)", re.M)
 SCHEME = re.compile(r"^[a-zA-Z][a-zA-Z0-9+.-]*:")
 FENCED_CODE = re.compile(r"^(```|~~~).*?^\1\s*$", re.M | re.S)
 INLINE_CODE = re.compile(r"`[^`\n]*`")
-TEST_COUNT_CLAIM = re.compile(r"\((\d+)\s+tests?\b")
+TEST_COUNT_CLAIM = re.compile(r"\((\d+)\s+(?:tests?|testes?)\b")
 
 
 def blank_code(text):
@@ -139,42 +145,55 @@ def loader_count(root, test_dir, pattern):
     return result["count"], result["errors"]
 
 
-def check_test_counts(root, failures, warnings, notes):
-    readme = root / "README.md"
-    if not readme.exists():
-        failures.append("README.md is missing; cannot check test counts")
-        return
-    claims = {}  # link target -> claimed count, from component table rows
-    for line in readme.read_text(encoding="utf-8").splitlines():
+def parse_claims(path):
+    """{link target: claimed count} from a README component table."""
+    claims = {}
+    for line in path.read_text(encoding="utf-8").splitlines():
         if not line.lstrip().startswith("|"):
             continue
         count = TEST_COUNT_CLAIM.search(line)
         link = INLINE_LINK.search(line)
         if count and link:
             claims[link.group(1).strip("<>")] = int(count.group(1))
+    return claims
+
+
+def check_test_counts(root, failures, warnings, notes):
+    claims_by_readme = {}
+    for name in README_FILES:
+        readme = root / name
+        if not readme.exists():
+            failures.append(f"{name} is missing; cannot check test counts")
+            return
+        claims_by_readme[name] = parse_claims(readme)
 
     root_claimed = 0
     for target, (test_dir, pattern) in COUNT_CHECKS.items():
-        if target not in claims:
-            failures.append(
-                f"test count: README.md component table has no "
-                f"'(N tests)' claim for {target}")
-            continue
-        claimed = claims[target]
         actual, errors = loader_count(root, test_dir, pattern)
         label = f"{test_dir}/{pattern}" if pattern else test_dir
         if errors:
             failures.append(
                 f"test count: {label} failed to import: "
                 + "; ".join(errors))
-        elif claimed != actual:
-            failures.append(
-                f"test count: README.md claims {claimed} tests for "
-                f"{target}, unittest loader counts {actual} in {label}")
-        else:
-            notes.append(f"test count ok: {target} = {actual}")
-        if test_dir == "tests":
-            root_claimed += claimed
+            if test_dir == "tests":
+                root_claimed += claims_by_readme["README.md"].get(target, 0)
+            continue
+        for name in README_FILES:
+            claims = claims_by_readme[name]
+            if target not in claims:
+                failures.append(
+                    f"test count: {name} component table has no "
+                    f"'(N tests)' claim for {target}")
+                continue
+            claimed = claims[target]
+            if claimed != actual:
+                failures.append(
+                    f"test count: {name} claims {claimed} tests for "
+                    f"{target}, unittest loader counts {actual} in {label}")
+            else:
+                notes.append(f"test count ok: {name} {target} = {actual}")
+            if name == "README.md" and test_dir == "tests":
+                root_claimed += claimed
 
     # The per-file claims must also add up to the whole tests/ suite,
     # so a new test file cannot slip in uncounted.
@@ -189,31 +208,12 @@ def check_test_counts(root, failures, warnings, notes):
     else:
         notes.append(f"test count ok: tests/ total = {actual}")
 
-    for target, (test_dir, pattern) in WARNING_ONLY.items():
-        if target not in claims:
-            warnings.append(
-                f"test count: README.md has no '(N tests)' claim for "
-                f"{target} (warning only)")
-            continue
-        actual, errors = loader_count(root, test_dir, pattern)
-        if errors:
-            warnings.append(
-                f"test count: {test_dir} failed to import: "
-                + "; ".join(errors) + " (warning only)")
-        elif claims[target] != actual:
-            warnings.append(
-                f"test count: README.md claims {claims[target]} tests "
-                f"for {target}, unittest loader counts {actual} in "
-                f"{test_dir} (warning only; concurrent changes)")
-        else:
-            notes.append(f"test count ok: {target} = {actual} "
-                         f"(warning-only check)")
-
-    for target, claimed in sorted(claims.items()):
-        if target not in COUNT_CHECKS and target not in WARNING_ONLY:
-            notes.append(
-                f"test count unchecked (not a Python unittest suite): "
-                f"{target} claims {claimed} tests")
+    for name in README_FILES:
+        for target, claimed in sorted(claims_by_readme[name].items()):
+            if target not in COUNT_CHECKS:
+                notes.append(
+                    f"test count unchecked (not a Python unittest suite): "
+                    f"{name} {target} claims {claimed} tests")
 
 
 def check_required_docs(root, failures, notes):
