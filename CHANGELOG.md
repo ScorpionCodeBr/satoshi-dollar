@@ -6,6 +6,58 @@ contract exists, and no real funds have ever been involved. Dates
 are commit dates; details live in the linked documents and in git
 history.
 
+## 2026-12-16 — Post-v1.0 hardening: cross-process durable-state ownership
+
+- The limit recorded in the entry below -- the one-live-adapter
+  claim is in-process only, so two processes sharing one
+  durable store/anchor files were not excluded -- is now
+  closed in code at the durable files themselves. New
+  `prototype/frost/owner_lock.py`: opening or creating a
+  roster-state store or monotonic anchor takes a non-blocking
+  exclusive advisory flock on `<state>.owner.lock` (mode 0600,
+  symlink/non-regular lock paths refused, POSIX only -- without
+  `fcntl` acquisition refuses rather than running unlocked)
+  and holds it for the store/anchor object's lifetime, so a
+  second process opening the same files -- to build an
+  endpoint, run an adapter, or adopt a rotation -- fails
+  closed immediately, before reading or writing anything, with
+  the durable files left byte-identical and the holder
+  unaffected. Objects for the same file inside one process
+  share that process's ownership (reference-counted registry),
+  preserving existing in-process behavior including the
+  adapter claim; a forked child does not inherit ownership
+  and fails closed while the parent holds it. Release:
+  `AuthEndpoint.close()` (new; idempotent, refused while an
+  adapter claim or a handshake/channel is live, closes the
+  attached store/anchor, and a closed endpoint refuses
+  handshakes, rotation adoption, chain import, and adapter
+  construction), `RosterStateStore.close()` /
+  `RosterAnchor.close()` (new; idempotent, durable writes and
+  check/observe refuse afterwards, binding a closed store/
+  anchor into an endpoint refuses), dropping the last owning
+  object, or process exit/crash -- the kernel drops the flock
+  with the descriptor, so there is no stale lock to clean up.
+  An adapter's `close()` still ends only its in-process claim;
+  the endpoint keeps ownership between sessions.
+  `endpoint=None` in-memory behavior is unchanged and creates
+  no lock files. 12 new tests with real subprocesses (frost
+  suite 339): refusal while an adapter is live and between
+  sessions across open/create/restore-adapter attempts,
+  byte-identical files and holder rotation after refusals,
+  release by endpoint close, last same-process close, drop,
+  process exit, and SIGKILL crash, fork non-inheritance,
+  closed-object refusals, owner-lock symlink refusal. Honest
+  limits: flock is advisory -- it binds cooperating processes
+  opening the state through this package, not a process that
+  edits the files directly, deletes or replaces a lock file
+  (the empty `.owner.lock` file must never be unlinked while a
+  holder may exist), or shares the files from another host
+  over NFS or a similar network filesystem; ownership held by
+  a dropped-but-traceback-retained object lasts until the
+  traceback is released, so explicit `close()` is the
+  deterministic handover; the state directory remains part of
+  the trusted computing base.
+
 ## 2026-12-16 — Post-v1.0 hardening: one live adapter per endpoint, enforced
 
 - The limit recorded in the entry below -- "one live adapter

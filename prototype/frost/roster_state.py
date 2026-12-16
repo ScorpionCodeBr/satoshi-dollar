@@ -34,7 +34,18 @@ symlink or non-regular file at the store or lock path is
 refused, a file mode wider than 0600 is refused on load, and
 writes serialize on an advisory ``<store>.lock`` flock (POSIX
 only; without ``fcntl`` the store refuses rather than running
-unlocked). Each write bumps a generation counter.
+unlocked). Each write bumps a generation counter. Opening or
+creating a store also takes cross-process ownership of the
+file (``owner_lock.py``: a non-blocking exclusive flock on
+``<store>.owner.lock``, held for the store object's lifetime),
+so a second process opening the same store fails closed
+instead of operating on one durable identity concurrently;
+ownership is released by :meth:`RosterStateStore.close`,
+dropping the last owning object, or process exit/crash (the
+kernel drops the flock with the descriptor, so there is no
+stale lock to clean up). Objects for the same file inside one
+process share that process's ownership, preserving the
+existing in-process behavior.
 
 Load re-verifies everything: the genesis roster is rebuilt and
 its digest recomputed, every certificate is decoded from its
@@ -105,8 +116,11 @@ Honest limits, recorded rather than papered over:
   fork choice between two valid chains) is still deployment
   work, exactly as in ``roster_rotation.py``; this store makes
   one endpoint's adopted chain durable, it does not make peers
-  agree. The advisory lock only serializes cooperating
-  processes using this module.
+  agree. The write lock and the owner lock are advisory: they
+  bind cooperating processes opening the state through this
+  package, not a process that edits the files directly,
+  deletes or replaces a lock file, or shares the files from
+  another host over NFS or a similar network filesystem.
 - The chain is stored and re-verified in full on every load
   (capped at ``_MAX_CERTIFICATES`` certificates and
   ``_MAX_STATE_BYTES`` bytes), so load cost grows with the
@@ -127,6 +141,7 @@ import os
 import stat
 import sys
 import tempfile
+import weakref
 from pathlib import Path
 
 try:
@@ -142,6 +157,7 @@ from auth_transport import (  # noqa: E402
     Identity,
     Roster,
 )
+from owner_lock import OwnerLock, OwnerLockError  # noqa: E402
 from roster_rotation import (  # noqa: E402
     GENESIS_EPOCH,
     RosterRotationError,
@@ -702,11 +718,15 @@ class RosterStateStore:
     ``AuthEndpoint.apply_roster_rotation`` persists through
     :meth:`append_certificate` before adopting in memory. The
     store holds only public data -- rosters and certificates,
-    never an identity secret.
+    never an identity secret. The object owns the store file
+    cross-process for its lifetime (``owner_lock.py``): a
+    second process opening the same file refuses until this
+    object (and every same-process object sharing ownership)
+    is closed or dropped, or the process exits.
     """
 
     def __init__(self, path, generation, payload, genesis_roster,
-                 roster, epoch, certificates):
+                 roster, epoch, certificates, owner_lock):
         self._path = path
         self._generation = generation
         self._payload = payload
@@ -714,6 +734,12 @@ class RosterStateStore:
         self._roster = roster
         self._epoch = epoch
         self._certificates = certificates
+        self._owner_lock = owner_lock
+        self._closed = False
+        # Dropping the store releases its share of cross-process
+        # ownership even without an explicit close(); the
+        # finalizer holds only the lock handle, never the store.
+        self._finalizer = weakref.finalize(self, owner_lock.close)
 
     @classmethod
     def create(cls, path, genesis_roster):
@@ -732,20 +758,36 @@ class RosterStateStore:
         payload = _payload_for(
             genesis_roster, (), genesis_roster, GENESIS_EPOCH
         )
-        with _StateLock(store_path):
-            if _check_store_path(store_path, "create"):
-                raise RosterStateError(
-                    f"roster state {store_path!r} already exists; "
-                    "refusing to overwrite an adopted roster "
-                    "chain with a genesis store (open it, or "
-                    "remove it as an explicit operator act)"
-                )
-            _write_state_file(
-                store_path, 1, payload, exclusive=True
+        if os.path.islink(store_path):
+            raise RosterStateError(
+                f"roster state path {store_path!r} is a symlink; "
+                "refusing to create through it"
             )
+        # Ownership first: a second process creating/opening the
+        # same store refuses before anything is read or written.
+        try:
+            owner_lock = OwnerLock(store_path, "roster state")
+        except OwnerLockError as exc:
+            raise RosterStateError(str(exc)) from exc
+        try:
+            with _StateLock(store_path):
+                if _check_store_path(store_path, "create"):
+                    raise RosterStateError(
+                        f"roster state {store_path!r} already "
+                        "exists; refusing to overwrite an adopted "
+                        "roster chain with a genesis store (open "
+                        "it, or remove it as an explicit operator "
+                        "act)"
+                    )
+                _write_state_file(
+                    store_path, 1, payload, exclusive=True
+                )
+        except BaseException:
+            owner_lock.close()
+            raise
         return cls(
             store_path, 1, payload, genesis_roster, genesis_roster,
-            GENESIS_EPOCH, (),
+            GENESIS_EPOCH, (), owner_lock,
         )
 
     @classmethod
@@ -761,22 +803,68 @@ class RosterStateStore:
         expected = _check_expected_genesis_digest(
             expected_genesis_digest
         )
-        with _StateLock(store_path):
-            if not _check_store_path(store_path, "open"):
-                raise RosterStateError(
-                    f"roster state {store_path!r} does not exist; "
-                    "refusing to restore from nothing -- starting "
-                    "at genesis would revive any retired identity "
-                    "key. Recover the store file, or create a "
-                    "genesis store explicitly if this really is "
-                    "first provisioning"
-                )
-            loaded = _load_state_file(store_path, expected)
-        return cls(store_path, *loaded)
+        if os.path.islink(store_path):
+            raise RosterStateError(
+                f"roster state path {store_path!r} is a symlink; "
+                "refusing to open through it"
+            )
+        # Ownership first, as in create(): a second process
+        # opening this store refuses before reading it, leaving
+        # the file byte-identical.
+        try:
+            owner_lock = OwnerLock(store_path, "roster state")
+        except OwnerLockError as exc:
+            raise RosterStateError(str(exc)) from exc
+        try:
+            with _StateLock(store_path):
+                if not _check_store_path(store_path, "open"):
+                    raise RosterStateError(
+                        f"roster state {store_path!r} does not "
+                        "exist; refusing to restore from nothing "
+                        "-- starting at genesis would revive any "
+                        "retired identity key. Recover the store "
+                        "file, or create a genesis store "
+                        "explicitly if this really is first "
+                        "provisioning"
+                    )
+                loaded = _load_state_file(store_path, expected)
+        except BaseException:
+            owner_lock.close()
+            raise
+        return cls(store_path, *loaded, owner_lock)
 
     @property
     def path(self):
         return self._path
+
+    @property
+    def closed(self):
+        """True after close(): ownership released, writes refuse."""
+        return self._closed
+
+    def close(self):
+        """Release cross-process ownership of the store file.
+
+        Idempotent. Afterwards durable writes through this
+        object refuse; the in-memory roster/epoch remain a
+        readable snapshot. Another process may then open the
+        store, so a closed store (or an endpoint built on it)
+        must not be used to serve sessions. Dropping the store
+        without closing releases ownership the same way once
+        collected, and process exit or crash releases it via
+        the kernel.
+        """
+        if not self._closed:
+            self._closed = True
+            self._finalizer.detach()
+            self._owner_lock.close()
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, exc_type, exc, tb):
+        self.close()
+        return False
 
     @property
     def genesis_roster(self):
@@ -856,6 +944,13 @@ class RosterStateStore:
         disagrees with its file). Returns
         ``(successor_roster, new_epoch)``.
         """
+        if self._closed:
+            raise RosterStateError(
+                "roster state store is closed; its cross-process "
+                "ownership was released and another process may "
+                "own the file now -- reopen the store instead of "
+                "writing through a closed object"
+            )
         if not isinstance(certificates, (tuple, list)) or not certificates:
             raise RosterStateError(
                 "certificates must be a non-empty tuple or list of "

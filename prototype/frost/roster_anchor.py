@@ -75,7 +75,17 @@ at the anchor or lock path is refused, a file mode wider than
 0600 is refused on load, and reads/writes serialize on an
 advisory ``<anchor>.lock`` flock (POSIX only; without ``fcntl``
 the anchor refuses rather than running unlocked). Each advance
-bumps a generation counter. Every ``observe``/``check`` re-reads
+bumps a generation counter. Opening or creating an anchor also
+takes cross-process ownership of the file (``owner_lock.py``: a
+non-blocking exclusive flock on ``<anchor>.owner.lock``, held
+for the anchor object's lifetime), so a second process opening
+the same anchor fails closed instead of operating on one
+durable identity concurrently; ownership is released by
+:meth:`RosterAnchor.close`, dropping the last owning object,
+or process exit/crash (the kernel drops the flock with the
+descriptor, so there is no stale lock to clean up). Objects
+for the same file inside one process share that process's
+ownership, preserving the existing in-process behavior. Every ``observe``/``check`` re-reads
 the file under the lock and requires it to match this object's
 state exactly, so a live object detects the file being rolled
 back or moved by another writer instead of blessing it.
@@ -116,6 +126,11 @@ Honest limits, recorded rather than papered over:
   the current epoch already refuse its handshakes on roster
   digest; the anchor's job is to stop a *restart* from quietly
   serving a rolled-back roster.
+- The write lock and the owner lock are advisory: they bind
+  cooperating processes opening the anchor through this
+  package, not a process that edits the file directly, deletes
+  or replaces a lock file, or shares the file from another
+  host over NFS or a similar network filesystem.
 - Fork detection records that two chains claim the anchored
   epoch; it does not choose between them. Agreement on which
   chain is current remains deployment work, exactly as in
@@ -133,6 +148,7 @@ import os
 import stat
 import sys
 import tempfile
+import weakref
 from pathlib import Path
 
 try:
@@ -143,6 +159,7 @@ except ImportError:  # pragma: no cover - non-POSIX
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "satd-oracle"))
 
 from auth_transport import Roster  # noqa: E402
+from owner_lock import OwnerLock, OwnerLockError  # noqa: E402
 from roster_rotation import chain_digest  # noqa: E402
 
 __all__ = [
@@ -602,13 +619,24 @@ class RosterAnchor:
     checks against it before serving. Keep the file in a
     different directory/mount/backup stream than the roster
     state file -- that separation is the whole mechanism. The
-    anchor holds only public digests, never a secret.
+    anchor holds only public digests, never a secret. The
+    object owns the anchor file cross-process for its lifetime
+    (``owner_lock.py``): a second process opening the same file
+    refuses until this object (and every same-process object
+    sharing ownership) is closed or dropped, or the process
+    exits.
     """
 
-    def __init__(self, path, generation, payload):
+    def __init__(self, path, generation, payload, owner_lock):
         self._path = path
         self._generation = generation
         self._payload = payload
+        self._owner_lock = owner_lock
+        self._closed = False
+        # Dropping the anchor releases its share of cross-process
+        # ownership even without an explicit close(); the
+        # finalizer holds only the lock handle, never the anchor.
+        self._finalizer = weakref.finalize(self, owner_lock.close)
 
     @classmethod
     def create(cls, path, *, genesis_digest, epoch, roster_digest,
@@ -632,18 +660,33 @@ class RosterAnchor:
         payload = _payload_for(
             genesis_digest, epoch, roster_digest, chain_digest
         )
-        with _AnchorLock(anchor_path):
-            if _check_anchor_path(anchor_path, "create"):
-                raise RosterAnchorError(
-                    f"roster anchor {anchor_path!r} already "
-                    "exists; refusing to overwrite its high-water "
-                    "mark (open it, or remove it as an explicit "
-                    "operator act)"
-                )
-            _write_anchor_file(
-                anchor_path, 1, payload, exclusive=True
+        if os.path.islink(anchor_path):
+            raise RosterAnchorError(
+                f"roster anchor path {anchor_path!r} is a "
+                "symlink; refusing to create through it"
             )
-        return cls(anchor_path, 1, payload)
+        # Ownership first: a second process creating/opening the
+        # same anchor refuses before anything is read or written.
+        try:
+            owner_lock = OwnerLock(anchor_path, "roster anchor")
+        except OwnerLockError as exc:
+            raise RosterAnchorError(str(exc)) from exc
+        try:
+            with _AnchorLock(anchor_path):
+                if _check_anchor_path(anchor_path, "create"):
+                    raise RosterAnchorError(
+                        f"roster anchor {anchor_path!r} already "
+                        "exists; refusing to overwrite its "
+                        "high-water mark (open it, or remove it "
+                        "as an explicit operator act)"
+                    )
+                _write_anchor_file(
+                    anchor_path, 1, payload, exclusive=True
+                )
+        except BaseException:
+            owner_lock.close()
+            raise
+        return cls(anchor_path, 1, payload, owner_lock)
 
     @classmethod
     def create_for_genesis(cls, path, genesis_roster):
@@ -672,33 +715,87 @@ class RosterAnchor:
             _check_digest(
                 expected_genesis_digest, "expected_genesis_digest"
             )
-        with _AnchorLock(anchor_path):
-            if not _check_anchor_path(anchor_path, "open"):
-                raise RosterAnchorError(
-                    f"roster anchor {anchor_path!r} does not "
-                    "exist; refusing to start without the "
-                    "high-water mark -- recreating it would erase "
-                    "the rollback evidence it exists to keep. "
-                    "Recover the anchor file, or create one "
-                    "explicitly if this really is first "
-                    "provisioning"
-                )
-            generation, payload = _load_anchor_file(anchor_path)
+        if os.path.islink(anchor_path):
+            raise RosterAnchorError(
+                f"roster anchor path {anchor_path!r} is a "
+                "symlink; refusing to open through it"
+            )
+        # Ownership first, as in create(): a second process
+        # opening this anchor refuses before reading it, leaving
+        # the file byte-identical.
+        try:
+            owner_lock = OwnerLock(anchor_path, "roster anchor")
+        except OwnerLockError as exc:
+            raise RosterAnchorError(str(exc)) from exc
+        try:
+            with _AnchorLock(anchor_path):
+                if not _check_anchor_path(anchor_path, "open"):
+                    raise RosterAnchorError(
+                        f"roster anchor {anchor_path!r} does not "
+                        "exist; refusing to start without the "
+                        "high-water mark -- recreating it would "
+                        "erase the rollback evidence it exists to "
+                        "keep. Recover the anchor file, or create "
+                        "one explicitly if this really is first "
+                        "provisioning"
+                    )
+                generation, payload = _load_anchor_file(anchor_path)
+        except BaseException:
+            owner_lock.close()
+            raise
         if expected_genesis_digest is not None and not hmac.compare_digest(
             bytes.fromhex(payload["genesis_digest"]),
             expected_genesis_digest,
         ):
+            owner_lock.close()
             raise RosterAnchorError(
                 f"roster anchor {anchor_path!r} is bound to "
                 f"genesis {payload['genesis_digest']}, not the "
                 f"expected {expected_genesis_digest.hex()}; "
                 "refusing an anchor provisioned for another roster"
             )
-        return cls(anchor_path, generation, payload)
+        return cls(anchor_path, generation, payload, owner_lock)
 
     @property
     def path(self):
         return self._path
+
+    @property
+    def closed(self):
+        """True after close(): ownership released, use refuses."""
+        return self._closed
+
+    def close(self):
+        """Release cross-process ownership of the anchor file.
+
+        Idempotent. Afterwards check/observe through this
+        object refuse; the in-memory mark remains a readable
+        snapshot. Another process may then open the anchor, so
+        a closed anchor (or an endpoint built on it) must not
+        be used to serve sessions. Dropping the anchor without
+        closing releases ownership the same way once collected,
+        and process exit or crash releases it via the kernel.
+        """
+        if not self._closed:
+            self._closed = True
+            self._finalizer.detach()
+            self._owner_lock.close()
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, exc_type, exc, tb):
+        self.close()
+        return False
+
+    def _refuse_if_closed(self):
+        if self._closed:
+            raise RosterAnchorError(
+                "roster anchor is closed; its cross-process "
+                "ownership was released and another process may "
+                "own the file now -- reopen the anchor instead "
+                "of using a closed object"
+            )
 
     @property
     def genesis_digest(self):
@@ -812,6 +909,7 @@ class RosterAnchor:
         anchor refuses instead of judging from stale memory.
         Returns the anchored epoch.
         """
+        self._refuse_if_closed()
         _check_epoch(epoch)
         _check_digest(roster_digest, "roster_digest")
         _check_digest(chain_digest, "chain_digest")
@@ -837,6 +935,7 @@ class RosterAnchor:
         adopts the on-disk mark so it never disagrees with its
         file).
         """
+        self._refuse_if_closed()
         _check_epoch(epoch)
         _check_digest(roster_digest, "roster_digest")
         _check_digest(chain_digest, "chain_digest")

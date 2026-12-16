@@ -807,9 +807,17 @@ redeem staying open is the invariant.
   while a claim is live -- even before any handshake -- and the
   adapter's `close()` or dropping it releases the claim;
   `close()` does not close channels, and using an adapter after
-  `close()` is caller error). The claim does not exclude
-  another process sharing the same durable store/anchor files;
-  that cross-process exclusion remains deployment work.
+  `close()` is caller error). Cross-process exclusion sits at
+  the durable files: opening/creating the store or anchor
+  takes ownership of that file (advisory flock on
+  `<state>.owner.lock`, held for the object's lifetime), so a
+  second process opening the same files fails closed before
+  reading or writing; ownership is released by closing the
+  endpoint/store/anchor, dropping the last owning object, or
+  process exit/crash (no stale lock), while an adapter's
+  `close()` ends only its in-process claim between sessions.
+  The flock is advisory: cooperating processes only, no
+  direct-edit or NFS/multi-host exclusion.
   Provisioning, revocation, and agreement on which rotation
   chain is current remain deployment work
   (post-v1.0, §9), as does a truly external witness against

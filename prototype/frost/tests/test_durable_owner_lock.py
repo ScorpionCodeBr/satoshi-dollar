@@ -1,0 +1,439 @@
+"""Tests for cross-process ownership of durable endpoint state.
+
+Post-v1.0 hardening slice: the one-live-adapter endpoint claim
+is in-process, so two processes could each open the same
+roster-state store / monotonic anchor files and operate one
+durable identity concurrently. Opening or creating a store or
+anchor now takes ownership of the file (``owner_lock.py``: a
+non-blocking advisory flock on ``<state>.owner.lock``, held
+for the object's lifetime), and a second process fails closed
+before reading or writing anything. These tests prove that
+with real subprocesses: refusal while an adapter is live and
+while the endpoint merely sits between sessions, release by
+endpoint/store/anchor ``close()``, by dropping the last owning
+object, by process exit, and by crash (SIGKILL -- the kernel
+drops the flock, so no stale lock survives), same-process
+sharing until the last close, a forked child not inheriting
+ownership, refused attempts leaving the durable files
+byte-identical and the holder unaffected, and in-memory
+endpoints creating no lock files at all. Deterministic
+identity/coefficient/nonce material is a test fixture only.
+"""
+
+import gc
+import hashlib
+import os
+import signal
+import stat
+import subprocess
+import sys
+import tempfile
+import unittest
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "satd-oracle"))
+
+import frost  # noqa: E402
+from auth_transport import (  # noqa: E402
+    AuthEndpoint,
+    AuthTransportError,
+    AuthenticatedParticipant,
+    Roster,
+    generate_identity,
+)
+from coordinator import SigningParticipant  # noqa: E402
+from roster_anchor import RosterAnchor, RosterAnchorError  # noqa: E402
+from roster_rotation import create_rotation_certificate  # noqa: E402
+from roster_state import (  # noqa: E402
+    RosterStateError,
+    RosterStateStore,
+    create_endpoint,
+    restore_endpoint,
+)
+
+FROST_DIR = str(Path(__file__).resolve().parents[1])
+AUX_ZERO = b"\x00" * 32
+MESSAGE_HASH = hashlib.sha256(b"SATD owner lock test message").digest()
+SESSION_ID = hashlib.sha256(b"SATD owner lock test session").digest()
+SELECTED = (1, 2, 3, 4, 5)
+
+# The child process derives the same deterministic fixture
+# identities as the parent, then attempts one operation and
+# prints OK or REFUSED <error>. Modes: open-store, open-anchor,
+# create-store, restore-adapter (restore the durable endpoint
+# and claim it with a signing adapter), hold-store (open, print
+# READY, wait for stdin EOF -- the crash-test holder).
+CHILD_SCRIPT = r"""
+import hashlib
+import sys
+
+sys.path.insert(0, sys.argv[1])
+sys.path.insert(0, sys.argv[1] + "/../satd-oracle")
+
+import frost
+from auth_transport import AuthenticatedParticipant, Roster, generate_identity
+from coordinator import SigningParticipant
+from roster_anchor import RosterAnchor
+from roster_state import RosterStateStore, restore_endpoint
+
+mode, state_path, anchor_path = sys.argv[2], sys.argv[3], sys.argv[4]
+
+
+def identity(participant_id):
+    return generate_identity(
+        participant_id,
+        secret=hashlib.sha256(
+            b"SATD owner lock test identity %d" % participant_id
+        ).digest(),
+    )
+
+
+try:
+    if mode == "open-store":
+        store = RosterStateStore.open(state_path)
+        print("OK epoch=%d" % store.epoch)
+        store.close()
+    elif mode == "open-anchor":
+        anchor = RosterAnchor.open(anchor_path)
+        print("OK epoch=%d" % anchor.epoch)
+        anchor.close()
+    elif mode == "create-store":
+        roster = Roster.from_identities([identity(0), identity(1)])
+        store = RosterStateStore.create(state_path, roster)
+        print("OK epoch=%d" % store.epoch)
+        store.close()
+    elif mode == "restore-adapter":
+        endpoint = restore_endpoint(
+            identity(1), state_path,
+            roster_anchor=RosterAnchor.open(anchor_path),
+        )
+        setup = frost.dealer_setup(
+            5, coefficients=[101, 103, 107, 109, 113]
+        )
+        adapter = AuthenticatedParticipant(
+            SigningParticipant(
+                "normal", setup.public,
+                hashlib.sha256(b"SATD owner lock test session").digest(),
+                hashlib.sha256(b"SATD owner lock test message").digest(),
+                (1, 2, 3, 4, 5),
+                setup.signer(1, nonce_pair=(1_000_003, 2_000_003)),
+            ),
+            identity(1), endpoint.roster, endpoint=endpoint,
+        )
+        print("OK epoch=%d" % endpoint.roster_epoch)
+        adapter.close()
+        endpoint.close()
+    elif mode == "hold-store":
+        store = RosterStateStore.open(state_path)
+        print("READY", flush=True)
+        sys.stdin.read()
+        store.close()
+        print("DONE")
+    else:
+        print("REFUSED unknown mode %r" % mode)
+except Exception as exc:  # report, never traceback, for assertions
+    print("REFUSED %s: %s" % (type(exc).__name__, exc))
+"""
+
+
+def identity(participant_id, generation=0):
+    return generate_identity(
+        participant_id,
+        secret=hashlib.sha256(
+            b"SATD owner lock test identity %d" % participant_id
+            if generation == 0
+            else b"SATD owner lock test identity %d gen %d"
+            % (participant_id, generation)
+        ).digest(),
+    )
+
+
+class DurableOwnerLockFixture(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        cls.identities = {pid: identity(pid) for pid in (0, 1)}
+        cls.roster = Roster.from_identities(cls.identities.values())
+        cls.setup = frost.dealer_setup(
+            5, coefficients=[101, 103, 107, 109, 113]
+        )
+
+    def setUp(self):
+        self._tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self._tmp.cleanup)
+        self.state_dir = os.path.join(self._tmp.name, "state")
+        self.anchor_dir = os.path.join(self._tmp.name, "anchor")
+        os.mkdir(self.state_dir)
+        os.mkdir(self.anchor_dir)
+        self.state_path = os.path.join(self.state_dir, "roster-state.json")
+        self.anchor_path = os.path.join(
+            self.anchor_dir, "roster-anchor.json"
+        )
+
+    def durable_endpoint(self):
+        anchor = RosterAnchor.create_for_genesis(
+            self.anchor_path, self.roster
+        )
+        return create_endpoint(
+            self.identities[1], self.roster, self.state_path,
+            roster_anchor=anchor,
+        )
+
+    def adapter(self, endpoint):
+        return AuthenticatedParticipant(
+            SigningParticipant(
+                "normal", self.setup.public, SESSION_ID, MESSAGE_HASH,
+                SELECTED,
+                self.setup.signer(1, nonce_pair=(3_000_003, 4_000_003)),
+            ),
+            self.identities[1], endpoint.roster, endpoint=endpoint,
+        )
+
+    def child(self, mode, state_path=None, anchor_path=None):
+        proc = subprocess.run(
+            [
+                sys.executable, "-c", CHILD_SCRIPT, FROST_DIR, mode,
+                state_path or self.state_path,
+                anchor_path or self.anchor_path,
+            ],
+            capture_output=True, text=True, timeout=120,
+        )
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        return proc.stdout.strip()
+
+    def assert_child_refused(self, mode, **kwargs):
+        output = self.child(mode, **kwargs)
+        self.assertTrue(
+            output.startswith("REFUSED"), f"{mode}: {output}"
+        )
+        self.assertIn("another process already owns", output)
+        return output
+
+    def assert_child_ok(self, mode, **kwargs):
+        output = self.child(mode, **kwargs)
+        self.assertTrue(output.startswith("OK"), f"{mode}: {output}")
+        return output
+
+    @staticmethod
+    def file_bytes(path):
+        with open(path, "rb") as handle:
+            return handle.read()
+
+
+class CrossProcessRefusalTests(DurableOwnerLockFixture):
+    def test_second_process_refused_while_adapter_live(self):
+        endpoint = self.durable_endpoint()
+        adapter = self.adapter(endpoint)
+        state_before = self.file_bytes(self.state_path)
+        anchor_before = self.file_bytes(self.anchor_path)
+        for mode in (
+            "open-store", "open-anchor", "create-store",
+            "restore-adapter",
+        ):
+            self.assert_child_refused(mode)
+        # Refused acquisition read and wrote nothing.
+        self.assertEqual(self.file_bytes(self.state_path), state_before)
+        self.assertEqual(self.file_bytes(self.anchor_path), anchor_before)
+        for lock_path in (
+            self.state_path + ".owner.lock",
+            self.anchor_path + ".owner.lock",
+        ):
+            self.assertEqual(
+                stat.S_IMODE(os.stat(lock_path).st_mode), 0o600
+            )
+        adapter.close()
+        endpoint.close()
+
+    def test_holder_unaffected_by_refused_attempts(self):
+        endpoint = self.durable_endpoint()
+        self.assert_child_refused("open-store")
+        self.assert_child_refused("open-anchor")
+        # The holder still adopts a rotation durably afterwards.
+        certificate = create_rotation_certificate(
+            self.roster, 0, self.identities[0], identity(0, generation=1),
+            aux_rand=AUX_ZERO,
+        )
+        self.assertEqual(endpoint.apply_roster_rotation(certificate), 1)
+        self.assert_child_refused("restore-adapter")
+        endpoint.close()
+        # After handover the child restores at the rotated epoch.
+        self.assertIn("epoch=1", self.assert_child_ok("restore-adapter"))
+
+    def test_adapter_close_keeps_ownership_endpoint_close_releases(self):
+        endpoint = self.durable_endpoint()
+        adapter = self.adapter(endpoint)
+        adapter.close()
+        # Between sessions the endpoint still owns the durable
+        # identity; adapter close ends only the in-process claim.
+        self.assert_child_refused("open-store")
+        self.assert_child_refused("restore-adapter")
+        endpoint.close()
+        endpoint.close()  # idempotent
+        self.assertTrue(endpoint.closed)
+        self.assert_child_ok("restore-adapter")
+        # The child's exit released ownership again.
+        restored = restore_endpoint(
+            self.identities[1], self.state_path,
+            roster_anchor=RosterAnchor.open(self.anchor_path),
+        )
+        restored.close()
+
+    def test_endpoint_close_refused_while_adapter_live(self):
+        endpoint = self.durable_endpoint()
+        adapter = self.adapter(endpoint)
+        with self.assertRaisesRegex(
+            AuthTransportError, "adapter session .* is live"
+        ):
+            endpoint.close()
+        self.assertFalse(endpoint.closed)
+        self.assert_child_refused("open-store")
+        adapter.close()
+        endpoint.close()
+        self.assert_child_ok("open-store")
+
+    def test_anchor_only_endpoint_owns_anchor(self):
+        anchor = RosterAnchor.create_for_genesis(
+            self.anchor_path, self.roster
+        )
+        endpoint = AuthEndpoint(
+            self.identities[1], self.roster, roster_anchor=anchor
+        )
+        self.assert_child_refused("open-anchor")
+        endpoint.close()
+        self.assert_child_ok("open-anchor")
+        # A closed endpoint neither handshakes nor takes adapters.
+        with self.assertRaisesRegex(AuthTransportError, "is closed"):
+            endpoint.initiate(0)
+        with self.assertRaisesRegex(AuthTransportError, "is closed"):
+            self.adapter(endpoint)
+
+
+class ReleaseTests(DurableOwnerLockFixture):
+    def test_crash_releases_ownership_no_stale_lock(self):
+        store = RosterStateStore.create(self.state_path, self.roster)
+        store.close()
+        holder = subprocess.Popen(
+            [
+                sys.executable, "-c", CHILD_SCRIPT, FROST_DIR,
+                "hold-store", self.state_path, self.anchor_path,
+            ],
+            stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True,
+        )
+        try:
+            self.assertEqual(holder.stdout.readline().strip(), "READY")
+            self.assert_child_refused("open-store")
+            holder.send_signal(signal.SIGKILL)
+            holder.wait(timeout=30)
+        finally:
+            if holder.poll() is None:
+                holder.kill()
+                holder.wait(timeout=30)
+            holder.stdin.close()
+            holder.stdout.close()
+        # The kernel dropped the flock with the crashed process:
+        # no stale lock file blocks the next operator.
+        self.assert_child_ok("open-store")
+        reopened = RosterStateStore.open(self.state_path)
+        reopened.close()
+
+    def test_same_process_shares_until_last_close(self):
+        first = RosterStateStore.create(self.state_path, self.roster)
+        second = RosterStateStore.open(self.state_path)
+        first.close()
+        first.close()  # idempotent
+        self.assertTrue(first.closed)
+        # The second same-process object still owns the file.
+        self.assert_child_refused("open-store")
+        second.close()
+        self.assert_child_ok("open-store")
+        # Writes through a closed store refuse.
+        with self.assertRaisesRegex(RosterStateError, "is closed"):
+            second.append_certificates(())
+
+    def test_dropping_last_owner_releases(self):
+        store = RosterStateStore.create(self.state_path, self.roster)
+        self.assert_child_refused("open-store")
+        del store
+        gc.collect()
+        self.assert_child_ok("open-store")
+
+    @unittest.skipUnless(hasattr(os, "fork"), "POSIX fork required")
+    def test_forked_child_does_not_inherit_ownership(self):
+        store = RosterStateStore.create(self.state_path, self.roster)
+        read_fd, write_fd = os.pipe()
+        pid = os.fork()
+        if pid == 0:  # child: report via pipe, never return
+            try:
+                os.close(read_fd)
+                try:
+                    RosterStateStore.open(self.state_path)
+                    result = b"OK"
+                except Exception as exc:  # noqa: BLE001 - test probe
+                    result = ("REFUSED %s" % exc).encode()
+                os.write(write_fd, result)
+            finally:
+                os._exit(0)
+        os.close(write_fd)
+        with os.fdopen(read_fd, "rb") as handle:
+            result = handle.read().decode()
+        os.waitpid(pid, 0)
+        self.assertTrue(result.startswith("REFUSED"), result)
+        self.assertIn("another process already owns", result)
+        # The parent's ownership survived the child's attempt.
+        self.assert_child_refused("open-store")
+        store.close()
+        self.assert_child_ok("open-store")
+
+
+class ClosedAndRefusalShapeTests(DurableOwnerLockFixture):
+    def test_closed_store_and_anchor_refuse_use_and_binding(self):
+        store = RosterStateStore.create(self.state_path, self.roster)
+        store.close()
+        with self.assertRaisesRegex(AuthTransportError, "is closed"):
+            AuthEndpoint(
+                self.identities[1], self.roster, roster_store=store
+            )
+        anchor = RosterAnchor.create_for_genesis(
+            self.anchor_path, self.roster
+        )
+        anchor.close()
+        anchor.close()  # idempotent
+        self.assertTrue(anchor.closed)
+        with self.assertRaisesRegex(RosterAnchorError, "is closed"):
+            anchor.check(
+                0, self.roster.digest, bytes(32),
+                genesis_digest=self.roster.digest,
+            )
+        with self.assertRaisesRegex(AuthTransportError, "is closed"):
+            AuthEndpoint(
+                self.identities[1], self.roster, roster_anchor=anchor
+            )
+
+    def test_owner_lock_symlink_refused_nothing_created(self):
+        target = os.path.join(self._tmp.name, "elsewhere")
+        with open(target, "wb") as handle:
+            handle.write(b"not a lock")
+        os.symlink(target, self.state_path + ".owner.lock")
+        with self.assertRaisesRegex(RosterStateError, "symlink"):
+            RosterStateStore.create(self.state_path, self.roster)
+        self.assertFalse(os.path.exists(self.state_path))
+        os.symlink(target, self.anchor_path + ".owner.lock")
+        with self.assertRaisesRegex(RosterAnchorError, "symlink"):
+            RosterAnchor.create_for_genesis(
+                self.anchor_path, self.roster
+            )
+        self.assertFalse(os.path.exists(self.anchor_path))
+
+    def test_in_memory_endpoint_creates_no_lock_files(self):
+        endpoint = AuthEndpoint(self.identities[1], self.roster)
+        adapter = self.adapter(endpoint)
+        adapter.close()
+        endpoint.close()
+        self.assertEqual(os.listdir(self.state_dir), [])
+        self.assertEqual(os.listdir(self.anchor_dir), [])
+        with self.assertRaisesRegex(AuthTransportError, "is closed"):
+            endpoint.initiate(0)
+
+
+if __name__ == "__main__":
+    unittest.main()

@@ -389,9 +389,26 @@ attestation: `s*G == R + e*P == T(m)` (spec §4.2/§5.3, tested).
   handshake), and the adapter's `close()` (idempotent,
   token-checked; it does not close channels, and using an
   adapter after `close()` is caller error) or dropping the
-  adapter releases the claim. The claim does not exclude
-  another process sharing the same durable store/anchor files;
-  that remains deployment work.
+  adapter releases the claim. Cross-process exclusion sits at
+  the durable files: opening/creating the roster-state store or
+  monotonic anchor takes ownership of that file
+  (`owner_lock.py` -- non-blocking advisory flock on
+  `<state>.owner.lock`, mode 0600, held for the store/anchor
+  object's lifetime), so a second process opening the same
+  files -- to build an endpoint, run an adapter, or adopt a
+  rotation -- fails closed before reading or writing anything,
+  leaving the files byte-identical. Ownership is released by
+  `AuthEndpoint.close()` (refused while an adapter claim or
+  channel is live; it closes the attached store/anchor),
+  closing the store/anchor, dropping the last owning object,
+  or process exit/crash (the kernel drops the flock, so no
+  stale lock survives); an adapter's `close()` ends only its
+  in-process claim, not ownership between sessions. Objects for
+  the same file inside one process share ownership, so
+  in-process behavior is unchanged. Honest limits: flock is
+  advisory -- it binds cooperating processes using this
+  package, not direct file edits, lock-file deletion/
+  replacement, or another host sharing the files over NFS.
 - `tests/test_frost.py` — unittest suite (thresholds and subsets,
   tier separation, forged 4-of-5 aggregate, tampered partial/share,
   swapped commitment, nonce-reuse refusal, deterministic vector,
@@ -594,6 +611,15 @@ attestation: `s*G == R + e*P == T(m)` (spec §4.2/§5.3, tested).
   change, import during an open channel refused, injected
   anchor-observe failure ordering, no-anchor behavior
   unchanged).
+- `tests/test_durable_owner_lock.py` — cross-process ownership
+  suite (real subprocesses refused while an adapter is live and
+  between sessions, durable files byte-identical after refused
+  attempts and the holder still rotating, release by endpoint
+  close / last same-process close / dropping the owner /
+  process exit / SIGKILL crash with no stale lock, a forked
+  child not inheriting ownership, closed store/anchor/endpoint
+  refusals, owner-lock symlink refusal, in-memory endpoints
+  creating no lock files).
 - `tests/test_adapter_endpoint.py` — adapter endpoint-injection
   suite (every signing/DKG/evidence/outcome/reshare adapter
   running on the supplied durable endpoint object itself,
@@ -750,8 +776,12 @@ tests; the defaults are secure randomness.
   run under; a quarantined endpoint refuses adapter
   construction until it recovers, and one live adapter per
   endpoint is enforced by an in-process claim (released by the
-  adapter's `close()` or by dropping it; another process
-  sharing the durable files is not excluded).
+  adapter's `close()` or by dropping it), and the durable
+  store/anchor files themselves are owned cross-process from
+  open/create until the endpoint/store/anchor is closed or
+  dropped or the process exits, so a second process opening
+  them fails closed (advisory flock: cooperating processes
+  only, no NFS/multi-host exclusion).
   The DKG session
   layer (`dkg_transport.py`) is now wired over these channels, but
   `coordinator.py` and `dkg_transport.py` themselves still trust

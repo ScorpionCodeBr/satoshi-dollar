@@ -613,9 +613,13 @@ witnesses; that the oracle attested the CET's step remains the
   taking effect with rollback/fork detection and peer chain
   recovery, every application adapter running on that durable
   endpoint under an enforced in-process one-live-adapter claim
-  (released by the adapter's `close()` or by dropping it;
-  another process sharing the durable store/anchor files is
-  not excluded by the claim); but a compromised identity key
+  (released by the adapter's `close()` or by dropping it),
+  with the durable store/anchor files owned cross-process
+  from open/create until the endpoint/store/anchor is closed
+  or dropped or the process exits, so a second process
+  opening them fails closed; advisory flock, so cooperating
+  processes only, no direct-edit or NFS/multi-host exclusion);
+  but a compromised identity key
   is that participant until a rotation is adopted, and
   provisioning, revocation,
   and agreement on the current rotation chain are deployment
@@ -967,7 +971,9 @@ chain are deployment work, rotation certificates being adopted
 by endpoints only between sessions and persisted durably with
 anchor-guarded rollback detection when the endpoint opts in,
 the adapters running on that durable endpoint under an
-enforced in-process one-live-adapter claim, the coordinator
+enforced in-process one-live-adapter claim plus cross-process
+ownership of the durable store/anchor files (advisory flock
+from open/create until close/drop/process exit), the coordinator
 is liveness only); burns are durable only via the
 opt-in store above; the signing request carries the policy inputs
 each participant verifies evidence against, which a deployment

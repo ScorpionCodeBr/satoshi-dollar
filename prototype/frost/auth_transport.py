@@ -187,9 +187,19 @@ instead of assumed:
   adapter releases the claim), and rotation adoption / chain
   import refuse while a claim is live, even before any
   handshake, as they already did while channels/handshakes are
-  live. The claim does not exclude another process sharing the
-  same durable store/anchor files; that remains deployment
-  work.
+  live. Cross-process exclusion sits one layer down, at the
+  durable files themselves: opening or creating the roster-state
+  store or the monotonic anchor takes ownership of that file
+  (``owner_lock.py``, a non-blocking advisory flock held for
+  the store/anchor object's lifetime), so a second process
+  opening the same store/anchor -- to build an endpoint, run an
+  adapter, or adopt a rotation -- fails closed immediately
+  instead of operating on one durable identity concurrently.
+  Ownership is released by ``AuthEndpoint.close()`` (or closing
+  the store/anchor), dropping the last owning object, or
+  process exit/crash; an adapter's ``close()`` ends only its
+  in-process claim, not the endpoint's ownership between
+  sessions.
 
 Honest limits: this is a custom, unaudited crypto composition
 (ephemeral secp256k1 ECDH reusing ``frost.bip340`` point arithmetic,
@@ -967,9 +977,16 @@ class AuthEndpoint:
     ``close()`` is called or the adapter is dropped and
     collected (the endpoint holds only a weak reference to it;
     ``adapter_claim_live`` reports whether a claim is held).
-    The claim is in-process only: it does not exclude another
-    process sharing the same durable store/anchor files; that
-    remains deployment work.
+    The claim itself is in-process; cross-process exclusion is
+    the durable files' ownership (``owner_lock.py``): the
+    attached store/anchor objects own their files from
+    open/create until closed or dropped, so a second process
+    opening the same files refuses, while objects for the same
+    file inside one process share ownership and the claim above
+    still governs adapters. ``close()`` on the endpoint ends
+    its serving life and releases that ownership; an adapter's
+    ``close()`` does not, because the endpoint remains the
+    durable identity between sessions.
     """
 
     def __init__(self, identity, roster, roster_epoch=0,
@@ -1009,6 +1026,19 @@ class AuthEndpoint:
                     f"{roster_epoch}); refusing to bind an endpoint "
                     "to a store holding a different chain -- "
                     "restore the endpoint from the store instead"
+                )
+        for attached, what in (
+            (roster_store, "roster_store"),
+            (roster_anchor, "roster_anchor"),
+        ):
+            if attached is not None and getattr(
+                attached, "closed", False
+            ):
+                raise AuthTransportError(
+                    f"{what} is closed; its cross-process "
+                    "ownership was released and another process "
+                    "may own the file now -- reopen it instead "
+                    "of building an endpoint on a closed object"
                 )
         # Genesis roster + accepted certificate history, when
         # known: from the store (which re-verified the chain on
@@ -1128,6 +1158,7 @@ class AuthEndpoint:
         # successor adapter's claim.
         self._adapter_ref = None
         self._adapter_claim_token = None
+        self._closed = False
 
     @property
     def participant_id(self):
@@ -1181,6 +1212,66 @@ class AuthEndpoint:
         or importing a certificate chain all refuse.
         """
         return self._live_adapter() is not None
+
+    @property
+    def closed(self):
+        """True after close(): no serving, ownership released."""
+        return self._closed
+
+    def close(self):
+        """End this endpoint's serving life; release ownership.
+
+        Idempotent. Refuses, changing nothing, while an adapter
+        claim is live or a handshake/channel this endpoint
+        established is still active -- close the adapter and
+        channels first, between sessions. On success the
+        attached roster-state store and monotonic anchor are
+        closed, releasing their cross-process ownership
+        (``owner_lock.py``) so another process may open the
+        durable files and take over the identity; handshakes,
+        rotation adoption, chain import, and adapter
+        construction on this endpoint then refuse. In-memory
+        snapshots (roster, epoch, exported chain) remain
+        readable. An in-memory endpoint (no store/anchor)
+        simply stops serving. Dropping a durable endpoint
+        without closing releases ownership once the store/
+        anchor objects are collected, and process exit or
+        crash releases it via the kernel; explicit close is
+        the deterministic handover. Closing closes the attached
+        store/anchor objects themselves, so an endpoint sharing
+        those objects with another endpoint must not be closed
+        while the other still serves.
+        """
+        if self._closed:
+            return
+        self._refuse_if_adapter_claimed("endpoint close")
+        if self._has_active_session():
+            raise AuthTransportError(
+                "endpoint close refused while a handshake is in "
+                "flight or a channel established by this "
+                "endpoint is open; close between sessions"
+            )
+        self._closed = True
+        for attached in (self._roster_store, self._roster_anchor):
+            close = getattr(attached, "close", None)
+            if callable(close):
+                close()
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, exc_type, exc, tb):
+        self.close()
+        return False
+
+    def _refuse_if_closed(self, action):
+        if self._closed:
+            raise AuthTransportError(
+                f"{action} refused: this endpoint is closed and "
+                "its durable ownership was released, so another "
+                "process may own the state files now -- restore "
+                "a fresh endpoint from the store instead"
+            )
 
     @staticmethod
     def _chain_digest_of(genesis_roster, certificates):
@@ -1237,6 +1328,19 @@ class AuthEndpoint:
         """
         if not isinstance(identity, Identity):
             raise AuthTransportError("identity must be an Identity value")
+        for attached, what in (
+            (roster_store, "roster_store"),
+            (roster_anchor, "roster_anchor"),
+        ):
+            if attached is not None and getattr(
+                attached, "closed", False
+            ):
+                raise AuthTransportError(
+                    f"{what} is closed; its cross-process "
+                    "ownership was released and another process "
+                    "may own the file now -- reopen it instead "
+                    "of building an endpoint on a closed object"
+                )
         store_roster = getattr(roster_store, "roster", None)
         store_epoch = getattr(roster_store, "epoch", None)
         if not isinstance(store_roster, Roster) or not _is_int(
@@ -1325,6 +1429,7 @@ class AuthEndpoint:
         roster, and quarantine first, so a refused construction
         never takes or steals a claim.
         """
+        self._refuse_if_closed("adapter construction")
         live = self._live_adapter()
         if live is not None:
             raise AuthTransportError(
@@ -1462,6 +1567,7 @@ class AuthEndpoint:
         # import would be circular.
         from roster_rotation import apply_rotation
 
+        self._refuse_if_closed("roster rotation adoption")
         self._refuse_if_recovery_required("roster rotation adoption")
         if self._has_active_session():
             raise AuthTransportError(
@@ -1641,6 +1747,7 @@ class AuthEndpoint:
             verify_chain,
         )
 
+        self._refuse_if_closed("roster chain import")
         if self._has_active_session():
             raise AuthTransportError(
                 "roster chain import refused while a handshake "
@@ -1831,6 +1938,7 @@ class AuthEndpoint:
         the channel. ``context_id`` (32 bytes) may be injected for
         deterministic tests only; it must be fresh per attempt.
         """
+        self._refuse_if_closed("handshake initiation")
         self._refuse_if_recovery_required("handshake initiation")
         _check_participant_id(peer_id, "peer_id")
         if peer_id == self.participant_id:
@@ -1863,6 +1971,7 @@ class AuthEndpoint:
         raises ``HandshakeError`` and establishes nothing.
         ``aux_rand`` may be injected for deterministic tests only.
         """
+        self._refuse_if_closed("handshake response")
         self._refuse_if_recovery_required("handshake response")
         frame = _parse_hello_like(hello, _TYPE_HELLO, _HELLO_LENGTH, "hello")
         fields = _hello_fields(frame)
@@ -2325,9 +2434,12 @@ def _adapter_endpoint(identity, roster, endpoint, owner):
     itself), and a second construction on the same endpoint
     refuses, naming the live adapter's type, until the first
     adapter's ``close()`` is called or it is dropped and
-    collected. The claim is in-process only; it does not
-    exclude another process sharing the same durable
-    store/anchor files.
+    collected. The claim is in-process; cross-process
+    exclusion is the durable store/anchor ownership taken at
+    open/create (``owner_lock.py``), which a second process
+    cannot take while this endpoint's store/anchor objects
+    live, and which the adapter's ``close()`` deliberately
+    does not release between sessions.
 
     Validation order is deliberate: identity/roster type,
     endpoint type, participant id, identity key, roster digest,
