@@ -13,9 +13,13 @@ existed side by side (``DLC_ORACLE_SPEC.md`` sections 5.1 and 5.3):
   900-second stress window only for settlement/roll_check). It does
   no signature verification and returns which tier key must verify;
 - this module -- the ``oracle_set_id`` commitment to the three tier
-  keys, the canonical v2 message and its hash, a signer that refuses
-  before signing anything the verifier or the policy would refuse,
-  and a verifier that runs the policy, checks the pinned
+  keys, the canonical v2 message and its hash, preparation of the
+  exact unsigned attestation a signing session signs
+  (``prepare_attestation_v2``), assembly of the signed dict from a
+  completed aggregate signature (``assemble_attestation_v2``), a
+  signer that refuses before signing anything the verifier or the
+  policy would refuse, and a verifier that runs the policy, checks
+  the pinned
   ``oracle_set_id`` (and, when supplied, the vault id and the price
   domain against ``P0``), and BIP340-verifies the aggregate signature
   under *only* the declared tier's pinned key. A signature that
@@ -61,12 +65,21 @@ it fails closed with a named reason, like the policy module.
 
 Honest limits:
 
-- **In-process prototype, no transport or coordinator.** The signer
+- **This module's signer is in-process; the distributed evidence
+  signer lives in ``auth_transport.py``.** ``sign_attestation_v2``
   takes a collected setup object (a ``frost.DealerSetup`` or a
-  ``dkg.DkgResult``) holding every share in one process. A
-  deployment has each oracle hold only its own share, exchange round
-  messages over authenticated channels, and collect partials through
-  a coordinator; none of that exists here.
+  ``dkg.DkgResult``) holding every share in one process; it remains
+  the local/test path. ``AuthenticatedEvidenceCoordinator`` /
+  ``AuthenticatedEvidenceParticipant`` in ``auth_transport.py`` wire
+  the same preparation and assembly over authenticated channels:
+  each selected signer holds only its own share, independently
+  prepares (and thereby validates) the exact unsigned attestation,
+  and produces its partial over its own handshake-authenticated
+  channel, while the coordinator holds only public data and
+  partials. That transport is an emulated in-memory relay with a
+  custom unaudited composition -- no sockets, TLS, or Noise -- and
+  identity provisioning/rotation/revocation remains deployment
+  work; see that module's honest limits.
 - **Price evidence only.** A v2 attestation is the section 5.3 price
   evidence; by itself it unlocks no CET. The outcome attestation and
   its CET adaptor relation are a separate signed object (spec
@@ -120,6 +133,8 @@ __all__ = [
     "tier_oracle_set_id",
     "canonical_message_v2",
     "attestation_message_hash_v2",
+    "prepare_attestation_v2",
+    "assemble_attestation_v2",
     "sign_attestation_v2",
     "verify_attestation_v2",
     "vault_floor_cents",
@@ -316,63 +331,14 @@ def _check_p0(p0_cents) -> None:
         )
 
 
-def sign_attestation_v2(
-    *,
-    tier,
-    setup,
-    signer_ids,
-    tier_pubkeys,
-    vault_id,
-    attestation_type,
-    price_usd_cents,
-    twap_window_seconds,
-    twap_start,
-    twap_end,
-    sources,
-    nonce_pairs=None,
-    breaker_active=None,
-    maturity_at=None,
-    quorum_reached_within_24h=None,
-    now=None,
-    p0_cents=None,
-) -> dict:
-    """Build and FROST-sign one v2 price attestation (spec 5.1/5.3).
-
-    ``setup`` is the declared tier's collected setup -- a
-    ``frost.DealerSetup`` or ``dkg.DkgResult``; ``tier_pubkeys`` pins
-    all three tier keys, from which the ``oracle_set_id`` is derived
-    (never caller-claimed). ``vault_id`` is 64 hex chars, signed in
-    lowercase canonical form. Sources are signed sorted. The
-    returned dict carries exactly the v2 field set -- never a
-    ``signer_count`` or v1 ``fallback`` field -- with the aggregate
-    signature as hex.
-
-    Everything the verifier or the policy would refuse is refused
-    here, before any partial is produced: unknown tier/type, a setup
-    whose threshold or group key does not match the declared tier's
-    pinned key, a below-threshold or malformed signer set, bad ids,
-    a non-positive or boolean price, a window other than 3600/900 or
-    not spanning ``twap_start``..``twap_end``, the 900-second window
-    outside settlement/roll_check, the fallback tier outside
-    settlement at 3600 seconds, and fewer than 3 distinct known
-    sources. Two judgements need state the signer may not have, so
-    they are opt-in but all-or-nothing: pass ``breaker_active``,
-    ``maturity_at``, ``quorum_reached_within_24h``, and ``now`` to
-    also refuse what the tier/state policy would refuse at that
-    instant (normal tier under the breaker, fallback before it
-    opens, a stale window) -- a production signer must pass them;
-    pass ``p0_cents`` to also refuse a price outside its domain.
-
-    ``nonce_pairs`` injects deterministic per-signer nonce pairs for
-    tests only; by default each signer draws a fresh pair from
-    ``secrets``. A pair must never sign two messages (see the module
-    docstring).
-    """
-    # --- Tier, type, and the pinned key set. ---
+def _check_tier(tier) -> None:
     if not isinstance(tier, str) or tier not in threshold_policy.TIER_THRESHOLDS:
         raise AttestationV2Error(
             f"tier must be one of {list(TIER_ORDER)} (spec section 5.1)."
         )
+
+
+def _check_attestation_type(attestation_type) -> None:
     if (
         not isinstance(attestation_type, str)
         or attestation_type not in threshold_policy.ATTESTATION_TYPES
@@ -381,45 +347,17 @@ def sign_attestation_v2(
             f"attestation_type must be one of "
             f"{sorted(threshold_policy.ATTESTATION_TYPES)} (spec 5.3)."
         )
-    oracle_set_id = tier_oracle_set_id(tier_pubkeys)
 
-    # --- The setup must be the declared tier's own key and threshold.
-    # Signing a stress-labelled message with the normal key (or a
-    # 5-of-7 setup relabelled stress) is exactly the tier forgery
-    # the three-key design exists to prevent, so it refuses here
-    # rather than producing evidence no honest verifier accepts. ---
-    setup_threshold = getattr(setup, "threshold", None)
-    setup_pubkey = getattr(setup, "group_pubkey", None)
-    participant_ids = getattr(getattr(setup, "public", None),
-                              "participant_ids", None)
-    if setup_threshold != threshold_policy.TIER_THRESHOLDS[tier]:
-        raise AttestationV2Error(
-            f"setup threshold {setup_threshold!r} does not match the "
-            f"{tier} tier threshold "
-            f"{threshold_policy.TIER_THRESHOLDS[tier]} (spec 5.1)."
-        )
-    if setup_pubkey != tier_pubkeys[tier]:
-        raise AttestationV2Error(
-            f"setup group pubkey does not match the pinned {tier} "
-            "tier pubkey; refusing to sign a tier label with another "
-            "tier's key (spec section 5.1)."
-        )
-    if tuple(participant_ids or ()) != tuple(
-        range(1, threshold_policy.ORACLE_COUNT + 1)
-    ):
-        raise AttestationV2Error(
-            f"setup participants must be exactly signer ids "
-            f"1..{threshold_policy.ORACLE_COUNT} (spec section 5.1)."
-        )
 
-    # --- Signer set: at least the tier threshold, distinct, known. ---
+def _check_signer_ids(signer_ids, tier) -> None:
+    """Signer set: at least the tier threshold, distinct, known."""
     if not isinstance(signer_ids, (list, tuple)):
         raise AttestationV2Error("signer_ids must be a list or tuple of ids.")
     if not all(_is_int(signer_id) for signer_id in signer_ids):
         raise AttestationV2Error("signer ids must be integers (bool is not).")
     if len(set(signer_ids)) != len(signer_ids):
         raise AttestationV2Error("duplicate signer id.")
-    if not set(signer_ids) <= set(participant_ids):
+    if not set(signer_ids) <= set(range(1, threshold_policy.ORACLE_COUNT + 1)):
         raise AttestationV2Error(
             f"signer ids must be within 1..{threshold_policy.ORACLE_COUNT}."
         )
@@ -429,6 +367,10 @@ def sign_attestation_v2(
             f"{threshold_policy.TIER_THRESHOLDS[tier]} signers, got "
             f"{len(signer_ids)} (spec section 5.1)."
         )
+
+
+def _check_nonce_pairs(nonce_pairs, signer_ids) -> None:
+    """Injected nonce pairs (tests only) must not reuse a value."""
     if nonce_pairs is not None:
         if not isinstance(nonce_pairs, Mapping):
             raise AttestationV2Error(
@@ -459,6 +401,62 @@ def sign_attestation_v2(
                 "injected nonce values must be distinct across "
                 "signers; a reused nonce pair leaks the signer's share."
             )
+
+
+def prepare_attestation_v2(
+    *,
+    tier,
+    signer_ids,
+    tier_pubkeys,
+    vault_id,
+    attestation_type,
+    price_usd_cents,
+    twap_window_seconds,
+    twap_start,
+    twap_end,
+    sources,
+    breaker_active=None,
+    maturity_at=None,
+    quorum_reached_within_24h=None,
+    now=None,
+    p0_cents=None,
+) -> dict:
+    """Validate and build the exact unsigned v2 attestation to sign.
+
+    This is every refusal ``sign_attestation_v2`` makes that does not
+    depend on holding shares: unknown tier/type, a malformed pinned
+    tier-key set (from which ``oracle_set_id`` is derived, never
+    caller-claimed), a below-threshold or malformed signer set, bad
+    ids, a non-positive or boolean price, a window other than
+    3600/900 or not spanning ``twap_start``..``twap_end``, the
+    900-second window outside settlement/roll_check, the fallback
+    tier outside settlement at 3600 seconds, and fewer than 3
+    distinct known sources. ``vault_id`` is 64 hex chars, prepared
+    in lowercase canonical form; sources are prepared sorted. The
+    returned dict carries exactly the v2 field set minus
+    ``signature`` -- never a ``signer_count`` or v1 ``fallback``
+    field -- and ``attestation_message_hash_v2`` of it is what a
+    signing session signs.
+
+    Two judgements need state the signer may not have, so they are
+    opt-in but all-or-nothing: pass ``breaker_active``,
+    ``maturity_at``, ``quorum_reached_within_24h``, and ``now`` to
+    also refuse what the tier/state policy would refuse at that
+    instant (normal tier under the breaker, fallback before it
+    opens, a stale window) -- a production signer must pass them;
+    pass ``p0_cents`` to also refuse a price outside its domain.
+
+    The distributed evidence signer (``auth_transport.py``) has the
+    coordinator and every selected participant prepare independently
+    from the same fields, so no participant signs a message hash it
+    did not itself validate, and a coordinator that prepared
+    different fields cannot collect partials for them from
+    participants who prepared these.
+    """
+    _check_tier(tier)
+    _check_attestation_type(attestation_type)
+    oracle_set_id = tier_oracle_set_id(tier_pubkeys)
+    _check_signer_ids(signer_ids, tier)
 
     # --- Attestation fields, mirroring the policy schema. ---
     if not _is_hex64(vault_id):
@@ -572,14 +570,138 @@ def sign_attestation_v2(
                 f"({verdict.reason}): {verdict.detail}"
             )
 
+    return attestation
+
+
+def assemble_attestation_v2(unsigned_attestation, signature) -> dict:
+    """Attach a completed aggregate signature to a prepared attestation.
+
+    ``unsigned_attestation`` must be a dict without a ``signature``
+    field (as ``prepare_attestation_v2`` returns) and ``signature``
+    the 64-byte BIP340 aggregate over its message hash. This only
+    assembles the signed dict in exactly the shape
+    ``sign_attestation_v2`` returns; it does not verify the
+    signature -- ``verify_attestation_v2`` is the verifier, and the
+    distributed signer checks the signature under the pinned tier
+    key before assembling. The input dict is not mutated.
+    """
+    if not isinstance(unsigned_attestation, dict):
+        raise AttestationV2Error("unsigned attestation must be a dict.")
+    if "signature" in unsigned_attestation:
+        raise AttestationV2Error(
+            "unsigned attestation already carries a signature field."
+        )
+    # Canonical-form check: the dict being signed must hash exactly
+    # as the verifier will hash it.
+    attestation_message_hash_v2(unsigned_attestation)
+    if not isinstance(signature, bytes) or len(signature) != 64:
+        raise AttestationV2Error(
+            "signature must be 64 bytes (BIP340 aggregate)."
+        )
+    return {**unsigned_attestation, "signature": signature.hex()}
+
+
+def sign_attestation_v2(
+    *,
+    tier,
+    setup,
+    signer_ids,
+    tier_pubkeys,
+    vault_id,
+    attestation_type,
+    price_usd_cents,
+    twap_window_seconds,
+    twap_start,
+    twap_end,
+    sources,
+    nonce_pairs=None,
+    breaker_active=None,
+    maturity_at=None,
+    quorum_reached_within_24h=None,
+    now=None,
+    p0_cents=None,
+) -> dict:
+    """Build and FROST-sign one v2 price attestation (spec 5.1/5.3).
+
+    ``setup`` is the declared tier's collected setup -- a
+    ``frost.DealerSetup`` or ``dkg.DkgResult`` holding every share
+    in this process; this is the in-process path. The distributed
+    path, where each selected signer holds only its own share and
+    partials travel over authenticated channels, is
+    ``AuthenticatedEvidenceCoordinator`` /
+    ``AuthenticatedEvidenceParticipant`` in ``auth_transport.py``;
+    both prepare through ``prepare_attestation_v2`` and assemble
+    through ``assemble_attestation_v2``, so the signed dict is
+    byte-identical for the same fields and nonce pairs.
+
+    Everything the verifier or the policy would refuse is refused
+    before any partial is produced (see ``prepare_attestation_v2``),
+    plus a setup whose threshold or group key does not match the
+    declared tier's pinned key. ``nonce_pairs`` injects
+    deterministic per-signer nonce pairs for tests only; by default
+    each signer draws a fresh pair from ``secrets``. A pair must
+    never sign two messages (see the module docstring).
+    """
+    _check_tier(tier)
+    _check_attestation_type(attestation_type)
+    # Validates the pinned set before tier_pubkeys[tier] is read.
+    tier_oracle_set_id(tier_pubkeys)
+
+    # --- The setup must be the declared tier's own key and threshold.
+    # Signing a stress-labelled message with the normal key (or a
+    # 5-of-7 setup relabelled stress) is exactly the tier forgery
+    # the three-key design exists to prevent, so it refuses here
+    # rather than producing evidence no honest verifier accepts. ---
+    setup_threshold = getattr(setup, "threshold", None)
+    setup_pubkey = getattr(setup, "group_pubkey", None)
+    participant_ids = getattr(getattr(setup, "public", None),
+                              "participant_ids", None)
+    if setup_threshold != threshold_policy.TIER_THRESHOLDS[tier]:
+        raise AttestationV2Error(
+            f"setup threshold {setup_threshold!r} does not match the "
+            f"{tier} tier threshold "
+            f"{threshold_policy.TIER_THRESHOLDS[tier]} (spec 5.1)."
+        )
+    if setup_pubkey != tier_pubkeys[tier]:
+        raise AttestationV2Error(
+            f"setup group pubkey does not match the pinned {tier} "
+            "tier pubkey; refusing to sign a tier label with another "
+            "tier's key (spec section 5.1)."
+        )
+    if tuple(participant_ids or ()) != tuple(
+        range(1, threshold_policy.ORACLE_COUNT + 1)
+    ):
+        raise AttestationV2Error(
+            f"setup participants must be exactly signer ids "
+            f"1..{threshold_policy.ORACLE_COUNT} (spec section 5.1)."
+        )
+
+    _check_signer_ids(signer_ids, tier)
+    _check_nonce_pairs(nonce_pairs, signer_ids)
+    attestation = prepare_attestation_v2(
+        tier=tier,
+        signer_ids=signer_ids,
+        tier_pubkeys=tier_pubkeys,
+        vault_id=vault_id,
+        attestation_type=attestation_type,
+        price_usd_cents=price_usd_cents,
+        twap_window_seconds=twap_window_seconds,
+        twap_start=twap_start,
+        twap_end=twap_end,
+        sources=sources,
+        breaker_active=breaker_active,
+        maturity_at=maturity_at,
+        quorum_reached_within_24h=quorum_reached_within_24h,
+        now=now,
+        p0_cents=p0_cents,
+    )
     signature = frost.threshold_sign(
         setup,
         tuple(signer_ids),
         attestation_message_hash_v2(attestation),
         nonce_pairs=nonce_pairs,
     )
-    attestation["signature"] = signature.hex()
-    return attestation
+    return assemble_attestation_v2(attestation, signature)
 
 
 def verify_attestation_v2(

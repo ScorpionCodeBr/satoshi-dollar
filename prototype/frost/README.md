@@ -34,6 +34,14 @@ attestation: `s*G == R + e*P == T(m)` (spec §4.2/§5.3, tested).
   keys (plus optional vault id and price domain against `P0`), and
   BIP340-verifies the signature under only the declared tier's
   pinned key — a signature valid under another tier key rejects.
+  `prepare_attestation_v2` / `assemble_attestation_v2` split the
+  signer into share-independent preparation of the exact unsigned
+  attestation (every refusal that does not depend on holding
+  shares) and assembly of the signed dict from a completed
+  aggregate, so the distributed evidence signer in
+  `auth_transport.py` and the in-process collected-setup signer
+  produce byte-identical attestations for the same fields and
+  nonce pairs.
 - `outcome_v2.py` — threshold outcome attestation per tier (spec
   §4.2/§5.1/§5.3): pre-funding announcement committing, per tier and
   vault, to the `oracle_set_id`, a designated signer set of exactly
@@ -154,7 +162,32 @@ attestation: `s*G == R + e*P == T(m)` (spec §4.2/§5.3, tested).
   and a participant's own share is accepted by local loopback), and
   only DKG participants (1..7) get registered channels — a fully
   authenticated roster peer outside the participant set is refused
-  a channel it could inject DKG messages on.
+  a channel it could inject DKG messages on; and an evidence
+  adapter (`AuthenticatedEvidenceCoordinator` /
+  `AuthenticatedEvidenceParticipant`) that wires the attestation v2
+  price-evidence signer over the same channels: the coordinator
+  and every selected participant independently prepare the exact
+  unsigned attestation from the same fields and derive the session
+  message hash from it (a participant never signs a hash it did not
+  itself validate, and a coordinator that prepared different
+  fields cannot collect partials for them), each participant holds
+  only its own share in a single-use `frost.Signer` and sends its
+  commitment and partial only on its own authenticated channel, and
+  only selected signers get registered channels — an impersonator
+  fails the handshake and an authenticated non-selected peer is
+  refused registration, so neither can inject a commitment or
+  partial attributed to a selected signer, and the coordinator
+  (public data and partials only, never shares or nonce secrets)
+  cannot substitute or forge a partial for a signer who did not
+  send it. On completion the coordinator assembles the attestation
+  in exactly the in-process signer's shape and, when policy state
+  was supplied, re-verifies it through `verify_attestation_v2`
+  before handing out the result; each participant accepts a result
+  only if it is bound to its own session/tier/group key/prepared
+  hash and selected set and verifies under the pinned tier key.
+  The selected set is fixed per session (any-`t`-of-7 flexibility
+  in choosing it, recovery by fresh session with fresh nonce
+  pairs); outcome signing's designated announced set is unchanged.
 - `tests/test_frost.py` — unittest suite (thresholds and subsets,
   tier separation, forged 4-of-5 aggregate, tampered partial/share,
   swapped commitment, nonce-reuse refusal, deterministic vector,
@@ -229,6 +262,23 @@ attestation: `s*G == R + e*P == T(m)` (spec §4.2/§5.3, tested).
   authenticated non-selected signer claiming a selected id, and
   relay replay/tamper of partials, none of which disturbs the
   session before it completes BIP340-verifiably).
+- `tests/test_auth_evidence_transport.py` — evidence-signing-over-
+  authenticated-channels suite (full normal 5-of-7 price-evidence
+  round driven only through authenticated channels over the
+  emulated relay, byte-identical to the in-process collected-setup
+  signer for the same fields and nonce pairs and accepted by the
+  unchanged verifier; an impersonator with an unpinned key and one
+  with another participant's roster key claiming a selected signer,
+  authenticated non-selected peers, and a forged coordinator all
+  refused without disturbing the session; an authenticated signer
+  claiming another signer's id in a commitment and in a partial
+  rejected because sender identity comes from the handshake; relay
+  duplication/tamper/drop/hold/reorder of commitment, round-2,
+  partial, and result frames failing closed with honest
+  retransmission recovering; a coordinator that prepared different
+  attestation fields collecting nothing; a bogus substituted
+  result refused by the participant; adapter constructor and
+  prepare/assemble validation failing closed).
 - `tests/test_auth_dkg_transport.py` — DKG-over-authenticated-
   channels suite (happy path normal 5-of-7 driven only through
   authenticated channels over the emulated relay, deriving the same
@@ -345,8 +395,9 @@ tests; the defaults are secure randomness.
   `coordinator.py` assumed: pinned identity roster, mutual
   transcript-signing handshake, and sequenced encrypt-then-MAC
   channels whose sender id comes from the handshake, proven
-  end-to-end on a full signing session and a full normal 5-of-7 DKG
-  through an adversarial emulated relay. But the network is
+  end-to-end on a full signing session, a full normal 5-of-7 DKG,
+  and a full normal 5-of-7 attestation v2 evidence round through
+  an adversarial emulated relay. But the network is
   emulated in-memory — no
   sockets, TLS, or Noise, no framing/retransmission/timeout or
   connection management between machines — and the composition is
@@ -375,11 +426,19 @@ tests; the defaults are secure randomness.
   published commitment. Coordinator and participant state is
   in-memory only, and there is still no complaint/disqualification
   round for a false bad-share claim.
-- **Attestation v2 is price evidence, in-process.** The
-  `attestation_v2.py` signer takes a collected setup holding every
-  share in one process, and a verified v2 attestation unlocks no CET
-  by itself: the outcome attestation (`outcome_v2.py`) is a separate
-  signed object. The verifier also judges
+- **Attestation v2 is price evidence; distributed signing is over
+  the emulated transport.** `sign_attestation_v2` in
+  `attestation_v2.py` remains the in-process path over a collected
+  setup holding every share; the evidence adapter in
+  `auth_transport.py` is the distributed path (each selected signer
+  holds only its own share, independently prepares the exact
+  unsigned attestation, and partials travel only on
+  handshake-authenticated channels), subject to every emulated-
+  network / custom-composition / identity-provisioning limit above.
+  A verified v2 attestation still unlocks no CET by itself: the
+  outcome attestation (`outcome_v2.py`) is a separate signed
+  object, and its designated-set liveness tradeoff is unchanged by
+  the evidence wiring. The verifier also judges
   freshness/breaker/maturity/quorum against caller-supplied state
   and checks the price domain only when `P0` is supplied; it does
   not fetch prices or recompute the TWAP.

@@ -2274,7 +2274,8 @@ Signet run that needs faucet-scale test coins.
 **Phase 2 update 2026-12-15.** The rollup/BULL2 decisions are
 recorded in DECISIONS.md (Citrea target, BULL2 tradable from the
 Phase 2 deployment; both reversible by the owner before deployment).
-The threshold-oracle slice is prototyped locally, in-process only:
+The threshold-oracle slice is prototyped locally (emulated
+in-memory channels only, no real network deployment):
 tier policy (`prototype/keeper/threshold_policy.py`, normal 5-of-7 /
 stress 6-of-7 / fallback 4-of-7, each tier its own FROST group key),
 FROST signing and per-tier DKG (`prototype/frost/frost.py`,
@@ -2324,7 +2325,16 @@ sessions driven over those channels through an adversarial relay
 that drops/duplicates/holds/tampers frames; the DKG adapter gives
 each participant a coordinator channel plus peer channels, with
 share bytes delivered sender-to-recipient so sender identity is
-handshake-derived, never wire-claimed or coordinator-vouched).
+handshake-derived, never wire-claimed or coordinator-vouched; and
+the attestation v2 evidence signer wired over the same channels --
+coordinator and every selected signer independently prepare the
+exact unsigned attestation, each signer holds only its own share
+and sends its commitment/partial only on its own authenticated
+channel, only selected signers get registered channels, the
+coordinator cannot substitute or forge a partial for a signer who
+did not send it, and the result is byte-identical to the
+in-process collected-setup signer for the same fields and nonce
+pairs).
 Spec: DLC_ORACLE_SPEC.md §5.1/§5.3. Honest limits
 recorded there and in `prototype/frost/README.md`: designated-set
 outcome liveness (only the announced `t` signers can sign a tier's

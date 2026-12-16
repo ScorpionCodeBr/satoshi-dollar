@@ -83,6 +83,51 @@ instead of assumed:
   registered channels: a fully authenticated roster peer outside
   the participant set is refused a channel it could inject DKG
   messages on.
+- **Evidence-signing adapter.** ``AuthenticatedEvidenceCoordinator``
+  and ``AuthenticatedEvidenceParticipant`` wire the attestation v2
+  price-evidence signer (``attestation_v2.py``, spec sections
+  5.1/5.3) over the same channels, replacing the collected-setup
+  in-process path for distributed signing: the coordinator and
+  every selected participant independently prepare (and thereby
+  validate) the exact unsigned attestation from the same fields --
+  tier, pinned tier keys, vault, type, price, TWAP window, sources,
+  and the opt-in policy state / ``P0`` domain -- and derive the
+  session message hash from it, so a participant never signs a
+  hash it did not itself validate and a coordinator that prepared
+  different fields cannot collect partials for them. Each
+  participant wraps only its own ``frost.Signer`` (its own share,
+  one fresh nonce pair) in a ``SigningParticipant`` bound to that
+  hash, tier, group key, session id, and selected signer set; its
+  commitment and partial travel only on its own authenticated
+  channel, and the coordinator attributes them by
+  ``channel.peer_id``, never by the signer id claimed in the wire
+  message. Only selected signers get registered channels: an
+  impersonator (unpinned key, or another participant's key claimed
+  under a selected id) fails the handshake, and a fully
+  authenticated roster peer outside the selected set is refused
+  registration, so neither can inject a commitment or partial the
+  coordinator would attribute to a selected signer -- and the
+  coordinator, holding only public parameters, commitments, and
+  partials (never shares or nonce secrets), cannot substitute or
+  forge a partial for a signer who did not send it, because each
+  partial is verified against that signer's verification share on
+  receipt and the aggregate only forms from the selected set's
+  verified partials. On completion the coordinator assembles the
+  attestation through ``attestation_v2.assemble_attestation_v2``
+  (the same bytes/format as the in-process signer for the same
+  fields and nonce pairs) and, when policy state was supplied,
+  re-verifies it through ``verify_attestation_v2`` before handing
+  out the result; each participant likewise accepts a result frame
+  only if it is bound to its own session/tier/group key/message
+  hash and selected set and its signature verifies under the
+  pinned tier key over the participant's own prepared hash. The
+  selected set is fixed for the session (the coordinator's exact-
+  set semantics): price evidence keeps any-``t``-of-7 flexibility
+  in choosing the set per session, but a stalled session recovers
+  as a fresh session with a possibly different set and fresh nonce
+  pairs, never an in-session subset fallback. This changes nothing
+  about outcome signing: its designated announced set and liveness
+  tradeoff (``outcome_v2.py``) are unchanged.
 
 Honest limits: this is a custom, unaudited crypto composition
 (ephemeral secp256k1 ECDH reusing ``frost.bip340`` point arithmetic,
@@ -97,14 +142,17 @@ pins it, and how a compromised identity key is replaced, is an
 operational decision this module cannot make). Endpoint state
 (including the local ephemeral-reuse guard) is in-memory only. The
 coordinators remain single points for liveness, not safety: the
-signing coordinator holds only public data and partials and now also
+signing coordinator (and the evidence coordinator built on it)
+holds only public data and partials and now also
 identity/channel keys for its own connections, but no shares or
-nonce secrets, so it still cannot forge a signature; the DKG
+nonce secrets, so it still cannot forge a signature or a partial
+for a signer who did not send one; the DKG
 coordinator holds public round 1 data, share wire hashes, and its
 own identity/channel keys, but no transport secret, share, or
 polynomial, so it cannot decrypt a share or forge a contribution,
 and its completion still means shares were submitted, not that
-recipients accepted them. Either can stall or censor a session.
+recipients accepted them. Any of them can stall or censor a
+session.
 There is still no complaint/disqualification round: wiring the DKG
 over authenticated channels attributes a bad-share claim to an
 authenticated reporter, but the claim itself remains unadjudicated
@@ -122,6 +170,7 @@ import hmac
 import secrets
 from dataclasses import dataclass, field
 
+import attestation_v2
 import coordinator
 import dkg_transport
 import frost
@@ -146,6 +195,8 @@ __all__ = [
     "AuthenticatedParticipant",
     "AuthenticatedDkgCoordinator",
     "AuthenticatedDkgParticipant",
+    "AuthenticatedEvidenceCoordinator",
+    "AuthenticatedEvidenceParticipant",
     "COORDINATOR_ID",
     "MAX_PLAINTEXT_BYTES",
 ]
@@ -2000,3 +2051,655 @@ class AuthenticatedDkgParticipant:
             )
         wire = channel.receive(frame)
         return self._participant.receive_share(channel.peer_id, wire)
+
+
+# ---------------------------------------------------------------------------
+# Evidence-signing adapter (attestation_v2.py over authenticated channels).
+# ---------------------------------------------------------------------------
+
+
+def _copy_attestation(attestation):
+    if attestation is None:
+        return None
+    copied = dict(attestation)
+    copied["sources"] = list(attestation["sources"])
+    return copied
+
+
+def _prepare_evidence_session(*, tier, public, tier_pubkeys, signer_ids,
+                              session_id, coordinator_id, roster,
+                              vault_id, attestation_type,
+                              price_usd_cents, twap_window_seconds,
+                              twap_start, twap_end, sources,
+                              breaker_active, maturity_at,
+                              quorum_reached_within_24h, now, p0_cents):
+    """Validate one evidence session's shared parameters.
+
+    Returns ``(unsigned_attestation, selected_signer_ids,
+    message_hash, state)`` where ``state`` is the policy-state dict
+    for final verification, or ``None`` when no state was supplied.
+    Attestation-field refusals are ``attestation_v2``'s
+    (``AttestationV2Error``); session-shape refusals (public
+    parameters not the declared tier's pinned key, roster not
+    pinning the coordinator/selected signers, malformed session id)
+    are ``AuthTransportError``. Both fail closed before any channel
+    or partial exists.
+    """
+    unsigned = attestation_v2.prepare_attestation_v2(
+        tier=tier,
+        signer_ids=signer_ids,
+        tier_pubkeys=tier_pubkeys,
+        vault_id=vault_id,
+        attestation_type=attestation_type,
+        price_usd_cents=price_usd_cents,
+        twap_window_seconds=twap_window_seconds,
+        twap_start=twap_start,
+        twap_end=twap_end,
+        sources=sources,
+        breaker_active=breaker_active,
+        maturity_at=maturity_at,
+        quorum_reached_within_24h=quorum_reached_within_24h,
+        now=now,
+        p0_cents=p0_cents,
+    )
+    selected = tuple(sorted(signer_ids))
+    if not isinstance(public, frost.GroupPublic):
+        raise AuthTransportError(
+            "public must be a frost.GroupPublic value (public "
+            "parameters only; shares stay with their signers)"
+        )
+    if public.threshold != frost.TIER_THRESHOLDS[tier]:
+        raise AuthTransportError(
+            f"public threshold {public.threshold} does not match the "
+            f"{tier} tier threshold {frost.TIER_THRESHOLDS[tier]}"
+        )
+    if public.group_pubkey != tier_pubkeys[tier]:
+        raise AuthTransportError(
+            f"public group pubkey does not match the pinned {tier} "
+            "tier pubkey; refusing to sign a tier label with another "
+            "tier's key"
+        )
+    if tuple(public.participant_ids) != tuple(
+        range(1, frost.ORACLE_COUNT + 1)
+    ):
+        raise AuthTransportError(
+            f"public participants must be exactly signer ids "
+            f"1..{frost.ORACLE_COUNT}"
+        )
+    if not isinstance(session_id, bytes) or len(session_id) != 32:
+        raise AuthTransportError("session_id must be exactly 32 bytes")
+    _check_participant_id(coordinator_id, "coordinator_id")
+    if coordinator_id in selected:
+        raise AuthTransportError(
+            "coordinator id must not be a selected signer"
+        )
+    if not isinstance(roster, Roster):
+        raise AuthTransportError("roster must be a Roster value")
+    if coordinator_id not in roster:
+        raise AuthTransportError(
+            f"coordinator {coordinator_id} is not in the roster; "
+            "refusing an unpinned coordinator identity"
+        )
+    unpinned = [signer_id for signer_id in selected
+                if signer_id not in roster]
+    if unpinned:
+        raise AuthTransportError(
+            f"selected signer(s) {unpinned} are not in the roster; "
+            "refusing unpinned signer identities"
+        )
+    state = None
+    if now is not None:
+        # prepare_attestation_v2 already enforced all-or-nothing.
+        state = {
+            "breaker_active": breaker_active,
+            "maturity_at": maturity_at,
+            "quorum_reached_within_24h": quorum_reached_within_24h,
+            "now": now,
+        }
+    return (
+        unsigned,
+        selected,
+        attestation_v2.attestation_message_hash_v2(unsigned),
+        state,
+    )
+
+
+def _verify_assembled_evidence(unsigned, signature, *, tier, tier_pubkeys,
+                               message_hash, state, vault_id, p0_cents):
+    """Assemble and check a completed evidence attestation.
+
+    The signature must verify under the pinned tier key over the
+    prepared message hash, and when policy state was supplied the
+    assembled attestation must pass ``verify_attestation_v2``
+    unchanged. Returns the assembled dict, or ``None`` if any check
+    fails (callers fail closed with their own error type).
+    """
+    if not _bip340.schnorr_verify(
+        tier_pubkeys[tier], message_hash, signature
+    ):
+        return None
+    attestation = attestation_v2.assemble_attestation_v2(
+        unsigned, signature
+    )
+    if state is not None:
+        verdict = attestation_v2.verify_attestation_v2(
+            attestation,
+            tier_pubkeys,
+            expected_vault_id=vault_id,
+            p0_cents=p0_cents,
+            **state,
+        )
+        if not verdict.accepted:
+            return None
+    return attestation
+
+
+class AuthenticatedEvidenceCoordinator:
+    """Attestation v2 evidence signing over authenticated channels.
+
+    The coordinator side of the distributed evidence signer. It is
+    constructed from public data only -- the tier's
+    ``frost.GroupPublic`` parameters, the pinned tier keys, the
+    selected signer set, and the attestation fields -- and prepares
+    the exact unsigned attestation itself
+    (``attestation_v2.prepare_attestation_v2``), so every refusal
+    the in-process signer makes happens here before any channel
+    exists. It holds no shares and no nonce secrets and therefore
+    cannot forge a signature or substitute a partial for a signer
+    who did not send one; it is a single point for liveness only.
+
+    Selected signers initiate handshakes to the coordinator
+    endpoint; ``begin_handshake``/``finish_handshake`` drive the
+    responder side and register each established channel under its
+    authenticated peer id. Only selected signers get registered
+    channels (one live channel per signer): an impersonator fails
+    the handshake confirm and registers nothing, and a fully
+    authenticated roster peer outside the selected set is refused
+    registration with its channel closed, so neither has a
+    connection on which to inject a commitment or partial.
+    Application frames enter through ``receive_frame(channel,
+    frame)``: choosing the channel object is connection routing,
+    and the signer id handed to the signing coordinator is
+    ``channel.peer_id`` from the handshake -- there is no parameter
+    by which a caller or a frame could assert a different sender,
+    so a selected signer sending a wire message that claims another
+    signer's id is rejected with the session undisturbed. Returns
+    are exactly ``SigningCoordinator.receive``'s: the round-2
+    request wire bytes once every selected commitment is in, the
+    result wire bytes once every partial is in and aggregated, else
+    ``None``. On completion the attestation is assembled and
+    checked (see ``_verify_assembled_evidence``) before the result
+    is handed out; ``attestation`` then carries the signed dict in
+    exactly the in-process signer's shape. Coordinator replies
+    leave through ``frame_for(signer_id, wire)``, encrypted on that
+    signer's channel; the signer id there selects a destination
+    connection, it asserts nothing about a sender.
+
+    Frame-level rejection (tamper/replay/reorder/injection) raises
+    ``FrameRejected`` before the coordinator sees anything, leaving
+    the session undisturbed; coordinator-level rejection/abort
+    semantics are exactly ``coordinator.py``'s, including
+    identifiable abort naming an equivocating signer or an invalid
+    partial. Retransmission after a dropped frame means resending
+    the exact frame bytes: a fresh frame for the same wire message
+    would arrive past the expected sequence and fail closed.
+    """
+
+    def __init__(self, *, tier, public, tier_pubkeys, signer_ids,
+                 session_id, deadline, identity, roster,
+                 coordinator_id=COORDINATOR_ID, clock=None,
+                 vault_id, attestation_type, price_usd_cents,
+                 twap_window_seconds, twap_start, twap_end, sources,
+                 breaker_active=None, maturity_at=None,
+                 quorum_reached_within_24h=None, now=None,
+                 p0_cents=None):
+        if not isinstance(identity, Identity):
+            raise AuthTransportError("identity must be an Identity value")
+        _check_participant_id(coordinator_id, "coordinator_id")
+        if identity.participant_id != coordinator_id:
+            raise AuthTransportError(
+                "identity participant id must equal the coordinator id"
+            )
+        unsigned, selected, message_hash, state = (
+            _prepare_evidence_session(
+                tier=tier, public=public, tier_pubkeys=tier_pubkeys,
+                signer_ids=signer_ids, session_id=session_id,
+                coordinator_id=coordinator_id, roster=roster,
+                vault_id=vault_id, attestation_type=attestation_type,
+                price_usd_cents=price_usd_cents,
+                twap_window_seconds=twap_window_seconds,
+                twap_start=twap_start, twap_end=twap_end,
+                sources=sources, breaker_active=breaker_active,
+                maturity_at=maturity_at,
+                quorum_reached_within_24h=quorum_reached_within_24h,
+                now=now, p0_cents=p0_cents,
+            )
+        )
+        signing_coordinator_kwargs = {}
+        if clock is not None:
+            signing_coordinator_kwargs["clock"] = clock
+        self._coordinator = coordinator.SigningCoordinator(
+            tier, public, session_id, message_hash, selected, deadline,
+            **signing_coordinator_kwargs,
+        )
+        self._endpoint = AuthEndpoint(identity, roster)
+        self._channels = {}  # authenticated signer_id -> channel
+        self._tier = tier
+        self._tier_pubkeys = dict(tier_pubkeys)
+        self._selected = selected
+        self._session_id = session_id
+        self._message_hash = message_hash
+        self._unsigned = unsigned
+        self._state = state
+        self._vault_id = vault_id
+        self._p0_cents = p0_cents
+        self._attestation = None
+
+    @property
+    def coordinator(self):
+        return self._coordinator
+
+    @property
+    def endpoint(self):
+        return self._endpoint
+
+    @property
+    def tier(self):
+        return self._tier
+
+    @property
+    def session_id(self):
+        return self._session_id
+
+    @property
+    def message_hash(self):
+        return self._message_hash
+
+    @property
+    def selected_signer_ids(self):
+        return self._selected
+
+    @property
+    def connected_signer_ids(self):
+        return tuple(sorted(self._channels))
+
+    @property
+    def state(self):
+        return self._coordinator.state
+
+    @property
+    def missing_signers(self):
+        return self._coordinator.missing_signers
+
+    @property
+    def unsigned_attestation(self):
+        """The exact unsigned attestation this session signs (a copy)."""
+        return _copy_attestation(self._unsigned)
+
+    @property
+    def attestation(self):
+        """The assembled signed attestation once complete, else None."""
+        return _copy_attestation(self._attestation)
+
+    def channel_for(self, signer_id):
+        """Established channel to a selected signer, or None."""
+        return self._channels.get(signer_id)
+
+    def begin_handshake(self, hello, ephemeral_secret=None, aux_rand=None):
+        """Answer a signer's hello; return (pending, response flight)."""
+        pending = self._endpoint.respond(
+            hello, ephemeral_secret=ephemeral_secret, aux_rand=aux_rand
+        )
+        return pending, pending.response
+
+    def finish_handshake(self, pending, confirm):
+        """Verify a confirm; return (channel, finished frame).
+
+        Registers the channel under its authenticated peer id. An
+        impersonator's confirm raises ``HandshakeError`` here and
+        registers nothing. A peer that authenticates as an id
+        outside the selected signer set is refused registration
+        (channel closed, ``AuthTransportError``): authentication
+        alone does not make a roster identity a signer in this
+        session.
+        """
+        if not isinstance(pending, ResponderHandshake):
+            raise AuthTransportError("pending must come from begin_handshake")
+        channel, finished = pending.accept_confirm(confirm)
+        if channel.peer_id not in self._selected:
+            channel.close()
+            raise AuthTransportError(
+                f"authenticated peer {channel.peer_id} is not a "
+                "selected signer in this evidence session; refusing "
+                "to register a channel it could inject commitments "
+                "or partials on"
+            )
+        existing = self._channels.get(channel.peer_id)
+        if existing is not None and not existing.closed:
+            channel.close()
+            raise AuthTransportError(
+                f"signer {channel.peer_id} already has a live "
+                "channel; close it before reconnecting"
+            )
+        self._channels[channel.peer_id] = channel
+        return channel, finished
+
+    def receive_frame(self, channel, frame):
+        """Decrypt one frame and feed the signing coordinator.
+
+        Returns the round-2 request or result wire bytes, or
+        ``None``, exactly as ``SigningCoordinator.receive`` does.
+        The authenticated signer id is the channel's
+        handshake-derived peer id. When the session completes, the
+        attestation is assembled and checked before the result is
+        handed out; a completed aggregate that does not verify as
+        this session's attestation raises ``AuthTransportError``
+        and no result is released.
+        """
+        if self._channels.get(getattr(channel, "peer_id", None)) is not channel:
+            raise AuthTransportError(
+                "frame arrived on a channel this coordinator did not "
+                "establish; refusing to attribute it to any signer"
+            )
+        wire = channel.receive(frame)
+        reply = self._coordinator.receive(channel.peer_id, wire)
+        if self._coordinator.state == coordinator.STATE_COMPLETE:
+            self._assemble_completed()
+        return reply
+
+    def _assemble_completed(self):
+        signature = self._coordinator.signature
+        if self._attestation is not None:
+            if self._attestation["signature"] != signature.hex():
+                raise AuthTransportError(
+                    "completed aggregate changed after assembly; "
+                    "refusing to release a substituted attestation"
+                )
+            return
+        attestation = _verify_assembled_evidence(
+            self._unsigned, signature,
+            tier=self._tier, tier_pubkeys=self._tier_pubkeys,
+            message_hash=self._message_hash, state=self._state,
+            vault_id=self._vault_id, p0_cents=self._p0_cents,
+        )
+        if attestation is None:
+            raise AuthTransportError(
+                "completed aggregate does not verify as this "
+                "session's attestation; refusing to release it"
+            )
+        self._attestation = attestation
+
+    def frame_for(self, signer_id, wire):
+        """Encrypt coordinator reply wire bytes for one selected signer."""
+        channel = self._channels.get(signer_id)
+        if channel is None:
+            raise AuthTransportError(
+                f"no established channel to signer {signer_id}"
+            )
+        return channel.send(wire)
+
+
+class AuthenticatedEvidenceParticipant:
+    """One selected signer's evidence endpoint over an authenticated
+    channel.
+
+    The participant is constructed with only its own ``frost.Signer``
+    (its own share, one fresh nonce pair -- never reused across
+    messages, tiers, or between price-evidence and outcome signing)
+    plus the same public session parameters and attestation fields
+    the coordinator was constructed with. It independently prepares
+    the unsigned attestation and derives the message hash, and its
+    ``SigningParticipant`` is bound to that hash, the tier, the
+    group key, the session id, and the selected set: a coordinator
+    that prepared different fields (a different price, vault, tier,
+    or window) produces round-2 requests bound to a different hash,
+    which this participant refuses without burning its nonce pair.
+
+    The participant initiates the handshake to the coordinator and
+    must complete it -- including verifying the coordinator's
+    identity against the pinned roster -- before any commitment
+    frame can be produced, so a forged coordinator cannot collect
+    commitments or partials. A failed handshake attempt is terminal
+    and cleared, so recovery is a fresh ``begin_handshake`` with a
+    fresh context and ephemeral keys, never a resumed attempt.
+    Round-2 requests and results arrive as frames and are decrypted
+    on the channel; the participant's own binding/digest checks in
+    ``coordinator.py`` still run on the plaintext wire bytes before
+    signing, and a result is accepted only if it is bound to this
+    session/tier/group key/message hash and selected set and its
+    signature verifies under the pinned tier key over this
+    participant's own prepared hash (plus full
+    ``verify_attestation_v2`` when policy state was supplied), so a
+    coordinator cannot substitute a different attestation or
+    signature at result time either. Retransmission after a dropped
+    frame means resending the exact frame bytes.
+    """
+
+    def __init__(self, *, tier, public, tier_pubkeys, signer_ids,
+                 session_id, signer, identity, roster,
+                 coordinator_id=COORDINATOR_ID,
+                 vault_id, attestation_type, price_usd_cents,
+                 twap_window_seconds, twap_start, twap_end, sources,
+                 breaker_active=None, maturity_at=None,
+                 quorum_reached_within_24h=None, now=None,
+                 p0_cents=None):
+        if not isinstance(identity, Identity):
+            raise AuthTransportError("identity must be an Identity value")
+        if not isinstance(signer, frost.Signer):
+            raise AuthTransportError(
+                "signer must be a frost.Signer value holding only "
+                "this signer's own share"
+            )
+        if identity.participant_id != signer.signer_id:
+            raise AuthTransportError(
+                "identity participant id must equal the participant's "
+                "signer id"
+            )
+        unsigned, selected, message_hash, state = (
+            _prepare_evidence_session(
+                tier=tier, public=public, tier_pubkeys=tier_pubkeys,
+                signer_ids=signer_ids, session_id=session_id,
+                coordinator_id=coordinator_id, roster=roster,
+                vault_id=vault_id, attestation_type=attestation_type,
+                price_usd_cents=price_usd_cents,
+                twap_window_seconds=twap_window_seconds,
+                twap_start=twap_start, twap_end=twap_end,
+                sources=sources, breaker_active=breaker_active,
+                maturity_at=maturity_at,
+                quorum_reached_within_24h=quorum_reached_within_24h,
+                now=now, p0_cents=p0_cents,
+            )
+        )
+        if signer.signer_id not in selected:
+            raise AuthTransportError(
+                f"signer {signer.signer_id} is not in the selected "
+                "signer set for this evidence session"
+            )
+        self._participant = coordinator.SigningParticipant(
+            tier, public, session_id, message_hash, selected, signer
+        )
+        self._endpoint = AuthEndpoint(identity, roster)
+        self._coordinator_id = coordinator_id
+        self._pending = None
+        self._channel = None
+        self._tier = tier
+        self._tier_pubkeys = dict(tier_pubkeys)
+        self._selected = selected
+        self._session_id = session_id
+        self._message_hash = message_hash
+        self._unsigned = unsigned
+        self._state = state
+        self._vault_id = vault_id
+        self._p0_cents = p0_cents
+        self._attestation = None
+        self._accepted_result_wire = None
+
+    @property
+    def participant(self):
+        return self._participant
+
+    @property
+    def endpoint(self):
+        return self._endpoint
+
+    @property
+    def signer_id(self):
+        return self._participant.signer_id
+
+    @property
+    def channel(self):
+        """Established channel to the coordinator, or None."""
+        return self._channel
+
+    @property
+    def tier(self):
+        return self._tier
+
+    @property
+    def session_id(self):
+        return self._session_id
+
+    @property
+    def message_hash(self):
+        return self._message_hash
+
+    @property
+    def selected_signer_ids(self):
+        return self._selected
+
+    @property
+    def has_signed(self):
+        return self._participant.has_signed
+
+    @property
+    def unsigned_attestation(self):
+        """The exact unsigned attestation this participant signs (a copy)."""
+        return _copy_attestation(self._unsigned)
+
+    @property
+    def attestation(self):
+        """The accepted signed attestation once received, else None."""
+        return _copy_attestation(self._attestation)
+
+    def begin_handshake(self, context_id=None, ephemeral_secret=None):
+        """Start the handshake to the coordinator; return the hello."""
+        if self._pending is not None or self._channel is not None:
+            raise AuthTransportError("handshake already started")
+        self._pending = self._endpoint.initiate(
+            self._coordinator_id,
+            context_id=context_id,
+            ephemeral_secret=ephemeral_secret,
+        )
+        return self._pending.hello
+
+    def accept_response(self, response, aux_rand=None):
+        """Verify the coordinator flight; return the confirm flight.
+
+        A forged coordinator (unpinned key, or another participant's
+        key claimed as the coordinator) fails here, before any
+        commitment exists; the attempt is cleared so the honest
+        handshake can proceed as a fresh attempt.
+        """
+        if self._pending is None:
+            raise AuthTransportError("begin_handshake first")
+        try:
+            return self._pending.accept_response(
+                response, aux_rand=aux_rand
+            )
+        except HandshakeError:
+            self._pending = None
+            raise
+
+    def accept_finished(self, finished_frame):
+        """Verify the finished frame; the channel is now established."""
+        if self._pending is None:
+            raise AuthTransportError("begin_handshake first")
+        try:
+            self._channel = self._pending.accept_finished(finished_frame)
+        except HandshakeError:
+            self._pending = None
+            raise
+        self._pending = None
+        return self._channel
+
+    def _require_channel(self):
+        if self._channel is None:
+            raise AuthTransportError(
+                "no established channel; complete the handshake first"
+            )
+        return self._channel
+
+    def commitment_frame(self):
+        """Round-1 commitment wire bytes as an authenticated frame."""
+        return self._require_channel().send(
+            self._participant.commitment_wire()
+        )
+
+    def receive_round2_frame(self, frame):
+        """Decrypt a round-2 request frame; return the partial frame.
+
+        A forged or misbound request fails either frame
+        authentication or the participant's own checks, without
+        burning the nonce pair; the honest request can still be
+        signed afterwards.
+        """
+        channel = self._require_channel()
+        wire = channel.receive(frame)
+        return channel.send(self._participant.receive_round2(wire))
+
+    def receive_result_frame(self, frame):
+        """Decrypt a result frame; return the signed attestation dict.
+
+        The result must be bound to this participant's own session,
+        tier, group key, prepared message hash, and selected set,
+        and its signature must verify under the pinned tier key
+        over that hash (plus full ``verify_attestation_v2`` when
+        policy state was supplied). Anything else raises
+        ``coordinator.MessageRejected`` (or ``WireError`` for
+        malformed bytes) and no attestation is accepted; an exact
+        retransmission of an accepted result, re-framed by the
+        coordinator, returns the same attestation.
+        """
+        wire = self._require_channel().receive(frame)
+        if self._accepted_result_wire is not None:
+            if wire == self._accepted_result_wire:
+                return _copy_attestation(self._attestation)
+            raise coordinator.MessageRejected(
+                "a different result after an accepted attestation "
+                "cannot substitute it"
+            )
+        message = coordinator.decode_message(wire)
+        if message["type"] != "result":
+            raise coordinator.MessageRejected("expected a result message")
+        if (
+            message["session_id"] != self._session_id.hex()
+            or message["tier"] != self._tier
+            or message["group_pubkey"]
+            != self._tier_pubkeys[self._tier].hex()
+            or message["message_hash"] != self._message_hash.hex()
+        ):
+            raise coordinator.MessageRejected(
+                "result is bound to a different session/tier/group "
+                "key/message hash than this participant prepared"
+            )
+        if message["payload"]["signer_ids"] != list(self._selected):
+            raise coordinator.MessageRejected(
+                "result signer set does not match the selected set "
+                "agreed for this session"
+            )
+        signature = bytes.fromhex(message["payload"]["signature"])
+        attestation = _verify_assembled_evidence(
+            self._unsigned, signature,
+            tier=self._tier, tier_pubkeys=self._tier_pubkeys,
+            message_hash=self._message_hash, state=self._state,
+            vault_id=self._vault_id, p0_cents=self._p0_cents,
+        )
+        if attestation is None:
+            raise coordinator.MessageRejected(
+                "result signature does not verify as this "
+                "participant's prepared attestation under the "
+                "pinned tier key"
+            )
+        self._attestation = attestation
+        self._accepted_result_wire = bytes(wire)
+        return _copy_attestation(attestation)

@@ -587,7 +587,22 @@ witnesses; that the oracle attested the CET's step remains the
   and share bytes travel sender-to-recipient over the peer channel
   so the recipient's authenticated sender id is the sender's
   handshake identity, never the wire-claimed sender id or the
-  coordinator vouching for a forwarded share. Honest limits: custom
+  coordinator vouching for a forwarded share. The same channels now
+  also carry the section 5.3 price-evidence signing round
+  (`AuthenticatedEvidenceCoordinator` /
+  `AuthenticatedEvidenceParticipant`): the coordinator and every
+  selected signer independently prepare the exact unsigned
+  attestation from the same fields and derive the session message
+  hash from it, each signer holds only its own share and sends its
+  commitment and partial only on its own authenticated channel,
+  only selected signers get registered channels (impersonators fail
+  the handshake; authenticated non-selected peers are refused
+  registration), and the coordinator -- public data and partials
+  only -- cannot substitute or forge a partial for a signer who did
+  not send it; the assembled attestation is byte-identical to the
+  in-process signer's for the same fields and nonce pairs and
+  verifies through the unchanged section 5.3 verifier. Honest
+  limits: custom
   unaudited composition in pure Python (not constant-time),
   emulated network only -- framing, retransmission, timeouts, and
   connection management over sockets are deployment work, as are
@@ -817,12 +832,23 @@ with another tier's setup — and the verifier runs the policy, checks
 `oracle_set_id` against the pinned tier keys (plus the vault id and
 the price domain against `P0` when supplied), then BIP340-verifies
 under only the declared tier's pinned key, failing closed with a
-named reason on malformed attestations. It is still an in-process
-prototype — collected shares, price evidence only (the outcome
-attestation above remains separate), not wired into Phase 1
-signing; the §5.1 session coordinator can carry its FROST signing
-round over the authenticated channels prototyped in §5.1
-(emulated relay only, not a real network deployment).
+named reason on malformed attestations. The in-process signer
+over a collected setup remains the local path; the distributed
+evidence signer is now wired over the §5.1 authenticated channels
+(recorded 2026-12-15): each selected signer holds only its own
+share, independently prepares the exact unsigned attestation, and
+sends its commitment and partial only on its own
+handshake-authenticated channel, only selected signers get
+registered channels, and the coordinator cannot substitute or
+forge a partial for a signer who did not send it — proven
+byte-identical to the in-process signer for the same fields and
+nonce pairs, through an adversarial emulated relay (emulated
+relay only, not a real network deployment; custom unaudited
+composition; identity provisioning/rotation/revocation is
+deployment work; the coordinator is liveness only). It remains
+price evidence only (the outcome attestation above remains
+separate, with its designated-set liveness tradeoff unchanged),
+not wired into Phase 1 signing.
 
 **Outcome attestation v2 (Phase 2 threshold form; recorded
 2026-12-15, from the local prototype below).** Each tier announces
