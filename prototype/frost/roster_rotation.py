@@ -79,11 +79,13 @@ Honest limits, recorded rather than papered over:
   and restore re-verifies the chain from genesis, refusing a
   retired identity. Without a store, adoption is in-memory only
   and rolling an endpoint back to saved pre-rotation state
-  revives the pre-rotation roster (and identity). Even with a
-  store, rolling the whole store file back to an older valid
-  state revives the pre-rotation roster -- that needs an
-  external monotonic anchor, still post-v1.0 -- and the identity
-  private key is never persisted by the store.
+  revives the pre-rotation roster (and identity). With a store
+  plus the separate monotonic anchor (``roster_anchor.py``),
+  rolling the store file alone back to an older valid state is
+  detected on restore and the current chain can be re-imported
+  from any honest peer; rolling back both files (or every peer)
+  remains undetectable without a truly external witness. The
+  identity private key is never persisted by the store.
 
 Custom unaudited prototype cryptography, like the rest of this
 package. No token, no deployment, no real funds.
@@ -113,6 +115,7 @@ __all__ = [
     "verify_chain",
     "encode_certificate",
     "decode_certificate",
+    "chain_digest",
     "GENESIS_EPOCH",
 ]
 
@@ -122,6 +125,7 @@ GENESIS_EPOCH = 0
 _MAGIC = b"SATR"
 _VERSION = 1
 _CERTIFICATE_TAG = b"SATD-AUTH/roster-rotation-v1"
+_CHAIN_TAG = b"SATD-AUTH/roster-chain-v1"
 _ROLE_OLD = b"old-key-authorizes"
 _ROLE_NEW = b"new-key-accepts"
 
@@ -560,3 +564,44 @@ def decode_certificate(data):
         old_signature=data[offset:offset + 64],
         new_signature=data[offset + 64:offset + 128],
     )
+
+
+def chain_digest(genesis_digest, certificate_wire_bytes):
+    """Digest binding a genesis roster to an ordered certificate chain.
+
+    SHA-256 over the domain tag ``SATD-AUTH/roster-chain-v1``, a
+    NUL separator, the 32-byte genesis roster digest, the
+    certificate count as an 8-byte big-endian integer (the count
+    is the epoch the chain produces), and for each certificate in
+    order its wire length as a 4-byte big-endian integer followed
+    by the canonical wire bytes from :func:`encode_certificate`.
+    Two chains from the same genesis therefore share a digest
+    only if every certificate matches in order, so a fork at any
+    epoch -- not just a different final roster -- changes the
+    digest. This is the value the monotonic anchor in
+    ``roster_anchor.py`` records beside the epoch and roster
+    digest. It is a binding commitment, not a verification:
+    callers must still run :func:`verify_chain` before trusting
+    the roster a chain produces.
+    """
+    _check_bytes32(genesis_digest, "genesis_digest")
+    if isinstance(certificate_wire_bytes, (bytes, str)) or not isinstance(
+        certificate_wire_bytes, (tuple, list)
+    ):
+        raise RosterRotationError(
+            "certificate_wire_bytes must be a tuple or list of "
+            "canonical certificate wire bytes"
+        )
+    hasher = hashlib.sha256()
+    hasher.update(_CHAIN_TAG)
+    hasher.update(b"\x00")
+    hasher.update(genesis_digest)
+    hasher.update(len(certificate_wire_bytes).to_bytes(8, "big"))
+    for wire in certificate_wire_bytes:
+        if not isinstance(wire, bytes) or not wire:
+            raise RosterRotationError(
+                "each certificate wire value must be non-empty bytes"
+            )
+        hasher.update(len(wire).to_bytes(4, "big"))
+        hasher.update(wire)
+    return hasher.digest()

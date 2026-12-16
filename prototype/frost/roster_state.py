@@ -50,15 +50,22 @@ retired key.
 Honest limits, recorded rather than papered over:
 
 - Rolling the whole file back to an older *valid* state still
-  revives the pre-rotation roster: the file alone cannot prove
-  it is the newest state. The epoch/generation counters only
-  help a caller who remembers and compares them outside the
-  file, and a live store object detects the disk diverging from
-  its own memory on the next append -- but a fresh restore
-  cannot detect rollback. Closing this needs an external
-  monotonic anchor (for example a counter in separate trusted
-  storage, or peers remembering the highest epoch seen); that
-  remains post-v1.0 deployment work.
+  revives the pre-rotation roster *if the store is used alone*:
+  the file alone cannot prove it is the newest state. The
+  epoch/generation counters only help a caller who remembers
+  and compares them outside the file, and a live store object
+  detects the disk diverging from its own memory on the next
+  append -- but a fresh restore cannot detect rollback from
+  this file alone. The separate monotonic anchor
+  (``roster_anchor.py``) narrows this: kept in a different
+  directory/mount/backup than this file, it records the highest
+  epoch/roster/chain digest observed, restore through
+  :func:`restore_endpoint` with an anchor refuses a rolled-back
+  store, and the current chain can be re-imported from any
+  honest peer (``AuthEndpoint.import_roster_chain``). Rolling
+  back *both* files consistently, or every peer, remains
+  undetectable; a truly external witness remains post-v1.0
+  deployment work.
 - The genesis roster in the file is the trust root of the
   chain, so write access to the store directory is part of the
   trusted computing base: a writer who replaces the whole file
@@ -140,6 +147,7 @@ from roster_rotation import (  # noqa: E402
     RosterRotationError,
     RotationCertificate,
     apply_rotation,
+    chain_digest,
     decode_certificate,
     encode_certificate,
     verify_chain,
@@ -803,26 +811,62 @@ class RosterStateStore:
             f"epoch={self._epoch}, generation={self._generation})"
         )
 
+    def export_chain(self):
+        """Canonical wire bytes of the stored chain, in epoch order.
+
+        The recovery export: certificates are self-verifying
+        from the pinned genesis roster, so any honest current
+        peer can hand this tuple to a rolled-back endpoint,
+        whose ``import_roster_chain`` re-verifies the whole
+        chain before adopting it (see ``roster_anchor.py``).
+        """
+        return tuple(
+            encode_certificate(certificate)
+            for certificate in self._certificates
+        )
+
     def append_certificate(self, certificate):
         """Persist ``certificate`` as the next epoch; return successor.
 
-        Under the store lock the file is re-read, re-verified,
-        and required to match this object's state exactly -- a
-        disk state that moved ahead, rolled back, or diverged
-        from what this store last saw refuses instead of being
-        overwritten. The certificate is verified against the
-        current roster, the extended chain is written durably,
-        and only then does this object adopt it. On any failure
-        the error propagates and this object's roster/epoch are
-        unchanged (except the documented after-replace ambiguity,
-        where the object adopts the on-disk state so it never
-        disagrees with its file). Returns
-        ``(successor_roster, new_epoch)``.
+        The one-certificate case of :meth:`append_certificates`.
         """
         if not isinstance(certificate, RotationCertificate):
             raise RosterStateError(
                 "certificate must be a RotationCertificate value"
             )
+        return self.append_certificates((certificate,))
+
+    def append_certificates(self, certificates):
+        """Persist a chain suffix as the next epochs, all-or-nothing.
+
+        Under the store lock the file is re-read, re-verified,
+        and required to match this object's state exactly -- a
+        disk state that moved ahead, rolled back, or diverged
+        from what this store last saw refuses instead of being
+        overwritten. Each certificate is verified in order
+        against the roster the previous one produced, the whole
+        extended chain is written durably in one atomic replace
+        (one generation bump, however many certificates), and
+        only then does this object adopt it -- so a chain import
+        recovering several epochs at once never persists a
+        prefix of the recovery. On any failure the error
+        propagates and this object's roster/epoch are unchanged
+        (except the documented after-replace ambiguity, where
+        the object adopts the on-disk state so it never
+        disagrees with its file). Returns
+        ``(successor_roster, new_epoch)``.
+        """
+        if not isinstance(certificates, (tuple, list)) or not certificates:
+            raise RosterStateError(
+                "certificates must be a non-empty tuple or list of "
+                "RotationCertificate values"
+            )
+        for certificate in certificates:
+            if not isinstance(certificate, RotationCertificate):
+                raise RosterStateError(
+                    "certificates must be RotationCertificate values"
+                )
+        certificates = tuple(certificates)
         with _StateLock(self._path):
             if not _check_store_path(self._path, "save"):
                 raise RosterStateError(
@@ -843,16 +887,18 @@ class RosterStateStore:
                     "overwrite it. Discard this endpoint and "
                     "restore from the store"
                 )
+            successor, new_epoch = self._roster, self._epoch
             try:
-                successor, new_epoch = apply_rotation(
-                    self._roster, self._epoch, certificate
-                )
+                for certificate in certificates:
+                    successor, new_epoch = apply_rotation(
+                        successor, new_epoch, certificate
+                    )
             except RosterRotationError as exc:
                 raise RosterStateError(
                     f"certificate does not extend the stored "
                     f"chain: {exc}"
                 ) from exc
-            certificates = self._certificates + (certificate,)
+            certificates = self._certificates + certificates
             if len(certificates) > _MAX_CERTIFICATES:
                 raise RosterStateError(
                     f"roster chain would exceed "
@@ -915,21 +961,64 @@ def _check_identity_matches(identity, roster):
         )
 
 
-def create_endpoint(identity, genesis_roster, path):
+def _anchor_check_and_observe(roster_anchor, store):
+    """Check the store against the anchor, then heal a stale anchor.
+
+    Duck-typed like the endpoint's store/anchor handling (the
+    anchor module imports ``auth_transport``; nothing here may
+    import it at module level in a cycle). A store below the
+    anchored epoch raises the anchor's rollback error and a
+    fork at the anchored epoch its fork error, before any
+    endpoint exists to serve the rolled-back roster. A store
+    above the mark means the anchor is stale, so observing the
+    stored state heals it before serving; if that observe
+    fails, the error propagates and no endpoint is constructed.
+    """
+    wire = store.export_chain()
+    digest = chain_digest(store.genesis_roster.digest, wire)
+    roster_anchor.check(
+        store.epoch, store.roster.digest, digest,
+        genesis_digest=store.genesis_roster.digest,
+    )
+    roster_anchor.observe(
+        store.epoch, store.roster.digest, digest,
+        genesis_digest=store.genesis_roster.digest,
+    )
+
+
+def create_endpoint(identity, genesis_roster, path, *,
+                    roster_anchor=None):
     """Provision a genesis store and an endpoint bound to it.
 
     The identity must match the genesis pin for its participant
     id (checked before anything is written) and the store file
-    must not already exist.
+    must not already exist. With a ``roster_anchor``
+    (``roster_anchor.RosterAnchor``, duck-typed), the anchor is
+    checked against genesis *before* the store is written -- an
+    anchor already ahead of genesis, or forked at epoch 0,
+    refuses with no store created -- and the endpoint is bound
+    to both, so later adoptions persist, observe, then swap
+    (see ``roster_anchor.py`` for the ordering).
     """
     if not isinstance(genesis_roster, Roster):
         raise RosterStateError("genesis_roster must be a Roster value")
     _check_identity_matches(identity, genesis_roster)
+    if roster_anchor is not None:
+        digest = chain_digest(genesis_roster.digest, ())
+        roster_anchor.check(
+            GENESIS_EPOCH, genesis_roster.digest, digest,
+            genesis_digest=genesis_roster.digest,
+        )
     store = RosterStateStore.create(path, genesis_roster)
-    return AuthEndpoint.from_roster_store(identity, store)
+    if roster_anchor is not None:
+        _anchor_check_and_observe(roster_anchor, store)
+    return AuthEndpoint.from_roster_store(
+        identity, store, roster_anchor=roster_anchor
+    )
 
 
-def restore_endpoint(identity, path, *, expected_genesis_digest=None):
+def restore_endpoint(identity, path, *, expected_genesis_digest=None,
+                     roster_anchor=None):
     """Restore an endpoint (roster, epoch, store) from ``path``.
 
     The chain is re-verified from genesis and the supplied
@@ -937,9 +1026,28 @@ def restore_endpoint(identity, path, *, expected_genesis_digest=None):
     participant id, or construction refuses -- a retired
     pre-rotation secret cannot resurrect an endpoint. A missing
     store file refuses; it never resets to genesis.
+
+    With a ``roster_anchor`` (``roster_anchor.RosterAnchor``,
+    duck-typed, kept separately from the store file), the
+    stored epoch/roster/chain digests are checked against the
+    anchor's high-water mark before any endpoint exists: a
+    store rolled back below the anchored epoch refuses with
+    the anchor's rollback error, and a fork at the anchored
+    epoch refuses likewise -- the endpoint does not start on a
+    rolled-back roster. Recovery is importing the current
+    chain from an honest peer into a manually constructed
+    endpoint (``AuthEndpoint.import_roster_chain``; such an
+    endpoint is quarantined from handshakes until the import
+    reaches the anchor) or restoring the current store file. A
+    stale anchor (below the stored epoch) is healed by
+    observing the stored state before serving.
     """
     store = RosterStateStore.open(
         path, expected_genesis_digest=expected_genesis_digest
     )
     _check_identity_matches(identity, store.roster)
-    return AuthEndpoint.from_roster_store(identity, store)
+    if roster_anchor is not None:
+        _anchor_check_and_observe(roster_anchor, store)
+    return AuthEndpoint.from_roster_store(
+        identity, store, roster_anchor=roster_anchor
+    )

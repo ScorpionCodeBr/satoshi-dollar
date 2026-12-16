@@ -332,12 +332,37 @@ attestation: `s*G == R + e*P == T(m)` (spec §4.2/§5.3, tested).
   retired key cannot resurrect an endpoint; a missing file
   refuses (only explicit genesis creation writes one, and it
   refuses to overwrite). Honest limits: rolling the whole file
-  back to an older valid state still revives the pre-rotation
-  roster (external monotonic anchor remains post-v1.0), the
-  genesis in the file is a trust root (pin its digest out of
-  band via `expected_genesis_digest`; store-directory write
-  access is part of the TCB), and the identity private key is
-  never persisted by the store.
+  back to an older valid state revives the pre-rotation roster
+  if the store is used alone -- the separate monotonic anchor
+  below narrows that -- the genesis in the file is a trust root
+  (pin its digest out of band via `expected_genesis_digest`;
+  store-directory write access is part of the TCB), and the
+  identity private key is never persisted by the store.
+- `roster_anchor.py` — durable monotonic anchor for roster state
+  (post-v1.0): a deliberately separate file (different
+  directory/mount/backup than the state file) recording only a
+  high-water mark -- genesis digest it is bound to, highest
+  epoch observed, roster digest and chain digest (genesis plus
+  every certificate's wire bytes in order) at that epoch -- in
+  the same strict envelope/atomic-write discipline as the state
+  store. `observe` persists before returning success and
+  refuses a lower epoch (`RollbackDetected`) or the anchored
+  epoch with different digests (`ForkDetected`); same
+  epoch/digests is idempotent. Adoption ordering is persist in
+  the store, observe in the anchor, then swap in memory, so an
+  anchor failure leaves the store ahead and restore heals the
+  stale anchor. Restore with an anchor refuses a rolled-back
+  or forked store before the endpoint exists; recovery is
+  importing the self-verifying certificate chain from any
+  honest peer (`export_roster_chain`/`import_roster_chain`:
+  verified from the pinned genesis, strictly longer,
+  prefix-extending, reaching at least the anchored epoch, only
+  between sessions, all-or-nothing), with a manually
+  constructed rolled-back endpoint quarantined from handshakes
+  until the import reaches the anchor. Rolling back both files
+  consistently, or every peer, remains undetectable -- a truly
+  external witness is still post-v1.0 -- and a missing/corrupt
+  anchor fails closed, never silently resetting the mark.
 - `tests/test_frost.py` — unittest suite (thresholds and subsets,
   tier separation, forged 4-of-5 aggregate, tampered partial/share,
   swapped commitment, nonce-reuse refusal, deterministic vector,
@@ -526,6 +551,20 @@ attestation: `s*G == R + e*P == T(m)` (spec §4.2/§5.3, tested).
   in-memory roster and old key in force, identity-mismatch and
   missing-file restore refusals, symlink refusal, mode 0600,
   divergent-writer refusal).
+- `tests/test_roster_anchor.py` — monotonic roster-anchor suite
+  (create/observe/check happy path with idempotent re-observe,
+  rollback and same-epoch fork observations refused with no
+  change, genesis-mismatch refusal, create-overwrite/missing/
+  corrupt/tampered/duplicate-key/wide-mode/symlink anchors
+  failing closed, endpoint rotation advancing the anchor and a
+  stale anchor healing on restore, restore refusing a
+  rolled-back or forked store file, chain import recovering a
+  quarantined rolled-back endpoint -- including a self-rotation
+  -- to handshaking with the new key and refusing the old,
+  partial/shorter/equal/forked/forged imports refused with no
+  change, import during an open channel refused, injected
+  anchor-observe failure ordering, no-anchor behavior
+  unchanged).
 
 Run: `python3 -m unittest discover -s prototype/frost/tests -v`
 (from the repo root; the pure-Python affine arithmetic is slow, so
@@ -660,9 +699,12 @@ tests; the defaults are secure randomness.
   (`roster_state.py`, persisted before it takes effect and
   re-verified from genesis on restore); without it adoption is
   in-memory only and an endpoint rolled back to pre-rotation
-  state revives the pre-rotation roster, and even with it
-  rolling the whole store file back to an older valid state
-  does the same (external monotonic anchor remains post-v1.0).
+  state revives the pre-rotation roster. With the store plus
+  the separately kept monotonic anchor (`roster_anchor.py`),
+  rolling the store file alone back is detected on restore and
+  the current chain can be re-imported from any honest peer;
+  rolling back both files, or every peer, remains undetectable
+  without a truly external witness (still post-v1.0).
   The DKG session
   layer (`dkg_transport.py`) is now wired over these channels, but
   `coordinator.py` and `dkg_transport.py` themselves still trust

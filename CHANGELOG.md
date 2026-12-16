@@ -6,6 +6,39 @@ contract exists, and no real funds have ever been involved. Dates
 are commit dates; details live in the linked documents and in git
 history.
 
+## 2026-12-16 — Post-v1.0 hardening: monotonic roster anchor and chain recovery
+
+- `prototype/frost/roster_anchor.py`: a durable high-water mark
+  in a deliberately separate file from the roster-state store
+  (different directory/mount/backup), recording the genesis
+  digest it is bound to, the highest epoch observed, and the
+  roster and chain digests at that epoch (chain digest defined
+  in `roster_rotation.py`: genesis plus every certificate's
+  canonical wire bytes in order), in the same strict canonical
+  JSON envelope and atomic 0600 temp+fsync+rename+dir-fsync
+  discipline as the store. `observe` persists before returning
+  success and refuses a lower epoch (`RollbackDetected`) or the
+  anchored epoch with different digests (`ForkDetected`);
+  same epoch/digests is idempotent; a missing/corrupt/tampered
+  anchor fails closed and only explicit creation writes one,
+  refusing overwrite. `AuthEndpoint` accepts the anchor
+  duck-typed: adoption ordering is persist in the store,
+  observe in the anchor, then swap in memory (an anchor failure
+  leaves the store ahead and restore heals the stale anchor),
+  and restore refuses a rolled-back or forked store before the
+  endpoint exists. Recovery is peer chain export/import
+  (`export_roster_chain`/`import_roster_chain`): the chain is
+  verified from the pinned genesis, must be strictly longer,
+  extend the accepted prefix, reach at least the anchored
+  epoch, and import only between sessions, all-or-nothing; a
+  manually constructed rolled-back endpoint is quarantined
+  from handshakes until the import reaches the anchor. 15 new
+  tests (frost suite 300). Honest limits: rolling back both
+  files consistently, or every peer, remains undetectable (a
+  truly external witness is still post-v1.0), the anchor must
+  actually be kept separately to help, and endpoints without
+  an anchor keep the previous behavior.
+
 ## 2026-12-16 — Post-v1.0 hardening: durable roster-rotation state
 
 - `prototype/frost/roster_state.py`: an endpoint that opts in

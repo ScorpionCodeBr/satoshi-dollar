@@ -192,10 +192,13 @@ certificate chain is current is deployment work. Adopted roster
 state is durable only when the endpoint opts into the roster-state
 store (``roster_state.py``): then each adopted certificate is
 persisted atomically before it takes effect in memory and restore
-re-verifies the chain from genesis, but rolling the whole store
-file back to an older valid state still revives the pre-rotation
-roster (an external monotonic anchor remains post-v1.0 work) and
-the identity secret is never persisted. Without a store, endpoint
+re-verifies the chain from genesis. With the separate monotonic
+anchor (``roster_anchor.py``) also attached, rolling the store
+file alone back to an older valid state is detected on restore
+and the current chain can be re-imported from any honest peer
+(``export_roster_chain``/``import_roster_chain``); rolling back
+both files, or every peer, remains undetectable without a truly
+external witness, and the identity secret is never persisted. Without a store, endpoint
 state (including the local ephemeral-reuse guard and any adopted
 roster epoch) is in-memory only, so rolling an endpoint back to
 saved pre-rotation state revives the pre-rotation roster. The
@@ -908,10 +911,32 @@ class AuthEndpoint:
     ``roster_state`` create/restore helpers), which also require
     the identity to match the stored roster pin. Without a store,
     adoption is in-memory only, exactly as before.
+
+    ``roster_anchor`` optionally attaches a durable monotonic
+    anchor (``roster_anchor.RosterAnchor``, duck-typed for the
+    same reason, kept in a separate file from the store): the
+    highest epoch/roster/chain digest observed, bound to one
+    genesis digest. Adoption and chain import then observe the
+    new epoch in the anchor after any store persist and before
+    the in-memory swap, and ``from_roster_store``/the
+    ``roster_state`` restore helper check the stored state
+    against the anchor and refuse a rolled-back or forked store
+    before the endpoint exists. Plain construction with an
+    anchor ahead of (or forked at) this endpoint's epoch is the
+    recovery path, not a serving path: the endpoint is
+    quarantined (``roster_recovery_required``; handshakes and
+    single-certificate adoption refuse) until
+    ``import_roster_chain`` brings it to at least the anchored
+    epoch. An anchor needs the genesis roster and certificate
+    history to compute chain digests, so it requires either a
+    store carrying them or a genesis (epoch 0) pin; a directly
+    pinned successor roster without its chain refuses an anchor
+    rather than guessing. Without an anchor, behavior is
+    exactly as before.
     """
 
     def __init__(self, identity, roster, roster_epoch=0,
-                 roster_store=None):
+                 roster_store=None, roster_anchor=None):
         if not isinstance(identity, Identity):
             raise AuthTransportError("identity must be an Identity value")
         if not isinstance(roster, Roster):
@@ -948,10 +973,106 @@ class AuthEndpoint:
                     "to a store holding a different chain -- "
                     "restore the endpoint from the store instead"
                 )
+        # Genesis roster + accepted certificate history, when
+        # known: from the store (which re-verified the chain on
+        # load), or trivially at a genesis pin. A directly
+        # pinned successor roster without a store has unknown
+        # history, so chain export/import and anchoring refuse
+        # rather than guessing a chain digest.
+        genesis_roster = None
+        certificates = None
+        if roster_store is not None:
+            store_genesis = getattr(roster_store, "genesis_roster", None)
+            store_certificates = getattr(
+                roster_store, "certificates", None
+            )
+            if isinstance(store_genesis, Roster) and isinstance(
+                store_certificates, (tuple, list)
+            ):
+                if len(store_certificates) != roster_epoch:
+                    raise AuthTransportError(
+                        "roster_store certificate history does not "
+                        "match its epoch; refusing to bind an "
+                        "endpoint to an inconsistent store"
+                    )
+                genesis_roster = store_genesis
+                certificates = tuple(store_certificates)
+        elif roster_epoch == 0:
+            genesis_roster = roster
+            certificates = ()
+        recovery_required = False
+        if roster_anchor is not None:
+            anchor_epoch = getattr(roster_anchor, "epoch", None)
+            anchor_genesis = getattr(
+                roster_anchor, "genesis_digest", None
+            )
+            anchor_roster_digest = getattr(
+                roster_anchor, "roster_digest", None
+            )
+            anchor_chain_digest = getattr(
+                roster_anchor, "chain_digest", None
+            )
+            if (
+                not _is_int(anchor_epoch)
+                or not 0 <= anchor_epoch <= (1 << 64) - 1
+                or not all(
+                    isinstance(value, bytes) and len(value) == 32
+                    for value in (
+                        anchor_genesis, anchor_roster_digest,
+                        anchor_chain_digest,
+                    )
+                )
+                or not callable(getattr(roster_anchor, "check", None))
+                or not callable(getattr(roster_anchor, "observe", None))
+            ):
+                raise AuthTransportError(
+                    "roster_anchor must be a roster_anchor."
+                    "RosterAnchor (epoch, genesis_digest, "
+                    "roster_digest, chain_digest, check, and "
+                    "observe)"
+                )
+            if genesis_roster is None:
+                raise AuthTransportError(
+                    "roster_anchor requires the genesis roster and "
+                    "certificate history (a roster_state store, or "
+                    "a genesis epoch-0 pin) to compute chain "
+                    "digests; refusing to anchor a directly "
+                    "pinned successor roster whose chain this "
+                    "endpoint does not hold"
+                )
+            if not hmac.compare_digest(
+                anchor_genesis, genesis_roster.digest
+            ):
+                raise AuthTransportError(
+                    "roster_anchor is bound to a different genesis "
+                    "roster than this endpoint pins; refusing to "
+                    "bind an anchor provisioned for another roster"
+                )
+            # Plain construction is the recovery path: an anchor
+            # ahead of this epoch (rolled-back state) or forked
+            # at it quarantines the endpoint from handshakes
+            # until a chain import reaches the anchor. The
+            # restore helpers refuse outright instead. An anchor
+            # behind this epoch is merely stale and heals on the
+            # next adoption/import (or restore observe).
+            if anchor_epoch > roster_epoch:
+                recovery_required = True
+            elif anchor_epoch == roster_epoch and not (
+                hmac.compare_digest(anchor_roster_digest, roster.digest)
+                and hmac.compare_digest(
+                    anchor_chain_digest,
+                    self._chain_digest_of(genesis_roster, certificates),
+                )
+            ):
+                recovery_required = True
         self._identity = identity
         self._roster = roster
         self._roster_epoch = roster_epoch
         self._roster_store = roster_store
+        self._roster_anchor = roster_anchor
+        self._genesis_roster = genesis_roster
+        self._certificates = certificates
+        self._roster_recovery_required = recovery_required
         self._used_ephemeral_pubkeys = set()
         # Weak registries of the handshakes/channels this endpoint
         # established, so rotation adoption can refuse to run
@@ -979,8 +1100,52 @@ class AuthEndpoint:
         """Attached durable roster-state store, or None (in-memory)."""
         return self._roster_store
 
+    @property
+    def roster_anchor(self):
+        """Attached durable monotonic anchor, or None."""
+        return self._roster_anchor
+
+    @property
+    def roster_recovery_required(self):
+        """True while quarantined behind/forked from the anchor.
+
+        Set only by plain construction with an anchor ahead of
+        (or forked at) this endpoint's epoch: handshakes and
+        single-certificate adoption refuse until
+        ``import_roster_chain`` reaches the anchored epoch.
+        Always False without an anchor.
+        """
+        return self._roster_recovery_required
+
+    @staticmethod
+    def _chain_digest_of(genesis_roster, certificates):
+        # Imported here, not at module level: roster_rotation
+        # imports this module for Roster/Identity, so a top-level
+        # import would be circular.
+        from roster_rotation import chain_digest, encode_certificate
+
+        return chain_digest(
+            genesis_roster.digest,
+            tuple(
+                encode_certificate(certificate)
+                for certificate in certificates
+            ),
+        )
+
+    def _refuse_if_recovery_required(self, action):
+        if self._roster_recovery_required:
+            raise AuthTransportError(
+                f"{action} refused: this endpoint's roster state "
+                "is behind (or forked from) its monotonic "
+                "anchor, so serving it would revive a retired "
+                "identity key; import the current certificate "
+                "chain from an honest peer with "
+                "import_roster_chain first"
+            )
+
     @classmethod
-    def from_roster_store(cls, identity, roster_store):
+    def from_roster_store(cls, identity, roster_store,
+                          roster_anchor=None):
         """Endpoint restored from a durable roster-state store.
 
         The roster and epoch come from the store's verified chain
@@ -991,6 +1156,19 @@ class AuthEndpoint:
         instead of resurrecting an endpoint that cannot (or must
         no longer) authenticate. The store stays attached, so
         later rotations persist before they adopt.
+
+        With ``roster_anchor`` attached, the stored epoch/roster/
+        chain digests are checked against the anchor's
+        high-water mark before the endpoint exists: a store
+        rolled back below the anchored epoch refuses with the
+        anchor's rollback error, and a fork at the anchored
+        epoch refuses likewise -- this restore path never starts
+        on a rolled-back roster. (Recovery is a manually
+        constructed, quarantined endpoint plus
+        ``import_roster_chain``, or restoring the current store
+        file.) A stale anchor below the stored epoch is healed
+        by observing the stored state before serving; if that
+        observe fails, construction refuses.
         """
         if not isinstance(identity, Identity):
             raise AuthTransportError("identity must be an Identity value")
@@ -1018,9 +1196,37 @@ class AuthEndpoint:
                 "retired pre-rotation key, or the wrong secret); "
                 "refusing to construct the endpoint"
             )
+        if roster_anchor is not None:
+            store_genesis = getattr(roster_store, "genesis_roster", None)
+            store_certificates = getattr(
+                roster_store, "certificates", None
+            )
+            if not isinstance(store_genesis, Roster) or not isinstance(
+                store_certificates, (tuple, list)
+            ):
+                raise AuthTransportError(
+                    "roster_anchor requires a roster_store carrying "
+                    "its genesis roster and certificate history "
+                    "(roster_state.RosterStateStore)"
+                )
+            digest = cls._chain_digest_of(
+                store_genesis, tuple(store_certificates)
+            )
+            # Check first (rollback/fork refuse before any
+            # endpoint exists), then observe to heal a stale
+            # anchor before serving. The anchor's named errors
+            # propagate unchanged.
+            roster_anchor.check(
+                store_epoch, store_roster.digest, digest,
+                genesis_digest=store_genesis.digest,
+            )
+            roster_anchor.observe(
+                store_epoch, store_roster.digest, digest,
+                genesis_digest=store_genesis.digest,
+            )
         return cls(
             identity, store_roster, roster_epoch=store_epoch,
-            roster_store=roster_store,
+            roster_store=roster_store, roster_anchor=roster_anchor,
         )
 
     def _register_handshake(self, handshake):
@@ -1083,7 +1289,19 @@ class AuthEndpoint:
         takes effect: if persistence fails, the error propagates,
         nothing changes in memory, and the old roster remains in
         force. Without a store, adoption is in-memory only, as
-        before.
+        before. When a monotonic anchor is attached
+        (``roster_anchor.py``), adoption ordering is: persist in
+        the store (if any), observe the new epoch in the anchor,
+        then swap roster/epoch/identity in memory. An anchor
+        failure after a store persist leaves the store one epoch
+        ahead of the anchor with memory unchanged -- discard
+        this endpoint and restore from the store, which heals
+        the stale anchor by observing the stored state before
+        serving; without a store, the same adoption may simply
+        be retried. A quarantined endpoint (anchor ahead of its
+        state; see the class docstring) refuses single-
+        certificate adoption: recovery is ``import_roster_chain``
+        to at least the anchored epoch.
 
         Honest limits: rotation proves continuity, not legitimacy
         -- whoever holds the old secret (including an attacker who
@@ -1097,17 +1315,21 @@ class AuthEndpoint:
         rolling this endpoint back to saved pre-rotation state
         revives the pre-rotation roster and identity. With a
         store, the adopted chain survives restart and restore
-        re-verifies it from genesis, but rolling the whole store
-        file back to an older valid state still revives the
-        pre-rotation roster (that needs an external monotonic
-        anchor; see ``roster_state.py``), and the identity secret
-        itself is never persisted by the store.
+        re-verifies it from genesis; rolling the whole store
+        file back to an older valid state revives the
+        pre-rotation roster unless a separately kept monotonic
+        anchor is attached, in which case restore detects the
+        rollback and the current chain can be re-imported from
+        an honest peer (rolling back both files, or every peer,
+        remains undetectable; see ``roster_anchor.py``). The
+        identity secret itself is never persisted by the store.
         """
         # Imported here, not at module level: roster_rotation
         # imports this module for Roster/Identity, so a top-level
         # import would be circular.
         from roster_rotation import apply_rotation
 
+        self._refuse_if_recovery_required("roster rotation adoption")
         if self._has_active_session():
             raise AuthTransportError(
                 "roster rotation refused while a handshake is in "
@@ -1150,10 +1372,16 @@ class AuthEndpoint:
                 "endpoint's identity on another participant's "
                 "rotation"
             )
-        # All checks passed. With a store attached, persist the
-        # extended chain first: a persistence failure propagates
-        # with nothing mutated, so the old roster stays in force
-        # in memory and on disk. Only then swap together.
+        # All checks passed. Ordering: persist in the store,
+        # observe in the anchor, then swap in memory. A store
+        # persistence failure propagates with nothing mutated, so
+        # the old roster stays in force in memory and on disk.
+        # An anchor failure after a store persist leaves the
+        # store ahead of the anchor and memory unchanged --
+        # discard this endpoint and restore from the store
+        # (restore heals the stale anchor); without a store the
+        # adoption may be retried. The swap is plain assignment
+        # and cannot fail.
         if self._roster_store is not None:
             stored_roster, stored_epoch = (
                 self._roster_store.append_certificate(certificate)
@@ -1167,10 +1395,264 @@ class AuthEndpoint:
                     "to adopt in memory -- discard this endpoint "
                     "and restore it from the store"
                 )
+        new_certificates = None
+        if self._certificates is not None:
+            new_certificates = self._certificates + (certificate,)
+        if self._roster_anchor is not None:
+            # Construction guarantees the history is known when
+            # an anchor is attached.
+            self._roster_anchor.observe(
+                new_epoch, successor.digest,
+                self._chain_digest_of(
+                    self._genesis_roster, new_certificates
+                ),
+                genesis_digest=self._genesis_roster.digest,
+            )
         if certificate.participant_id == self.participant_id:
             self._identity = new_identity
         self._roster = successor
         self._roster_epoch = new_epoch
+        if new_certificates is not None:
+            self._certificates = new_certificates
+        return new_epoch
+
+    def export_roster_chain(self):
+        """Canonical wire bytes of the accepted chain, in epoch order.
+
+        The peer-recovery export: certificates are self-verifying
+        from the pinned genesis roster, so any honest current
+        peer can hand this tuple to a rolled-back endpoint,
+        whose ``import_roster_chain`` re-verifies the whole
+        chain from genesis before adopting it. Refuses when this
+        endpoint does not hold its history (a directly pinned
+        successor roster without a store); restore from the
+        store to export.
+        """
+        from roster_rotation import encode_certificate
+
+        if self._certificates is None:
+            raise AuthTransportError(
+                "this endpoint does not hold its certificate "
+                "history (directly pinned successor roster "
+                "without a roster store); refusing to export a "
+                "chain it cannot produce -- restore from the "
+                "store instead"
+            )
+        return tuple(
+            encode_certificate(certificate)
+            for certificate in self._certificates
+        )
+
+    def import_roster_chain(self, chain, new_identity=None):
+        """Adopt a peer's longer certificate chain; return new epoch.
+
+        ``chain`` is a tuple/list of canonical certificate wire
+        bytes as produced by ``export_roster_chain``. The whole
+        chain is decoded strictly and verified from this
+        endpoint's pinned genesis roster (every step's epoch,
+        predecessor digest, exactly-one-key rule, and both
+        signatures), so a forged, gapped, reordered, or foreign
+        chain raises and changes nothing. Adoption requires the
+        chain to be strictly longer than the current epoch and
+        to extend the history this endpoint already accepted:
+        a shorter or equal chain refuses, and a chain whose
+        prefix diverges from the accepted certificates (a fork
+        at or below the current epoch) refuses -- this endpoint
+        never silently switches forks. With an anchor attached,
+        the imported epoch must also reach at least the anchored
+        epoch with matching digests (checked before anything is
+        persisted), so a partial recovery that still revives a
+        retired key is refused whole. Like single-certificate
+        adoption, import is only between sessions: an in-flight
+        handshake or open channel refuses with no state change.
+
+        If the imported roster pins a different key for this
+        endpoint than its current identity (its own rotation is
+        in the imported suffix), the caller must supply
+        ``new_identity`` matching the final pin, mirroring
+        ``apply_roster_rotation``; if the pin is unchanged, a
+        supplied identity refuses.
+
+        Ordering is all-or-nothing: verify everything, check
+        the anchor, persist the suffix through the store in one
+        atomic append (if a store is attached), observe the
+        anchor (if attached), then swap roster/epoch/identity/
+        history in memory and clear any recovery quarantine. A
+        failure before the swap changes nothing in memory; an
+        anchor failure after a store persist leaves the store
+        ahead of the anchor, so discard this endpoint and
+        restore from the store (which heals the anchor). This
+        is the recovery path after a state-file rollback
+        detected by the anchor: any honest current peer can
+        re-supply the chain, and no trust in the peer is needed
+        beyond the genesis pin and the anchor mark.
+
+        Honest limits: import proves the chain is *a* valid
+        continuation of genesis reaching the anchor, not that
+        it is the chain the deployment agreed is current --
+        fork choice above the anchored epoch remains deployment
+        work, and a forked (not merely rolled-back) local state
+        whose prefix diverges refuses import and needs operator
+        recovery. Rolling back both files, or every peer,
+        remains undetectable (see ``roster_anchor.py``).
+        """
+        from roster_rotation import (
+            RosterRotationError,
+            decode_certificate,
+            encode_certificate,
+            verify_chain,
+        )
+
+        if self._has_active_session():
+            raise AuthTransportError(
+                "roster chain import refused while a handshake "
+                "is in flight or a channel established by this "
+                "endpoint is open; import only between sessions"
+            )
+        if self._genesis_roster is None or self._certificates is None:
+            raise AuthTransportError(
+                "this endpoint does not hold its genesis roster "
+                "and certificate history (directly pinned "
+                "successor roster without a roster store); "
+                "refusing to import a chain it cannot verify "
+                "from genesis -- restore from the store instead"
+            )
+        if isinstance(chain, (bytes, str)) or not isinstance(
+            chain, (tuple, list)
+        ):
+            raise AuthTransportError(
+                "chain must be a tuple or list of certificate "
+                "wire bytes, as produced by export_roster_chain"
+            )
+        if len(chain) > 1024:
+            raise AuthTransportError(
+                "chain exceeds 1024 certificates; refusing to "
+                "verify an unbounded import"
+            )
+        certificates = []
+        for wire in chain:
+            if not isinstance(wire, bytes) or not wire:
+                raise AuthTransportError(
+                    "each chain entry must be non-empty "
+                    "certificate wire bytes"
+                )
+            try:
+                certificate = decode_certificate(wire)
+            except RosterRotationError as exc:
+                raise AuthTransportError(
+                    f"chain entry does not decode: {exc}"
+                ) from exc
+            if encode_certificate(certificate) != wire:
+                raise AuthTransportError(
+                    "chain entry wire form is not canonical"
+                )
+            certificates.append(certificate)
+        certificates = tuple(certificates)
+        if len(certificates) <= self._roster_epoch:
+            raise AuthTransportError(
+                f"imported chain produces epoch "
+                f"{len(certificates)}, not beyond this "
+                f"endpoint's epoch {self._roster_epoch}; "
+                "shorter or equal chains refuse -- import only "
+                "moves forward"
+            )
+        # Fork check before signature work: the imported chain
+        # must extend the history already accepted here.
+        accepted_wire = self.export_roster_chain()
+        imported_wire = tuple(chain)
+        if imported_wire[: self._roster_epoch] != accepted_wire:
+            raise AuthTransportError(
+                "imported chain diverges from the certificate "
+                "history this endpoint already accepted (a fork "
+                "at or below the current epoch); refusing to "
+                "switch forks silently"
+            )
+        # Self-verifying from the pinned genesis: a forged or
+        # foreign chain raises RosterRotationError here and
+        # nothing has changed.
+        successor, new_epoch = verify_chain(
+            self._genesis_roster, certificates
+        )
+        if self.participant_id not in successor:
+            raise AuthTransportError(
+                f"identity participant {self.participant_id} is "
+                "not in the imported roster; refusing to import"
+            )
+        final_pin = successor.pubkey_for(self.participant_id)
+        if not hmac.compare_digest(final_pin, self._identity.pubkey):
+            if new_identity is None:
+                raise AuthTransportError(
+                    "the imported chain rotates this endpoint's "
+                    "own key; supplying the successor identity "
+                    "matching the imported roster pin is required "
+                    "-- refusing to adopt a roster this endpoint "
+                    "cannot authenticate under"
+                )
+            if not isinstance(new_identity, Identity):
+                raise AuthTransportError(
+                    "new_identity must be an Identity value"
+                )
+            if new_identity.participant_id != self.participant_id:
+                raise AuthTransportError(
+                    "new_identity is for participant "
+                    f"{new_identity.participant_id}, not "
+                    f"{self.participant_id}; rotation keeps the id"
+                )
+            if not hmac.compare_digest(new_identity.pubkey, final_pin):
+                raise AuthTransportError(
+                    "new_identity public key is not the imported "
+                    "roster pin for this participant"
+                )
+        elif new_identity is not None:
+            raise AuthTransportError(
+                "new_identity supplied but the imported chain "
+                "does not change this endpoint's roster pin; "
+                "refusing to swap this endpoint's identity on "
+                "another participant's rotation"
+            )
+        new_chain_digest = self._chain_digest_of(
+            self._genesis_roster, certificates
+        )
+        if self._roster_anchor is not None:
+            # Refuse a partial/forked recovery before persisting
+            # anything: the import must reach the anchor.
+            self._roster_anchor.check(
+                new_epoch, successor.digest, new_chain_digest,
+                genesis_digest=self._genesis_roster.digest,
+            )
+        if self._roster_store is not None:
+            append_certificates = getattr(
+                self._roster_store, "append_certificates", None
+            )
+            if not callable(append_certificates):
+                raise AuthTransportError(
+                    "roster_store does not support atomic chain "
+                    "append (append_certificates); refusing a "
+                    "non-atomic import"
+                )
+            stored_roster, stored_epoch = append_certificates(
+                certificates[self._roster_epoch:]
+            )
+            if stored_epoch != new_epoch or not hmac.compare_digest(
+                stored_roster.digest, successor.digest
+            ):
+                raise AuthTransportError(
+                    "roster store persisted a different chain "
+                    "than the one verified here; refusing to "
+                    "adopt in memory -- discard this endpoint "
+                    "and restore it from the store"
+                )
+        if self._roster_anchor is not None:
+            self._roster_anchor.observe(
+                new_epoch, successor.digest, new_chain_digest,
+                genesis_digest=self._genesis_roster.digest,
+            )
+        if new_identity is not None:
+            self._identity = new_identity
+        self._roster = successor
+        self._roster_epoch = new_epoch
+        self._certificates = certificates
+        self._roster_recovery_required = False
         return new_epoch
 
     def identity_matches_roster(self):
@@ -1210,6 +1692,7 @@ class AuthEndpoint:
         the channel. ``context_id`` (32 bytes) may be injected for
         deterministic tests only; it must be fresh per attempt.
         """
+        self._refuse_if_recovery_required("handshake initiation")
         _check_participant_id(peer_id, "peer_id")
         if peer_id == self.participant_id:
             raise AuthTransportError("an endpoint cannot handshake with itself")
@@ -1241,6 +1724,7 @@ class AuthEndpoint:
         raises ``HandshakeError`` and establishes nothing.
         ``aux_rand`` may be injected for deterministic tests only.
         """
+        self._refuse_if_recovery_required("handshake response")
         frame = _parse_hello_like(hello, _TYPE_HELLO, _HELLO_LENGTH, "hello")
         fields = _hello_fields(frame)
         if fields["responder_id"] != self.participant_id:
