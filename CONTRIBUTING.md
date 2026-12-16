@@ -1,6 +1,6 @@
 # Contributing to Satoshi Dollar (SATD)
 
-Thank you for your interest. SATD is a design-stage project: there is no deployed token, no mainnet, and no real funds involved. Contributions at this stage are about making the design correct, honest, and verifiable.
+Thank you for your interest. SATD is a design-and-prototype project: there is no deployed token, no mainnet, and no real funds involved (the Phase 1 prototype ran on Bitcoin Signet with valueless test coins; the Phase 2 prototypes run locally and deploy nothing). Contributions at this stage are about making the design correct, honest, and verifiable.
 
 ## What is most useful now
 
@@ -25,6 +25,26 @@ python3 simulate.py
 ```
 
 Expected output: the settlement table ($81k / $99k / $45k / $180k / $117k), the two-leg rollover ($90k → $117k → $81k), the sideways 30-day path, and the $44.66 fee total — all matching the whitepaper. If your change alters any printed number, say so explicitly in the pull request and explain why.
+
+## Running the tests
+
+Standard library only; no network calls, no real funds. Run the
+suite for every area your change touches (all of them for
+cross-cutting changes):
+
+```bash
+python3 -m unittest discover -s tests -v
+python3 -m unittest discover -s prototype/engine/tests -v
+python3 -m unittest discover -s prototype/keeper/tests -v
+python3 -m unittest discover -s prototype/frost/tests -v
+```
+
+The Rust prototype (`prototype/satd-vault`) has its own suite; see
+`PHASE1_PLAN.md`. New behavior needs a test; a bug fix needs a
+regression test that fails without the fix. Emulated components
+must stay labelled as emulation in code and docs — never present
+in-process or offline-fixture behavior as distributed or on-chain
+security.
 
 ## Ground rules
 

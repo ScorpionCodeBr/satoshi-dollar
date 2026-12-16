@@ -1,0 +1,64 @@
+# Changelog
+
+All entries are design, simulation, Signet test-coin, or local
+emulation work. No SATD token has ever been deployed, no mainnet
+contract exists, and no real funds have ever been involved. Dates
+are commit dates; details live in the linked documents and in git
+history.
+
+## 2026-12-15 — Phase 2 prototypes wired end to end (emulated)
+
+- Decisions recorded in `DECISIONS.md`: Citrea as the Phase 2
+  rollup target (Alpen Strata fallback), BULL2 as a tradable token
+  from Phase 2 deployment (Phase 1 accounting-only), oracle-lag
+  rule (15-minute TWAP when the 1-hour move exceeds 20%).
+- Phase 1 WP5 live leg completed on Signet at small notional with
+  test coins: funding, activation, manual roll, and manual settle
+  of the successor vault, both vaults settled (blocks and amounts
+  in `PHASE1_PLAN.md`).
+- Emulated rollup engine (`prototype/engine`): SATD balances,
+  tradable per-vault BULL2 series, fee splitting with stability-fee
+  sink distribution to the hedge provider of record, insurance
+  fund, haircuts, rolls, circuit breaker, 7-day forced-exit escape,
+  Phase 1 vault bridge, durable single-writer persistence, and
+  signed user intents with replay protection persisted atomically
+  with the ledger.
+- Threshold oracle (`prototype/frost`): FROST tiers (5-of-7
+  normal, 6-of-7 stress, 4-of-7 fallback), per-tier DKG over an
+  authenticated transport/session layer, attestation v2 price
+  evidence and per-tier outcome attestation with durable nonce
+  burns, each signer holding only its own share.
+- Keeper policy prototype (`prototype/keeper`): threshold-tier
+  attestation policy, stress-TWAP selection, auto-roll checks.
+- `SECURITY.md` and `CONTRIBUTING.md` updated to the prototype
+  reality; `OPERATIONS.md` added (operator runbook, incident
+  playbooks, pre-mainnet readiness checklist labelled post-v1.0).
+
+## 2026-12-13 — Phase 1 prototype hardening
+
+- Phase 1 prototype landed: Rust DLC vault (CET grid, MuSig2
+  aggregation, outcome-bound adaptor points, refund path), single
+  oracle attestation service, CLI + local ledger, regtest
+  rehearsals of the full roll chain.
+- Adversarial-review fixes across the vault lifecycle: whole-grid
+  CET pre-signing before funding, funding/activation/settlement
+  records re-derived and never trusted, TWAP density and
+  attestation gates, malformed-input refusal at every loader and
+  verifier boundary.
+
+## 2026-12-09 — Specs and simulation depth
+
+- Phase 1 implementation plan (`PHASE1_PLAN.md`) and DLC/oracle
+  interface spec (`DLC_ORACLE_SPEC.md`).
+- Simulation coverage of roll-trigger lag, circuit-breaker lag,
+  median robustness, and roll cost; test suite past 100 tests.
+
+## 2026-12-08 — Insurance fund analysis
+
+- Gap-crash analysis of the insurance fund and roll-chain
+  simulation with tests.
+
+## 2026-12-07 — Initial design
+
+- Whitepaper (English and PT-BR), README, and `simulate.py`
+  verifying the payout math.
