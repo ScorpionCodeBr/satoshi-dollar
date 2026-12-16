@@ -6,6 +6,44 @@ contract exists, and no real funds have ever been involved. Dates
 are commit dates; details live in the linked documents and in git
 history.
 
+## 2026-12-16 — Post-v1.0 hardening: opt-in junk-frame rate limit
+
+- The opt-in junk-frame budget recorded "no time-window rate
+  limiting" as its named honest limit: junk interleaved with
+  honest frames reset the consecutive streak and never tripped
+  it. `socket_transport.py` now also offers an opt-in sliding
+  time-window rate limit, `rejected_frame_rate_limit=
+  (max_rejected_frames, window_seconds)`, on `connect`,
+  `listen`/`SocketListener.accept` (an accept value of `None`
+  inherits the listener default, so an explicit unlimited cannot
+  override it there), and directly constructed
+  `SocketConnection`s. Each rejected frame records a monotonic
+  timestamp; when the count inside the sliding window
+  `(now - window_seconds, now]` reaches `max_rejected_frames`,
+  the socket and channel close and `SocketTransportError` is
+  raised, chained from the `FrameRejected` on the
+  `receive_message` path. An accepted frame resets the
+  consecutive streak but does not clear the window history;
+  both limits may be set together and whichever trips first
+  closes the connection. Adapter callers on the `receive_frame`
+  path report verdicts via `record_frame_rejected` /
+  `record_frame_accepted` (the return value stays the
+  consecutive streak; the configured limit and in-window count
+  are read-only properties), and expired timestamps are pruned
+  on every verdict so the stored history stays bounded by the
+  limit. Malformed limits (not a pair, non-integer or boolean
+  maximum, non-positive/non-finite/boolean window) are refused
+  before any socket opens or handshake begins. A private
+  `_clock` test seam makes window expiry deterministic without
+  sleeping; a backwards clock reading is clamped to the highest
+  reading seen, so pruned entries never resurrect. Honest
+  limits, recorded not claimed: opt-in only -- the default
+  `None` is unlimited and preserves the previous behavior
+  exactly; adapter-path frames count only if the caller reports
+  verdicts; still loopback-only, no TLS/Noise, retransmission,
+  reconnection, or keepalive -- not production transport.
+  3 new tests (frost suite 405).
+
 ## 2026-12-16 — Post-v1.0 hardening: opt-in junk-frame budget
 
 - The socket transport recorded "no junk-frame rate limiting" as

@@ -303,10 +303,14 @@ attestation: `s*G == R + e*P == T(m)` (spec §4.2/§5.3, tested).
   Loopback-proven prototype framing
   around a custom unaudited composition — not production
   transport: no TLS/Noise, no retransmission/reconnection/
-  keepalive, junk-frame limiting only as an opt-in
-  consecutive-rejected-frame budget
-  (`max_consecutive_rejected_frames`; default unlimited, no
-  time-window limiting) beyond the size cap and deadlines, and
+  keepalive, junk-frame limiting only as two opt-in limits --
+  a consecutive-rejected-frame budget
+  (`max_consecutive_rejected_frames`) and a sliding time-window
+  rate limit (`rejected_frame_rate_limit=(max_rejected_frames,
+  window_seconds)`; an accepted frame resets the streak but not
+  the window history, and whichever limit trips first closes
+  the connection) -- both defaulting to unlimited, beyond the
+  size cap and deadlines, and
   identity provisioning/revocation remain
   deployment work (rotation certificates: `roster_rotation.py`).
 - `reshare.py` — proactive resharing core (post-v1.0): same
@@ -898,11 +902,15 @@ tests; the defaults are secure randomness.
   production transport:
   no TLS or Noise, no retransmission, reconnection, keepalive, or
   connection management beyond deadlines and close, junk-frame
-  limiting only as an opt-in consecutive-rejected-frame budget
-  (`max_consecutive_rejected_frames`, default unlimited, no
-  time-window limiting; adapter callers must report verdicts via
+  limiting only as two opt-in limits -- a
+  consecutive-rejected-frame budget
+  (`max_consecutive_rejected_frames`) and a sliding time-window
+  rate limit (`rejected_frame_rate_limit=(max_rejected_frames,
+  window_seconds)`), both defaulting to unlimited; adapter
+  callers must report verdicts via
   `record_frame_rejected`/`record_frame_accepted` for frames to
-  count) beyond the frame-size cap and read deadline, no
+  count toward either limit -- beyond the frame-size cap and
+  read deadline, no
   multi-machine or hostile-network testing beyond loopback, and
   the composition is custom and unaudited (ephemeral ECDH +
   HKDF-SHA256 + HMAC keystream/MAC + BIP340 transcript signatures,

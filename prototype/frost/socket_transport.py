@@ -59,10 +59,22 @@ connection teardown -- is exercised instead of emulated:
   Adapter callers who authenticate frames outside
   ``receive_message`` report each verdict with
   ``record_frame_rejected`` / ``record_frame_accepted`` so the
-  same budget applies on the ``receive_frame`` path. Beyond the
-  frame-size cap, the read deadline, and this opt-in budget,
-  there is no junk-frame rate limiting (in particular no
-  time-window limiting).
+  same budget applies on the ``receive_frame`` path. A second,
+  independent opt-in limit caps the rate instead of the streak:
+  ``rejected_frame_rate_limit=(max_rejected_frames,
+  window_seconds)`` (same places) records a monotonic timestamp
+  for each rejected frame and closes the socket and channel --
+  ``SocketTransportError``, chained from the ``FrameRejected`` on
+  the ``receive_message`` path -- when the count inside the
+  sliding window ``(now - window_seconds, now]`` reaches
+  ``max_rejected_frames``. An accepted frame resets the
+  consecutive streak but does not clear the window history, so
+  junk interleaved with honest frames still trips the window
+  limit; both limits may be set together and whichever trips
+  first closes the connection. Its default is likewise ``None``
+  (no window limit). Beyond the frame-size cap, the read
+  deadline, and these two opt-in limits, there is no junk-frame
+  rate limiting.
 
 API shape: ``listen(address)`` returns a ``SocketListener`` whose
 ``accept(endpoint)`` runs the responder side of the full mutual
@@ -89,13 +101,13 @@ store, monotonic anchor, adopted rotation certificates -- composes
 directly, since this layer takes the endpoint object; provisioning
 and revocation remain deployment work), no retransmission,
 reconnection, keepalive, or connection pooling. Junk-frame
-limiting is the opt-in consecutive-rejected-frame budget above
-only: the default is unlimited, there is no time-window rate
-limiting, and on the adapter (``receive_frame``) path frames
-count only if the caller reports verdicts via
-``record_frame_rejected`` / ``record_frame_accepted``. The
-signing, DKG (complaint-round and
-verdict-digest broadcasts included), evidence, and outcome
+limiting is the two opt-in limits above only (the
+consecutive-rejected-frame budget and the sliding time-window
+rate limit): both default to unlimited, and on the adapter
+(``receive_frame``) path frames count toward either limit only
+if the caller reports verdicts via ``record_frame_rejected`` /
+``record_frame_accepted``. The signing, DKG (complaint-round
+and verdict-digest broadcasts included), evidence, and outcome
 adapters are all driven over loopback sockets in tests -- the
 evidence commitment frame and the outcome partial frame each
 additionally proven byte-flipped in transit through a proxy,
@@ -179,6 +191,49 @@ def _check_max_consecutive_rejected_frames(value):
             "or a positive integer"
         )
     return value
+
+
+def _check_rejected_frame_rate_limit(value):
+    if value is None:
+        return None
+    if not isinstance(value, tuple) or len(value) != 2:
+        raise SocketTransportError(
+            "rejected_frame_rate_limit must be None (unlimited) or a "
+            "(max_rejected_frames, window_seconds) pair"
+        )
+    max_rejected_frames, window_seconds = value
+    if isinstance(max_rejected_frames, bool) \
+            or not isinstance(max_rejected_frames, int) \
+            or max_rejected_frames < 1:
+        raise SocketTransportError(
+            "rejected_frame_rate_limit max_rejected_frames must be a "
+            "positive integer"
+        )
+    if isinstance(window_seconds, bool) \
+            or not isinstance(window_seconds, (int, float)):
+        raise SocketTransportError(
+            "rejected_frame_rate_limit window_seconds must be a "
+            "positive finite number of seconds"
+        )
+    try:
+        window_seconds = float(window_seconds)
+    except OverflowError:
+        raise SocketTransportError(
+            "rejected_frame_rate_limit window_seconds must be a "
+            "positive finite number of seconds"
+        ) from None
+    if not math.isfinite(window_seconds) or window_seconds <= 0:
+        raise SocketTransportError(
+            "rejected_frame_rate_limit window_seconds must be a "
+            "positive finite number of seconds"
+        )
+    return (max_rejected_frames, window_seconds)
+
+
+def _check_clock(clock):
+    if not callable(clock):
+        raise SocketTransportError("_clock must be callable")
+    return clock
 
 
 def _check_address(address):
@@ -347,11 +402,17 @@ class SocketConnection:
     """
 
     def __init__(self, sock, channel, timeout=DEFAULT_TIMEOUT_SECONDS,
-                 max_consecutive_rejected_frames=None):
+                 max_consecutive_rejected_frames=None,
+                 rejected_frame_rate_limit=None,
+                 _clock=time.monotonic):
         max_consecutive_rejected_frames = \
             _check_max_consecutive_rejected_frames(
                 max_consecutive_rejected_frames
             )
+        rejected_frame_rate_limit = _check_rejected_frame_rate_limit(
+            rejected_frame_rate_limit
+        )
+        _clock = _check_clock(_clock)
         _check_socket_like(sock)
         if not isinstance(channel, AuthenticatedChannel):
             raise SocketTransportError(
@@ -365,6 +426,17 @@ class SocketConnection:
         self._max_consecutive_rejected_frames = \
             max_consecutive_rejected_frames
         self._rejected_frame_streak = 0
+        self._rejected_frame_rate_limit = rejected_frame_rate_limit
+        # Timestamps of rejected frames inside the sliding window,
+        # oldest first; only kept when a rate limit is configured,
+        # pruned on every verdict, and bounded by the limit (the
+        # verdict that reaches it closes the connection).
+        self._rejected_frame_timestamps = []
+        # Test seam: monotonic clock for the rate-limit window.
+        # Production callers leave the default; tests inject a fake
+        # clock so window expiry needs no sleeping.
+        self._clock = _clock
+        self._last_clock_reading = None
         self._closed = False
 
     @property
@@ -398,6 +470,28 @@ class SocketConnection:
     def rejected_frame_streak(self):
         """Consecutive rejected frames since the last accepted one."""
         return self._rejected_frame_streak
+
+    @property
+    def rejected_frame_rate_limit(self):
+        """Opt-in sliding-window junk limit; ``None`` is unlimited.
+
+        When set, a ``(max_rejected_frames, window_seconds)`` pair
+        with ``window_seconds`` normalized to ``float``.
+        """
+        return self._rejected_frame_rate_limit
+
+    @property
+    def rejected_frames_in_window(self):
+        """Rejected frames inside the current sliding window.
+
+        Expired timestamps are pruned before counting. Always 0
+        when no ``rejected_frame_rate_limit`` is configured (no
+        history is kept then).
+        """
+        if self._rejected_frame_rate_limit is None:
+            return 0
+        self._prune_rejected_frame_timestamps(self._now())
+        return len(self._rejected_frame_timestamps)
 
     @property
     def timeout(self):
@@ -473,31 +567,95 @@ class SocketConnection:
         frame = self._channel.send(plaintext)
         self.send_frame(frame)
 
+    def _now(self):
+        """Current clock reading, clamped to never go backwards.
+
+        The default clock is ``time.monotonic``; the clamp guards
+        an injected clock (test seam) that steps backwards: the
+        reading is held at the highest value seen so far, so a
+        backwards step neither crashes nor resurrects timestamps
+        already pruned as expired.
+        """
+        try:
+            reading = float(self._clock())
+        except (TypeError, ValueError, OverflowError):
+            raise SocketTransportError(
+                "_clock must return a finite number"
+            ) from None
+        if not math.isfinite(reading):
+            raise SocketTransportError(
+                "_clock must return a finite number"
+            )
+        if self._last_clock_reading is None \
+                or reading > self._last_clock_reading:
+            self._last_clock_reading = reading
+        return self._last_clock_reading
+
+    def _prune_rejected_frame_timestamps(self, now):
+        """Drop timestamps at or before ``now - window_seconds``.
+
+        The window is ``(now - window_seconds, now]``: a rejection
+        exactly ``window_seconds`` old has expired.
+        """
+        _max_rejected, window_seconds = self._rejected_frame_rate_limit
+        cutoff = now - window_seconds
+        timestamps = self._rejected_frame_timestamps
+        expired = 0
+        while expired < len(timestamps) \
+                and timestamps[expired] <= cutoff:
+            expired += 1
+        if expired:
+            del timestamps[:expired]
+
     def record_frame_rejected(self):
         """Report one frame the caller rejected; return the streak.
 
         For adapter callers who authenticate frames outside
         ``receive_message`` (the ``receive_frame`` path): each
         rejected verdict increments the consecutive-rejected-frame
-        streak. Without a budget the streak is observability only
-        and never closes the connection. With a
-        ``max_consecutive_rejected_frames`` budget, the verdict
-        that reaches it closes the socket and channel and raises
+        streak and, when a ``rejected_frame_rate_limit`` is
+        configured, records a timestamp in its sliding window.
+        Without either limit the streak is observability only and
+        never closes the connection. With a
+        ``max_consecutive_rejected_frames`` budget and/or a
+        ``rejected_frame_rate_limit``, the verdict that reaches
+        either limit (whichever trips first; both may trip on the
+        same verdict) closes the socket and channel and raises
         ``SocketTransportError`` instead of returning. Raises
         ``SocketTransportError`` if the connection is already
-        closed.
+        closed. The return value is always the consecutive streak,
+        never the in-window count (see
+        ``rejected_frames_in_window``).
         """
         self._require_open()
         self._rejected_frame_streak += 1
+        tripped = []
         budget = self._max_consecutive_rejected_frames
         if budget is not None and self._rejected_frame_streak >= budget:
-            streak = self._rejected_frame_streak
+            tripped.append(
+                f"{self._rejected_frame_streak} consecutive rejected "
+                f"frames reached the "
+                f"max_consecutive_rejected_frames budget of {budget}"
+            )
+        if self._rejected_frame_rate_limit is not None:
+            now = self._now()
+            self._prune_rejected_frame_timestamps(now)
+            self._rejected_frame_timestamps.append(now)
+            max_rejected, window_seconds = \
+                self._rejected_frame_rate_limit
+            in_window = len(self._rejected_frame_timestamps)
+            if in_window >= max_rejected:
+                tripped.append(
+                    f"{in_window} rejected frames within "
+                    f"{window_seconds:g} seconds reached the "
+                    f"rejected_frame_rate_limit of "
+                    f"({max_rejected}, {window_seconds:g})"
+                )
+        if tripped:
             self.close()
             raise SocketTransportError(
-                f"junk-frame budget exhausted: {streak} consecutive "
-                f"rejected frames reached the "
-                f"max_consecutive_rejected_frames budget of {budget}; "
-                f"connection closed"
+                "junk-frame limit exhausted: " + "; ".join(tripped)
+                + "; connection closed"
             )
         return self._rejected_frame_streak
 
@@ -505,11 +663,17 @@ class SocketConnection:
         """Report one accepted frame; reset the streak and return 0.
 
         The adapter-path counterpart of ``record_frame_rejected``.
-        Raises ``SocketTransportError`` if the connection is
-        already closed.
+        Resetting the streak does not clear the rate-limit window
+        history -- junk interleaved with honest frames still
+        counts toward ``rejected_frame_rate_limit`` (expired
+        timestamps are pruned, as on every verdict). Raises
+        ``SocketTransportError`` if the connection is already
+        closed.
         """
         self._require_open()
         self._rejected_frame_streak = 0
+        if self._rejected_frame_rate_limit is not None:
+            self._prune_rejected_frame_timestamps(self._now())
         return 0
 
     def receive_message(self):
@@ -519,12 +683,14 @@ class SocketConnection:
         and leaves the connection and sequence state undisturbed, so
         an honest retransmission of the expected frame can still
         succeed -- unless a ``max_consecutive_rejected_frames``
-        budget was opted into and this rejection exhausts it, in
+        budget or a ``rejected_frame_rate_limit`` sliding window
+        was opted into and this rejection exhausts either, in
         which case the connection is closed and
         ``SocketTransportError`` is raised, chained from the
         ``FrameRejected``. An accepted frame resets the
-        rejected-frame streak. A socket/framing failure (EOF,
-        truncation, oversized length, timeout) closes the
+        rejected-frame streak but not the window history. A
+        socket/framing failure (EOF, truncation, oversized
+        length, timeout) closes the
         connection.
         """
         frame = self.receive_frame()
@@ -566,7 +732,8 @@ def connect_socket(address, timeout=DEFAULT_TIMEOUT_SECONDS):
 def connect(address, endpoint, peer_id,
             timeout=DEFAULT_TIMEOUT_SECONDS,
             context_id=None, ephemeral_secret=None, aux_rand=None,
-            max_consecutive_rejected_frames=None):
+            max_consecutive_rejected_frames=None,
+            rejected_frame_rate_limit=None, _clock=time.monotonic):
     """Connect and run the initiator side of the mutual handshake.
 
     Returns a ``SocketConnection`` only after the responder has
@@ -577,13 +744,21 @@ def connect(address, endpoint, peer_id,
     ``ephemeral_secret``, and ``aux_rand`` may be injected for
     deterministic tests only.
     ``max_consecutive_rejected_frames`` is the opt-in junk-frame
-    budget for the returned connection (``None``, the default, is
-    unlimited); it is validated before any socket is opened.
+    budget and ``rejected_frame_rate_limit`` the opt-in
+    sliding-window junk-frame rate limit for the returned
+    connection (``None``, the default for both, is unlimited);
+    both are validated before any socket is opened. ``_clock`` is
+    a test seam for the rate-limit window (see
+    ``SocketConnection``).
     """
     max_consecutive_rejected_frames = \
         _check_max_consecutive_rejected_frames(
             max_consecutive_rejected_frames
         )
+    rejected_frame_rate_limit = _check_rejected_frame_rate_limit(
+        rejected_frame_rate_limit
+    )
+    _clock = _check_clock(_clock)
     if not isinstance(endpoint, AuthEndpoint):
         raise SocketTransportError("endpoint must be an AuthEndpoint")
     timeout = _check_timeout(timeout)
@@ -606,6 +781,8 @@ def connect(address, endpoint, peer_id,
     return SocketConnection(
         sock, channel, timeout=timeout,
         max_consecutive_rejected_frames=max_consecutive_rejected_frames,
+        rejected_frame_rate_limit=rejected_frame_rate_limit,
+        _clock=_clock,
     )
 
 
@@ -622,16 +799,25 @@ class SocketListener:
     """
 
     def __init__(self, sock, timeout=DEFAULT_TIMEOUT_SECONDS,
-                 max_consecutive_rejected_frames=None):
+                 max_consecutive_rejected_frames=None,
+                 rejected_frame_rate_limit=None,
+                 _clock=time.monotonic):
         max_consecutive_rejected_frames = \
             _check_max_consecutive_rejected_frames(
                 max_consecutive_rejected_frames
             )
+        rejected_frame_rate_limit = _check_rejected_frame_rate_limit(
+            rejected_frame_rate_limit
+        )
+        _clock = _check_clock(_clock)
         _check_socket_like(sock)
         self._sock = sock
         self._timeout = _check_timeout(timeout)
         self._max_consecutive_rejected_frames = \
             max_consecutive_rejected_frames
+        self._rejected_frame_rate_limit = rejected_frame_rate_limit
+        # Test seam, handed to each accepted connection.
+        self._clock = _clock
         self._closed = False
 
     @property
@@ -647,6 +833,11 @@ class SocketListener:
     def max_consecutive_rejected_frames(self):
         """Default junk-frame budget for accepted connections."""
         return self._max_consecutive_rejected_frames
+
+    @property
+    def rejected_frame_rate_limit(self):
+        """Default sliding-window junk limit for accepted connections."""
+        return self._rejected_frame_rate_limit
 
     def __enter__(self):
         return self
@@ -679,7 +870,8 @@ class SocketListener:
 
     def accept(self, endpoint, timeout=None,
                ephemeral_secret=None, aux_rand=None,
-               max_consecutive_rejected_frames=None):
+               max_consecutive_rejected_frames=None,
+               rejected_frame_rate_limit=None, _clock=None):
         """Accept one connection and run the responder handshake.
 
         The initiator identity is whatever the handshake proves
@@ -690,11 +882,15 @@ class SocketListener:
         ``HandshakeError``. ``ephemeral_secret`` and ``aux_rand``
         may be injected for deterministic tests only.
         ``max_consecutive_rejected_frames`` is the opt-in junk-frame
-        budget for the returned connection; ``None`` (the default)
-        inherits the listener's budget from ``listen`` -- so an
-        explicit unlimited cannot override a listener budget here;
-        construct the ``SocketConnection`` directly for that. The
-        budget is validated before the handshake begins.
+        budget and ``rejected_frame_rate_limit`` the opt-in
+        sliding-window junk-frame rate limit for the returned
+        connection; ``None`` (the default for both) inherits the
+        listener's value from ``listen`` -- so an explicit
+        unlimited cannot override a listener budget or rate limit
+        here; construct the ``SocketConnection`` directly for
+        that. Both are validated before the handshake begins.
+        ``_clock`` is a test seam for the rate-limit window;
+        ``None`` inherits the listener's clock.
         """
         max_consecutive_rejected_frames = \
             _check_max_consecutive_rejected_frames(
@@ -703,6 +899,12 @@ class SocketListener:
         if max_consecutive_rejected_frames is None:
             max_consecutive_rejected_frames = \
                 self._max_consecutive_rejected_frames
+        rejected_frame_rate_limit = _check_rejected_frame_rate_limit(
+            rejected_frame_rate_limit
+        )
+        if rejected_frame_rate_limit is None:
+            rejected_frame_rate_limit = self._rejected_frame_rate_limit
+        _clock = self._clock if _clock is None else _check_clock(_clock)
         if not isinstance(endpoint, AuthEndpoint):
             raise SocketTransportError("endpoint must be an AuthEndpoint")
         timeout = self._timeout if timeout is None else _check_timeout(timeout)
@@ -725,11 +927,14 @@ class SocketListener:
         return SocketConnection(
             sock, channel, timeout=timeout,
             max_consecutive_rejected_frames=max_consecutive_rejected_frames,
+            rejected_frame_rate_limit=rejected_frame_rate_limit,
+            _clock=_clock,
         )
 
 
 def listen(address, backlog=16, timeout=DEFAULT_TIMEOUT_SECONDS,
-           max_consecutive_rejected_frames=None):
+           max_consecutive_rejected_frames=None,
+           rejected_frame_rate_limit=None, _clock=time.monotonic):
     """Bind and listen on ``address``; return a ``SocketListener``.
 
     Port 0 picks an ephemeral port, readable as ``listener.address``
@@ -737,14 +942,21 @@ def listen(address, backlog=16, timeout=DEFAULT_TIMEOUT_SECONDS,
     default deadline for accept and for each handshake flight and
     framed read/write on accepted connections.
     ``max_consecutive_rejected_frames`` is the default opt-in
-    junk-frame budget inherited by accepted connections (``None``,
-    the default, is unlimited); it is validated before any socket
-    is opened.
+    junk-frame budget and ``rejected_frame_rate_limit`` the
+    default opt-in sliding-window junk-frame rate limit inherited
+    by accepted connections (``None``, the default for both, is
+    unlimited); both are validated before any socket is opened.
+    ``_clock`` is a test seam for the rate-limit window, handed
+    to each accepted connection.
     """
     max_consecutive_rejected_frames = \
         _check_max_consecutive_rejected_frames(
             max_consecutive_rejected_frames
         )
+    rejected_frame_rate_limit = _check_rejected_frame_rate_limit(
+        rejected_frame_rate_limit
+    )
+    _clock = _check_clock(_clock)
     address = _check_address(address)
     timeout = _check_timeout(timeout)
     if isinstance(backlog, bool) or not isinstance(backlog, int) \
@@ -760,4 +972,6 @@ def listen(address, backlog=16, timeout=DEFAULT_TIMEOUT_SECONDS,
     return SocketListener(
         sock, timeout=timeout,
         max_consecutive_rejected_frames=max_consecutive_rejected_frames,
+        rejected_frame_rate_limit=rejected_frame_rate_limit,
+        _clock=_clock,
     )

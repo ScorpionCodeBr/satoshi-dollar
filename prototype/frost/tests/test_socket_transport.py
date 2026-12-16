@@ -8,7 +8,8 @@ proves the same flights and frames over real loopback TCP sockets
 over partial/coalesced segments, deadlines, fail-closed teardown,
 impersonation/wrong-roster refusal, tamper/replay rejection through
 a byte-flipping proxy, the opt-in consecutive-rejected-frame
-(junk-frame) budget, a full normal 5-of-7 signing session, a
+(junk-frame) budget and sliding time-window junk-frame rate
+limit, a full normal 5-of-7 signing session, a
 full normal 5-of-7 DKG session (complaint/reveal broadcasts and
 all-participant verdict-digest agreement included), a full normal
 5-of-7 attestation v2 evidence round, and a full normal 5-of-7
@@ -180,12 +181,14 @@ class SocketFixture(unittest.TestCase):
         return box
 
     def make_listener(self, timeout=HANDSHAKE_TIMEOUT,
-                      max_consecutive_rejected_frames=None):
+                      max_consecutive_rejected_frames=None,
+                      rejected_frame_rate_limit=None):
         listener = listen(
             (LOOPBACK, 0), timeout=timeout,
             max_consecutive_rejected_frames=(
                 max_consecutive_rejected_frames
             ),
+            rejected_frame_rate_limit=rejected_frame_rate_limit,
         )
         self._cleanup.append(listener.close)
         return listener
@@ -193,12 +196,19 @@ class SocketFixture(unittest.TestCase):
     def establish_pair(self, timeout=HANDSHAKE_TIMEOUT,
                        client_max_consecutive_rejected_frames=None,
                        server_max_consecutive_rejected_frames=None,
-                       listener_max_consecutive_rejected_frames=None):
+                       listener_max_consecutive_rejected_frames=None,
+                       client_rejected_frame_rate_limit=None,
+                       server_rejected_frame_rate_limit=None,
+                       listener_rejected_frame_rate_limit=None,
+                       server_clock=None):
         """One established signer-1 <-> coordinator-0 socket pair."""
         listener = self.make_listener(
             timeout=timeout,
             max_consecutive_rejected_frames=(
                 listener_max_consecutive_rejected_frames
+            ),
+            rejected_frame_rate_limit=(
+                listener_rejected_frame_rate_limit
             ),
         )
         server_ephemeral = self.ephemeral_secret()
@@ -208,6 +218,10 @@ class SocketFixture(unittest.TestCase):
             max_consecutive_rejected_frames=(
                 server_max_consecutive_rejected_frames
             ),
+            rejected_frame_rate_limit=(
+                server_rejected_frame_rate_limit
+            ),
+            _clock=server_clock,
         ))
         client = connect(
             listener.address, self.endpoint(1), 0, timeout=timeout,
@@ -215,6 +229,9 @@ class SocketFixture(unittest.TestCase):
             ephemeral_secret=self.ephemeral_secret(), aux_rand=AUX_ZERO,
             max_consecutive_rejected_frames=(
                 client_max_consecutive_rejected_frames
+            ),
+            rejected_frame_rate_limit=(
+                client_rejected_frame_rate_limit
             ),
         )
         self.join_thread(thread, box)
@@ -1823,6 +1840,184 @@ class JunkFrameBudgetTests(SocketFixture):
             server.record_frame_rejected()
         with self.assertRaises(SocketTransportError):
             server.record_frame_accepted()
+
+
+class JunkFrameRateLimitTests(SocketFixture):
+    """Opt-in sliding time-window junk-frame rate limit."""
+
+    JUNK = b"j" * 64  # no valid magic/MAC: always FrameRejected
+
+    def test_rate_limit_validation_before_opening_sockets(self):
+        # Malformed limits are refused before any socket is opened
+        # or any handshake begins, mirroring the budget validation:
+        # connect() needs no server here, listen() binds nothing,
+        # accept() accepts nothing, and the SocketConnection
+        # constructor validates before its other arguments.
+        for bad in (3, "3,60", [3, 60], (3,), (3, 60, 1),
+                    (0, 60), (-1, 60), (True, 60), (1.5, 60),
+                    ("3", 60), (3, 0), (3, -1.0), (3, True),
+                    (3, "60"), (3, float("inf")), (3, float("nan"))):
+            with self.assertRaises(SocketTransportError) as caught:
+                connect(
+                    (LOOPBACK, 0), self.endpoint(1), 0,
+                    rejected_frame_rate_limit=bad,
+                )
+            self.assertIn(
+                "rejected_frame_rate_limit", str(caught.exception)
+            )
+            with self.assertRaises(SocketTransportError):
+                listen(
+                    (LOOPBACK, 0), rejected_frame_rate_limit=bad,
+                )
+            with self.assertRaises(SocketTransportError):
+                SocketConnection(
+                    object(), object(),
+                    rejected_frame_rate_limit=bad,
+                )
+        listener = self.make_listener()
+        self.assertIsNone(listener.rejected_frame_rate_limit)
+        with self.assertRaises(SocketTransportError):
+            listener.accept(
+                self.endpoint(0), rejected_frame_rate_limit=(3, 0),
+            )
+        # The injected clock is validated just as early.
+        with self.assertRaises(SocketTransportError):
+            connect(
+                (LOOPBACK, 0), self.endpoint(1), 0, _clock=object(),
+            )
+        with self.assertRaises(SocketTransportError):
+            listen((LOOPBACK, 0), _clock=object())
+        with self.assertRaises(SocketTransportError):
+            listener.accept(self.endpoint(0), _clock=object())
+        with self.assertRaises(SocketTransportError):
+            SocketConnection(object(), object(), _clock=object())
+
+    def test_window_trips_despite_interleaved_accepted_frames(self):
+        # Window limit (3, 60s) set as the listener default and
+        # inherited by accept(); a consecutive budget of 5 is also
+        # set, so both limits are live. The client keeps the
+        # defaults (both unlimited).
+        client, server = self.establish_pair(
+            server_max_consecutive_rejected_frames=5,
+            listener_rejected_frame_rate_limit=(3, 60),
+        )
+        self.assertEqual(server.rejected_frame_rate_limit, (3, 60.0))
+        self.assertIsNone(client.rejected_frame_rate_limit)
+        self.assertEqual(server.rejected_frames_in_window, 0)
+
+        # Junk interleaved with honest frames: each accepted frame
+        # resets the consecutive streak (the budget of 5 is never
+        # approached) but must not clear the window history.
+        for expected_in_window in (1, 2):
+            client.send_frame(self.JUNK)
+            with self.assertRaises(FrameRejected):
+                server.receive_message()
+            self.assertEqual(server.rejected_frame_streak, 1)
+            self.assertEqual(
+                server.rejected_frames_in_window, expected_in_window
+            )
+            self.assertFalse(server.closed)
+            client.send_message(b"honest")
+            self.assertEqual(server.receive_message(), b"honest")
+            self.assertEqual(server.rejected_frame_streak, 0)
+            self.assertEqual(
+                server.rejected_frames_in_window, expected_in_window
+            )
+            self.assertFalse(server.closed)
+
+        # The third junk frame inside the window trips the rate
+        # limit even though the streak is only 1: the connection
+        # closes and SocketTransportError is chained from the
+        # FrameRejected.
+        client.send_frame(self.JUNK)
+        with self.assertRaises(SocketTransportError) as caught:
+            server.receive_message()
+        self.assertIsInstance(caught.exception.__cause__, FrameRejected)
+        self.assertIn(
+            "rejected_frame_rate_limit", str(caught.exception)
+        )
+        self.assertEqual(server.rejected_frame_streak, 1)
+        self.assertEqual(server.rejected_frames_in_window, 3)
+        self.assertTrue(server.closed)
+
+        # The peer sees the teardown as EOF and fails closed too.
+        with self.assertRaises(SocketTransportError):
+            client.receive_message()
+        self.assertTrue(client.closed)
+
+    def test_window_expiry_pruning_and_backwards_clock(self):
+        # Fake clock injected on the server (accept() value
+        # overriding the listener default): window expiry is
+        # deterministic, with no sleeping. Limit: 3 rejected
+        # frames per 10 seconds, adapter verdict path.
+        now = [100.0]
+        client, server = self.establish_pair(
+            listener_rejected_frame_rate_limit=(9, 99),
+            server_rejected_frame_rate_limit=(3, 10),
+            server_clock=lambda: now[0],
+        )
+        self.assertEqual(server.rejected_frame_rate_limit, (3, 10.0))
+        self.assertIsNone(client.rejected_frame_rate_limit)
+
+        # Default unlimited: no history is kept, the in-window
+        # count stays 0, and verdicts never close the connection.
+        for expected_streak in range(1, 6):
+            self.assertEqual(
+                client.record_frame_rejected(), expected_streak
+            )
+            self.assertEqual(client.rejected_frames_in_window, 0)
+            self.assertFalse(client.closed)
+        self.assertEqual(client.record_frame_accepted(), 0)
+
+        # t=100 and t=105: two in window, accepted verdict between
+        # them resets the streak but not the window history; the
+        # return value stays the streak.
+        self.assertEqual(server.record_frame_rejected(), 1)
+        self.assertEqual(server.rejected_frames_in_window, 1)
+        self.assertEqual(server.record_frame_accepted(), 0)
+        self.assertEqual(server.rejected_frames_in_window, 1)
+        now[0] = 105.0
+        self.assertEqual(server.record_frame_rejected(), 1)
+        self.assertEqual(server.rejected_frames_in_window, 2)
+        self.assertEqual(server.record_frame_accepted(), 0)
+
+        # t=111: the t=100 rejection is older than the window and
+        # pruned, so this verdict is 2 in window, not 3 -- spaced
+        # beyond the window, rejections do not trip.
+        now[0] = 111.0
+        self.assertEqual(server.record_frame_rejected(), 1)
+        self.assertEqual(server.rejected_frames_in_window, 2)
+        self.assertFalse(server.closed)
+        self.assertEqual(server.record_frame_accepted(), 0)
+
+        # t=115: the t=105 rejection is exactly window_seconds
+        # old; the window is (now - window, now], so it has
+        # expired and is pruned.
+        now[0] = 115.0
+        self.assertEqual(server.record_frame_rejected(), 1)
+        self.assertEqual(server.rejected_frames_in_window, 2)
+        self.assertFalse(server.closed)
+        self.assertEqual(server.record_frame_accepted(), 0)
+
+        # A backwards clock step is clamped to the highest reading
+        # seen: no crash, and pruned entries do not resurrect.
+        now[0] = 0.0
+        self.assertEqual(server.rejected_frames_in_window, 2)
+        self.assertFalse(server.closed)
+
+        # t=116: 111, 115, 116 are three inside the window -- the
+        # limit trips on the adapter path and closes fail-closed.
+        now[0] = 116.0
+        with self.assertRaises(SocketTransportError) as caught:
+            server.record_frame_rejected()
+        self.assertIn(
+            "rejected_frame_rate_limit", str(caught.exception)
+        )
+        self.assertEqual(server.rejected_frames_in_window, 3)
+        self.assertTrue(server.closed)
+        with self.assertRaises(SocketTransportError):
+            server.record_frame_rejected()
+
 
 
 if __name__ == "__main__":
