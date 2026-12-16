@@ -302,7 +302,17 @@ attestation: `s*G == R + e*P == T(m)` (spec §4.2/§5.3, tested).
   evidence, and outcome sessions below are driven over sockets.
   Loopback-proven prototype framing
   around a custom unaudited composition — not production
-  transport: no TLS/Noise, no reconnection/keepalive,
+  transport: no TLS/Noise, no reconnection, keepalive only as an
+  opt-in (`keepalive=True` for `SO_KEEPALIVE` with OS-default
+  tuning, or `keepalive=(idle_seconds, interval_seconds,
+  probe_count)` for `TCP_KEEPIDLE`/`TCP_KEEPINTVL`/`TCP_KEEPCNT`
+  tuning where the platform exposes them -- a tuning tuple is
+  refused during validation where it does not, never silently
+  downgraded; default off, listener default inherited by
+  `accept` with explicit override including `False` for off,
+  kernel probes only with no application-level heartbeat, and a
+  dead peer surfaces only after idle + interval x probe_count
+  as a fail-closed socket error, with no reconnection),
   retransmission only as a manual last-frame primitive
   (`SocketConnection` retains an immutable copy of the last
   frame successfully handed to the socket, `send_message`
@@ -915,8 +925,15 @@ tests; the defaults are secure randomness.
   rejected fail-closed and recovered by honest retransmission)
   and a byte-flipping/replaying proxy. But this is still not
   production transport:
-  no TLS or Noise, no reconnection, keepalive, or
-  connection management beyond deadlines and close,
+  no TLS or Noise, no reconnection or
+  connection management beyond deadlines, close, and opt-in TCP
+  keepalive (`keepalive=True` for OS-default tuning or a tuned
+  `(idle_seconds, interval_seconds, probe_count)` tuple where
+  the platform exposes `TCP_KEEPIDLE`/`TCP_KEEPINTVL`/
+  `TCP_KEEPCNT`, refused rather than silently downgraded where
+  it does not; default off, kernel probes only, no
+  application-level heartbeat, dead-peer detection only after
+  idle + interval x probe_count),
   retransmission only as a manual last-frame primitive
   (`resend_last_frame()` rewrites the exact bytes of the last
   frame sent, retained immutably by `SocketConnection` and

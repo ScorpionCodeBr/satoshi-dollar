@@ -11,7 +11,8 @@ a byte-flipping proxy, the manual last-frame retransmission
 primitive (``resend_last_frame``), the opt-in
 consecutive-rejected-frame
 (junk-frame) budget and sliding time-window junk-frame rate
-limit, a full normal 5-of-7 signing session, a
+limit, the opt-in TCP keepalive, a full normal 5-of-7 signing
+session, a
 full normal 5-of-7 DKG session (complaint/reveal broadcasts and
 all-participant verdict-digest agreement included), a full normal
 5-of-7 attestation v2 evidence round, and a full normal 5-of-7
@@ -184,13 +185,15 @@ class SocketFixture(unittest.TestCase):
 
     def make_listener(self, timeout=HANDSHAKE_TIMEOUT,
                       max_consecutive_rejected_frames=None,
-                      rejected_frame_rate_limit=None):
+                      rejected_frame_rate_limit=None,
+                      keepalive=None):
         listener = listen(
             (LOOPBACK, 0), timeout=timeout,
             max_consecutive_rejected_frames=(
                 max_consecutive_rejected_frames
             ),
             rejected_frame_rate_limit=rejected_frame_rate_limit,
+            keepalive=keepalive,
         )
         self._cleanup.append(listener.close)
         return listener
@@ -202,6 +205,9 @@ class SocketFixture(unittest.TestCase):
                        client_rejected_frame_rate_limit=None,
                        server_rejected_frame_rate_limit=None,
                        listener_rejected_frame_rate_limit=None,
+                       client_keepalive=None,
+                       server_keepalive=None,
+                       listener_keepalive=None,
                        server_clock=None):
         """One established signer-1 <-> coordinator-0 socket pair."""
         listener = self.make_listener(
@@ -212,6 +218,7 @@ class SocketFixture(unittest.TestCase):
             rejected_frame_rate_limit=(
                 listener_rejected_frame_rate_limit
             ),
+            keepalive=listener_keepalive,
         )
         server_ephemeral = self.ephemeral_secret()
         thread, box = in_thread(lambda: listener.accept(
@@ -223,6 +230,7 @@ class SocketFixture(unittest.TestCase):
             rejected_frame_rate_limit=(
                 server_rejected_frame_rate_limit
             ),
+            keepalive=server_keepalive,
             _clock=server_clock,
         ))
         client = connect(
@@ -235,6 +243,7 @@ class SocketFixture(unittest.TestCase):
             rejected_frame_rate_limit=(
                 client_rejected_frame_rate_limit
             ),
+            keepalive=client_keepalive,
         )
         self.join_thread(thread, box)
         self.assertNotIn("error", box, repr(box.get("error")))
@@ -2156,6 +2165,237 @@ class LastFrameRetransmissionTests(SocketFixture):
         self.assertEqual(client.last_frame_retransmissions, 1)
         with self.assertRaises(SocketTransportError):
             client.resend_last_frame()
+
+
+@unittest.skipUnless(
+    all(
+        hasattr(socket, name)
+        for name in (
+            "SO_KEEPALIVE", "TCP_KEEPIDLE", "TCP_KEEPINTVL",
+            "TCP_KEEPCNT",
+        )
+    ),
+    "platform without TCP keepalive tuning constants",
+)
+class KeepaliveTests(SocketFixture):
+    """Opt-in TCP keepalive on socket connections."""
+
+    def sockopt(self, connection, level, name):
+        # White-box: the effective setting is public
+        # (connection.keepalive), but only getsockopt on the
+        # underlying socket proves the kernel option was applied.
+        return connection._sock.getsockopt(level, name)
+
+    def assert_keepalive_off(self, connection):
+        self.assertIsNone(connection.keepalive)
+        self.assertEqual(
+            self.sockopt(
+                connection, socket.SOL_SOCKET, socket.SO_KEEPALIVE
+            ),
+            0,
+        )
+
+    def assert_keepalive_tuned(self, connection, tuning):
+        idle, interval, count = tuning
+        self.assertEqual(connection.keepalive, tuning)
+        self.assertNotEqual(
+            self.sockopt(
+                connection, socket.SOL_SOCKET, socket.SO_KEEPALIVE
+            ),
+            0,
+        )
+        self.assertEqual(
+            self.sockopt(
+                connection, socket.IPPROTO_TCP, socket.TCP_KEEPIDLE
+            ),
+            idle,
+        )
+        self.assertEqual(
+            self.sockopt(
+                connection, socket.IPPROTO_TCP, socket.TCP_KEEPINTVL
+            ),
+            interval,
+        )
+        self.assertEqual(
+            self.sockopt(
+                connection, socket.IPPROTO_TCP, socket.TCP_KEEPCNT
+            ),
+            count,
+        )
+
+    def test_keepalive_validation_refused_before_socket_or_handshake(
+        self,
+    ):
+        # Invalid values are refused before any socket is opened
+        # or any handshake begins: connect() needs no server here,
+        # listen() binds nothing, accept() accepts nothing, and
+        # the SocketConnection constructor validates before its
+        # other arguments. Note 0/1 are refused: only None/False,
+        # True, or a tuning tuple are accepted.
+        for bad in (
+            0, 1, "yes", [30, 10, 3], {"idle_seconds": 30},
+            (30, 10), (30, 10, 3, 4), (0, 10, 3), (30, -1, 3),
+            (30, 10, True), (30.0, 10, 3), (30, 10, "3"),
+        ):
+            with self.assertRaises(SocketTransportError) as caught:
+                connect(
+                    (LOOPBACK, 0), self.endpoint(1), 0,
+                    keepalive=bad,
+                )
+            self.assertIn("keepalive", str(caught.exception))
+            with self.assertRaises(SocketTransportError):
+                listen((LOOPBACK, 0), keepalive=bad)
+            with self.assertRaises(SocketTransportError):
+                SocketConnection(object(), object(), keepalive=bad)
+
+        # A refused accept() consumes no connection and leaves the
+        # listener usable: the next real client is still accepted,
+        # inheriting the listener's tuned keepalive default, while
+        # the client opts in with True (OS-default tuning).
+        listener = self.make_listener(keepalive=(30, 10, 3))
+        self.assertEqual(listener.keepalive, (30, 10, 3))
+        with self.assertRaises(SocketTransportError):
+            listener.accept(self.endpoint(0), keepalive=(30, 10))
+        server_ephemeral = self.ephemeral_secret()
+        thread, box = in_thread(lambda: listener.accept(
+            self.endpoint(0), timeout=HANDSHAKE_TIMEOUT,
+            ephemeral_secret=server_ephemeral,
+        ))
+        client = connect(
+            listener.address, self.endpoint(1), 0,
+            timeout=HANDSHAKE_TIMEOUT,
+            context_id=self.context_id(),
+            ephemeral_secret=self.ephemeral_secret(),
+            keepalive=True,
+        )
+        self.join_thread(thread, box)
+        self.assertNotIn("error", box, repr(box.get("error")))
+        server = box["result"]
+        self._cleanup.append(client.close)
+        self._cleanup.append(server.close)
+
+        self.assert_keepalive_tuned(server, (30, 10, 3))
+        self.assertIs(client.keepalive, True)
+        self.assertNotEqual(
+            self.sockopt(
+                client, socket.SOL_SOCKET, socket.SO_KEEPALIVE
+            ),
+            0,
+        )
+        client.send_message(b"keepalive on")
+        self.assertEqual(server.receive_message(), b"keepalive on")
+
+    def test_keepalive_accept_override_and_client_tuning(self):
+        # The listener default is tuned, but an explicit accept()
+        # keepalive=False overrides it off for that connection;
+        # the client tunes its own end independently.
+        client, server = self.establish_pair(
+            listener_keepalive=(45, 15, 2),
+            server_keepalive=False,
+            client_keepalive=(30, 10, 3),
+        )
+        self.assert_keepalive_off(server)
+        self.assert_keepalive_tuned(client, (30, 10, 3))
+        server.send_message(b"override off")
+        self.assertEqual(client.receive_message(), b"override off")
+
+    def in_memory_channel(self):
+        """One established channel without sockets (direct wrap)."""
+        initiator = self.endpoint(1).initiate(
+            0, context_id=self.context_id(),
+            ephemeral_secret=self.ephemeral_secret(),
+        )
+        responder = self.endpoint(0).respond(
+            initiator.hello,
+            ephemeral_secret=self.ephemeral_secret(),
+            aux_rand=AUX_ZERO,
+        )
+        confirm = initiator.accept_response(
+            responder.response, aux_rand=AUX_ZERO
+        )
+        responder_channel, finished = responder.accept_confirm(confirm)
+        initiator_channel = initiator.accept_finished(finished)
+        responder_channel.close()
+        return initiator_channel
+
+    def test_keepalive_direct_construction_default_and_apply_failure(
+        self,
+    ):
+        class FakeSocket:
+            def __init__(self, fail_on=None):
+                self.setsockopt_calls = []
+                self.fail_on = fail_on
+                self.closed = False
+
+            def setsockopt(self, level, name, value):
+                self.setsockopt_calls.append((level, name, value))
+                if name == self.fail_on:
+                    raise OSError("simulated setsockopt failure")
+
+            def send(self, data):
+                return len(data)
+
+            def recv(self, count):
+                return b""
+
+            def settimeout(self, timeout):
+                pass
+
+            def shutdown(self, how):
+                pass
+
+            def close(self):
+                self.closed = True
+
+        # Default off: the socket is never touched.
+        fake = FakeSocket()
+        connection = SocketConnection(fake, self.in_memory_channel())
+        self.assertIsNone(connection.keepalive)
+        self.assertEqual(fake.setsockopt_calls, [])
+        connection.close()
+        self.assertTrue(fake.closed)
+
+        # Tuned: SO_KEEPALIVE plus the three TCP_* options, in
+        # order, with the exact values given.
+        fake = FakeSocket()
+        connection = SocketConnection(
+            fake, self.in_memory_channel(), keepalive=(30, 10, 3)
+        )
+        self.assertEqual(connection.keepalive, (30, 10, 3))
+        self.assertEqual(
+            fake.setsockopt_calls,
+            [
+                (socket.SOL_SOCKET, socket.SO_KEEPALIVE, 1),
+                (socket.IPPROTO_TCP, socket.TCP_KEEPIDLE, 30),
+                (socket.IPPROTO_TCP, socket.TCP_KEEPINTVL, 10),
+                (socket.IPPROTO_TCP, socket.TCP_KEEPCNT, 3),
+            ],
+        )
+        connection.close()
+
+        # Apply failure is fail-closed: even though SO_KEEPALIVE
+        # already succeeded, a failing tuning option closes both
+        # the socket and the channel instead of handing out a
+        # partially configured connection.
+        fake = FakeSocket(fail_on=socket.TCP_KEEPIDLE)
+        channel = self.in_memory_channel()
+        with self.assertRaises(SocketTransportError) as caught:
+            SocketConnection(fake, channel, keepalive=(30, 10, 3))
+        self.assertIn("keepalive", str(caught.exception))
+        self.assertTrue(fake.closed)
+        self.assertTrue(channel.closed)
+
+        # A socket-like object without setsockopt cannot honor an
+        # opt-in: refused fail-closed, never silently ignored.
+        class NoSetsockoptSocket(FakeSocket):
+            setsockopt = None
+
+        fake = NoSetsockoptSocket()
+        channel = self.in_memory_channel()
+        with self.assertRaises(SocketTransportError):
+            SocketConnection(fake, channel, keepalive=True)
+        self.assertTrue(fake.closed)
+        self.assertTrue(channel.closed)
 
 
 if __name__ == "__main__":

@@ -6,6 +6,42 @@ contract exists, and no real funds have ever been involved. Dates
 are commit dates; details live in the linked documents and in git
 history.
 
+## 2026-12-16 — Post-v1.0 hardening: opt-in TCP keepalive
+
+- The socket transport recorded "no keepalive" as an honest
+  limit: an idle connection to a silently dead peer (crashed
+  host, dropped NAT mapping) stayed open indefinitely.
+  `socket_transport.py` now offers opt-in TCP keepalive,
+  `keepalive`, on `connect`, `listen`/`SocketListener.accept`
+  (an accept value of `None` inherits the listener default; an
+  explicit value overrides it, including `False` for off), and
+  directly constructed `SocketConnection`s. `None`/`False`
+  (the default) leaves the socket exactly as the OS created
+  it; `True` sets `SO_KEEPALIVE` with OS-default tuning; a
+  tuple `(idle_seconds, interval_seconds, probe_count)` of
+  positive integers additionally sets `TCP_KEEPIDLE`,
+  `TCP_KEEPINTVL`, and `TCP_KEEPCNT`. Values are strictly
+  validated before any socket is opened or handshake runs --
+  including a platform check: a tuning tuple on a platform
+  without the `TCP_*` constants is refused, never silently
+  downgraded to `True`. Applying the options is fail-closed:
+  a `setsockopt` failure (or a socket without `setsockopt`)
+  closes the socket and channel and raises
+  `SocketTransportError`, so a partially applied configuration
+  is never handed out as a live connection. The effective
+  setting is readable as `connection.keepalive` /
+  `listener.keepalive`; the listening socket itself is not
+  configured. Honest limits, recorded not claimed: opt-in
+  only, off by default; kernel probes only, no
+  application-level heartbeat (a live kernel with a wedged
+  peer process still looks alive); tuning only where the
+  platform exposes the `TCP_*` constants; a dead peer is
+  detected only after idle + interval x probe_count, at which
+  point the next read/write fails closed as usual --
+  keepalive neither reconnects nor replays anything; still
+  loopback-only, no TLS/Noise or reconnection -- not
+  production transport. 3 new tests (frost suite 410).
+
 ## 2026-12-16 — Post-v1.0 hardening: manual last-frame retransmission
 
 - The socket transport recorded "no retransmission" as an honest

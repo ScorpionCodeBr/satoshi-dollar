@@ -78,6 +78,29 @@ connection teardown -- is exercised instead of emulated:
   (no window limit). Beyond the frame-size cap, the read
   deadline, and these two opt-in limits, there is no junk-frame
   rate limiting.
+- **Opt-in TCP keepalive.** ``keepalive`` (on ``connect``,
+  ``listen``/``SocketListener.accept``, or a directly constructed
+  ``SocketConnection``) asks the kernel to probe an idle
+  connection so a silently dead peer (crashed host, dropped NAT
+  mapping) eventually surfaces as a socket error instead of an
+  indefinitely open connection. ``None`` (the default) and
+  ``False`` leave the socket exactly as the OS created it --
+  keepalive off unless the OS default says otherwise, which on
+  Linux it does not. ``True`` sets ``SO_KEEPALIVE`` with the
+  operating system's own idle/interval/probe-count tuning. A
+  tuple ``(idle_seconds, interval_seconds, probe_count)`` of
+  positive integers additionally sets ``TCP_KEEPIDLE``,
+  ``TCP_KEEPINTVL``, and ``TCP_KEEPCNT``; on a platform without
+  those constants the tuple is refused during validation,
+  before any socket is opened or handshake runs, rather than
+  silently downgraded to ``True``. The listener value is a
+  default inherited by ``accept`` (the listening socket itself
+  is not configured); an explicit ``accept`` value overrides
+  it, including ``False`` for off. Applying the options is
+  fail-closed: if ``setsockopt`` fails, the socket and channel
+  are closed and ``SocketTransportError`` is raised. The
+  effective setting is readable as ``connection.keepalive``
+  (``None``, ``True``, or the tuning tuple).
 
 API shape: ``listen(address)`` returns a ``SocketListener`` whose
 ``accept(endpoint)`` runs the responder side of the full mutual
@@ -104,8 +127,15 @@ There is no TLS or Noise and no certificate or identity
 provisioning (a durable, rotated ``AuthEndpoint`` -- roster-state
 store, monotonic anchor, adopted rotation certificates -- composes
 directly, since this layer takes the endpoint object; provisioning
-and revocation remain deployment work), no reconnection,
-keepalive, or connection pooling. Retransmission is a manual,
+and revocation remain deployment work), no reconnection
+or connection pooling. Keepalive is the opt-in above only: off by
+default, kernel probes only (no application-level heartbeat, so a
+live kernel with a wedged peer process still looks alive), tuning
+only where the platform exposes ``TCP_KEEPIDLE`` /
+``TCP_KEEPINTVL`` / ``TCP_KEEPCNT``, and a dead peer is detected
+only after idle + interval x probe_count, at which point the next
+read/write fails closed as usual -- keepalive neither reconnects
+nor replays anything. Retransmission is a manual,
 last-frame-only primitive: ``SocketConnection`` retains an
 immutable copy of the last frame successfully handed to the
 socket (via ``send_frame``, so ``send_message`` is covered) and
@@ -251,6 +281,108 @@ def _check_rejected_frame_rate_limit(value):
             "positive finite number of seconds"
         )
     return (max_rejected_frames, window_seconds)
+
+
+#: ``TCP_*`` constants a tuned keepalive tuple needs; checked at
+#: validation time so an unsupported platform refuses the tuple
+#: before any socket is opened instead of silently ignoring the
+#: tuning.
+_KEEPALIVE_TUNING_CONSTANTS = (
+    "TCP_KEEPIDLE",
+    "TCP_KEEPINTVL",
+    "TCP_KEEPCNT",
+)
+
+
+def _check_keepalive(value):
+    """Normalize a ``keepalive`` option, or raise.
+
+    ``None`` and ``False`` normalize to ``None`` (off; the socket
+    is left exactly as the OS created it), ``True`` stays
+    ``True`` (``SO_KEEPALIVE`` with OS-default tuning), and a
+    tuple ``(idle_seconds, interval_seconds, probe_count)`` of
+    positive integers stays a tuple (``SO_KEEPALIVE`` plus
+    ``TCP_KEEPIDLE`` / ``TCP_KEEPINTVL`` / ``TCP_KEEPCNT``).
+    Anything else -- including ``1``/``0``, lists, and dicts --
+    is refused, as is a tuning tuple on a platform without the
+    ``TCP_*`` constants or ``True`` without ``SO_KEEPALIVE``:
+    unsupported keepalive is never silently downgraded.
+    """
+    if value is None or value is False:
+        return None
+    if value is True:
+        if not hasattr(socket, "SO_KEEPALIVE"):
+            raise SocketTransportError(
+                "keepalive=True is unsupported on this platform: "
+                "socket.SO_KEEPALIVE is unavailable"
+            )
+        return True
+    if not isinstance(value, tuple) or len(value) != 3:
+        raise SocketTransportError(
+            "keepalive must be None or False (off), True "
+            "(SO_KEEPALIVE with OS-default tuning), or an "
+            "(idle_seconds, interval_seconds, probe_count) tuple"
+        )
+    for name, item in zip(
+        ("idle_seconds", "interval_seconds", "probe_count"), value
+    ):
+        if isinstance(item, bool) or not isinstance(item, int) \
+                or item < 1:
+            raise SocketTransportError(
+                f"keepalive {name} must be a positive integer"
+            )
+    missing = [
+        name for name in _KEEPALIVE_TUNING_CONSTANTS
+        if not hasattr(socket, name)
+    ]
+    if not hasattr(socket, "SO_KEEPALIVE"):
+        missing.insert(0, "SO_KEEPALIVE")
+    if missing:
+        raise SocketTransportError(
+            "keepalive tuning is unsupported on this platform: "
+            + ", ".join(f"socket.{name}" for name in missing)
+            + " unavailable; use keepalive=True for OS-default "
+            "tuning instead of silently ignoring the tuple"
+        )
+    return value
+
+
+def _apply_keepalive(sock, keepalive):
+    """Apply a normalized ``keepalive`` option to ``sock``.
+
+    ``None`` touches nothing. Otherwise ``SO_KEEPALIVE`` is set,
+    plus the ``TCP_KEEPIDLE`` / ``TCP_KEEPINTVL`` /
+    ``TCP_KEEPCNT`` tuning for a tuple. A socket without
+    ``setsockopt`` or any ``setsockopt`` failure raises
+    ``SocketTransportError``; the caller closes the socket (and
+    channel) fail-closed, so a partially applied configuration
+    is never handed out as a live connection.
+    """
+    if keepalive is None:
+        return
+    setsockopt = getattr(sock, "setsockopt", None)
+    if not callable(setsockopt):
+        raise SocketTransportError(
+            "keepalive requires a socket with setsockopt"
+        )
+    try:
+        setsockopt(socket.SOL_SOCKET, socket.SO_KEEPALIVE, 1)
+        if isinstance(keepalive, tuple):
+            idle_seconds, interval_seconds, probe_count = keepalive
+            setsockopt(
+                socket.IPPROTO_TCP, socket.TCP_KEEPIDLE, idle_seconds
+            )
+            setsockopt(
+                socket.IPPROTO_TCP, socket.TCP_KEEPINTVL,
+                interval_seconds,
+            )
+            setsockopt(
+                socket.IPPROTO_TCP, socket.TCP_KEEPCNT, probe_count
+            )
+    except (OSError, OverflowError) as exc:
+        raise SocketTransportError(
+            f"applying keepalive {keepalive!r} failed: {exc}"
+        ) from exc
 
 
 def _check_clock(clock):
@@ -427,6 +559,7 @@ class SocketConnection:
     def __init__(self, sock, channel, timeout=DEFAULT_TIMEOUT_SECONDS,
                  max_consecutive_rejected_frames=None,
                  rejected_frame_rate_limit=None,
+                 keepalive=None,
                  _clock=time.monotonic):
         max_consecutive_rejected_frames = \
             _check_max_consecutive_rejected_frames(
@@ -435,6 +568,7 @@ class SocketConnection:
         rejected_frame_rate_limit = _check_rejected_frame_rate_limit(
             rejected_frame_rate_limit
         )
+        keepalive = _check_keepalive(keepalive)
         _clock = _check_clock(_clock)
         _check_socket_like(sock)
         if not isinstance(channel, AuthenticatedChannel):
@@ -443,9 +577,22 @@ class SocketConnection:
             )
         if channel.closed:
             raise SocketTransportError("channel is already closed")
+        timeout = _check_timeout(timeout)
+        # Apply keepalive only after every other argument has
+        # validated, so a refused construction never mutates the
+        # caller's socket; an apply failure is fail-closed (socket
+        # and channel closed) rather than a live connection with a
+        # partially applied configuration.
+        try:
+            _apply_keepalive(sock, keepalive)
+        except SocketTransportError:
+            channel.close()
+            _close_quietly(sock)
+            raise
         self._sock = sock
         self._channel = channel
-        self._timeout = _check_timeout(timeout)
+        self._timeout = timeout
+        self._keepalive = keepalive
         self._max_consecutive_rejected_frames = \
             max_consecutive_rejected_frames
         self._rejected_frame_streak = 0
@@ -521,6 +668,17 @@ class SocketConnection:
             return 0
         self._prune_rejected_frame_timestamps(self._now())
         return len(self._rejected_frame_timestamps)
+
+    @property
+    def keepalive(self):
+        """Effective opt-in TCP keepalive setting.
+
+        ``None`` means off (the socket was left exactly as the OS
+        created it), ``True`` means ``SO_KEEPALIVE`` with
+        OS-default tuning, and a tuple is the applied
+        ``(idle_seconds, interval_seconds, probe_count)`` tuning.
+        """
+        return self._keepalive
 
     @property
     def has_last_frame(self):
@@ -839,7 +997,8 @@ def connect(address, endpoint, peer_id,
             timeout=DEFAULT_TIMEOUT_SECONDS,
             context_id=None, ephemeral_secret=None, aux_rand=None,
             max_consecutive_rejected_frames=None,
-            rejected_frame_rate_limit=None, _clock=time.monotonic):
+            rejected_frame_rate_limit=None,
+            keepalive=None, _clock=time.monotonic):
     """Connect and run the initiator side of the mutual handshake.
 
     Returns a ``SocketConnection`` only after the responder has
@@ -853,9 +1012,12 @@ def connect(address, endpoint, peer_id,
     budget and ``rejected_frame_rate_limit`` the opt-in
     sliding-window junk-frame rate limit for the returned
     connection (``None``, the default for both, is unlimited);
-    both are validated before any socket is opened. ``_clock`` is
-    a test seam for the rate-limit window (see
-    ``SocketConnection``).
+    ``keepalive`` is the opt-in TCP keepalive for the returned
+    connection (``None``/``False`` off, ``True`` OS-default
+    tuning, or an ``(idle_seconds, interval_seconds,
+    probe_count)`` tuple). All three are validated before any
+    socket is opened. ``_clock`` is a test seam for the
+    rate-limit window (see ``SocketConnection``).
     """
     max_consecutive_rejected_frames = \
         _check_max_consecutive_rejected_frames(
@@ -864,6 +1026,7 @@ def connect(address, endpoint, peer_id,
     rejected_frame_rate_limit = _check_rejected_frame_rate_limit(
         rejected_frame_rate_limit
     )
+    keepalive = _check_keepalive(keepalive)
     _clock = _check_clock(_clock)
     if not isinstance(endpoint, AuthEndpoint):
         raise SocketTransportError("endpoint must be an AuthEndpoint")
@@ -888,6 +1051,7 @@ def connect(address, endpoint, peer_id,
         sock, channel, timeout=timeout,
         max_consecutive_rejected_frames=max_consecutive_rejected_frames,
         rejected_frame_rate_limit=rejected_frame_rate_limit,
+        keepalive=keepalive,
         _clock=_clock,
     )
 
@@ -907,6 +1071,7 @@ class SocketListener:
     def __init__(self, sock, timeout=DEFAULT_TIMEOUT_SECONDS,
                  max_consecutive_rejected_frames=None,
                  rejected_frame_rate_limit=None,
+                 keepalive=None,
                  _clock=time.monotonic):
         max_consecutive_rejected_frames = \
             _check_max_consecutive_rejected_frames(
@@ -915,6 +1080,7 @@ class SocketListener:
         rejected_frame_rate_limit = _check_rejected_frame_rate_limit(
             rejected_frame_rate_limit
         )
+        keepalive = _check_keepalive(keepalive)
         _clock = _check_clock(_clock)
         _check_socket_like(sock)
         self._sock = sock
@@ -922,6 +1088,9 @@ class SocketListener:
         self._max_consecutive_rejected_frames = \
             max_consecutive_rejected_frames
         self._rejected_frame_rate_limit = rejected_frame_rate_limit
+        # Default keepalive for accepted connections; the
+        # listening socket itself is not configured.
+        self._keepalive = keepalive
         # Test seam, handed to each accepted connection.
         self._clock = _clock
         self._closed = False
@@ -944,6 +1113,16 @@ class SocketListener:
     def rejected_frame_rate_limit(self):
         """Default sliding-window junk limit for accepted connections."""
         return self._rejected_frame_rate_limit
+
+    @property
+    def keepalive(self):
+        """Default TCP keepalive for accepted connections.
+
+        ``None`` is off, ``True`` is OS-default tuning, and a
+        tuple is the ``(idle_seconds, interval_seconds,
+        probe_count)`` tuning; see ``SocketConnection.keepalive``.
+        """
+        return self._keepalive
 
     def __enter__(self):
         return self
@@ -977,7 +1156,8 @@ class SocketListener:
     def accept(self, endpoint, timeout=None,
                ephemeral_secret=None, aux_rand=None,
                max_consecutive_rejected_frames=None,
-               rejected_frame_rate_limit=None, _clock=None):
+               rejected_frame_rate_limit=None,
+               keepalive=None, _clock=None):
         """Accept one connection and run the responder handshake.
 
         The initiator identity is whatever the handshake proves
@@ -994,9 +1174,14 @@ class SocketListener:
         listener's value from ``listen`` -- so an explicit
         unlimited cannot override a listener budget or rate limit
         here; construct the ``SocketConnection`` directly for
-        that. Both are validated before the handshake begins.
-        ``_clock`` is a test seam for the rate-limit window;
-        ``None`` inherits the listener's clock.
+        that. ``keepalive`` is the opt-in TCP keepalive for the
+        returned connection; ``None`` (the default) likewise
+        inherits the listener's value, and an explicit value
+        overrides it -- including ``False``, which turns keepalive
+        off for this connection even when the listener default
+        enables it. All three are validated before the handshake
+        begins. ``_clock`` is a test seam for the rate-limit
+        window; ``None`` inherits the listener's clock.
         """
         max_consecutive_rejected_frames = \
             _check_max_consecutive_rejected_frames(
@@ -1010,6 +1195,13 @@ class SocketListener:
         )
         if rejected_frame_rate_limit is None:
             rejected_frame_rate_limit = self._rejected_frame_rate_limit
+        # None inherits the listener default; an explicit value
+        # (including False for off) overrides it. Validation runs
+        # either way, before any socket is accepted.
+        if keepalive is None:
+            keepalive = self._keepalive
+        else:
+            keepalive = _check_keepalive(keepalive)
         _clock = self._clock if _clock is None else _check_clock(_clock)
         if not isinstance(endpoint, AuthEndpoint):
             raise SocketTransportError("endpoint must be an AuthEndpoint")
@@ -1034,13 +1226,15 @@ class SocketListener:
             sock, channel, timeout=timeout,
             max_consecutive_rejected_frames=max_consecutive_rejected_frames,
             rejected_frame_rate_limit=rejected_frame_rate_limit,
+            keepalive=keepalive,
             _clock=_clock,
         )
 
 
 def listen(address, backlog=16, timeout=DEFAULT_TIMEOUT_SECONDS,
            max_consecutive_rejected_frames=None,
-           rejected_frame_rate_limit=None, _clock=time.monotonic):
+           rejected_frame_rate_limit=None,
+           keepalive=None, _clock=time.monotonic):
     """Bind and listen on ``address``; return a ``SocketListener``.
 
     Port 0 picks an ephemeral port, readable as ``listener.address``
@@ -1051,9 +1245,13 @@ def listen(address, backlog=16, timeout=DEFAULT_TIMEOUT_SECONDS,
     junk-frame budget and ``rejected_frame_rate_limit`` the
     default opt-in sliding-window junk-frame rate limit inherited
     by accepted connections (``None``, the default for both, is
-    unlimited); both are validated before any socket is opened.
-    ``_clock`` is a test seam for the rate-limit window, handed
-    to each accepted connection.
+    unlimited); ``keepalive`` is the default opt-in TCP keepalive
+    inherited the same way (``None``/``False`` off, ``True``
+    OS-default tuning, or an ``(idle_seconds, interval_seconds,
+    probe_count)`` tuple; the listening socket itself is not
+    configured). All three are validated before any socket is
+    opened. ``_clock`` is a test seam for the rate-limit window,
+    handed to each accepted connection.
     """
     max_consecutive_rejected_frames = \
         _check_max_consecutive_rejected_frames(
@@ -1062,6 +1260,7 @@ def listen(address, backlog=16, timeout=DEFAULT_TIMEOUT_SECONDS,
     rejected_frame_rate_limit = _check_rejected_frame_rate_limit(
         rejected_frame_rate_limit
     )
+    keepalive = _check_keepalive(keepalive)
     _clock = _check_clock(_clock)
     address = _check_address(address)
     timeout = _check_timeout(timeout)
@@ -1079,5 +1278,6 @@ def listen(address, backlog=16, timeout=DEFAULT_TIMEOUT_SECONDS,
         sock, timeout=timeout,
         max_consecutive_rejected_frames=max_consecutive_rejected_frames,
         rejected_frame_rate_limit=rejected_frame_rate_limit,
+        keepalive=keepalive,
         _clock=_clock,
     )
