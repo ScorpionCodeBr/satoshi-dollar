@@ -1,7 +1,8 @@
 # Phase 1 Implementation Plan — DLC Prototype on Signet (SATD)
 
-**Status (2026-12-15): WP1–WP7 done at smaller notional; exit
-criterion 1 partially met (see §8).** WP1 environment green (tools
+**Status (2026-12-16): WP1–WP7 done; all Phase 1 exit criteria
+met. Criterion 1 was met at smaller notional on Signet and
+accepted by the owner as satisfying its intent (see §8).** WP1 environment green (tools
 installed; local node at block 0, 0 peers — structural egress block,
 chain reads/broadcast through the pinned public Signet API) and its
 acceptance met on Signet: distribution of 20,000 confirmed sats per
@@ -2200,8 +2201,17 @@ run on regtest — the Signet wallets hold roughly 18,000 sats per
 side after the live leg, three orders of magnitude short, and
 closing that gap is faucet-scale, outside this project's control.
 Whether the smaller-notional live leg satisfies the intent of
-exit criterion 1 (§8) or the canonical run remains required is
-the project owner's call, recorded here rather than decided.
+exit criterion 1 (§8) or the canonical run remains required was
+the project owner's call. **Decision (2026-12-16): the owner
+accepted the smaller-notional live leg as satisfying criterion
+1's intent** and authorized the project to continue on that
+basis. Honest record: the canonical $10,000 chain has still
+only run on regtest; no canonical-notional Signet run is
+claimed. Closing that gap literally would need faucet-scale
+test coins (11,111,111 sats per side), an external dependency
+outside this project's control; under the project's
+only-us-and-code rule it is recorded as a post-v1.0 limit, not
+a gate.
 
 ## 6. Sequencing and effort
 
@@ -2256,7 +2266,7 @@ re-verified this date: 119 root + 161 CLI + 65 oracle Python tests
 and 73 Rust tests pass, `simulate.py` exit 0, environment check
 green):
 
-1. **Partially met.** A full mint → manual roll → settle cycle
+1. **Met by owner acceptance (2026-12-16).** A full mint → manual roll → settle cycle
    executed on Signet driven by the CLI (blocks 335229/335239/
    335245, both vaults SETTLED), with on-chain splits matching the
    CET grid exactly. But at a $5 mint with manual labels, not the
@@ -2270,11 +2280,11 @@ green):
 4. **Met** (Signet test coins only; no token, no mainnet).
 5. **Met** (counts above; batch pushed and ready for review).
 
-Phase 2 therefore still waits on two things that are not code:
-the rollup decision (and the BULL2 question), which are the
-project owner's, and — unless he accepts the smaller-notional
-leg as satisfying criterion 1's intent — a canonical-notional
-Signet run that needs faucet-scale test coins.
+Phase 2 no longer waits on either: the rollup/BULL2/oracle-lag
+decisions are recorded in DECISIONS.md, and on 2026-12-16 the
+owner accepted the smaller-notional leg as satisfying
+criterion 1's intent (canonical-notional Signet remains a
+post-v1.0 limit, not a gate).
 
 **Phase 2 update 2026-12-15.** The rollup/BULL2 decisions are
 recorded in DECISIONS.md (Citrea target, BULL2 tradable from the

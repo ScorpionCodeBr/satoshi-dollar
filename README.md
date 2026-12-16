@@ -4,8 +4,8 @@
 
 1 SATD = $1.00. The BTC never leaves Bitcoin. The hedge is peer-to-peer. The rules are immutable code.
 
-> **Status: Design v0.1 — not deployed, not audited, no token exists, no real funds.**
-> This repo holds a design document and a simulation. Do not send funds to any address claiming to be SATD.
+> **Status: v1.0 design + prototypes complete — not deployed, not audited, no token exists, no real funds.**
+> Phase 1 ran end to end on Signet with test coins; Phase 2 (threshold oracle, emulated rollup engine, keeper) is local emulation. Audit, any deployment, and real funds are post-v1.0 and require a separate express decision by the owner. Do not send funds to any address claiming to be SATD.
 
 Portuguese version: [README.pt-BR.md](README.pt-BR.md) · Full design: [WHITEPAPER.md](WHITEPAPER.md) · [WHITEPAPER.pt-BR.md](WHITEPAPER.pt-BR.md)
 
@@ -88,9 +88,10 @@ It prints the settlement table ($81k / $99k / $45k / $180k / $117k), the two-leg
 | [scripts/check_signet_env.py](scripts/check_signet_env.py) | WP1 environment check: reports which Signet prerequisites are present on the machine |
 | [prototype/WP1_ENVIRONMENT.md](prototype/WP1_ENVIRONMENT.md) | WP1 preparation: environment-check result, install steps, faucet and key rules |
 | [DECISIONS.md](DECISIONS.md) | Decision record 2026-12-15: rollup, BULL2, oracle lag |
+| [OPERATIONS.md](OPERATIONS.md) | Operator runbook: component map, verified test commands, persistence/backup/restore, incident playbooks, key rules, pre-mainnet checklist (post-v1.0) |
 | [prototype/frost](prototype/frost) | Phase 2 threshold oracle prototype: FROST signing (normal 5-of-7 / stress 6-of-7 / fallback 4-of-7 tier keys), per-tier DKG with a transport/session layer (encrypted round 2 shares, coordinator that cannot decrypt them), signing-session coordinator, attestation v2 price evidence and per-tier outcome attestation (pre-funding nonce announcements, CET adaptor points, opt-in durable burn stores) both wired over authenticated channels where each signer holds only its own share (208 tests, unaudited) |
 | [prototype/keeper](prototype/keeper) | Phase 2 keeper policy prototype: threshold-tier attestation policy, stress-TWAP selection, auto-roll checks (96 tests) |
-| [prototype/engine](prototype/engine) | Phase 2 emulated rollup engine: SATD balances, tradable per-vault BULL2 series, fee splitting with fee-sink distribution of the stability fee to the hedge provider, insurance fund, haircuts, rolls, circuit breaker, and the 7-day forced-exit escape in integer cents with an auditable event log, plus a bridge that syncs Phase 1 vault records into the engine, durable single-writer persistence, and signed user intents with replay protection persisted atomically with the ledger (142 tests, emulation only, no deployment) |
+| [prototype/engine](prototype/engine) | Phase 2 emulated rollup engine: SATD balances, tradable per-vault BULL2 series, fee splitting with fee-sink distribution of the stability fee to the hedge provider, insurance fund, haircuts, rolls, circuit breaker, and the 7-day forced-exit escape in integer cents with an auditable event log, plus a bridge that syncs Phase 1 vault records into the engine, durable single-writer persistence, and signed user intents with replay protection persisted atomically with the ledger (150 tests, emulation only, no deployment) |
 | [LICENSE](LICENSE) | MIT |
 | [CONTRIBUTING.md](CONTRIBUTING.md) | How to contribute |
 | [SECURITY.md](SECURITY.md) | How to report vulnerabilities |
@@ -104,4 +105,4 @@ It prints the settlement table ($81k / $99k / $45k / $180k / $117k), the two-leg
 
 ## Disclaimer
 
-This is a design document, not an investment offer and not financial or legal advice. SATD does not exist as a deployed token. The design has not been audited. Numbers are simulations on stated assumptions, not guarantees. Never send funds to any address claiming to be SATD.
+This is a design and prototype repository, not an investment offer and not financial or legal advice. SATD does not exist as a deployed token. The design has not been audited. Numbers are simulations on stated assumptions, not guarantees. Never send funds to any address claiming to be SATD.

@@ -419,7 +419,7 @@ As médias de Monte Carlo concordam com as fórmulas fechadas dentro de 0,4 pont
 
 **Achado 3 — o limiar de abandono.** Num roll após uma perna de −30%, o HP fica com um pagamento de US$ 4.000 ou injeta US$ 6.000 para continuar. Um HP neutro a risco continua somente enquanto o P&L esperado de 1 ano de um vault novo for positivo, o que vale enquanto a deriva log do BTC ficar acima de **−33,5%/ano com a taxa de 3%** e **−36,0%/ano com o teto de 8%** (fórmula fechada μ* = 52 × (ln(1 − taxa/104) − σ²/104); o Monte Carlo confirma o intervalo: P&L médio negativo a −35%, positivo a −30%). A banda de taxa compra apenas ~2,5 pontos de tolerância de deriva. Abaixo de cerca de −34% de deriva, HPs racionais abandonam no primeiro roll de −30% — e a resposta do design é a que já está em §6.4: o vault liquida, o usuário é ressarcido integralmente, o mint pausa, o redeem continua aberto. Esse é o fallback real, não a taxa.
 
-**Achado 4 — risco de caminho: o HP precisa de bolso fundo.** A média é lisonjeira; o caminho é brutal. Mesmo num ano parado, **34,9%** dos HPs em algum momento perdem mais do que seus US$ 10.000 iniciais (P&L acumulado abaixo de −US$ 10.000), o percentil 10 do ano é **−136,4%**, e os top-ups brutos são em média **430% do capital inicial** (US$ 43.000 num vault de US$ 10.000) ao longo de 52 rolls. O HP típico precisa ter cerca de **US$ 6.600 de capital de reserva** (mediana do capital extra de pico) além do lock inicial pronto para injetar no pior ponto do ano — US$ 8.600 em média. Um HP pequeno com exatamente US$ 10.000 e sem reserva é eliminado pelo caminho, não pela expectativa. O recrutamento de HPs é, portanto, um problema de *capital*, não de taxa: o design precisa de HPs com reservas, ou de um mercado BULL2 que espalhe a posição entre muitos detentores (uma decisão aberta, §13).
+**Achado 4 — risco de caminho: o HP precisa de bolso fundo.** A média é lisonjeira; o caminho é brutal. Mesmo num ano parado, **34,9%** dos HPs em algum momento perdem mais do que seus US$ 10.000 iniciais (P&L acumulado abaixo de −US$ 10.000), o percentil 10 do ano é **−136,4%**, e os top-ups brutos são em média **430% do capital inicial** (US$ 43.000 num vault de US$ 10.000) ao longo de 52 rolls. O HP típico precisa ter cerca de **US$ 6.600 de capital de reserva** (mediana do capital extra de pico) além do lock inicial pronto para injetar no pior ponto do ano — US$ 8.600 em média. Um HP pequeno com exatamente US$ 10.000 e sem reserva é eliminado pelo caminho, não pela expectativa. O recrutamento de HPs é, portanto, um problema de *capital*, não de taxa: o design precisa de HPs com reservas, ou de um mercado BULL2 que espalhe a posição entre muitos detentores (decidido em 2026-12-15: BULL2 negociável, §13).
 
 Rode `python3 simulate.py` para reproduzir esta tabela, ou `python3 -m unittest discover -s tests -v` para a suíte completa de testes (119 testes).
 
@@ -517,17 +517,38 @@ Execute `python3 simulate.py` para reproduzir esta tabela, ou `python3 -m unitte
 
 - **Fase 0 — Spec + simulação (agora):** este whitepaper + `simulate.py`. Sem fundos, sem testnet.
 - **Fase 1 — Protótipo DLC na Signet:** DLC com oráculo único, roll manual, 1 vault, sem valor real. Provar a matemática de pagamento na testnet do Bitcoin. As interfaces estão definidas em [DLC_ORACLE_SPEC.md](DLC_ORACLE_SPEC.md) (em inglês; termos do vault, CETs, formato de atestação do oráculo, motor do rollup, subconjunto da Fase 1 na §10); a sequência de construção está em [PHASE1_PLAN.md](PHASE1_PLAN.md) (em inglês; pacotes de trabalho WP1–WP7, testes de aceitação, critérios de saída).
-- **Fase 2 — Oráculo com limiar + testnet do rollup:** oráculo FROST 5-de-7, auto-roll, mint/redeem na testnet de um ZK rollup. Regra de defasagem do oráculo decidida a partir das opções quantificadas de §5.4. Calibração da taxa do HP decidida a partir de §7.5: a banda de 1–8% não segura HPs num bear profundo, então a Fase 2 decide se alarga a banda, recruta HPs com reservas, ou aceita pausas de mint em anos de bear (a negociabilidade do BULL2 continua sendo decisão do responsável pelo projeto, §13). Testnet pública, bug bounty.
+- **Fase 2 — Oráculo com limiar + testnet do rollup:** oráculo FROST 5-de-7, auto-roll, mint/redeem na testnet de um ZK rollup. Regra de defasagem do oráculo decidida a partir das opções quantificadas de §5.4. Calibração da taxa do HP decidida a partir de §7.5: a banda de 1–8% não segura HPs num bear profundo, então a Fase 2 decide se alarga a banda, recruta HPs com reservas, ou aceita pausas de mint em anos de bear (negociabilidade do BULL2 decidida em 2026-12-15: negociável a partir do deploy da Fase 2, DECISIONS.md §2). Testnet pública, bug bounty.
 - **Fase 3 — Auditoria + mainnet guardada:** 2 auditorias independentes + verificação formal da fórmula de pagamento. Teto de oferta de US$ 100.000 em código imutável. BTC real, usuários reais, limitado. O fundo de seguro é constituído até a sua meta de 10,5% antes de o teto subir acima de US$ 100.000 (§8.1).
 - **Fase 4 — Escalar só com evidência:** 6 meses sem saque do fundo de seguro e sem depeg >1% por >1 hora → teto de US$ 1.000.000. Mais 6 meses limpos → teto de US$ 10.000.000. Qualquer saque do seguro pausa a escala até um post-mortem público.
 - **Fase 5 — Sem nova escala sem uma segunda auditoria** após qualquer mudança material no conjunto de oráculos, no rollup ou na biblioteca DLC.
 
-## 13. Decisões em aberto (para o responsável pelo projeto)
+## 13. Decisões (registradas; antes em aberto)
 
-1. **Nome / ticker:** SATD é o nome de trabalho. Alternativas: DLUSD, Satoshi Dollar.
-2. **Escolha do rollup:** Alpen Strata vs Citrea vs um rollup BitVM2 próprio. Alpen está mais próximo do design do BTD; Citrea está há mais tempo em testnet. Essa escolha decide a prova da ponte, e não a matemática do DLC.
-3. **Token do HP:** o BULL2 deve ser um token negociável (como um ETF comprado 2x) ou só contabilidade interna? Negociável traz mais liquidez de HP, mas também um segundo token para manter.
-4. **Construir ou publicar primeiro como proposta?** O padrão do BTCDOWN foi: whitepaper + código em público, convidando contribuidores. O mesmo padrão serve aqui, mas com tetos em fases e auditorias antes de qualquer BTC real.
+Decididas em 2026-12-15 e registradas em
+[DECISIONS.md](DECISIONS.md); cada uma é reversível pelo
+responsável pelo projeto antes do deploy da Fase 2, e nenhuma
+delas faz deploy de nada nem toca fundos reais:
+
+1. **Nome / ticker:** Satoshi Dollar (SATD) é o nome em uso.
+2. **Escolha do rollup: Citrea** como alvo da Fase 2 (Alpen
+   Strata como reserva; rollup BitVM2 próprio rejeitado). Isso
+   decide a prova da ponte, e não a matemática do DLC. Os
+   gatilhos de reavaliação estão em DECISIONS.md §1.
+3. **Token do HP: o BULL2 é negociável** a partir do deploy da
+   Fase 2 (a Fase 1 segue só contabilidade), sob as restrições
+   de DECISIONS.md §2 — a transferência nunca move as obrigações
+   de contraparte do DLC, e ele nunca deve ser vendido como
+   produto de rendimento.
+4. **Defasagem do oráculo:** TWAP de 15 minutos em horas de
+   estresse (DECISIONS.md §3).
+5. **Construir em público:** whitepaper + código publicados,
+   contribuidores convidados, com tetos em fases e auditorias
+   antes de qualquer BTC real.
+6. **Critério 1 da Fase 1:** a perna ao vivo em notional menor
+   no Signet foi aceita pelo responsável em 2026-12-16 como
+   satisfazendo a intenção do critério (DECISIONS.md §4); a
+   corrida em notional canônico no Signet é limite pós-v1.0
+   registrado, não trava.
 
 ---
 

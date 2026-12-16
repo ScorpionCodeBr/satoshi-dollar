@@ -921,9 +921,10 @@ prototype/
   clean, every txid and split in `RUNBOOK.md` §5. The canonical
   $10,000 §8 chain remains regtest-only: it needs 11,111,111
   sats per side against roughly 18,000 held. Phase 1 exit
-  criteria are assessed in `PHASE1_PLAN.md` §8 — criterion 1
-  partially met at the smaller notional; Phase 2 waits on the
-  owner's rollup/BULL2 decisions. 161 CLI + 66 oracle + 119 root
+  criteria are assessed in `PHASE1_PLAN.md` §8 — all met,
+  criterion 1 by the owner's 2026-12-16 acceptance of the
+  smaller-notional leg (DECISIONS.md §4); rollup/BULL2/oracle-lag
+  decisions recorded in DECISIONS.md. 161 CLI + 66 oracle + 119 root
   Python tests and 74 Rust tests pass, `simulate.py` exit 0.
 - **Oracle nonce-equals-key refusal: done 2026-12-15.** Premise
   finding: the Python oracle accepted an event nonce point equal

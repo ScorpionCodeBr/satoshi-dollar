@@ -6,6 +6,17 @@ contract exists, and no real funds have ever been involved. Dates
 are commit dates; details live in the linked documents and in git
 history.
 
+## 2026-12-16 — v1.0 closed (design + prototypes)
+
+- Owner accepted the smaller-notional Signet leg as satisfying
+  Phase 1 exit criterion 1's intent (DECISIONS.md §4); canonical
+  $10,000 chain remains regtest-only, a recorded post-v1.0 limit.
+- Docs brought to the same reality: README status/counts,
+  whitepaper §13 decisions (EN+PT) no longer list decided
+  questions as open, docs checker green.
+- Post-v1.0 limits unchanged: no audit, no deployment, no token,
+  no real funds; mainnet only with a separate express decision.
+
 ## 2026-12-15 — Phase 2 prototypes wired end to end (emulated)
 
 - Decisions recorded in `DECISIONS.md`: Citrea as the Phase 2

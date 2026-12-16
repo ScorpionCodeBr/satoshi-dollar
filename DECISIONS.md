@@ -139,3 +139,21 @@ staleness (spec §5.6) — the decision shrinks the staleness loss,
 it does not insure it. The 10-minute attestation freshness bound
 stays. Settlement still happens at the attested price; no rule
 here lets anyone settle at a price the oracle set did not sign.
+
+## 4. Phase 1 criterion 1: smaller-notional acceptance (2026-12-16)
+
+**Decision.** The owner accepted the complete smaller-notional
+($5 mint) Signet live leg — funding, manual roll, successor
+settle, both vaults SETTLED, on-chain splits matching the CET
+grid exactly (PHASE1_PLAN.md §8) — as satisfying the intent of
+Phase 1 exit criterion 1, and authorized the project to
+continue on that basis.
+
+**Honest limit.** The canonical $10,000 chain (11,111,111 sats
+per side) has run only on regtest; no canonical-notional Signet
+run is claimed anywhere in this repository. Obtaining that
+volume of test coins is faucet-scale and outside the project's
+control, so under the only-us-and-code rule it is a recorded
+post-v1.0 limit, not a gate. If faucet coins ever arrive at
+that scale, running the canonical chain remains welcome
+evidence, not a debt.

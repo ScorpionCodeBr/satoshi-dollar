@@ -4,9 +4,10 @@ Step-by-step procedure to repeat the Phase 1 acceptance work: one DLC
 vault, one oracle, manual roll, no real value. Written so a builder who
 did not write the code can repeat it from this file alone.
 
-**Status 2026-12-15:** WP1–WP7 are done at the smaller notional the
-faucet balances allow; the Phase 1 exit checklist is §9 (criterion 1
-partially met — canonical-notional chain regtest-only). WP5 ran
+**Status 2026-12-16:** WP1–WP7 are done; the Phase 1 exit checklist
+is §9 — all criteria met, criterion 1 by the owner's recorded
+acceptance of the smaller-notional leg (DECISIONS.md §4;
+canonical-notional chain regtest-only, a post-v1.0 limit). WP5 ran
 2026-12-14/15: both wallets hold 20,000 confirmed
 Signet sats each (distribution tx
 `ae84d4d20491b1736d1bd938610ab491ffc6730b59edce96a423ae98e384fccf`,
@@ -765,9 +766,9 @@ What changes, and exactly which files it touches:
   below about −34% drift/yr). Phase 2 must widen the band, recruit
   reserve-backed HPs, or accept mint pauses in bear years. The Signet
   run cannot test this: its single HP is the team.
-- The rollup/BULL2 decisions are recorded (`../DECISIONS.md`); the
-  remaining Phase 1 exit question is criterion 1 at canonical
-  notional (§9 below, PHASE1_PLAN.md §8).
+- The rollup/BULL2 decisions are recorded (`../DECISIONS.md`), and
+  criterion 1 was closed by the owner's acceptance on 2026-12-16
+  (§9 below, PHASE1_PLAN.md §8, DECISIONS.md §4).
 
 ## 8. Incident notes
 
@@ -932,18 +933,21 @@ not adapt.
 ## 9. Phase 1 exit-criteria checklist
 
 Criteria are PHASE1_PLAN.md §8 (from spec §10). Verdicts are as of
-2026-12-15, after the WP5 live leg; each names its evidence. A
+2026-12-16, after the WP5 live leg and the owner's criterion-1
+acceptance; each names its evidence. A
 criterion is marked met only where the evidence is in the repo.
 
 | # | Criterion | Verdict | Evidence |
 |---|---|---|---|
-| 1 | Full mint → settle → roll cycle on Signet, CLI-driven, §8 test vectors reproduced on-chain within 1 satoshi | **Partially met** | Mint → manual roll → settle executed on Signet (blocks 335229/335239/335245, both vaults SETTLED, §5.1) with on-chain splits matching the CET grid exactly — but at a $5 mint with manual labels. The canonical $10,000 §8 rows are reproduced within 1 satoshi offline (`simulate.py`, §2 table) and on regtest (`prototype/regtest/rehearse_wp5.py`), not on Signet. Literal closure needs 11,111,111 sats/side of Signet coins (faucet-scale, §8.1), or the project owner's acceptance that the smaller-notional leg satisfies the criterion's intent — recorded as his call in PHASE1_PLAN.md WP7/§8, not decided here |
+| 1 | Full mint → settle → roll cycle on Signet, CLI-driven, §8 test vectors reproduced on-chain within 1 satoshi | **Met by owner acceptance (2026-12-16)** | Mint → manual roll → settle executed on Signet (blocks 335229/335239/335245, both vaults SETTLED, §5.1) with on-chain splits matching the CET grid exactly — but at a $5 mint with manual labels. The canonical $10,000 §8 rows are reproduced within 1 satoshi offline (`simulate.py`, §2 table) and on regtest (`prototype/regtest/rehearse_wp5.py`), not on Signet. Literal canonical closure would need 11,111,111 sats/side of Signet coins (faucet-scale, §8.1); on 2026-12-16 the owner accepted the smaller-notional leg as satisfying the criterion's intent (DECISIONS.md §4). No canonical-notional Signet run is claimed |
 | 2 | Insurance-fund draw demonstrated on a simulated gap crash, fund payment and haircut recorded | **Met** | WP6 (§4): $42,750 → fund pays 1,166,667 sats, remainder 3,136 sats, `haircut_bps` 2, vault `DEFAULTED`; $40,000 / $30,000 rows 645 / 2,984 bps; guards tested (settlement attestation cannot default, tampered attestation rejected, state unchanged on rejection) |
 | 3 | RUNBOOK.md lets an independent builder repeat the acceptance run | **Met** | This file: prerequisites and environment check (§1), suite commands with expected results (§2), oracle procedure (§3), deterministic offline walkthrough (§4), Signet procedure with the actual txids/splits and verification commands (§5–§5.1), failure/recovery (§8), limitations and handover (§6–§7) |
 | 4 | No real BTC moved; no mainnet transaction; no token created | **Met** | Signet test coins only at every step (§5.1 record); local ledger accounting only, holds no BTC (§6); BULL2 exists only as a Phase 2 decision (`../DECISIONS.md`) |
-| 5 | All code and docs in the repo, tests pass, batch ready for review; Phase 2 only after criteria met and rollup decision made | **Met, with criterion 1's caveat** | Test suites and counts in §2 (re-verify before relying on them); rollup/BULL2 decisions recorded in `../DECISIONS.md` (Citrea target, BULL2 tradable from Phase 2 deployment). Phase 2 prototyping has begun locally (threshold oracle, PHASE1_PLAN.md §8 update) — nothing deployed, no token, no real funds; the canonical-notional Signet leg remains the open Phase 1 item |
+| 5 | All code and docs in the repo, tests pass, batch ready for review; Phase 2 only after criteria met and rollup decision made | **Met** | Test suites and counts in §2 (re-verify before relying on them); rollup/BULL2 decisions recorded in `../DECISIONS.md` (Citrea target, BULL2 tradable from Phase 2 deployment). Phase 2 prototyping has begun locally (threshold oracle, PHASE1_PLAN.md §8 update) — nothing deployed, no token, no real funds; canonical-notional Signet is a recorded post-v1.0 limit |
 
-Remaining Phase 1 gap, stated plainly: criterion 1 at canonical
-notional. Everything else in WP1–WP7 is done and evidenced above;
-closing the gap needs faucet-scale Signet coins or the project
-owner's recorded acceptance of the smaller-notional leg.
+Phase 1 is closed. The one honest limit, stated plainly: the
+canonical-notional chain ran only on regtest. On 2026-12-16 the
+owner accepted the smaller-notional Signet leg as satisfying
+criterion 1's intent (DECISIONS.md §4); a canonical Signet run
+would need faucet-scale test coins and is a post-v1.0 limit, not
+a gate.

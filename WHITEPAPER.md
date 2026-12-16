@@ -419,7 +419,7 @@ Monte Carlo means agree with the closed forms within 0.4 points (HP mean ex-fee 
 
 **Finding 3 — the walk-away threshold.** At a roll after a −30% leg, the HP keeps a US$ 4,000 payout or injects US$ 6,000 to continue. A risk-neutral HP continues only while the expected 1-year P&L of a fresh vault is positive, which holds while BTC's log drift stays above **−33.5%/yr at the 3% fee** and **−36.0%/yr at the 8% cap** (closed form μ* = 52 × (ln(1 − fee/104) − σ²/104); the Monte Carlo brackets it: mean P&L negative at −35%, positive at −30%). The fee band buys only ~2.5 points of drift tolerance. Below about −34% drift, rational HPs walk at the first −30% roll — and the design's answer is the one already in §6.4: the vault settles, the user is made whole, mint pauses, redeem stays open. That is the real fallback, not the fee.
 
-**Finding 4 — path risk: the HP needs deep pockets.** The mean is flattering; the path is brutal. Even in a flat year, **34.9%** of HPs at some point lose more than their entire initial US$ 10,000 (cumulative P&L below −US$ 10,000), the 10th percentile year is **−136.4%**, and gross top-ups average **430% of initial capital** (US$ 43,000 on a US$ 10,000 vault) over 52 rolls. The typical HP must have about **US$ 6,600 of spare capital** (median peak extra capital) beyond its initial lock ready to inject at the worst point of the year — US$ 8,600 on average. A small HP with exactly US$ 10,000 and no reserve gets stopped out by the path, not by the expectation. HP recruitment is therefore a *capital* problem, not a fee problem: the design needs HPs with reserves, or a BULL2 market that spreads the position across many holders (an open decision, §13).
+**Finding 4 — path risk: the HP needs deep pockets.** The mean is flattering; the path is brutal. Even in a flat year, **34.9%** of HPs at some point lose more than their entire initial US$ 10,000 (cumulative P&L below −US$ 10,000), the 10th percentile year is **−136.4%**, and gross top-ups average **430% of initial capital** (US$ 43,000 on a US$ 10,000 vault) over 52 rolls. The typical HP must have about **US$ 6,600 of spare capital** (median peak extra capital) beyond its initial lock ready to inject at the worst point of the year — US$ 8,600 on average. A small HP with exactly US$ 10,000 and no reserve gets stopped out by the path, not by the expectation. HP recruitment is therefore a *capital* problem, not a fee problem: the design needs HPs with reserves, or a BULL2 market that spreads the position across many holders (decided 2026-12-15: BULL2 tradable, §13).
 
 Run `python3 simulate.py` to reproduce this table, or `python3 -m unittest discover -s tests -v` for the full test suite (119 tests).
 
@@ -517,17 +517,33 @@ Run `python3 simulate.py` to reproduce this table, or `python3 -m unittest disco
 
 - **Phase 0 — Spec + simulation (now):** this whitepaper + `simulate.py`. No funds, no testnet.
 - **Phase 1 — DLC prototype on Signet:** single-oracle DLC, manual roll, 1 vault, no real value. Prove the payout math on Bitcoin testnet. Interfaces are pinned in [DLC_ORACLE_SPEC.md](DLC_ORACLE_SPEC.md) (vault terms, CETs, oracle attestation format, rollup engine, Phase 1 subset in §10); the build sequence is in [PHASE1_PLAN.md](PHASE1_PLAN.md) (work packages WP1–WP7, acceptance tests, exit criteria).
-- **Phase 2 — Threshold oracle + rollup testnet:** 5-of-7 FROST oracle, auto-roll, mint/redeem on a ZK rollup testnet. Oracle staleness rule decided from the §5.4 quantified options. HP fee calibration decided from §7.5: the 1–8% band does not hold HPs in a deep bear, so Phase 2 decides whether to widen the band, recruit reserve-backed HPs, or accept mint pauses in bear years (BULL2 tradability stays the project owner's decision, §13). Public testnet, bug bounty.
+- **Phase 2 — Threshold oracle + rollup testnet:** 5-of-7 FROST oracle, auto-roll, mint/redeem on a ZK rollup testnet. Oracle staleness rule decided from the §5.4 quantified options. HP fee calibration decided from §7.5: the 1–8% band does not hold HPs in a deep bear, so Phase 2 decides whether to widen the band, recruit reserve-backed HPs, or accept mint pauses in bear years (BULL2 tradability decided 2026-12-15: tradable from Phase 2 deployment, DECISIONS.md §2). Public testnet, bug bounty.
 - **Phase 3 — Audit + guarded mainnet:** 2 independent audits + formal verification of the payout formula. Supply cap US$ 100,000 in immutable code. Real BTC, real users, limited. The insurance fund is seeded to its 10.5% target before the cap rises above US$ 100,000 (§8.1).
 - **Phase 4 — Scale only on evidence:** 6 months with no insurance-fund draw and no depeg >1% for >1 hour → cap US$ 1,000,000. Another 6 months clean → cap US$ 10,000,000. Any insurance draw pauses scaling until a public post-mortem.
 - **Phase 5 — No further scaling without a second audit** after any material change to oracle set, rollup, or DLC library.
 
-## 13. Open decisions (for the project owner)
+## 13. Decisions (recorded; formerly open)
 
-1. **Name / ticker:** SATD is the working name. Alternatives: DLUSD, Satoshi Dollar.
-2. **Rollup choice:** Alpen Strata vs Citrea vs a custom BitVM2 rollup. Alpen is closest to the BTD design; Citrea is live on testnet longer. This choice decides the bridge proof, not the DLC math.
-3. **HP token:** should BULL2 be a tradable token (like a 2x long ETF) or internal accounting only? Tradable brings more HP liquidity, but also a second token to maintain.
-4. **Build or publish as a proposal first?** The BTCDOWN pattern was: whitepaper + code in public, invite contributors. The same pattern fits here, but with phased caps and audits before any real BTC.
+Decided 2026-12-15 and recorded in [DECISIONS.md](DECISIONS.md);
+each is reversible by the owner before Phase 2 deployment, and
+none of them deploys anything or touches real funds:
+
+1. **Name / ticker:** Satoshi Dollar (SATD) is the name in use.
+2. **Rollup choice: Citrea** as the Phase 2 target (Alpen Strata
+   fallback; custom BitVM2 rollup rejected). This decides the
+   bridge proof, not the DLC math. Re-evaluation gates are in
+   DECISIONS.md §1.
+3. **HP token: BULL2 is tradable** from the Phase 2 deployment
+   (Phase 1 stays accounting-only), under the constraints in
+   DECISIONS.md §2 — transfer never moves DLC counterparty
+   obligations, and it must never be marketed as a yield product.
+4. **Oracle lag:** 15-minute TWAP in stress hours (DECISIONS.md §3).
+5. **Build in public:** whitepaper + code published, contributors
+   invited, with phased caps and audits before any real BTC.
+6. **Phase 1 criterion 1:** the smaller-notional Signet leg was
+   accepted by the owner on 2026-12-16 as satisfying its intent
+   (DECISIONS.md §4); the canonical-notional Signet run is a
+   recorded post-v1.0 limit, not a gate.
 
 ---
 
