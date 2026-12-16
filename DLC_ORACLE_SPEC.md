@@ -612,8 +612,12 @@ witnesses; that the oracle attested the CET's step remains the
   separately kept monotonic anchor attached, persist before
   taking effect with rollback/fork detection and peer chain
   recovery, every application adapter running on that durable
-  endpoint; but a compromised identity key is that participant
-  until a rotation is adopted, and provisioning, revocation,
+  endpoint under an enforced in-process one-live-adapter claim
+  (released by the adapter's `close()` or by dropping it;
+  another process sharing the durable store/anchor files is
+  not excluded by the claim); but a compromised identity key
+  is that participant until a rotation is adopted, and
+  provisioning, revocation,
   and agreement on the current rotation chain are deployment
   work); both coordinators remain
   single points
@@ -962,7 +966,8 @@ provisioning/revocation and agreement on the current rotation
 chain are deployment work, rotation certificates being adopted
 by endpoints only between sessions and persisted durably with
 anchor-guarded rollback detection when the endpoint opts in,
-the adapters running on that durable endpoint, the coordinator
+the adapters running on that durable endpoint under an
+enforced in-process one-live-adapter claim, the coordinator
 is liveness only); burns are durable only via the
 opt-in store above; the signing request carries the policy inputs
 each participant verifies evidence against, which a deployment

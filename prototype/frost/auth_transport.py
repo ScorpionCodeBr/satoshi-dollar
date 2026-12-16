@@ -181,8 +181,15 @@ instead of assumed:
   quarantined endpoint refuses adapter construction immediately;
   ``endpoint=None`` (the default) builds a fresh in-memory
   endpoint, exactly as before. One live adapter per endpoint at
-  a time is the caller's discipline, and rotation adoption still
-  refuses while an adapter's channels/handshakes are live.
+  a time is enforced by an in-process endpoint claim taken at
+  adapter construction (a second adapter on the same endpoint
+  refuses while the first is live; ``close()`` or dropping the
+  adapter releases the claim), and rotation adoption / chain
+  import refuse while a claim is live, even before any
+  handshake, as they already did while channels/handshakes are
+  live. The claim does not exclude another process sharing the
+  same durable store/anchor files; that remains deployment
+  work.
 
 Honest limits: this is a custom, unaudited crypto composition
 (ephemeral secp256k1 ECDH reusing ``frost.bip340`` point arithmetic,
@@ -947,6 +954,22 @@ class AuthEndpoint:
     pinned successor roster without its chain refuses an anchor
     rather than guessing. Without an anchor, behavior is
     exactly as before.
+
+    One live application adapter per endpoint is enforced, not
+    caller discipline: constructing an adapter (signing, DKG,
+    evidence, outcome, reshare) claims this endpoint for that
+    adapter's lifetime, a second adapter construction on the
+    same endpoint refuses while the first is live, and rotation
+    adoption / chain import refuse while a claim is live -- even
+    before the adapter starts a handshake -- because the
+    adapter's session state was derived from the roster it was
+    constructed under. The claim ends when the adapter's
+    ``close()`` is called or the adapter is dropped and
+    collected (the endpoint holds only a weak reference to it;
+    ``adapter_claim_live`` reports whether a claim is held).
+    The claim is in-process only: it does not exclude another
+    process sharing the same durable store/anchor files; that
+    remains deployment work.
     """
 
     def __init__(self, identity, roster, roster_epoch=0,
@@ -1095,6 +1118,16 @@ class AuthEndpoint:
         # a live one is held by its caller and stays visible here.
         self._handshakes = weakref.WeakSet()
         self._channels = weakref.WeakSet()
+        # The one live application adapter claiming this endpoint
+        # (weak reference plus its claim token), or None. Weak
+        # for the same reason as the registries above: a dropped
+        # adapter cannot be used, so its claim must not block the
+        # next session or a rotation forever. The token makes
+        # release exact: only the claiming adapter's close() can
+        # release, and a stale close() can never release a
+        # successor adapter's claim.
+        self._adapter_ref = None
+        self._adapter_claim_token = None
 
     @property
     def participant_id(self):
@@ -1135,6 +1168,19 @@ class AuthEndpoint:
         Always False without an anchor.
         """
         return self._roster_recovery_required
+
+    @property
+    def adapter_claim_live(self):
+        """True while a live application adapter claims this endpoint.
+
+        The claim is taken at adapter construction (after the
+        endpoint/identity/roster validation) and ends at the
+        adapter's ``close()`` or when the adapter is dropped and
+        collected. While it is live, constructing another
+        adapter on this endpoint and adopting a roster rotation
+        or importing a certificate chain all refuse.
+        """
+        return self._live_adapter() is not None
 
     @staticmethod
     def _chain_digest_of(genesis_roster, certificates):
@@ -1256,6 +1302,69 @@ class AuthEndpoint:
         self._channels.add(channel)
         return channel
 
+    def _live_adapter(self):
+        """The claiming adapter if still alive, else None.
+
+        A dropped/collected adapter's claim dies with it; the
+        stale reference and token are cleared here so the next
+        claim starts clean.
+        """
+        if self._adapter_ref is None:
+            return None
+        adapter = self._adapter_ref()
+        if adapter is None:
+            self._adapter_ref = None
+            self._adapter_claim_token = None
+        return adapter
+
+    def _claim_adapter(self, adapter):
+        """Claim this endpoint for ``adapter``; return the token.
+
+        Refuses, naming the live adapter's type, while another
+        adapter holds the claim. Callers validate identity,
+        roster, and quarantine first, so a refused construction
+        never takes or steals a claim.
+        """
+        live = self._live_adapter()
+        if live is not None:
+            raise AuthTransportError(
+                "endpoint already has a live adapter "
+                f"({type(live).__name__}); one live adapter per "
+                "endpoint at a time is enforced -- close() or "
+                "drop the live adapter before constructing "
+                "another session on this endpoint"
+            )
+        token = object()
+        self._adapter_ref = weakref.ref(adapter)
+        self._adapter_claim_token = token
+        return token
+
+    def _release_adapter_claim(self, token):
+        """Release the claim held under ``token``; else a no-op.
+
+        Token-checked and idempotent: releasing twice, or a
+        stale adapter closing after a successor has claimed the
+        endpoint, changes nothing and can never release the
+        successor's claim.
+        """
+        if token is not None and token is self._adapter_claim_token:
+            self._adapter_ref = None
+            self._adapter_claim_token = None
+
+    def _refuse_if_adapter_claimed(self, action):
+        live = self._live_adapter()
+        if live is not None:
+            raise AuthTransportError(
+                f"{action} refused while an adapter session "
+                f"({type(live).__name__}) is live on this "
+                "endpoint, even before any handshake: the "
+                "adapter's session state was derived from the "
+                "roster it was constructed under, so adopting "
+                "a rotation under it would split session state "
+                "from handshake state; close() or drop the "
+                "adapter first, then adopt between sessions"
+            )
+
     def _has_active_session(self):
         if any(
             handshake._state
@@ -1282,8 +1391,13 @@ class AuthEndpoint:
         flight, or any channel it established is still open, this
         raises ``AuthTransportError`` and changes nothing -- close
         the channels (and let in-flight attempts finish or fail)
-        first. Handshakes/channels created outside this endpoint
-        are not tracked and cannot be gated here; serializing
+        first. A live application adapter claiming this endpoint
+        (see the class docstring) also refuses adoption, even
+        before it starts a handshake, since its session state was
+        derived from the roster it was constructed under:
+        ``close()`` or drop the adapter first.
+        Handshakes/channels created outside this endpoint are not
+        tracked and cannot be gated here; serializing
         adoption against the deployment's own session management
         remains the caller's duty.
 
@@ -1355,6 +1469,7 @@ class AuthEndpoint:
                 "flight or a channel established by this endpoint "
                 "is open; adopt rotations only between sessions"
             )
+        self._refuse_if_adapter_claimed("roster rotation adoption")
         successor, new_epoch = apply_rotation(
             self._roster, self._roster_epoch, certificate
         )
@@ -1483,7 +1598,11 @@ class AuthEndpoint:
         persisted), so a partial recovery that still revives a
         retired key is refused whole. Like single-certificate
         adoption, import is only between sessions: an in-flight
-        handshake or open channel refuses with no state change.
+        handshake or open channel refuses with no state change,
+        and so does a live application adapter claiming this
+        endpoint (even before any handshake; ``close()`` or drop
+        it first) -- recovery included, since the adapter's
+        session state was derived from the pre-import roster.
 
         If the imported roster pins a different key for this
         endpoint than its current identity (its own rotation is
@@ -1528,6 +1647,7 @@ class AuthEndpoint:
                 "is in flight or a channel established by this "
                 "endpoint is open; import only between sessions"
             )
+        self._refuse_if_adapter_claimed("roster chain import")
         if self._genesis_roster is None or self._certificates is None:
             raise AuthTransportError(
                 "this endpoint does not hold its genesis roster "
@@ -2179,22 +2299,44 @@ class EmulatedRelay:
 # ---------------------------------------------------------------------------
 
 
-def _adapter_endpoint(identity, roster, endpoint):
-    """The endpoint one adapter session runs on, validated.
+def _adapter_endpoint(identity, roster, endpoint, owner):
+    """The endpoint one adapter session runs on, validated + claimed.
+
+    Returns ``(endpoint, claim_token)``; the adapter stores both
+    and its ``close()`` releases the claim by token (see
+    ``_EndpointClaimedAdapter``).
 
     ``endpoint=None`` builds a fresh in-memory
     ``AuthEndpoint(identity, roster)`` -- exactly the historical
-    adapter behavior. A supplied ``endpoint`` is the caller's
-    durable identity: the adapter uses that object itself, so its
-    roster-state store, monotonic anchor, adopted rotation
-    certificates, quarantine state, and ephemeral-reuse tracking
-    are the ones the session actually runs under, and the caller
-    reuses it sequentially across sessions (one live adapter per
-    endpoint at a time is the caller's discipline; rotation
-    adoption still refuses while an adapter's channels or
-    handshakes are live, per ``AuthEndpoint``).
+    adapter behavior -- and the adapter claims that fresh
+    endpoint too, so the claim rule is uniform (harmless: nobody
+    else holds a fresh endpoint, and two ``endpoint=None``
+    adapters each claim their own). A supplied ``endpoint`` is
+    the caller's durable identity: the adapter uses that object
+    itself, so its roster-state store, monotonic anchor,
+    adopted rotation certificates, quarantine state, and
+    ephemeral-reuse tracking are the ones the session actually
+    runs under, and the caller reuses it sequentially across
+    sessions.
 
-    A supplied endpoint must be an ``AuthEndpoint`` whose
+    One live adapter per endpoint at a time is enforced by the
+    endpoint claim, not caller discipline: constructing an
+    adapter claims the endpoint for ``owner`` (the adapter
+    itself), and a second construction on the same endpoint
+    refuses, naming the live adapter's type, until the first
+    adapter's ``close()`` is called or it is dropped and
+    collected. The claim is in-process only; it does not
+    exclude another process sharing the same durable
+    store/anchor files.
+
+    Validation order is deliberate: identity/roster type,
+    endpoint type, participant id, identity key, roster digest,
+    and quarantine all refuse *before* the claim is taken, so a
+    refused construction never takes or steals a claim, and the
+    claim is taken here -- before any session preparation,
+    nonce generation, or burn-store attachment in the caller --
+    so a claim refusal also has no session side effects. A
+    supplied endpoint must be an ``AuthEndpoint`` whose
     participant id and identity public key equal ``identity``'s
     and whose pinned roster digest equals ``roster``'s: session
     preparation derives state from the ``roster`` argument, so a
@@ -2205,13 +2347,21 @@ def _adapter_endpoint(identity, roster, endpoint):
     any session preparation or side effect: recover it with
     ``import_roster_chain`` first. Garbage ``identity``/``roster``
     values raise ``AuthTransportError``, never ``AttributeError``.
+
+    If the adapter's ``__init__`` raises after claiming (a
+    participant-id mismatch against its session object, session
+    preparation failure), the partially constructed adapter is
+    unreachable once the exception propagates, so the endpoint's
+    weak reference clears and the claim dies with it -- no live
+    object can leak a claim.
     """
     if not isinstance(identity, Identity):
         raise AuthTransportError("identity must be an Identity value")
     if not isinstance(roster, Roster):
         raise AuthTransportError("roster must be a Roster value")
     if endpoint is None:
-        return AuthEndpoint(identity, roster)
+        endpoint = AuthEndpoint(identity, roster)
+        return endpoint, endpoint._claim_adapter(owner)
     if not isinstance(endpoint, AuthEndpoint):
         raise AuthTransportError(
             "endpoint must be an AuthEndpoint value (or None for "
@@ -2246,7 +2396,41 @@ def _adapter_endpoint(identity, roster, endpoint):
             "construct an adapter on it -- import the current "
             "certificate chain with import_roster_chain first"
         )
-    return endpoint
+    return endpoint, endpoint._claim_adapter(owner)
+
+
+class _EndpointClaimedAdapter:
+    """Base for adapters holding one endpoint claim; ``close()``.
+
+    Every application adapter claims its endpoint at
+    construction (``_adapter_endpoint``) and stores the endpoint
+    as ``_endpoint`` and the claim token as
+    ``_endpoint_claim_token``. ``close()`` releases that claim --
+    token-checked and idempotent -- so the next session may be
+    constructed on the endpoint and rotation adoption / chain
+    import may proceed. Dropping the adapter releases the claim
+    the same way once it is collected (the endpoint holds only a
+    weak reference).
+
+    Honest semantics: ``close()`` ends only the claim. It does
+    not close channels or handshakes (their existing close
+    semantics are unchanged, and an open channel still refuses
+    rotation adoption until closed), and using an adapter after
+    ``close()`` is caller error -- the endpoint may already be
+    claimed by the next session or rotated under it.
+    """
+
+    def close(self):
+        """Release this adapter's endpoint claim (idempotent).
+
+        Does not close channels; using the adapter afterwards
+        is caller error. See the class docstring.
+        """
+        endpoint = getattr(self, "_endpoint", None)
+        if endpoint is not None:
+            endpoint._release_adapter_claim(
+                getattr(self, "_endpoint_claim_token", None)
+            )
 
 
 # ---------------------------------------------------------------------------
@@ -2254,7 +2438,7 @@ def _adapter_endpoint(identity, roster, endpoint):
 # ---------------------------------------------------------------------------
 
 
-class AuthenticatedCoordinator:
+class AuthenticatedCoordinator(_EndpointClaimedAdapter):
     """A ``SigningCoordinator`` reached only over authenticated channels.
 
     Signers initiate handshakes to the coordinator endpoint;
@@ -2281,9 +2465,14 @@ class AuthenticatedCoordinator:
     (roster-state store, monotonic anchor, adopted rotations)
     this session runs on; the adapter is one session on that
     endpoint, which the caller reuses sequentially across
-    sessions -- one live adapter per endpoint at a time is the
-    caller's discipline, and rotation adoption still refuses
-    while this adapter's channels/handshakes are live. The
+    sessions -- one live adapter per endpoint at a time is
+    enforced by an endpoint claim taken at construction: a
+    second adapter on the same endpoint refuses while this one
+    is live, and rotation adoption refuses while the claim is
+    live (even before any handshake). ``close()`` releases the
+    claim (idempotently; it does not close channels, and using
+    the adapter after ``close()`` is caller error), as does
+    dropping the adapter. The
     endpoint must match ``identity`` (participant id and identity
     key) and pin the same roster digest as ``roster``, and a
     quarantined endpoint refuses construction. ``endpoint=None``
@@ -2300,7 +2489,9 @@ class AuthenticatedCoordinator:
                 "signing_coordinator must be a coordinator.SigningCoordinator"
             )
         self._coordinator = signing_coordinator
-        self._endpoint = _adapter_endpoint(identity, roster, endpoint)
+        self._endpoint, self._endpoint_claim_token = (
+            _adapter_endpoint(identity, roster, endpoint, self)
+        )
         self._channels = {}  # authenticated signer_id -> channel
 
     @property
@@ -2373,7 +2564,7 @@ class AuthenticatedCoordinator:
         return channel.send(wire)
 
 
-class AuthenticatedParticipant:
+class AuthenticatedParticipant(_EndpointClaimedAdapter):
     """A ``SigningParticipant`` speaking over one authenticated channel.
 
     The participant initiates the handshake to the coordinator
@@ -2389,9 +2580,14 @@ class AuthenticatedParticipant:
     (roster-state store, monotonic anchor, adopted rotations)
     this session runs on; the adapter is one session on that
     endpoint, which the caller reuses sequentially across
-    sessions -- one live adapter per endpoint at a time is the
-    caller's discipline, and rotation adoption still refuses
-    while this adapter's channels/handshakes are live. The
+    sessions -- one live adapter per endpoint at a time is
+    enforced by an endpoint claim taken at construction: a
+    second adapter on the same endpoint refuses while this one
+    is live, and rotation adoption refuses while the claim is
+    live (even before any handshake). ``close()`` releases the
+    claim (idempotently; it does not close channels, and using
+    the adapter after ``close()`` is caller error), as does
+    dropping the adapter. The
     endpoint must match ``identity`` (participant id and identity
     key) and pin the same roster digest as ``roster``, and a
     quarantined endpoint refuses construction. ``endpoint=None``
@@ -2405,7 +2601,9 @@ class AuthenticatedParticipant:
             raise AuthTransportError(
                 "participant must be a coordinator.SigningParticipant"
             )
-        endpoint = _adapter_endpoint(identity, roster, endpoint)
+        endpoint, claim_token = _adapter_endpoint(
+            identity, roster, endpoint, self
+        )
         if identity.participant_id != participant.signer_id:
             raise AuthTransportError(
                 "identity participant id must equal the participant's "
@@ -2413,6 +2611,7 @@ class AuthenticatedParticipant:
             )
         self._participant = participant
         self._endpoint = endpoint
+        self._endpoint_claim_token = claim_token
         self._coordinator_id = coordinator_id
         self._pending = None
         self._channel = None
@@ -2495,7 +2694,7 @@ class AuthenticatedParticipant:
 _DKG_PARTICIPANT_IDS = tuple(range(1, frost.ORACLE_COUNT + 1))
 
 
-class AuthenticatedDkgCoordinator:
+class AuthenticatedDkgCoordinator(_EndpointClaimedAdapter):
     """A ``DkgCoordinator`` reached only over authenticated channels.
 
     The DKG counterpart of ``AuthenticatedCoordinator``. Participants
@@ -2549,9 +2748,14 @@ class AuthenticatedDkgCoordinator:
     (roster-state store, monotonic anchor, adopted rotations)
     this session runs on; the adapter is one session on that
     endpoint, which the caller reuses sequentially across
-    sessions -- one live adapter per endpoint at a time is the
-    caller's discipline, and rotation adoption still refuses
-    while this adapter's channels/handshakes are live. The
+    sessions -- one live adapter per endpoint at a time is
+    enforced by an endpoint claim taken at construction: a
+    second adapter on the same endpoint refuses while this one
+    is live, and rotation adoption refuses while the claim is
+    live (even before any handshake). ``close()`` releases the
+    claim (idempotently; it does not close channels, and using
+    the adapter after ``close()`` is caller error), as does
+    dropping the adapter. The
     endpoint must match ``identity`` (participant id and identity
     key) and pin the same roster digest as ``roster``, and a
     quarantined endpoint refuses construction. ``endpoint=None``
@@ -2566,13 +2770,16 @@ class AuthenticatedDkgCoordinator:
                 "dkg_coordinator must be a dkg_transport.DkgCoordinator"
             )
         _check_participant_id(coordinator_id, "coordinator_id")
-        endpoint = _adapter_endpoint(identity, roster, endpoint)
+        endpoint, claim_token = _adapter_endpoint(
+            identity, roster, endpoint, self
+        )
         if identity.participant_id != coordinator_id:
             raise AuthTransportError(
                 "identity participant id must equal the coordinator id"
             )
         self._coordinator = dkg_coordinator
         self._endpoint = endpoint
+        self._endpoint_claim_token = claim_token
         self._channels = {}  # authenticated participant_id -> channel
 
     @property
@@ -2655,7 +2862,7 @@ class AuthenticatedDkgCoordinator:
         return channel.send(wire)
 
 
-class AuthenticatedDkgParticipant:
+class AuthenticatedDkgParticipant(_EndpointClaimedAdapter):
     """A ``DkgParticipantEndpoint`` speaking over authenticated channels.
 
     The DKG counterpart of ``AuthenticatedParticipant``, with one
@@ -2711,9 +2918,14 @@ class AuthenticatedDkgParticipant:
     (roster-state store, monotonic anchor, adopted rotations)
     this session runs on; the adapter is one session on that
     endpoint, which the caller reuses sequentially across
-    sessions -- one live adapter per endpoint at a time is the
-    caller's discipline, and rotation adoption still refuses
-    while this adapter's channels/handshakes are live. The
+    sessions -- one live adapter per endpoint at a time is
+    enforced by an endpoint claim taken at construction: a
+    second adapter on the same endpoint refuses while this one
+    is live, and rotation adoption refuses while the claim is
+    live (even before any handshake). ``close()`` releases the
+    claim (idempotently; it does not close channels, and using
+    the adapter after ``close()`` is caller error), as does
+    dropping the adapter. The
     endpoint must match ``identity`` (participant id and identity
     key) and pin the same roster digest as ``roster``, and a
     quarantined endpoint refuses construction. ``endpoint=None``
@@ -2730,7 +2942,9 @@ class AuthenticatedDkgParticipant:
                 "participant must be a "
                 "dkg_transport.DkgParticipantEndpoint"
             )
-        endpoint = _adapter_endpoint(identity, roster, endpoint)
+        endpoint, claim_token = _adapter_endpoint(
+            identity, roster, endpoint, self
+        )
         if identity.participant_id != participant.participant_id:
             raise AuthTransportError(
                 "identity participant id must equal the participant's "
@@ -2743,6 +2957,7 @@ class AuthenticatedDkgParticipant:
             )
         self._participant = participant
         self._endpoint = endpoint
+        self._endpoint_claim_token = claim_token
         self._coordinator_id = coordinator_id
         self._pending = None
         self._channel = None
@@ -3174,7 +3389,7 @@ def _verify_assembled_evidence(unsigned, signature, *, tier, tier_pubkeys,
     return attestation
 
 
-class AuthenticatedEvidenceCoordinator:
+class AuthenticatedEvidenceCoordinator(_EndpointClaimedAdapter):
     """Attestation v2 evidence signing over authenticated channels.
 
     The coordinator side of the distributed evidence signer. It is
@@ -3228,9 +3443,14 @@ class AuthenticatedEvidenceCoordinator:
     (roster-state store, monotonic anchor, adopted rotations)
     this session runs on; the adapter is one session on that
     endpoint, which the caller reuses sequentially across
-    sessions -- one live adapter per endpoint at a time is the
-    caller's discipline, and rotation adoption still refuses
-    while this adapter's channels/handshakes are live. The
+    sessions -- one live adapter per endpoint at a time is
+    enforced by an endpoint claim taken at construction: a
+    second adapter on the same endpoint refuses while this one
+    is live, and rotation adoption refuses while the claim is
+    live (even before any handshake). ``close()`` releases the
+    claim (idempotently; it does not close channels, and using
+    the adapter after ``close()`` is caller error), as does
+    dropping the adapter. The
     endpoint must match ``identity`` (participant id and identity
     key) and pin the same roster digest as ``roster``, and a
     quarantined endpoint refuses construction -- validated
@@ -3249,7 +3469,9 @@ class AuthenticatedEvidenceCoordinator:
                  p0_cents=None, endpoint=None):
         # Endpoint first: a mismatched/quarantined durable
         # endpoint refuses before any session preparation.
-        endpoint = _adapter_endpoint(identity, roster, endpoint)
+        endpoint, claim_token = _adapter_endpoint(
+            identity, roster, endpoint, self
+        )
         _check_participant_id(coordinator_id, "coordinator_id")
         if identity.participant_id != coordinator_id:
             raise AuthTransportError(
@@ -3278,6 +3500,7 @@ class AuthenticatedEvidenceCoordinator:
             **signing_coordinator_kwargs,
         )
         self._endpoint = endpoint
+        self._endpoint_claim_token = claim_token
         self._channels = {}  # authenticated signer_id -> channel
         self._tier = tier
         self._tier_pubkeys = dict(tier_pubkeys)
@@ -3434,7 +3657,7 @@ class AuthenticatedEvidenceCoordinator:
         return channel.send(wire)
 
 
-class AuthenticatedEvidenceParticipant:
+class AuthenticatedEvidenceParticipant(_EndpointClaimedAdapter):
     """One selected signer's evidence endpoint over an authenticated
     channel.
 
@@ -3473,9 +3696,14 @@ class AuthenticatedEvidenceParticipant:
     (roster-state store, monotonic anchor, adopted rotations)
     this session runs on; the adapter is one session on that
     endpoint, which the caller reuses sequentially across
-    sessions -- one live adapter per endpoint at a time is the
-    caller's discipline, and rotation adoption still refuses
-    while this adapter's channels/handshakes are live. The
+    sessions -- one live adapter per endpoint at a time is
+    enforced by an endpoint claim taken at construction: a
+    second adapter on the same endpoint refuses while this one
+    is live, and rotation adoption refuses while the claim is
+    live (even before any handshake). ``close()`` releases the
+    claim (idempotently; it does not close channels, and using
+    the adapter after ``close()`` is caller error), as does
+    dropping the adapter. The
     endpoint must match ``identity`` (participant id and identity
     key) and pin the same roster digest as ``roster``, and a
     quarantined endpoint refuses construction -- validated
@@ -3494,7 +3722,9 @@ class AuthenticatedEvidenceParticipant:
                  p0_cents=None, endpoint=None):
         # Endpoint first: a mismatched/quarantined durable
         # endpoint refuses before any session preparation.
-        endpoint = _adapter_endpoint(identity, roster, endpoint)
+        endpoint, claim_token = _adapter_endpoint(
+            identity, roster, endpoint, self
+        )
         if not isinstance(signer, frost.Signer):
             raise AuthTransportError(
                 "signer must be a frost.Signer value holding only "
@@ -3529,6 +3759,7 @@ class AuthenticatedEvidenceParticipant:
             tier, public, session_id, message_hash, selected, signer
         )
         self._endpoint = endpoint
+        self._endpoint_claim_token = claim_token
         self._coordinator_id = coordinator_id
         self._pending = None
         self._channel = None
@@ -4467,7 +4698,7 @@ def _validate_announcement_for_session(announcement, *, tier, public,
     return parsed
 
 
-class AuthenticatedOutcomeCoordinator:
+class AuthenticatedOutcomeCoordinator(_EndpointClaimedAdapter):
     """Threshold outcome signing over authenticated channels.
 
     The coordinator side of the distributed outcome signer. It is
@@ -4514,9 +4745,14 @@ class AuthenticatedOutcomeCoordinator:
     (roster-state store, monotonic anchor, adopted rotations)
     this session runs on; the adapter is one session on that
     endpoint, which the caller reuses sequentially across
-    sessions -- one live adapter per endpoint at a time is the
-    caller's discipline, and rotation adoption still refuses
-    while this adapter's channels/handshakes are live. The
+    sessions -- one live adapter per endpoint at a time is
+    enforced by an endpoint claim taken at construction: a
+    second adapter on the same endpoint refuses while this one
+    is live, and rotation adoption refuses while the claim is
+    live (even before any handshake). ``close()`` releases the
+    claim (idempotently; it does not close channels, and using
+    the adapter after ``close()`` is caller error), as does
+    dropping the adapter. The
     endpoint must match ``identity`` (participant id and identity
     key) and pin the same roster digest as ``roster``, and a
     quarantined endpoint refuses construction -- validated
@@ -4531,7 +4767,9 @@ class AuthenticatedOutcomeCoordinator:
                  announcement=None, endpoint=None):
         # Endpoint first: a mismatched/quarantined durable
         # endpoint refuses before any session preparation.
-        endpoint = _adapter_endpoint(identity, roster, endpoint)
+        endpoint, claim_token = _adapter_endpoint(
+            identity, roster, endpoint, self
+        )
         _check_participant_id(coordinator_id, "coordinator_id")
         if identity.participant_id != coordinator_id:
             raise AuthTransportError(
@@ -4546,6 +4784,7 @@ class AuthenticatedOutcomeCoordinator:
             )
         )
         self._endpoint = endpoint
+        self._endpoint_claim_token = claim_token
         self._channels = {}  # authenticated signer_id -> channel
         self._tier = tier
         self._public = public
@@ -5123,7 +5362,7 @@ class AuthenticatedOutcomeCoordinator:
 
 
 
-class AuthenticatedOutcomeParticipant:
+class AuthenticatedOutcomeParticipant(_EndpointClaimedAdapter):
     """One designated signer's outcome endpoint over an authenticated
     channel.
 
@@ -5171,9 +5410,14 @@ class AuthenticatedOutcomeParticipant:
     (roster-state store, monotonic anchor, adopted rotations)
     this session runs on; the adapter is one session on that
     endpoint, which the caller reuses sequentially across
-    sessions -- one live adapter per endpoint at a time is the
-    caller's discipline, and rotation adoption still refuses
-    while this adapter's channels/handshakes are live. The
+    sessions -- one live adapter per endpoint at a time is
+    enforced by an endpoint claim taken at construction: a
+    second adapter on the same endpoint refuses while this one
+    is live, and rotation adoption refuses while the claim is
+    live (even before any handshake). ``close()`` releases the
+    claim (idempotently; it does not close channels, and using
+    the adapter after ``close()`` is caller error), as does
+    dropping the adapter. The
     endpoint must match ``identity`` (participant id and identity
     key) and pin the same roster digest as ``roster``, and a
     quarantined endpoint refuses construction -- validated
@@ -5192,7 +5436,9 @@ class AuthenticatedOutcomeParticipant:
         # Endpoint first: a mismatched/quarantined durable
         # endpoint refuses before session preparation, nonce
         # generation, or burn-store attachment.
-        endpoint = _adapter_endpoint(identity, roster, endpoint)
+        endpoint, claim_token = _adapter_endpoint(
+            identity, roster, endpoint, self
+        )
         if not isinstance(share, frost.Share):
             raise AuthTransportError(
                 "share must be a frost.Share value holding only "
@@ -5261,6 +5507,7 @@ class AuthenticatedOutcomeParticipant:
             seen_values.update(pair)
             nonce_pairs[step] = pair
         self._endpoint = endpoint
+        self._endpoint_claim_token = claim_token
         self._coordinator_id = coordinator_id
         self._pending = None
         self._channel = None

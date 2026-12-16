@@ -6,6 +6,47 @@ contract exists, and no real funds have ever been involved. Dates
 are commit dates; details live in the linked documents and in git
 history.
 
+## 2026-12-16 — Post-v1.0 hardening: one live adapter per endpoint, enforced
+
+- The limit recorded in the entry below -- "one live adapter
+  per endpoint at a time is the caller's discipline" -- is now
+  enforced in code. Constructing any of the 9 application
+  adapters claims its `AuthEndpoint` (weak reference plus a
+  claim token on the endpoint; `endpoint.adapter_claim_live`
+  reports it), after identity/roster/endpoint-type,
+  participant-id, identity-key, roster-digest, and quarantine
+  validation, so a refused construction never takes or steals
+  a claim, and before evidence/outcome session preparation,
+  nonce generation, or burn-store attachment, so a claim
+  refusal has no session side effects. A second adapter on the
+  same endpoint -- same or different type -- refuses, naming
+  the live adapter's type. Every adapter gained an idempotent,
+  token-checked `close()` that releases its claim (the reshare
+  participant's existing `close()` now also releases it, after
+  closing its peer channels); dropping the adapter releases
+  the claim the same way once collected, a stale `close()`
+  cannot release a successor's claim, and a construction that
+  fails after claiming leaks no claim (the partially
+  constructed adapter is unreachable, so the weak reference
+  clears). `endpoint=None` adapters claim their fresh endpoint
+  too, so the rule is uniform. Closing the related gap,
+  `apply_roster_rotation` and `import_roster_chain` now refuse
+  while an adapter claim is live -- even before the adapter
+  starts a handshake, when no handshake/channel check could
+  see it -- instead of adopting a rotation under an adapter
+  whose session state was derived from the previous roster;
+  adoption succeeds after `close()`. 11 new tests (frost suite
+  327). Honest limits: the claim is in-process only -- two
+  processes sharing one durable store/anchor files are not
+  excluded by it, and that cross-process exclusion remains
+  deployment work; `close()` ends only the claim, it does not
+  close channels (existing channel close semantics unchanged,
+  an open channel still refuses rotation adoption), and using
+  an adapter after `close()` is caller error; release by
+  dropping relies on garbage collection, so on non-CPython
+  runtimes the timing (not the fact) of release after drop is
+  the collector's.
+
 ## 2026-12-16 — Post-v1.0 hardening: adapters run on the durable endpoint
 
 - Every application adapter (`AuthenticatedCoordinator`,

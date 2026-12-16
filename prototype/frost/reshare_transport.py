@@ -73,6 +73,7 @@ from auth_transport import (
     HandshakeError,
     ResponderHandshake,
     Roster,
+    _EndpointClaimedAdapter,
     _adapter_endpoint,
 )
 from frost import FrostError, GroupPublic, Share
@@ -194,7 +195,7 @@ def transcript_digest(session, commitments_by_dealer, disqualified, qualified):
     return digest.digest()
 
 
-class AuthenticatedReshareParticipant:
+class AuthenticatedReshareParticipant(_EndpointClaimedAdapter):
     """One participant's resharing endpoint for one epoch.
 
     Holds its own old share and transport identity; peer channels
@@ -210,9 +211,14 @@ class AuthenticatedReshareParticipant:
     (roster-state store, monotonic anchor, adopted rotations)
     this epoch runs on; the adapter is one session on that
     endpoint, which the caller reuses sequentially across
-    sessions -- one live adapter per endpoint at a time is the
-    caller's discipline, and rotation adoption still refuses
-    while this adapter's channels/handshakes are live. The
+    sessions -- one live adapter per endpoint at a time is
+    enforced by an endpoint claim taken at construction: a
+    second adapter on the same endpoint refuses while this one
+    is live, and rotation adoption refuses while the claim is
+    live (even before any handshake). ``close()`` closes the
+    peer channels and releases the claim (idempotently; using
+    the adapter after ``close()`` is caller error), as does
+    dropping the adapter. The
     endpoint must match ``identity`` (participant id and identity
     key) and pin the same roster digest as ``roster``, and a
     quarantined endpoint refuses construction; mismatches raise
@@ -230,7 +236,9 @@ class AuthenticatedReshareParticipant:
         # mismatched/quarantined durable endpoint, and garbage
         # identity/roster values, refuse as ReshareTransportError.
         try:
-            endpoint = _adapter_endpoint(identity, roster, endpoint)
+            endpoint, claim_token = _adapter_endpoint(
+                identity, roster, endpoint, self
+            )
         except AuthTransportError as exc:
             raise ReshareTransportError(str(exc)) from exc
         if identity.participant_id != share.signer_id:
@@ -254,6 +262,7 @@ class AuthenticatedReshareParticipant:
         self._public = public
         self._share = share
         self._endpoint = endpoint
+        self._endpoint_claim_token = claim_token
         self._session = ReshareSession(public, epoch)
         self._commitments = {}  # dealer_id -> delta commitments seen
         self._received = {}  # dealer_id -> subshare addressed to me
@@ -415,10 +424,18 @@ class AuthenticatedReshareParticipant:
         }
 
     def close(self):
-        """Close every peer channel and drop its keys."""
+        """Close every peer channel, drop its keys, release claim.
+
+        Idempotent. Releasing the endpoint claim (the
+        ``_EndpointClaimedAdapter`` behavior) lets the next
+        session be constructed on the endpoint and rotation
+        adoption proceed; using the adapter after ``close()``
+        is caller error.
+        """
         for channel in self._peer_channels.values():
             channel.close()
         self._peer_channels.clear()
+        super().close()
 
     # -- round 1: contributions -------------------------------------------
 

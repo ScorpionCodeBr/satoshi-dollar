@@ -11,11 +11,22 @@ same-id/different-key mismatch, a split roster in either direction,
 and a quarantined endpoint (fail-fast, before session preparation),
 and that a full normal 5-of-7 signing session runs on endpoints
 that adopted a rotation certificate between sessions -- with the
-retired identity no longer able to join. Deterministic
-identity/coefficient/nonce/ephemeral material is a test fixture
-only.
+retired identity no longer able to join.
+
+Second slice: one live adapter per endpoint is enforced by an
+endpoint claim taken at construction, not caller discipline. A
+second adapter (same or different type) on a claimed endpoint
+refuses without stealing the claim or causing session-prep side
+effects; validation refusals never take a claim; ``close()``
+(idempotent, token-checked) or dropping the adapter releases
+it; a construction that fails after claiming leaks no claim;
+and rotation adoption / chain import refuse while an adapter
+is claimed but not yet handshaking, then succeed after
+``close()``. Deterministic identity/coefficient/nonce/ephemeral
+material is a test fixture only.
 """
 
+import gc
 import hashlib
 import os
 import sys
@@ -374,6 +385,14 @@ class SuppliedEndpointTests(AdapterEndpointFixture):
         first = self.signing_participant("default-endpoint")
         second = self.signing_participant("default-endpoint", seed=8)
         self.assertIsNot(first.endpoint, second.endpoint)
+        # Uniform claim rule: each fresh endpoint is claimed by
+        # its own adapter, so both construct and both hold a
+        # claim on distinct endpoints.
+        self.assertTrue(first.endpoint.adapter_claim_live)
+        self.assertTrue(second.endpoint.adapter_claim_live)
+        first.close()
+        self.assertFalse(first.endpoint.adapter_claim_live)
+        self.assertTrue(second.endpoint.adapter_claim_live)
         for adapter in (first, second):
             self.assertEqual(adapter.endpoint.participant_id, 1)
             self.assertEqual(
@@ -524,6 +543,259 @@ class RefusalTests(AdapterEndpointFixture):
             self.evidence_coordinator(
                 "garbage-roster-evidence", roster="roster?"
             )
+
+
+class AdapterClaimTests(AdapterEndpointFixture):
+    """One live adapter per endpoint, enforced by the claim."""
+
+    def test_all_adapters_have_close(self):
+        for adapter_class in (
+            AuthenticatedCoordinator,
+            AuthenticatedParticipant,
+            AuthenticatedDkgCoordinator,
+            AuthenticatedDkgParticipant,
+            AuthenticatedEvidenceCoordinator,
+            AuthenticatedEvidenceParticipant,
+            AuthenticatedOutcomeCoordinator,
+            AuthenticatedOutcomeParticipant,
+            AuthenticatedReshareParticipant,
+        ):
+            self.assertTrue(
+                callable(getattr(adapter_class, "close", None)),
+                adapter_class.__name__,
+            )
+
+    def test_second_same_type_refused_and_refusal_does_not_steal(self):
+        endpoint = self.endpoint(1)
+        self.assertFalse(endpoint.adapter_claim_live)
+        first = self.signing_participant(
+            "claim-same-type", endpoint=endpoint
+        )
+        self.assertTrue(endpoint.adapter_claim_live)
+        with self.assertRaisesRegex(
+            AuthTransportError,
+            r"already has a live adapter \(AuthenticatedParticipant\)",
+        ):
+            self.signing_participant(
+                "claim-same-type", seed=8, endpoint=endpoint
+            )
+        # The refused construction did not steal or clear the
+        # claim: a third attempt still refuses.
+        self.assertTrue(endpoint.adapter_claim_live)
+        with self.assertRaisesRegex(
+            AuthTransportError, "already has a live adapter"
+        ):
+            self.signing_participant(
+                "claim-same-type", seed=9, endpoint=endpoint
+            )
+        first.close()
+        self.assertFalse(endpoint.adapter_claim_live)
+        successor = self.signing_participant(
+            "claim-same-type", seed=10, endpoint=endpoint
+        )
+        self.assertIs(successor.endpoint, endpoint)
+
+    def test_cross_type_refused_both_directions(self):
+        endpoint = self.endpoint(1)
+        first = self.signing_participant(
+            "claim-cross-type", endpoint=endpoint
+        )
+        with self.assertRaisesRegex(
+            ReshareTransportError,
+            r"already has a live adapter \(AuthenticatedParticipant\)",
+        ):
+            self.reshare_participant(endpoint=endpoint)
+        with self.assertRaisesRegex(
+            AuthTransportError,
+            r"already has a live adapter \(AuthenticatedParticipant\)",
+        ):
+            self.evidence_participant(
+                "claim-cross-type", endpoint=endpoint
+            )
+        first.close()
+        reshare = self.reshare_participant(endpoint=endpoint)
+        with self.assertRaisesRegex(
+            AuthTransportError,
+            r"already has a live adapter "
+            r"\(AuthenticatedReshareParticipant\)",
+        ):
+            self.signing_participant(
+                "claim-cross-type", seed=8, endpoint=endpoint
+            )
+        reshare.close()
+        self.assertFalse(endpoint.adapter_claim_live)
+
+    def test_close_releases_idempotent_and_stale_close_is_noop(self):
+        endpoint = self.endpoint(1)
+        first = self.signing_participant(
+            "claim-close", endpoint=endpoint
+        )
+        first.close()
+        self.assertFalse(endpoint.adapter_claim_live)
+        # New adapter succeeds while the closed one is still
+        # referenced.
+        second = self.signing_participant(
+            "claim-close", seed=8, endpoint=endpoint
+        )
+        self.assertTrue(endpoint.adapter_claim_live)
+        # Stale close() from the previous holder must not
+        # release the successor's claim (token-checked).
+        first.close()
+        self.assertTrue(endpoint.adapter_claim_live)
+        with self.assertRaisesRegex(
+            AuthTransportError, "already has a live adapter"
+        ):
+            self.signing_participant(
+                "claim-close", seed=9, endpoint=endpoint
+            )
+        second.close()
+        second.close()  # twice is a no-op
+        self.assertFalse(endpoint.adapter_claim_live)
+        third = self.signing_participant(
+            "claim-close", seed=10, endpoint=endpoint
+        )
+        self.assertIs(third.endpoint, endpoint)
+
+    def test_drop_and_gc_releases_claim(self):
+        endpoint = self.endpoint(1)
+        first = self.signing_participant(
+            "claim-drop", endpoint=endpoint
+        )
+        self.assertTrue(endpoint.adapter_claim_live)
+        del first
+        gc.collect()
+        self.assertFalse(endpoint.adapter_claim_live)
+        successor = self.signing_participant(
+            "claim-drop", seed=8, endpoint=endpoint
+        )
+        self.assertIs(successor.endpoint, endpoint)
+
+    def test_validation_refusal_never_takes_claim(self):
+        endpoint = self.endpoint(1)
+        # Split roster refuses before claiming.
+        with self.assertRaisesRegex(
+            AuthTransportError, "split roster"
+        ):
+            self.signing_participant(
+                "claim-validation", roster=self.successor_roster,
+                endpoint=endpoint,
+            )
+        self.assertFalse(endpoint.adapter_claim_live)
+        adapter = self.signing_participant(
+            "claim-validation", endpoint=endpoint
+        )
+        self.assertIs(adapter.endpoint, endpoint)
+        # Quarantine likewise refuses before claiming.
+        quarantined = self.quarantined_endpoint(2)
+        with self.assertRaisesRegex(
+            AuthTransportError, "quarantined"
+        ):
+            self.signing_participant(
+                "claim-validation", signer_id=2,
+                endpoint=quarantined,
+            )
+        self.assertFalse(quarantined.adapter_claim_live)
+
+    def test_claim_refusal_before_outcome_session_side_effects(self):
+        endpoint = self.endpoint(1)
+        first = self.outcome_participant(
+            "claim-outcome", endpoint=endpoint
+        )
+        self.assertTrue(endpoint.adapter_claim_live)
+        with tempfile.TemporaryDirectory() as tmp:
+            burn_store_path = os.path.join(tmp, "burn-store.json")
+            # The garbage announcement would refuse in session
+            # preparation / announcement validation if reached;
+            # the claim refusal winning proves it is taken
+            # before session preparation, nonce generation, or
+            # burn-store attachment.
+            with self.assertRaisesRegex(
+                AuthTransportError,
+                r"already has a live adapter "
+                r"\(AuthenticatedOutcomeParticipant\)",
+            ):
+                self.outcome_participant(
+                    "claim-outcome", endpoint=endpoint,
+                    burn_store_path=burn_store_path,
+                    announcement={"bogus": True},
+                )
+            self.assertFalse(os.path.exists(burn_store_path))
+        first.close()
+
+    def test_failed_construction_after_claim_does_not_leak(self):
+        endpoint = self.endpoint(1)
+        # Identity/endpoint agree (signer 1), so the claim is
+        # taken; the session participant is signer 2, so
+        # construction then refuses. The partially constructed
+        # adapter is unreachable, so the weak claim dies with it.
+        with self.assertRaisesRegex(
+            AuthTransportError,
+            "identity participant id must equal",
+        ):
+            self.signing_participant(
+                "claim-failed-construction", signer_id=2,
+                identity=self.identities[1], endpoint=endpoint,
+            )
+        gc.collect()
+        self.assertFalse(endpoint.adapter_claim_live)
+        adapter = self.signing_participant(
+            "claim-failed-construction", endpoint=endpoint
+        )
+        self.assertIs(adapter.endpoint, endpoint)
+
+    def test_rotation_refused_while_claimed_not_handshaking(self):
+        endpoint = self.endpoint(2)
+        adapter = self.signing_participant(
+            "claim-rotation", signer_id=2, endpoint=endpoint
+        )
+        # Constructed but never handshaking: no handshake or
+        # channel exists, yet adoption must refuse -- the
+        # adapter's session state came from the genesis roster.
+        with self.assertRaisesRegex(
+            AuthTransportError,
+            r"adapter session \(AuthenticatedParticipant\) is live",
+        ):
+            endpoint.apply_roster_rotation(self.certificate_1)
+        self.assertEqual(endpoint.roster_epoch, 0)
+        self.assertEqual(endpoint.roster.digest, self.roster.digest)
+        adapter.close()
+        self.assertEqual(
+            endpoint.apply_roster_rotation(self.certificate_1), 1
+        )
+        self.assertEqual(
+            endpoint.roster.digest, self.successor_roster.digest
+        )
+
+    def test_chain_import_refused_while_claimed_not_handshaking(self):
+        endpoint = self.endpoint(3)
+        adapter = self.signing_participant(
+            "claim-import", signer_id=3, endpoint=endpoint
+        )
+        chain = (encode_certificate(self.certificate_1),)
+        with self.assertRaisesRegex(
+            AuthTransportError,
+            r"adapter session \(AuthenticatedParticipant\) is live",
+        ):
+            endpoint.import_roster_chain(chain)
+        self.assertEqual(endpoint.roster_epoch, 0)
+        self.assertEqual(endpoint.roster.digest, self.roster.digest)
+        adapter.close()
+        self.assertEqual(endpoint.import_roster_chain(chain), 1)
+        self.assertEqual(
+            endpoint.roster.digest, self.successor_roster.digest
+        )
+
+    def test_reshare_close_releases_claim(self):
+        endpoint = self.endpoint(1)
+        participant = self.reshare_participant(endpoint=endpoint)
+        self.assertTrue(endpoint.adapter_claim_live)
+        participant.close()
+        self.assertFalse(endpoint.adapter_claim_live)
+        participant.close()  # idempotent, channels already clear
+        successor = self.signing_participant(
+            "claim-reshare-close", endpoint=endpoint
+        )
+        self.assertIs(successor.endpoint, endpoint)
 
 
 class RotatedSessionTests(AdapterEndpointFixture):

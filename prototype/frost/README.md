@@ -379,10 +379,19 @@ attestation: `s*G == R + e*P == T(m)` (spec §4.2/§5.3, tested).
   quarantined endpoint refuses adapter construction immediately,
   before evidence/outcome session preparation, nonce generation,
   or burn-store attachment. `endpoint=None` (the default) builds
-  a fresh in-memory endpoint, exactly as before; one live
-  adapter per endpoint at a time is the caller's discipline, and
-  rotation adoption still refuses while an adapter's
-  channels/handshakes are live.
+  a fresh in-memory endpoint, exactly as before (claimed by its
+  adapter too, so the rule is uniform). One live adapter per
+  endpoint at a time is enforced by an in-process endpoint
+  claim taken at construction: a second adapter on the same
+  endpoint refuses while the first is live, validation
+  refusals never take or steal a claim, rotation adoption and
+  chain import refuse while a claim is live (even before any
+  handshake), and the adapter's `close()` (idempotent,
+  token-checked; it does not close channels, and using an
+  adapter after `close()` is caller error) or dropping the
+  adapter releases the claim. The claim does not exclude
+  another process sharing the same durable store/anchor files;
+  that remains deployment work.
 - `tests/test_frost.py` — unittest suite (thresholds and subsets,
   tier separation, forged 4-of-5 aggregate, tampered partial/share,
   swapped commitment, nonce-reuse refusal, deterministic vector,
@@ -739,7 +748,10 @@ tests; the defaults are secure randomness.
   application adapters take that durable endpoint directly
   (`endpoint=`), so an adopted rotation is what real sessions
   run under; a quarantined endpoint refuses adapter
-  construction until it recovers.
+  construction until it recovers, and one live adapter per
+  endpoint is enforced by an in-process claim (released by the
+  adapter's `close()` or by dropping it; another process
+  sharing the durable files is not excluded).
   The DKG session
   layer (`dkg_transport.py`) is now wired over these channels, but
   `coordinator.py` and `dkg_transport.py` themselves still trust

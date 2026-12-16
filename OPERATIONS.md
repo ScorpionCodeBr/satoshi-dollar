@@ -800,8 +800,18 @@ redeem staying open is the invariant.
   peer. Every application adapter takes that durable endpoint
   directly (`endpoint=`), so sessions run under the adopted
   rotation; a quarantined endpoint refuses adapter construction
-  until it recovers. Provisioning, revocation, and agreement on
-  which rotation chain is current remain deployment work
+  until it recovers. One live adapter per endpoint is enforced
+  by an in-process endpoint claim taken at adapter construction
+  (a second adapter on the same endpoint refuses while the
+  first is live, rotation adoption and chain import refuse
+  while a claim is live -- even before any handshake -- and the
+  adapter's `close()` or dropping it releases the claim;
+  `close()` does not close channels, and using an adapter after
+  `close()` is caller error). The claim does not exclude
+  another process sharing the same durable store/anchor files;
+  that cross-process exclusion remains deployment work.
+  Provisioning, revocation, and agreement on which rotation
+  chain is current remain deployment work
   (post-v1.0, §9), as does a truly external witness against
   rolling back both durable files.
 - **Phase 1 keys.** Fresh testnet keys, generated locally, never
