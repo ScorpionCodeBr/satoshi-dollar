@@ -619,9 +619,13 @@ witnesses; that the oracle attested the CET's step remains the
   in-process signer's for the same fields and nonce pairs and
   verifies through the unchanged section 5.3 verifier. Honest
   limits: custom
-  unaudited composition in pure Python (not constant-time),
-  emulated network only -- framing, retransmission, timeouts, and
-  connection management over sockets are deployment work, as are
+  unaudited composition in pure Python (not constant-time);
+  loopback-proven TCP socket framing now carries the signing and
+  DKG adapters in tests (complaint/reveal and verdict-digest
+  broadcasts included), while the evidence and outcome adapters
+  remain emulated-relay only and production connection
+  management (TLS/Noise, reconnection, provisioning) is
+  deployment work, as are
   identity-key provisioning and revocation (rotation
   certificates signed by both keys are adopted by endpoints only
   between sessions and, with the durable roster-state store and

@@ -298,8 +298,8 @@ attestation: `s*G == R + e*P == T(m)` (spec §4.2/§5.3, tested).
   `send_frame`/`receive_frame` for adapter callers); the
   `auth_transport` adapters compose by wrapping their established
   channel in a `SocketConnection` after exchanging flights with
-  `write_framed`/`read_framed`, which is how the signing session
-  below is driven over sockets. Loopback-proven prototype framing
+  `write_framed`/`read_framed`, which is how the signing and DKG
+  sessions below are driven over sockets. Loopback-proven prototype framing
   around a custom unaudited composition — not production
   transport: no TLS/Noise, no retransmission/reconnection/
   keepalive, no junk-frame rate limiting beyond the size cap and
@@ -651,9 +651,17 @@ attestation: `s*G == R + e*P == T(m)` (spec §4.2/§5.3, tested).
   from the prefix alone without reading a body; partial-segment
   and coalesced-frame exact reads over a socketpair and partial
   writes completed; frame-size limits and bad arguments failing
-  closed; and a full normal 5-of-7 signing session whose every
+  closed; a full normal 5-of-7 signing session whose every
   handshake flight and wire message travels over sockets, the
-  result BIP340-verified by every participant).
+  result BIP340-verified by every participant; and a full normal
+  5-of-7 DKG session over sockets -- all 28 handshakes, round 1,
+  transcript, share submissions and peer share deliveries, a
+  complaint/reveal broadcast pair (the complaint frame to one peer
+  byte-flipped in transit by the proxy, rejected undisturbed, then
+  accepted on honest retransmission), and all-participant
+  verdict-digest agreement before finalization -- deriving the
+  in-process shares/public parameters and signing
+  BIP340-verifiably).
 
 - `tests/test_reshare.py` — resharing suite (same group key with new
   shares signing, independent delta arithmetic, threshold-sized
@@ -795,8 +803,8 @@ tests; the defaults are secure randomness.
 
 ## Honest limits
 
-- **DKG prototype over authenticated channels (emulated relay in
-  tests).**
+- **DKG prototype over authenticated channels (loopback sockets
+  and emulated relay in tests).**
   `dkg.py` removes the trusted dealer — no party holds the group
   secret — `dkg_transport.py` carries its round messages over wire
   bytes, and `auth_transport.py` now wires that session layer over
@@ -808,10 +816,12 @@ tests; the defaults are secure randomness.
   handshake-derived, never wire-claimed or coordinator-vouched.
   The coordinator is a single point for liveness, not safety, and
   its "complete" means shares were submitted, not accepted by
-  recipients. The DKG adapter's channels can now be carried over
-  real TCP by `socket_transport.py` (below), but only the signing
-  session is driven over sockets in tests so far; the DKG,
-  evidence, and outcome adapters are still proven over the
+  recipients. The DKG adapter's channels are now carried over
+  real TCP by `socket_transport.py` (below): a full normal 5-of-7
+  DKG, complaint/reveal broadcasts and verdict-digest agreement
+  included, is driven over loopback sockets in tests, alongside
+  the signing session; the evidence and outcome adapters compose
+  through the same framing but are still proven only over the
   emulated in-memory relay. Production identity binding is
   mTLS/Noise or an audited equivalent with provisioned identity
   keys, the share encryption and the channel composition are
@@ -863,11 +873,14 @@ tests; the defaults are secure randomness.
   over real TCP — length-prefixed framing with a strict maximum,
   exact reads/writes over partial/coalesced segments, whole-frame
   deadlines, fail-closed teardown — proven on loopback
-  (127.0.0.1, ephemeral ports) including a full normal 5-of-7
-  signing session over sockets and a byte-flipping/replaying
-  proxy; the DKG, evidence, and outcome adapters compose through
-  the same `SocketConnection` wrapping but are not yet driven over
-  sockets in tests. But this is still not production transport:
+  (127.0.0.1, ephemeral ports) including full normal 5-of-7
+  signing and DKG sessions over sockets (the DKG including
+  complaint/reveal and verdict-digest broadcasts, one complaint
+  frame byte-flipped in transit by the proxy and recovered by
+  honest retransmission) and a byte-flipping/replaying proxy;
+  the evidence and outcome adapters compose through the same
+  `SocketConnection` wrapping but are not yet driven over sockets
+  in tests. But this is still not production transport:
   no TLS or Noise, no retransmission, reconnection, keepalive, or
   connection management beyond deadlines and close, no junk-frame
   rate limiting beyond the frame-size cap and read deadline, no

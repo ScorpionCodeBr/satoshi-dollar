@@ -6,6 +6,33 @@ contract exists, and no real funds have ever been involved. Dates
 are commit dates; details live in the linked documents and in git
 history.
 
+## 2026-12-16 — Post-v1.0 hardening: DKG session over TCP sockets
+
+- The socket-transport round drove the signing session over real
+  loopback TCP but recorded the DKG adapter (complaint-round
+  broadcasts included) as composing through the same framing
+  without being driven over sockets in tests. This round closes
+  that gap: a full normal 5-of-7 DKG now runs over loopback
+  sockets end to end through the documented adapter composition
+  (handshake flights via `write_framed`/`read_framed`, established
+  channels wrapped in `SocketConnection`) -- all 28 handshakes
+  (7 participant-to-coordinator, 21 peer), round 1 broadcasts,
+  transcript, share submissions, sender-to-recipient share
+  deliveries, a false-complaint/dealer-reveal broadcast pair, and
+  all-participant verdict-digest agreement before finalization --
+  deriving shares/public parameters identical to the in-process
+  DKG and signing BIP340-verifiably. One complaint frame crosses
+  the byte-flipping proxy and is tampered in transit: rejected
+  with the receiving endpoint undisturbed, then accepted on
+  honest retransmission of the exact frame bytes, so the newest
+  wire messages are proven over the socket framing, not only the
+  emulated relay. Honest limits, recorded not claimed: loopback
+  only, still no TLS/Noise, retransmission, reconnection, or
+  connection management -- not production transport; and the
+  evidence and outcome adapters compose through the same framing
+  but remain proven only over the emulated relay. 1 new test
+  (frost suite 398).
+
 ## 2026-12-16 — Post-v1.0 hardening: DKG verdict-digest agreement
 
 - The complaint-adjudication round below named its next slice:

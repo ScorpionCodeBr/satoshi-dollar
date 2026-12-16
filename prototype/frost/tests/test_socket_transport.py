@@ -7,14 +7,17 @@ proves the same flights and frames over real loopback TCP sockets
 (127.0.0.1, ephemeral ports): length-prefixed framing, exact reads
 over partial/coalesced segments, deadlines, fail-closed teardown,
 impersonation/wrong-roster refusal, tamper/replay rejection through
-a byte-flipping proxy, and a full normal 5-of-7 signing session
-whose every wire message travels over sockets. Deterministic
+a byte-flipping proxy, a full normal 5-of-7 signing session and a
+full normal 5-of-7 DKG session (complaint/reveal broadcasts and
+all-participant verdict-digest agreement included) whose every wire
+message travels over sockets. Deterministic
 identity/ephemeral/context material is a test fixture only. The
 pure-Python handshake is slow, so each test establishes as few
 connections as the property allows.
 """
 
 import hashlib
+import itertools
 import socket
 import sys
 import threading
@@ -33,6 +36,8 @@ from auth_transport import (  # noqa: E402
     AuthEndpoint,
     AuthTransportError,
     AuthenticatedCoordinator,
+    AuthenticatedDkgCoordinator,
+    AuthenticatedDkgParticipant,
     AuthenticatedParticipant,
     FrameRejected,
     HandshakeError,
@@ -40,7 +45,13 @@ from auth_transport import (  # noqa: E402
     generate_identity,
 )
 from coordinator import SigningCoordinator, SigningParticipant  # noqa: E402
-from frost import dealer_setup  # noqa: E402
+from dkg import DkgResult, run_dkg  # noqa: E402
+from dkg_transport import (  # noqa: E402
+    DkgCoordinator,
+    DkgParticipantEndpoint,
+    transport_pubkey_from_secret,
+)
+from frost import dealer_setup, threshold_sign  # noqa: E402
 from socket_transport import (  # noqa: E402
     MAX_WIRE_FRAME_BYTES,
     SocketConnection,
@@ -96,7 +107,7 @@ def shared_fixture():
             participant_id: generate_identity(
                 participant_id, secret=identity_secret(participant_id)
             )
-            for participant_id in range(6)  # coordinator 0, signers 1..5
+            for participant_id in range(8)  # coordinator 0, participants 1..7
         }
         attacker_signer = generate_identity(
             1, secret=identity_secret("attacker-signer")
@@ -333,10 +344,16 @@ class FramedProxy:
     """
 
     def __init__(self, target_address, replay_client_frame=None,
-                 tamper_client_frame=None):
+                 tamper_client_frame=None, timeout=HANDSHAKE_TIMEOUT):
         self._target = target_address
         self._replay = replay_client_frame
         self._tamper = tamper_client_frame
+        # Per-frame deadline for the forwarding threads. A session
+        # driver that does pure-Python crypto between frames on
+        # this connection (the DKG session) needs headroom well
+        # past one handshake flight, or the proxy would close an
+        # idle-but-honest connection mid-session.
+        self._timeout = timeout
         self._listener = socket.create_server((LOOPBACK, 0))
         self.address = self._listener.getsockname()[:2]
         self._sockets = []
@@ -355,7 +372,9 @@ class FramedProxy:
     def _serve(self):
         try:
             client, _ = self._listener.accept()
-            server = socket.create_connection(self._target, timeout=5.0)
+            server = socket.create_connection(
+                self._target, timeout=self._timeout
+            )
         except OSError:
             return
         self._sockets = [client, server]
@@ -378,7 +397,7 @@ class FramedProxy:
         count = 0
         try:
             while True:
-                payload = read_framed(source, timeout=HANDSHAKE_TIMEOUT)
+                payload = read_framed(source, timeout=self._timeout)
                 count += 1
                 forwarded = payload
                 if is_client_direction and count == self._tamper:
@@ -386,10 +405,10 @@ class FramedProxy:
                     mutated[20] ^= 0x01  # inside the ciphertext
                     forwarded = bytes(mutated)
                 write_framed(destination, forwarded,
-                             timeout=HANDSHAKE_TIMEOUT)
+                             timeout=self._timeout)
                 if is_client_direction and count == self._replay:
                     write_framed(destination, payload,
-                                 timeout=HANDSHAKE_TIMEOUT)
+                                 timeout=self._timeout)
         except (SocketTransportError, OSError):
             self.close()
 
@@ -763,6 +782,375 @@ class SigningSessionSocketTests(SocketFixture):
             self.join_thread(thread, box, timeout=timeout)
             self.assertNotIn("error", box, repr(box.get("error")))
             self.assertEqual(box["result"], signer_id)
+
+
+DKG_PARTICIPANT_IDS = tuple(range(1, 8))
+# Per-participant small coefficient lists (fixtures, as in
+# test_auth_dkg_transport.py) and small injected transport secrets;
+# production material is full-size random scalars.
+DKG_COEFFICIENTS = tuple(
+    tuple(
+        1_000_000 + participant_id * 101 + j * 10_007
+        + participant_id * j * 131
+        for j in range(5)
+    )
+    for participant_id in DKG_PARTICIPANT_IDS
+)
+DKG_TRANSPORT_SECRETS = {
+    participant_id: 0x5EED_00 + participant_id * 7_919
+    for participant_id in DKG_PARTICIPANT_IDS
+}
+DKG_TRANSPORT_PUBKEYS = {
+    participant_id: transport_pubkey_from_secret(secret)
+    for participant_id, secret in DKG_TRANSPORT_SECRETS.items()
+}
+
+
+class DkgSessionSocketTests(SocketFixture):
+    """Full normal 5-of-7 DKG over loopback TCP sockets.
+
+    Every handshake flight and wire message -- round 1 broadcasts,
+    transcript, share submissions and sender-to-recipient share
+    deliveries, a complaint/reveal broadcast pair, and the
+    all-participant verdict-digest broadcasts gating finalization --
+    travels over a real socket through the documented adapter
+    composition: flights exchanged with ``write_framed`` /
+    ``read_framed`` on raw sockets, then each adapter's established
+    channel wrapped in a ``SocketConnection`` and driven with
+    ``send_frame`` / ``receive_frame``. One thread drives both ends
+    of each connection in turn (TCP buffering holds each flight
+    until the driver reads it), so the session is deterministic and
+    no handshake contends for the GIL. The complaint frame to
+    participant 4 additionally crosses the byte-flipping
+    ``FramedProxy``: tampered in transit it is rejected with the
+    endpoint undisturbed, and the honest retransmission of the
+    exact frame bytes is then accepted.
+    """
+
+    # Sequential driver: a read only ever waits for the flight the
+    # driver itself just wrote, so this deadline is pure headroom
+    # for a loaded machine, never a synchronization mechanism.
+    TIMEOUT = 30.0
+
+    @classmethod
+    def setUpClass(cls):
+        super().setUpClass()
+        cls.in_process = run_dkg(
+            5, 7, coefficients_by_participant=DKG_COEFFICIENTS
+        )
+
+    def setUp(self):
+        super().setUp()
+        self.connections = {}  # (local_id, peer_id) -> SocketConnection
+
+    def wrap(self, local_id, peer_id, sock, channel):
+        connection = SocketConnection(sock, channel, timeout=self.TIMEOUT)
+        self.assertEqual(connection.local_id, local_id)
+        self.assertEqual(connection.peer_id, peer_id)
+        self.connections[(local_id, peer_id)] = connection
+        self._cleanup.append(connection.close)
+        return connection
+
+    def deliver(self, sender_id, recipient_id, frame):
+        """Send one adapter frame over its socket; return it as read."""
+        self.connections[(sender_id, recipient_id)].send_frame(frame)
+        return self.connections[(recipient_id, sender_id)].receive_frame()
+
+    def connect_to_coordinator(self, coordinator_side, participant,
+                               listener):
+        participant_id = participant.participant_id
+        sock = connect_socket(listener.address, timeout=self.TIMEOUT)
+        self._cleanup.append(sock.close)
+        hello = participant.begin_handshake(
+            context_id=self.context_id(),
+            ephemeral_secret=self.ephemeral_secret(),
+        )
+        write_framed(sock, hello, timeout=self.TIMEOUT)
+        accepted = listener.accept_socket(timeout=self.TIMEOUT)
+        self._cleanup.append(accepted.close)
+        pending, response = coordinator_side.begin_handshake(
+            read_framed(accepted, timeout=self.TIMEOUT),
+            ephemeral_secret=self.ephemeral_secret(),
+            aux_rand=AUX_ZERO,
+        )
+        write_framed(accepted, response, timeout=self.TIMEOUT)
+        confirm = participant.accept_response(
+            read_framed(sock, timeout=self.TIMEOUT), aux_rand=AUX_ZERO
+        )
+        write_framed(sock, confirm, timeout=self.TIMEOUT)
+        channel, finished = coordinator_side.finish_handshake(
+            pending, read_framed(accepted, timeout=self.TIMEOUT)
+        )
+        write_framed(accepted, finished, timeout=self.TIMEOUT)
+        participant.accept_finished(
+            read_framed(sock, timeout=self.TIMEOUT)
+        )
+        self.wrap(participant_id, 0, sock, participant.channel)
+        self.wrap(0, participant_id, accepted, channel)
+
+    def connect_peers(self, initiator, responder, listener,
+                      address=None):
+        initiator_id = initiator.participant_id
+        responder_id = responder.participant_id
+        sock = connect_socket(address or listener.address,
+                              timeout=self.TIMEOUT)
+        self._cleanup.append(sock.close)
+        hello = initiator.begin_peer_handshake(
+            responder_id,
+            context_id=self.context_id(),
+            ephemeral_secret=self.ephemeral_secret(),
+        )
+        write_framed(sock, hello, timeout=self.TIMEOUT)
+        accepted = listener.accept_socket(timeout=self.TIMEOUT)
+        self._cleanup.append(accepted.close)
+        pending, response = responder.begin_peer_response(
+            read_framed(accepted, timeout=self.TIMEOUT),
+            ephemeral_secret=self.ephemeral_secret(),
+            aux_rand=AUX_ZERO,
+        )
+        write_framed(accepted, response, timeout=self.TIMEOUT)
+        confirm = initiator.accept_peer_response(
+            responder_id,
+            read_framed(sock, timeout=self.TIMEOUT),
+            aux_rand=AUX_ZERO,
+        )
+        write_framed(sock, confirm, timeout=self.TIMEOUT)
+        channel, finished = responder.finish_peer_handshake(
+            pending, read_framed(accepted, timeout=self.TIMEOUT)
+        )
+        write_framed(accepted, finished, timeout=self.TIMEOUT)
+        initiator.accept_peer_finished(
+            responder_id, read_framed(sock, timeout=self.TIMEOUT)
+        )
+        self.wrap(initiator_id, responder_id, sock,
+                  initiator.peer_channel_for(responder_id))
+        self.wrap(responder_id, initiator_id, accepted, channel)
+
+    def broadcast(self, coordinator_side, participants, sender_id,
+                  frames, tampered_peer=None):
+        """Deliver one broadcast's frames over their sockets.
+
+        Coordinator copy on the coordinator channel, one copy per
+        peer on that peer channel, never relayed. For
+        ``tampered_peer`` the proxy flips a byte of the frame in
+        transit: the receiver must reject it undisturbed and then
+        accept the honest retransmission of the exact frame bytes.
+        """
+        frame = self.deliver(sender_id, 0, frames[0])
+        self.assertTrue(coordinator_side.receive_frame(
+            coordinator_side.channel_for(sender_id), frame
+        ))
+        for peer_id in DKG_PARTICIPANT_IDS:
+            if peer_id == sender_id:
+                continue
+            peer = participants[peer_id]
+            channel = peer.peer_channel_for(sender_id)
+            frame = self.deliver(sender_id, peer_id, frames[peer_id])
+            if peer_id == tampered_peer:
+                with self.assertRaises(FrameRejected):
+                    peer.receive_broadcast_frame(channel, frame)
+                self.assertEqual(
+                    peer.participant.pending_complaints, ()
+                )
+                frame = self.deliver(
+                    sender_id, peer_id, frames[peer_id]
+                )
+            self.assertTrue(peer.receive_broadcast_frame(channel, frame))
+
+    def test_full_dkg_session_over_sockets(self):
+        session_id = hashlib.sha256(
+            b"SATD socket DKG session"
+        ).digest()
+        coordinator_side = AuthenticatedDkgCoordinator(
+            DkgCoordinator(
+                "normal", session_id, DKG_TRANSPORT_PUBKEYS,
+                deadline=2_000.0, clock=lambda: 1_000.0,
+            ),
+            self.identities[0],
+            self.roster,
+        )
+        participants = {
+            participant_id: AuthenticatedDkgParticipant(
+                DkgParticipantEndpoint(
+                    participant_id, "normal", session_id,
+                    DKG_TRANSPORT_PUBKEYS,
+                    DKG_TRANSPORT_SECRETS[participant_id],
+                    coefficients=DKG_COEFFICIENTS[participant_id - 1],
+                ),
+                self.identities[participant_id],
+                self.roster,
+            )
+            for participant_id in DKG_PARTICIPANT_IDS
+        }
+
+        # 7 participant->coordinator connections plus all 21 peer
+        # connections, each a full mutual handshake over TCP. The
+        # (4, 6) pair is initiated by participant 6 through the
+        # byte-flipping proxy, which tampers its fourth
+        # client->server unit: hello, confirm, share delivery to
+        # participant 4, then the complaint broadcast to it.
+        coordinator_listener = self.make_listener(timeout=self.TIMEOUT)
+        listeners = {
+            participant_id: self.make_listener(timeout=self.TIMEOUT)
+            for participant_id in DKG_PARTICIPANT_IDS
+        }
+        proxy = FramedProxy(
+            listeners[4].address, tamper_client_frame=4, timeout=180.0
+        )
+        self._cleanup.append(proxy.close)
+        for participant_id in DKG_PARTICIPANT_IDS:
+            self.connect_to_coordinator(
+                coordinator_side, participants[participant_id],
+                coordinator_listener,
+            )
+        for initiator_id, responder_id in itertools.combinations(
+            DKG_PARTICIPANT_IDS, 2
+        ):
+            if (initiator_id, responder_id) == (4, 6):
+                self.connect_peers(
+                    participants[6], participants[4], listeners[4],
+                    address=proxy.address,
+                )
+            else:
+                self.connect_peers(
+                    participants[initiator_id],
+                    participants[responder_id],
+                    listeners[responder_id],
+                )
+        self.assertEqual(
+            coordinator_side.connected_participant_ids,
+            DKG_PARTICIPANT_IDS,
+        )
+        for participant_id in DKG_PARTICIPANT_IDS:
+            self.assertEqual(
+                participants[participant_id].connected_peer_ids,
+                tuple(p for p in DKG_PARTICIPANT_IDS
+                      if p != participant_id),
+            )
+
+        # Round 1 broadcasts to the coordinator; transcript back.
+        transcript_wire = None
+        for participant_id in DKG_PARTICIPANT_IDS:
+            frame = self.deliver(
+                participant_id, 0,
+                participants[participant_id].round1_frame(),
+            )
+            reply = coordinator_side.receive_frame(
+                coordinator_side.channel_for(participant_id), frame
+            )
+            if participant_id == DKG_PARTICIPANT_IDS[-1]:
+                transcript_wire = reply
+            else:
+                self.assertIsNone(reply)
+        self.assertIsNotNone(transcript_wire)
+        coordinator = coordinator_side.coordinator
+        self.assertEqual(coordinator.state, "collecting_round2")
+        for participant_id in DKG_PARTICIPANT_IDS:
+            frame = self.deliver(
+                0, participant_id,
+                coordinator_side.frame_for(
+                    participant_id, transcript_wire
+                ),
+            )
+            self.assertTrue(
+                participants[participant_id].receive_transcript_frame(
+                    frame
+                )
+            )
+
+        # Share submissions to the coordinator (hashes only there),
+        # then share bytes sender-to-recipient over peer sockets,
+        # own share by local loopback.
+        for sender_id in DKG_PARTICIPANT_IDS:
+            sender = participants[sender_id]
+            ephemeral = {
+                recipient_id: 0xE0_0000 + sender_id * 10_729
+                + recipient_id * 7_919
+                for recipient_id in DKG_PARTICIPANT_IDS
+            }
+            submissions = sender.share_submission_frames(ephemeral)
+            for recipient_id in DKG_PARTICIPANT_IDS:
+                frame = self.deliver(
+                    sender_id, 0, submissions[recipient_id]
+                )
+                delivery = coordinator_side.receive_frame(
+                    coordinator_side.channel_for(sender_id), frame
+                )
+                self.assertEqual(delivery.recipient_id, recipient_id)
+            for recipient_id in DKG_PARTICIPANT_IDS:
+                if recipient_id == sender_id:
+                    self.assertTrue(sender.accept_own_share())
+                    continue
+                frame = self.deliver(
+                    sender_id, recipient_id,
+                    sender.share_delivery_frame(recipient_id),
+                )
+                recipient = participants[recipient_id]
+                self.assertTrue(recipient.receive_share_frame(
+                    recipient.peer_channel_for(sender_id), frame
+                ))
+        self.assertEqual(coordinator.state, "complete")
+        self.assertEqual(len(coordinator.share_hashes), 49)
+
+        # Participant 6 falsely complains about dealer 2; the
+        # complaint broadcast crosses every peer socket (tampered
+        # in transit to participant 4, rejected, retransmitted) and
+        # dealer 2's reveal broadcast exposes it everywhere.
+        self.broadcast(
+            coordinator_side, participants, 6,
+            participants[6].complaint_frames(2), tampered_peer=4,
+        )
+        self.assertEqual(coordinator.pending_complaints, ((2, 6),))
+        self.broadcast(
+            coordinator_side, participants, 2,
+            participants[2].reveal_frames(6),
+        )
+        self.assertEqual(coordinator.false_complaints, ((2, 6),))
+        for participant_id in DKG_PARTICIPANT_IDS:
+            endpoint = participants[participant_id].participant
+            self.assertEqual(endpoint.pending_complaints, ())
+            self.assertEqual(endpoint.false_complaints, ((2, 6),))
+
+        # All-participant verdict-digest agreement over sockets,
+        # then every participant finalizes on the in-process result.
+        for sender_id in DKG_PARTICIPANT_IDS:
+            self.broadcast(
+                coordinator_side, participants, sender_id,
+                participants[sender_id].verdict_digest_frames(),
+            )
+        self.assertEqual(coordinator.missing_verdict_digests, ())
+        self.assertEqual(len(set(coordinator.verdict_digests.values())), 1)
+        finalized = {
+            participant_id: participants[participant_id]
+            .participant.finalize()
+            for participant_id in DKG_PARTICIPANT_IDS
+        }
+        for participant_id in DKG_PARTICIPANT_IDS:
+            share, public = finalized[participant_id]
+            self.assertEqual(public, self.in_process.public)
+            self.assertEqual(share, self.in_process.share(participant_id))
+
+        # The resulting shares sign through the FROST path and the
+        # aggregate is an ordinary BIP340 signature.
+        setup = DkgResult(
+            public=finalized[1][1],
+            shares=tuple(
+                finalized[participant_id][0]
+                for participant_id in DKG_PARTICIPANT_IDS
+            ),
+        )
+        selected = (1, 2, 3, 4, 5)
+        signature = threshold_sign(
+            setup, selected, MESSAGE_HASH,
+            nonce_pairs={
+                signer_id: (71 * 1_000_003 + signer_id * 7_919 + 11,
+                            71 * 2_000_003 + signer_id * 104_729 + 17)
+                for signer_id in selected
+            },
+        )
+        self.assertTrue(bip340.schnorr_verify(
+            finalized[1][1].group_pubkey, MESSAGE_HASH, signature
+        ))
 
 
 if __name__ == "__main__":
