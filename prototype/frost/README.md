@@ -405,10 +405,24 @@ attestation: `s*G == R + e*P == T(m)` (spec §4.2/§5.3, tested).
   stale lock survives); an adapter's `close()` ends only its
   in-process claim, not ownership between sessions. Objects for
   the same file inside one process share ownership, so
-  in-process behavior is unchanged. Honest limits: flock is
+  in-process behavior is unchanged. Filesystem aliasing and
+  replacement are refused before ownership is taken and again
+  on every write: a state/anchor/owner-lock/write-lock file
+  with `st_nlink != 1` (a hard-linked alias would carry a
+  different owner lock over the same inode) and a parent
+  directory writable by group/others without the sticky bit
+  (another local user could replace the mode-0600 files) both
+  fail closed, leaving files byte-identical; a sticky
+  writable directory (1777, like `/tmp`) remains allowed
+  because only a file's owner may unlink it there, and mode
+  0700 remains the recommendation. Honest limits: flock is
   advisory -- it binds cooperating processes using this
-  package, not direct file edits, lock-file deletion/
-  replacement, or another host sharing the files over NFS.
+  package, not direct file edits as the same user, lock-file
+  deletion/replacement by its owner, ancestor-directory
+  substitution, a stale hard link/copy left behind by an
+  atomic-replace write (indistinguishable from a restored
+  backup; the anchor is the defense), or another host sharing
+  the files over NFS.
 - `tests/test_frost.py` — unittest suite (thresholds and subsets,
   tier separation, forged 4-of-5 aggregate, tampered partial/share,
   swapped commitment, nonce-reuse refusal, deterministic vector,
@@ -619,7 +633,10 @@ attestation: `s*G == R + e*P == T(m)` (spec §4.2/§5.3, tested).
   process exit / SIGKILL crash with no stale lock, a forked
   child not inheriting ownership, closed store/anchor/endpoint
   refusals, owner-lock symlink refusal, in-memory endpoints
-  creating no lock files).
+  creating no lock files, hard-linked state/anchor/lock files
+  refused under either name, group/other-writable non-sticky
+  parent directory refused with nothing created, sticky
+  writable and private 0700 directories allowed).
 - `tests/test_adapter_endpoint.py` — adapter endpoint-injection
   suite (every signing/DKG/evidence/outcome/reshare adapter
   running on the supplied durable endpoint object itself,

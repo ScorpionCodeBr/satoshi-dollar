@@ -16,7 +16,14 @@ drops the flock, so no stale lock survives), same-process
 sharing until the last close, a forked child not inheriting
 ownership, refused attempts leaving the durable files
 byte-identical and the holder unaffected, and in-memory
-endpoints creating no lock files at all. Deterministic
+endpoints creating no lock files at all. A second slice
+covers filesystem aliasing/replacement resistance with real
+filesystem operations: hard-linked state/anchor/lock files
+refused under either name, a group/other-writable non-sticky
+parent directory refused (another local user could replace
+the mode-0600 files), a sticky writable directory allowed
+(only the owner may unlink there), and refusals leaving
+every file byte-identical. Deterministic
 identity/coefficient/nonce material is a test fixture only.
 """
 
@@ -165,6 +172,12 @@ class DurableOwnerLockFixture(unittest.TestCase):
         self.anchor_dir = os.path.join(self._tmp.name, "anchor")
         os.mkdir(self.state_dir)
         os.mkdir(self.anchor_dir)
+        # Durable state refuses a group/other-writable
+        # non-sticky parent directory; a bare mkdir inherits
+        # the umask (0770 under umask 0007), so pin the
+        # recommended private mode explicitly.
+        os.chmod(self.state_dir, 0o700)
+        os.chmod(self.anchor_dir, 0o700)
         self.state_path = os.path.join(self.state_dir, "roster-state.json")
         self.anchor_path = os.path.join(
             self.anchor_dir, "roster-anchor.json"
@@ -433,6 +446,176 @@ class ClosedAndRefusalShapeTests(DurableOwnerLockFixture):
         self.assertEqual(os.listdir(self.anchor_dir), [])
         with self.assertRaisesRegex(AuthTransportError, "is closed"):
             endpoint.initiate(0)
+
+
+class FilesystemAliasingTests(DurableOwnerLockFixture):
+    """Hard-link aliasing and directory replacement resistance."""
+
+    def make_dir(self, name, mode):
+        path = os.path.join(self._tmp.name, name)
+        os.mkdir(path)
+        os.chmod(path, mode)
+        return path
+
+    def test_hard_linked_state_refused_under_both_names(self):
+        store = RosterStateStore.create(self.state_path, self.roster)
+        store.close()
+        before = self.file_bytes(self.state_path)
+        alias = os.path.join(self.state_dir, "alias.json")
+        os.link(self.state_path, alias)
+        for path in (self.state_path, alias):
+            with self.assertRaisesRegex(
+                RosterStateError, "hard links"
+            ):
+                RosterStateStore.open(path)
+            with self.assertRaisesRegex(
+                RosterStateError, "hard links"
+            ):
+                RosterStateStore.create(path, self.roster)
+        self.assertEqual(self.file_bytes(self.state_path), before)
+        self.assertEqual(self.file_bytes(alias), before)
+        # Removing the alias restores the legitimate flow.
+        os.unlink(alias)
+        reopened = RosterStateStore.open(self.state_path)
+        self.assertEqual(reopened.epoch, 0)
+        reopened.close()
+
+    def test_hard_linked_anchor_refused_under_both_names(self):
+        anchor = RosterAnchor.create_for_genesis(
+            self.anchor_path, self.roster
+        )
+        anchor.close()
+        before = self.file_bytes(self.anchor_path)
+        alias = os.path.join(self.anchor_dir, "alias.json")
+        os.link(self.anchor_path, alias)
+        for path in (self.anchor_path, alias):
+            with self.assertRaisesRegex(
+                RosterAnchorError, "hard links"
+            ):
+                RosterAnchor.open(path)
+        self.assertEqual(self.file_bytes(self.anchor_path), before)
+        self.assertEqual(self.file_bytes(alias), before)
+        os.unlink(alias)
+        reopened = RosterAnchor.open(self.anchor_path)
+        self.assertEqual(reopened.epoch, 0)
+        reopened.close()
+
+    def test_hard_link_added_while_open_refuses_second_open(self):
+        store = RosterStateStore.create(self.state_path, self.roster)
+        before = self.file_bytes(self.state_path)
+        alias = os.path.join(self.state_dir, "alias.json")
+        os.link(self.state_path, alias)
+        # Same-process sharing must not bypass the check.
+        with self.assertRaisesRegex(RosterStateError, "hard links"):
+            RosterStateStore.open(self.state_path)
+        self.assertEqual(self.file_bytes(self.state_path), before)
+        store.close()
+        os.unlink(alias)
+        reopened = RosterStateStore.open(self.state_path)
+        reopened.close()
+
+    def test_hard_linked_owner_lock_refused_nothing_created(self):
+        planted = self.state_path + ".owner.lock"
+        with open(planted, "wb") as handle:
+            handle.write(b"")
+        os.chmod(planted, 0o600)
+        os.link(planted, os.path.join(self.state_dir, "lock-alias"))
+        with self.assertRaisesRegex(RosterStateError, "hard links"):
+            RosterStateStore.create(self.state_path, self.roster)
+        self.assertFalse(os.path.exists(self.state_path))
+
+    def test_hard_linked_write_lock_refused_nothing_created(self):
+        planted = self.anchor_path + ".lock"
+        with open(planted, "wb") as handle:
+            handle.write(b"")
+        os.chmod(planted, 0o600)
+        os.link(planted, os.path.join(self.anchor_dir, "lock-alias"))
+        with self.assertRaisesRegex(RosterAnchorError, "hard links"):
+            RosterAnchor.create_for_genesis(
+                self.anchor_path, self.roster
+            )
+        self.assertFalse(os.path.exists(self.anchor_path))
+
+    def test_group_writable_non_sticky_dir_refuses_create(self):
+        for mode in (0o770, 0o777):
+            directory = self.make_dir(f"open-{mode:o}", mode)
+            state_path = os.path.join(directory, "roster-state.json")
+            with self.assertRaisesRegex(
+                RosterStateError, "sticky"
+            ):
+                RosterStateStore.create(state_path, self.roster)
+            # Refused before any state or lock file was created.
+            self.assertEqual(os.listdir(directory), [])
+            anchor_path = os.path.join(directory, "roster-anchor.json")
+            with self.assertRaisesRegex(
+                RosterAnchorError, "sticky"
+            ):
+                RosterAnchor.create_for_genesis(
+                    anchor_path, self.roster
+                )
+            self.assertEqual(os.listdir(directory), [])
+
+    def test_writable_non_sticky_dir_refuses_open_byte_identical(self):
+        store = RosterStateStore.create(self.state_path, self.roster)
+        store.close()
+        anchor = RosterAnchor.create_for_genesis(
+            self.anchor_path, self.roster
+        )
+        anchor.close()
+        state_before = self.file_bytes(self.state_path)
+        anchor_before = self.file_bytes(self.anchor_path)
+        os.chmod(self.state_dir, 0o777)
+        os.chmod(self.anchor_dir, 0o775)
+        try:
+            with self.assertRaisesRegex(
+                RosterStateError, "sticky"
+            ):
+                RosterStateStore.open(self.state_path)
+            with self.assertRaisesRegex(
+                RosterAnchorError, "sticky"
+            ):
+                RosterAnchor.open(self.anchor_path)
+        finally:
+            os.chmod(self.state_dir, 0o700)
+            os.chmod(self.anchor_dir, 0o700)
+        self.assertEqual(self.file_bytes(self.state_path), state_before)
+        self.assertEqual(
+            self.file_bytes(self.anchor_path), anchor_before
+        )
+        reopened = RosterStateStore.open(self.state_path)
+        reopened.close()
+
+    def test_sticky_writable_dir_allowed(self):
+        directory = self.make_dir("sticky", 0o1777)
+        self.assertTrue(
+            os.stat(directory).st_mode & stat.S_ISVTX
+        )
+        state_path = os.path.join(directory, "roster-state.json")
+        store = RosterStateStore.create(state_path, self.roster)
+        store.close()
+        reopened = RosterStateStore.open(state_path)
+        self.assertEqual(reopened.epoch, 0)
+        reopened.close()
+        anchor_path = os.path.join(directory, "roster-anchor.json")
+        anchor = RosterAnchor.create_for_genesis(
+            anchor_path, self.roster
+        )
+        anchor.close()
+        reopened_anchor = RosterAnchor.open(anchor_path)
+        self.assertEqual(reopened_anchor.epoch, 0)
+        reopened_anchor.close()
+
+    def test_private_0700_dir_still_works(self):
+        os.chmod(self.state_dir, 0o700)
+        os.chmod(self.anchor_dir, 0o700)
+        endpoint = self.durable_endpoint()
+        endpoint.close()
+        store = RosterStateStore.open(self.state_path)
+        self.assertEqual(store.epoch, 0)
+        store.close()
+        anchor = RosterAnchor.open(self.anchor_path)
+        self.assertEqual(anchor.epoch, 0)
+        anchor.close()
 
 
 if __name__ == "__main__":

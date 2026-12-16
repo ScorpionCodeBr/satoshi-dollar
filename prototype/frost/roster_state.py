@@ -45,7 +45,16 @@ dropping the last owning object, or process exit/crash (the
 kernel drops the flock with the descriptor, so there is no
 stale lock to clean up). Objects for the same file inside one
 process share that process's ownership, preserving the
-existing in-process behavior.
+existing in-process behavior. Filesystem aliasing/replacement
+is refused before ownership is taken and again on every
+write: a store, owner-lock, or write-lock file with
+``st_nlink != 1`` (a hard-linked alias would carry a different
+owner lock over the same inode) and a parent directory
+writable by group/others without the sticky bit (another
+local user could replace the mode-0600 files) both fail
+closed; a sticky writable directory (1777, like ``/tmp``)
+remains allowed because only a file's owner may unlink it
+there, and mode 0700 remains the recommendation.
 
 Load re-verifies everything: the genesis roster is rebuilt and
 its digest recomputed, every certificate is decoded from its
@@ -157,7 +166,12 @@ from auth_transport import (  # noqa: E402
     Identity,
     Roster,
 )
-from owner_lock import OwnerLock, OwnerLockError  # noqa: E402
+from owner_lock import (  # noqa: E402
+    OwnerLock,
+    OwnerLockError,
+    check_state_directory,
+    refuse_hard_linked,
+)
 from roster_rotation import (  # noqa: E402
     GENESIS_EPOCH,
     RosterRotationError,
@@ -288,14 +302,18 @@ class _StateLock:
                 "lock cannot be held; refusing durable roster "
                 "state unlocked (run on a POSIX machine)"
             )
-        parent = os.path.dirname(self._store_path)
-        if not os.path.isdir(parent):
-            raise RosterStateError(
-                f"roster state directory {parent!r} does not "
-                "exist; create it (mode 0700 recommended) before "
-                "creating a roster store -- the store does not "
-                "create directories implicitly"
+        # Re-checked on every write-lock acquisition, not only
+        # at open/create: a directory made group/other-writable
+        # (non-sticky) after opening refuses the next write
+        # instead of letting another local user replace the
+        # state/lock files mid-lifetime.
+        try:
+            check_state_directory(
+                self._store_path,
+                "roster state",
             )
+        except OwnerLockError as exc:
+            raise RosterStateError(str(exc)) from exc
         if os.path.islink(self._lock_path):
             raise RosterStateError(
                 f"roster state lock path {self._lock_path!r} is a "
@@ -310,11 +328,18 @@ class _StateLock:
                 f"{self._lock_path!r}: {exc}"
             ) from exc
         try:
-            if not stat.S_ISREG(os.fstat(fd).st_mode):
+            info = os.fstat(fd)
+            if not stat.S_ISREG(info.st_mode):
                 raise RosterStateError(
                     f"roster state lock {self._lock_path!r} is not "
                     "a regular file; refusing"
                 )
+            try:
+                refuse_hard_linked(
+                    info, self._lock_path, "roster state lock"
+                )
+            except OwnerLockError as exc:
+                raise RosterStateError(str(exc)) from exc
             os.fchmod(fd, 0o600)
             fcntl.flock(fd, fcntl.LOCK_EX)
         except BaseException:
@@ -354,6 +379,10 @@ def _check_store_path(store_path, action):
             f"roster state path {store_path!r} is not a regular "
             f"file; refusing to {action}"
         )
+    try:
+        refuse_hard_linked(info, store_path, "roster state")
+    except OwnerLockError as exc:
+        raise RosterStateError(str(exc)) from exc
     return True
 
 
@@ -418,6 +447,13 @@ def _load_state_file(store_path, expected_genesis_digest=None):
         info = os.fstat(fd)
         if not stat.S_ISREG(info.st_mode):
             raise corrupt("not a regular file")
+        if info.st_nlink != 1:
+            raise corrupt(
+                f"has {info.st_nlink} hard links; a hard-linked "
+                "alias reaches the same store under a name with "
+                "a different owner lock (remove the extra hard "
+                "link, keeping exactly one name)"
+            )
         if info.st_mode & 0o077:
             raise corrupt(
                 "mode grants group/other access; the store is "

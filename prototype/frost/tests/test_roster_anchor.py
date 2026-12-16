@@ -85,6 +85,12 @@ class RosterAnchorFixture(unittest.TestCase):
         self.anchor_dir = os.path.join(self._tmp.name, "anchor")
         os.mkdir(self.state_dir)
         os.mkdir(self.anchor_dir)
+        # Durable state refuses a group/other-writable
+        # non-sticky parent directory; a bare mkdir inherits
+        # the umask (0770 under umask 0007), so pin the
+        # recommended private mode explicitly.
+        os.chmod(self.state_dir, 0o700)
+        os.chmod(self.anchor_dir, 0o700)
         self.state_path = os.path.join(self.state_dir, "roster-state.json")
         self.anchor_path = os.path.join(
             self.anchor_dir, "roster-anchor.json"

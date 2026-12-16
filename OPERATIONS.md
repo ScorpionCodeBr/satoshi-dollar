@@ -816,8 +816,19 @@ redeem staying open is the invariant.
   endpoint/store/anchor, dropping the last owning object, or
   process exit/crash (no stale lock), while an adapter's
   `close()` ends only its in-process claim between sessions.
-  The flock is advisory: cooperating processes only, no
-  direct-edit or NFS/multi-host exclusion.
+  Filesystem aliasing/replacement is refused before ownership
+  is taken and again on every write: a hard-linked
+  state/anchor/lock file (`st_nlink != 1`, an alias carrying a
+  different owner lock over the same inode) and a parent
+  directory writable by group/others without the sticky bit
+  (another local user could replace the mode-0600 files) fail
+  closed; keep durable state in a mode-0700 directory (a
+  sticky 1777 directory like `/tmp` is allowed, since only a
+  file's owner may unlink it there, but names are visible and
+  not-yet-created names can be squatted). The flock is
+  advisory: cooperating processes only, no direct-edit (same
+  user), ancestor-directory, stale-copy, or NFS/multi-host
+  exclusion.
   Provisioning, revocation, and agreement on which rotation
   chain is current remain deployment work
   (post-v1.0, §9), as does a truly external witness against

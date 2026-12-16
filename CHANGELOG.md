@@ -6,6 +6,50 @@ contract exists, and no real funds have ever been involved. Dates
 are commit dates; details live in the linked documents and in git
 history.
 
+## 2026-12-16 — Post-v1.0 hardening: filesystem aliasing/replacement resistance for durable roster state
+
+- The advisory-lock limits recorded in the entry below are
+  narrowed in code. Ownership is keyed by the resolved path,
+  so a hard-linked alias of the roster-state store or
+  monotonic anchor would have taken a different
+  `<state>.owner.lock` and operated the same inode
+  concurrently, and a group/other-writable non-sticky parent
+  directory would have let another local user unlink and
+  replace the mode-0600 state/lock files despite their
+  permissions. Now, before ownership is taken (and again on
+  every write-lock acquisition and load): a state, anchor,
+  owner-lock, or write-lock file with `st_nlink != 1` refuses
+  (checked with `fstat` on the opened descriptor, including
+  the already-held owner-lock inode on same-process sharing),
+  and a parent directory writable by group or others without
+  the sticky bit refuses before any state or lock file is
+  created. A sticky writable directory (1777, like `/tmp`)
+  remains allowed -- only a file's owner may unlink it there
+  -- and mode 0700 remains the recommendation; test fixtures
+  that relied on umask-created 0770 directories now pin 0700
+  explicitly. Refusals leave every file byte-identical, and
+  removing the alias or fixing the directory mode restores
+  the legitimate flow. `endpoint=None` in-memory behavior is
+  unchanged. 9 new tests with real filesystem operations
+  (frost suite 348): hard-linked state/anchor refused under
+  both names and when linked while open, hard-linked
+  owner-lock/write-lock refused with nothing created,
+  group/world-writable non-sticky directories refused on
+  create and open, sticky writable and private 0700
+  directories allowed. Honest limits: flock stays advisory
+  (cooperating processes only; direct edits or lock-file
+  deletion/replacement by the same user and NFS/multi-host
+  sharing are not excluded); only the immediate parent
+  directory is checked, not ancestors or directory ownership,
+  so the directory tree remains in the trusted computing
+  base (including confidentiality of file names in a sticky
+  shared directory, where not-yet-created names can also be
+  squatted for denial of service); a stale hard link/copy
+  left behind when an atomic-replace write moves the state
+  path to a new inode is indistinguishable from a restored
+  backup -- the monotonic anchor / external genesis pin is
+  the defense, as before.
+
 ## 2026-12-16 — Post-v1.0 hardening: cross-process durable-state ownership
 
 - The limit recorded in the entry below -- the one-live-adapter

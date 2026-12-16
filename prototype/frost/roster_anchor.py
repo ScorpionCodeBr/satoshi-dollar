@@ -85,7 +85,17 @@ durable identity concurrently; ownership is released by
 or process exit/crash (the kernel drops the flock with the
 descriptor, so there is no stale lock to clean up). Objects
 for the same file inside one process share that process's
-ownership, preserving the existing in-process behavior. Every ``observe``/``check`` re-reads
+ownership, preserving the existing in-process behavior.
+Filesystem aliasing/replacement is refused before ownership
+is taken and again on every write: an anchor, owner-lock, or
+write-lock file with ``st_nlink != 1`` (a hard-linked alias
+would carry a different owner lock over the same inode) and
+a parent directory writable by group/others without the
+sticky bit (another local user could replace the mode-0600
+files) both fail closed; a sticky writable directory (1777,
+like ``/tmp``) remains allowed because only a file's owner
+may unlink it there, and mode 0700 remains the
+recommendation. Every ``observe``/``check`` re-reads
 the file under the lock and requires it to match this object's
 state exactly, so a live object detects the file being rolled
 back or moved by another writer instead of blessing it.
@@ -128,9 +138,16 @@ Honest limits, recorded rather than papered over:
   serving a rolled-back roster.
 - The write lock and the owner lock are advisory: they bind
   cooperating processes opening the anchor through this
-  package, not a process that edits the file directly, deletes
-  or replaces a lock file, or shares the file from another
-  host over NFS or a similar network filesystem.
+  package, not a process that edits the file directly as the
+  same user, deletes or replaces a lock file as its owner, or
+  shares the file from another host over NFS or a similar
+  network filesystem. The hard-link/directory checks close
+  live aliasing and replacement by another local user through
+  the immediate parent directory; they do not check ancestor
+  directories or directory ownership, and a stale hard
+  link/copy left behind by an atomic-replace write is
+  indistinguishable from a restored backup, so the directory
+  tree remains in the TCB.
 - Fork detection records that two chains claim the anchored
   epoch; it does not choose between them. Agreement on which
   chain is current remains deployment work, exactly as in
@@ -159,7 +176,12 @@ except ImportError:  # pragma: no cover - non-POSIX
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "satd-oracle"))
 
 from auth_transport import Roster  # noqa: E402
-from owner_lock import OwnerLock, OwnerLockError  # noqa: E402
+from owner_lock import (  # noqa: E402
+    OwnerLock,
+    OwnerLockError,
+    check_state_directory,
+    refuse_hard_linked,
+)
 from roster_rotation import chain_digest  # noqa: E402
 
 __all__ = [
@@ -310,15 +332,18 @@ class _AnchorLock:
                 "lock cannot be held; refusing a durable anchor "
                 "unlocked (run on a POSIX machine)"
             )
-        parent = os.path.dirname(self._anchor_path)
-        if not os.path.isdir(parent):
-            raise RosterAnchorError(
-                f"roster anchor directory {parent!r} does not "
-                "exist; create it (mode 0700 recommended, separate "
-                "from the roster state directory) before creating "
-                "an anchor -- the anchor does not create "
-                "directories implicitly"
+        # Re-checked on every write-lock acquisition, not only
+        # at open/create: a directory made group/other-writable
+        # (non-sticky) after opening refuses the next write
+        # instead of letting another local user replace the
+        # state/lock files mid-lifetime.
+        try:
+            check_state_directory(
+                self._anchor_path,
+                "roster anchor",
             )
+        except OwnerLockError as exc:
+            raise RosterAnchorError(str(exc)) from exc
         if os.path.islink(self._lock_path):
             raise RosterAnchorError(
                 f"roster anchor lock path {self._lock_path!r} is a "
@@ -333,11 +358,18 @@ class _AnchorLock:
                 f"{self._lock_path!r}: {exc}"
             ) from exc
         try:
-            if not stat.S_ISREG(os.fstat(fd).st_mode):
+            info = os.fstat(fd)
+            if not stat.S_ISREG(info.st_mode):
                 raise RosterAnchorError(
                     f"roster anchor lock {self._lock_path!r} is not "
                     "a regular file; refusing"
                 )
+            try:
+                refuse_hard_linked(
+                    info, self._lock_path, "roster anchor lock"
+                )
+            except OwnerLockError as exc:
+                raise RosterAnchorError(str(exc)) from exc
             os.fchmod(fd, 0o600)
             fcntl.flock(fd, fcntl.LOCK_EX)
         except BaseException:
@@ -377,6 +409,10 @@ def _check_anchor_path(anchor_path, action):
             f"roster anchor path {anchor_path!r} is not a regular "
             f"file; refusing to {action}"
         )
+    try:
+        refuse_hard_linked(info, anchor_path, "roster anchor")
+    except OwnerLockError as exc:
+        raise RosterAnchorError(str(exc)) from exc
     return True
 
 
@@ -429,6 +465,13 @@ def _load_anchor_file(anchor_path):
         info = os.fstat(fd)
         if not stat.S_ISREG(info.st_mode):
             raise corrupt("not a regular file")
+        if info.st_nlink != 1:
+            raise corrupt(
+                f"has {info.st_nlink} hard links; a hard-linked "
+                "alias reaches the same anchor under a name "
+                "with a different owner lock (remove the extra "
+                "hard link, keeping exactly one name)"
+            )
         if info.st_mode & 0o077:
             raise corrupt(
                 "mode grants group/other access; the anchor is "

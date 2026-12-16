@@ -40,6 +40,24 @@ Semantics, deliberately narrow:
   The owner-lock file itself (mode 0600, never followed through
   a symlink) may be created by the attempt, exactly as the
   existing short write-lock file may.
+- Filesystem aliasing and replacement are refused before any
+  of that. Ownership is keyed by the resolved path, so a
+  hard-linked alias of the state file would take a different
+  owner lock and operate the same inode concurrently: an
+  existing state file, owner-lock file, or short write-lock
+  file whose ``st_nlink`` is not exactly 1 refuses (checked
+  with ``fstat`` on the opened descriptor, so the file checked
+  is the file used). Likewise a parent directory writable by
+  group or others *without* the sticky bit refuses: any local
+  user with that write access could unlink and replace the
+  mode-0600 state and lock files despite their permissions,
+  defeating the exclusion without ever holding the lock. A
+  sticky writable directory (mode 1777, like ``/tmp``) stays
+  allowed, because the sticky bit restricts unlink/rename of
+  a file to its owner (and the directory owner), so another
+  local user cannot replace files this process owns there.
+  Mode 0700 (or any mode not writable by group/others) remains
+  the recommendation; the check is the floor, not the goal.
 - A forked child does not inherit ownership: the registry
   records the holding pid, a child that tries to acquire sees
   the inherited entry, drops its inherited descriptor copy
@@ -53,18 +71,29 @@ Semantics, deliberately narrow:
 Honest limits: ``flock`` is advisory. It binds cooperating
 processes that open the state through this package; a process
 that reads or writes the files directly, deletes or replaces
-the lock file, reaches the same file through a hard-linked
-alias path (ownership is keyed by the resolved path, so
-aliases contend only when they resolve to one path), or runs
-on another host sharing the files over NFS or a similar
-network filesystem (where flock semantics vary or vanish) is
-not excluded. It is an exclusion mechanism
-for honest concurrent operators -- the split-brain accident --
-not a security boundary against a hostile writer with access
-to the state directory, which remains part of the trusted
-computing base as documented in ``roster_state.py``. POSIX
-only: without ``fcntl`` acquisition refuses rather than
-running unlocked.
+the lock file as its owner, or runs on another host sharing
+the files over NFS or a similar network filesystem (where
+flock semantics vary or vanish) is not excluded. The aliasing
+checks above close the live hard-link case, not every stale
+copy: a hard link (or plain copy) made earlier and then left
+behind when an atomic-replace write moves the state path to a
+new inode is a stale-but-valid file under another name, which
+only the monotonic anchor / external genesis pin can catch,
+exactly like a restored backup. Only the immediate parent
+directory is checked: a writable non-sticky *ancestor*
+directory still lets another local user rename the whole
+state directory aside and substitute its own, directory
+ownership is not compared with the process user, and a sticky
+shared directory still exposes file names and lets others
+squat on not-yet-created state/lock names (denial of service,
+not silent substitution). The state directory and its
+ancestors therefore remain part of the trusted computing
+base, for confidentiality of names as well as integrity, as
+documented in ``roster_state.py``. It is an exclusion
+mechanism for honest concurrent operators -- the split-brain
+accident -- not a security boundary against a hostile writer
+running as the same user. POSIX only: without ``fcntl``
+acquisition refuses rather than running unlocked.
 
 Custom unaudited prototype code, like the rest of this
 package. No token, no deployment, no real funds.
@@ -82,6 +111,8 @@ except ImportError:  # pragma: no cover - non-POSIX
 __all__ = [
     "OwnerLockError",
     "OwnerLock",
+    "check_state_directory",
+    "refuse_hard_linked",
 ]
 
 # lock_path -> [fd, reference count, holding pid]. One entry per
@@ -96,9 +127,140 @@ class OwnerLockError(ValueError):
 
     Either another process already owns the state file, or the
     owner lock itself could not be held safely (no ``fcntl``,
-    a symlink or non-regular lock path, a missing directory).
-    Nothing was read or written.
+    a symlink or non-regular lock path, a missing directory,
+    a hard-linked state/lock file, or a group/other-writable
+    non-sticky parent directory). Nothing was read or written.
     """
+
+
+def refuse_hard_linked(info, path, description):
+    """Refuse a durable file with ``st_nlink != 1``.
+
+    ``info`` is an ``fstat``/``lstat`` result for ``path``; the
+    callers pass ``fstat`` of the opened descriptor wherever
+    they hold one, so the inode checked is the inode used. A
+    hard-linked state file is reachable under a second name
+    whose owner lock is a different file, so two processes
+    could own "different" paths over one inode; a hard-linked
+    lock file can be unlinked/replaced through its alias.
+    Either way the alias must be removed by the operator --
+    the package never unlinks anything on the operator's
+    behalf.
+    """
+    if info.st_nlink != 1:
+        raise OwnerLockError(
+            f"{description} file {path!r} has "
+            f"{info.st_nlink} hard links; refusing -- a "
+            "hard-linked alias reaches the same file under a "
+            "name with a different owner lock, bypassing "
+            "cross-process ownership. Remove the extra hard "
+            "link(s) (keep exactly one name for the file), "
+            "then retry"
+        )
+
+
+def check_state_directory(state_path, description):
+    """Refuse an unsafe parent directory for durable state.
+
+    The parent must exist and must not be writable by group or
+    others unless it has the sticky bit: in a writable
+    non-sticky directory another local user can unlink and
+    replace the mode-0600 state/lock files despite their
+    permissions. Sticky writable directories (1777, like
+    ``/tmp``) are allowed because only a file's owner (or the
+    directory owner) may unlink/rename it there. Checked via
+    ``fstat`` on an opened directory descriptor so the
+    directory checked is the one the path resolves into.
+    Ancestor directories and directory ownership are not
+    checked (module docstring: they remain in the TCB).
+    """
+    parent = os.path.dirname(state_path) or "."
+    flags = os.O_RDONLY | getattr(os, "O_DIRECTORY", 0)
+    try:
+        fd = os.open(parent, flags)
+    except OSError as exc:
+        raise OwnerLockError(
+            f"{description} directory {parent!r} does not "
+            "exist or cannot be opened; create it (mode 0700 "
+            f"recommended) before creating a {description} -- "
+            f"the store does not create directories implicitly "
+            f"({exc})"
+        ) from exc
+    try:
+        info = os.fstat(fd)
+    finally:
+        os.close(fd)
+    if not stat.S_ISDIR(info.st_mode):
+        raise OwnerLockError(
+            f"{description} directory {parent!r} is not a "
+            "directory; refusing"
+        )
+    if info.st_mode & 0o022 and not info.st_mode & stat.S_ISVTX:
+        raise OwnerLockError(
+            f"{description} directory {parent!r} is writable "
+            f"by group or others (mode "
+            f"{stat.S_IMODE(info.st_mode):04o}) without the "
+            "sticky bit; refusing -- another local user could "
+            "unlink and replace the state and lock files "
+            "despite their mode 0600. Use a directory only "
+            "this user can write (mode 0700 recommended), or "
+            "a sticky shared directory (mode 1777)"
+        )
+
+
+def _check_existing_state_file(state_path, description):
+    """Refuse a hard-linked existing state file, before locking.
+
+    A missing file is fine (creation takes the name
+    exclusively later). The link count is read with ``fstat``
+    on the opened descriptor and the inode is compared with
+    the ``lstat`` that classified the path, so a file swapped
+    in between refuses instead of being checked in place of
+    the file that will be used. A symlink or non-regular file
+    refuses here too, so no caller can reach the lock with
+    one; nothing is read beyond metadata.
+    """
+    try:
+        before = os.lstat(state_path)
+    except FileNotFoundError:
+        return
+    except OSError as exc:
+        raise OwnerLockError(
+            f"cannot stat {description} file {state_path!r}: "
+            f"{exc}; refusing"
+        ) from exc
+    if stat.S_ISLNK(before.st_mode):
+        raise OwnerLockError(
+            f"{description} path {state_path!r} is a symlink; "
+            "refusing"
+        )
+    if not stat.S_ISREG(before.st_mode):
+        raise OwnerLockError(
+            f"{description} path {state_path!r} is not a "
+            "regular file; refusing"
+        )
+    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0)
+    try:
+        fd = os.open(state_path, flags)
+    except OSError as exc:
+        raise OwnerLockError(
+            f"cannot open {description} file {state_path!r} "
+            f"to verify it has a single hard link: {exc}; "
+            "refusing"
+        ) from exc
+    try:
+        info = os.fstat(fd)
+    finally:
+        os.close(fd)
+    if not stat.S_ISREG(info.st_mode) or (
+        (info.st_dev, info.st_ino) != (before.st_dev, before.st_ino)
+    ):
+        raise OwnerLockError(
+            f"{description} file {state_path!r} changed while "
+            "it was being checked; refusing -- retry once the "
+            "directory is quiet"
+        )
+    refuse_hard_linked(info, state_path, description)
 
 
 def _release(lock_path):
@@ -167,9 +329,26 @@ class OwnerLock:
                 "refusing durable state unlocked (run on a POSIX "
                 "machine)"
             )
+        # Aliasing/replacement resistance first, before sharing
+        # or taking ownership and before any lock file is
+        # created: an unsafe parent directory or a hard-linked
+        # state file refuses even for a same-process object
+        # that would only share existing ownership.
+        resolved_state = os.path.realpath(state_path)
+        check_state_directory(resolved_state, description)
+        _check_existing_state_file(resolved_state, description)
         with _REGISTRY_LOCK:
             entry = _REGISTRY.get(self._lock_path)
             if entry is not None and entry[2] == os.getpid():
+                # The held owner-lock inode must still have a
+                # single name; a hard link added since
+                # acquisition refuses this open instead of
+                # silently sharing ownership over an aliased
+                # lock file.
+                refuse_hard_linked(
+                    os.fstat(entry[0]), self._lock_path,
+                    f"{description} owner lock",
+                )
                 entry[1] += 1
                 self._closed = False
                 return
@@ -195,14 +374,9 @@ class OwnerLock:
         held. Raises :class:`OwnerLockError` with no descriptor
         leaked on every failure.
         """
-        parent = os.path.dirname(self._lock_path)
-        if not os.path.isdir(parent):
-            raise OwnerLockError(
-                f"{self._description} directory {parent!r} does "
-                "not exist; create it (mode 0700 recommended) "
-                f"before creating a {self._description} -- the "
-                "store does not create directories implicitly"
-            )
+        # The parent directory was validated in __init__
+        # (exists, not group/other-writable without the sticky
+        # bit) before this point.
         if os.path.islink(self._lock_path):
             raise OwnerLockError(
                 f"{self._description} owner lock path "
@@ -217,12 +391,17 @@ class OwnerLock:
                 f"{self._lock_path!r}: {exc}"
             ) from exc
         try:
-            if not stat.S_ISREG(os.fstat(fd).st_mode):
+            info = os.fstat(fd)
+            if not stat.S_ISREG(info.st_mode):
                 raise OwnerLockError(
                     f"{self._description} owner lock "
                     f"{self._lock_path!r} is not a regular file; "
                     "refusing"
                 )
+            refuse_hard_linked(
+                info, self._lock_path,
+                f"{self._description} owner lock",
+            )
             os.fchmod(fd, 0o600)
             try:
                 fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
