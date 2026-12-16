@@ -110,7 +110,29 @@ are atomic and durable before they are acknowledged: temp file in
 the same directory (mode 0600 from creation), fsync, atomic rename
 (or an exclusive link for the initial file, so a racing announce
 cannot overwrite), directory fsync; the store file stays mode 0600
-and a symlink at the store or lock path is refused. Signing holds
+and a symlink at the store or lock path is refused. The store
+and its lock file carry the same filesystem aliasing/replacement
+resistance as the durable roster state (``owner_lock.py``
+helpers, refusals wrapped as ``OutcomeV2Error``): on every lock
+acquisition -- the one gate every attach, load, write, and
+signing sequence passes through -- the parent/ancestor directory
+chain is checked (a group/other-writable non-sticky directory,
+or one owned by neither the effective user nor root, refuses
+before anything is created, since another local user could
+replace the mode-0600 store/lock files or rename the whole tree
+aside and substitute a rolled-back burn record; a sticky 1777
+directory stays allowed), an existing store file that is
+hard-linked or owned by a uid other than the effective user
+refuses before the lock file is created or opened, and the lock
+file itself is ownership-checked via ``lstat`` before opening
+and hard-link/ownership-checked via ``fstat`` before any
+``fchmod``/``flock``; the load and write paths re-check the
+store file (``lstat`` before opening, ``fstat`` on the opened
+descriptor at load, ``lstat`` before the atomic replace at
+write), so a hard link or foreign owner appearing mid-lifetime
+refuses the next signing sequence byte-identically instead of
+letting an alias name -- carrying a different ``.lock`` -- sign
+concurrently over the same burn record. Signing holds
 an advisory ``flock`` on ``<path>.lock`` across the whole
 load-check-burn-sign-release sequence and re-reads the store under
 the lock, so two processes or objects racing the same step cannot
@@ -202,7 +224,21 @@ Honest limits:
   rollback cannot tell. Preventing rollback needs signed state or
   an external anchor, which this emulation does not have. The
   store directory's write access is therefore part of the security
-  boundary, exactly as in Phase 1.
+  boundary, exactly as in Phase 1. The filesystem checks above
+  narrow who can substitute the file (another local user via a
+  writable directory, a hard-linked alias, or a squatted lock
+  name), but they do not close it: the ``flock`` is advisory
+  (cooperating processes only; a same-user process editing,
+  deleting, or replacing the store/lock files directly is not
+  excluded), check-then-use races remain between a check and the
+  use it guards, a sticky shared directory still exposes file
+  names and lets others squat not-yet-created store/lock names
+  (denial of service, cleared by the operator, never silently
+  adopted), a stale hard link or copy left behind when an
+  atomic-replace write moves the store path to a new inode is
+  indistinguishable from a restored backup, and NFS or another
+  network filesystem (where ``flock`` semantics vary or vanish)
+  is not excluded.
 - **Crash window between burn and release.** The nonce burn and
   the release are two durable writes with signing in between; a
   crash (or a failed release write whose caller then dies) after
@@ -276,6 +312,12 @@ for _path in (_HERE, _HERE.parent / "keeper"):
 import attestation_v2  # noqa: E402
 import frost  # noqa: E402
 import threshold_policy  # noqa: E402
+from owner_lock import (  # noqa: E402
+    OwnerLockError,
+    check_state_directory,
+    refuse_foreign_owned,
+    refuse_hard_linked,
+)
 
 _bip340 = frost.bip340
 
@@ -980,6 +1022,21 @@ def _normalize_burn_store_path(path) -> str:
     return os.path.abspath(normalized)
 
 
+def _burn_filesystem_check(check, *args):
+    """Run an ``owner_lock`` filesystem check as ``OutcomeV2Error``.
+
+    The roster state/anchor wrap ``OwnerLockError`` in their own
+    error types the same way; burn-store callers have always
+    caught ``OutcomeV2Error``, so the shared helpers' refusals
+    are converted here, message unchanged, never leaked as a
+    different exception type.
+    """
+    try:
+        check(*args)
+    except OwnerLockError as exc:
+        raise OutcomeV2Error(str(exc)) from exc
+
+
 class _BurnStoreLock:
     """Exclusive advisory lock on ``<store>.lock`` (Phase 1 style).
 
@@ -992,6 +1049,17 @@ class _BurnStoreLock:
     so threads and objects in one process serialize too. Without
     ``fcntl`` (non-POSIX) durable signing refuses rather than
     running unlocked.
+
+    Every acquisition is also the filesystem-resistance gate
+    (module docstring), mirroring the roster write lock: the
+    directory chain and any existing store file are checked
+    before the lock file is created or opened, so those refusals
+    create nothing and leave every file byte-identical, and the
+    lock file itself is ownership-checked before opening and
+    hard-link/ownership-checked on the opened descriptor before
+    ``fchmod``/``flock``. Every attach, load, write, and signing
+    sequence passes through this lock, so no durable entry point
+    skips the checks.
     """
 
     def __init__(self, store_path):
@@ -1006,18 +1074,49 @@ class _BurnStoreLock:
                 "cannot be held; refusing durable outcome signing "
                 "unlocked (run the oracle on a POSIX machine)."
             )
-        parent = os.path.dirname(self._store_path)
-        if not os.path.isdir(parent):
-            raise OutcomeV2Error(
-                f"burn store directory {parent!r} does not exist; "
-                "create it (mode 0700 recommended) before attaching "
-                "a burn store -- the store does not create "
-                "directories implicitly."
-            )
+        # Re-checked on every lock acquisition, not only at
+        # attach: a directory chain made group/other-writable
+        # (non-sticky), or handed to another user, after opening
+        # refuses the next signing sequence instead of letting
+        # another local user replace the burn record (rolling
+        # burns back) or the lock file mid-lifetime. A missing
+        # parent directory refuses here too, before anything is
+        # created; the store never creates directories.
+        _burn_filesystem_check(
+            check_state_directory, self._store_path, "burn store"
+        )
+        # An existing store file is checked (symlink, regular,
+        # foreign-owned, hard-linked) before the lock file is
+        # created or opened, so those refusals create nothing:
+        # a hard-linked alias would carry a different ``.lock``
+        # and could sign concurrently over the same burn
+        # record, and a foreign-owned store was not written by
+        # this user. A missing store is fine here; attach
+        # decides whether creating it is allowed.
+        _check_burn_store_path(self._store_path, "use")
         if os.path.islink(self._lock_path):
             raise OutcomeV2Error(
                 f"burn store lock path {self._lock_path!r} is a "
                 "symlink; refusing."
+            )
+        # An existing lock name is ownership-checked before it
+        # is opened (a foreign-owned squat may not even open:
+        # fs.protected_regular in a sticky directory, or mode
+        # 0600); the fstat check after opening is authoritative
+        # for the inode actually used.
+        try:
+            existing = os.lstat(self._lock_path)
+        except FileNotFoundError:
+            existing = None
+        except OSError as exc:
+            raise OutcomeV2Error(
+                f"cannot stat burn store lock "
+                f"{self._lock_path!r}: {exc}; refusing."
+            ) from exc
+        if existing is not None and stat.S_ISREG(existing.st_mode):
+            _burn_filesystem_check(
+                refuse_foreign_owned,
+                existing, self._lock_path, "burn store lock",
             )
         flags = os.O_RDWR | os.O_CREAT | getattr(os, "O_NOFOLLOW", 0)
         try:
@@ -1028,11 +1127,26 @@ class _BurnStoreLock:
                 f"{exc}"
             ) from exc
         try:
-            if not stat.S_ISREG(os.fstat(fd).st_mode):
+            info = os.fstat(fd)
+            if not stat.S_ISREG(info.st_mode):
                 raise OutcomeV2Error(
                     f"burn store lock {self._lock_path!r} is not a "
                     "regular file; refusing."
                 )
+            # Foreign-owned before fchmod: a squatted
+            # world-writable lock name opens fine but fchmod
+            # would raise a raw PermissionError, and the
+            # squatter could unlink/replace the inode at will,
+            # defeating the exclusion. Hard-linked likewise:
+            # the alias name can unlink/replace this lock.
+            _burn_filesystem_check(
+                refuse_foreign_owned,
+                info, self._lock_path, "burn store lock",
+            )
+            _burn_filesystem_check(
+                refuse_hard_linked,
+                info, self._lock_path, "burn store lock",
+            )
             os.fchmod(fd, 0o600)
             fcntl.flock(fd, fcntl.LOCK_EX)
         except BaseException:
@@ -1057,7 +1171,19 @@ def _burn_store_lock(store_path):
 
 
 def _check_burn_store_path(store_path, action) -> bool:
-    """Refuse a symlink/non-regular store; return whether it exists."""
+    """Refuse an unsafe existing store; return whether it exists.
+
+    Symlink and non-regular paths refuse as before; an existing
+    regular store file additionally refuses when it is
+    foreign-owned or hard-linked (checked on the ``lstat``, so
+    a foreign file that cannot even be opened refuses
+    explicitly as foreign-owned, and a hard-linked alias --
+    which would carry a different ``.lock`` over the same burn
+    record -- refuses under either name). Called before lock
+    acquisition, at load, and before the atomic replace at
+    write, so a link or owner appearing mid-lifetime refuses
+    the next touch byte-identically.
+    """
     if os.path.islink(store_path):
         raise OutcomeV2Error(
             f"burn store path {store_path!r} is a symlink; "
@@ -1076,6 +1202,12 @@ def _check_burn_store_path(store_path, action) -> bool:
             f"burn store path {store_path!r} is not a regular "
             f"file; refusing to {action}."
         )
+    _burn_filesystem_check(
+        refuse_foreign_owned, info, store_path, "burn store"
+    )
+    _burn_filesystem_check(
+        refuse_hard_linked, info, store_path, "burn store"
+    )
     return True
 
 
@@ -1261,7 +1393,12 @@ def _load_burn_store(store_path, announcement, tier_pubkey):
     mismatch, unknown format/version, announcement mismatch,
     malformed burned set, or a released outcome that does not
     validate -- and never fall back to empty burns. The caller
-    holds the store lock and has checked the file exists.
+    holds the store lock and has checked the file exists. The
+    filesystem checks are repeated here anyway (``lstat``
+    before opening, so a foreign-owned or hard-linked store
+    swapped in since the caller's check refuses explicitly
+    instead of as a bare open failure; ``fstat`` on the opened
+    descriptor, so the inode checked is the inode read).
     """
     def corrupt(reason):
         return OutcomeV2Error(
@@ -1272,6 +1409,8 @@ def _load_burn_store(store_path, announcement, tier_pubkey):
             "state to guess around."
         )
 
+    if not _check_burn_store_path(store_path, "load"):
+        raise corrupt("missing at load time")
     flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0)
     try:
         fd = os.open(store_path, flags)
@@ -1281,6 +1420,12 @@ def _load_burn_store(store_path, announcement, tier_pubkey):
         info = os.fstat(fd)
         if not stat.S_ISREG(info.st_mode):
             raise corrupt("not a regular file")
+        _burn_filesystem_check(
+            refuse_foreign_owned, info, store_path, "burn store"
+        )
+        _burn_filesystem_check(
+            refuse_hard_linked, info, store_path, "burn store"
+        )
         if info.st_mode & 0o077:
             raise corrupt(
                 "mode grants group/other access; the burn record "
@@ -1408,7 +1553,15 @@ def _write_burn_store(store_path, generation, payload, *, exclusive):
     ``os.link`` with ``exclusive=True`` so it can never overwrite a
     store that appeared after the existence check; later writes
     atomically replace. A symlink swapped in at the store path is
-    refused before the rename and its target left untouched.
+    refused before the rename and its target left untouched; so
+    is an existing store that has become foreign-owned or
+    hard-linked since the load (``_check_burn_store_path`` runs
+    before the temp file is created and again before the
+    link/replace, and a refusal leaves the store byte-identical
+    with the temp file unlinked). The temp file itself is the
+    only other file this module creates: ``mkstemp`` in the
+    already-checked directory, mode 0600, single-linked, and
+    gone (renamed or unlinked) before the write returns.
     """
     envelope = {
         "format": BURN_STORE_FORMAT,

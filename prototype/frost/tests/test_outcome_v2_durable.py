@@ -7,7 +7,17 @@ partial exists, the release record is fsynced before the outcome
 is returned, a restart re-releases byte-identically without nonce
 pairs and refuses conflicting outcomes and re-signing a burned
 step, corrupt/tampered/foreign stores fail closed, and racing
-signers cannot both produce partials. Fixtures (tier setups,
+signers cannot both produce partials. A filesystem-resistance
+slice covers the store/lock parity with durable roster state
+(``owner_lock.py`` helpers): hard-linked store/lock files
+refused under either name, a group/other-writable non-sticky
+parent or ancestor directory refused before anything is
+created (another local user could replace the mode-0600 burn
+record and roll burns back), a sticky writable directory
+allowed, a foreign-owned store/lock file refused explicitly
+(a squatted lock name would otherwise defeat the exclusion or
+fail with a raw ``PermissionError`` at ``fchmod``), and
+refusals leaving every file byte-identical. Fixtures (tier setups,
 signed evidence, deterministic nonce pairs) come from
 test_outcome_v2.py; every store lives in a tempfile directory.
 Deterministic test keys only; no real funds, no mainnet.
@@ -555,6 +565,261 @@ class TestDurableConcurrency(DurableOutcomeFixture):
         self.assertTrue(all(ok for ok, _ in results), results)
         self.assertEqual(results[0][1], results[1][1])
         self.assertEqual(len(aggregate_calls), 1)
+
+
+class TestDurableStoreFilesystemResistance(DurableOutcomeFixture):
+    """Store/lock parity with durable roster state (real fs ops)."""
+
+    def make_dir(self, name, mode):
+        path = os.path.join(self._tmp.name, name)
+        os.mkdir(path)
+        os.chmod(path, mode)
+        return path
+
+    def chown_to_other(self, path):
+        # Hand ``path`` to a uid that is neither this process's
+        # effective user nor root. Only a privileged process
+        # can do that; where chown is not permitted the
+        # ownership tests skip rather than fake the filesystem
+        # (same pattern as test_durable_owner_lock.py).
+        other_uid = 65534 if os.geteuid() != 65534 else 65533
+        try:
+            os.chown(path, other_uid, -1)
+        except (PermissionError, OSError) as exc:
+            self.skipTest(
+                f"cannot chown to another uid here: {exc}"
+            )
+        self.assertEqual(os.stat(path).st_uid, other_uid)
+        return other_uid
+
+    @staticmethod
+    def file_bytes(path):
+        with open(path, "rb") as handle:
+            return handle.read()
+
+    def test_hard_linked_store_refused_under_both_names(self):
+        state = self.make_durable_state(seed=201)
+        announcement = state.announcement.to_dict()
+        before = self.file_bytes(self.store_path)
+        alias = os.path.join(self._tmp.name, "alias.json")
+        os.link(self.store_path, alias)
+        # An alias name carries a different .lock, so signing
+        # through it could race this store over one burn
+        # record; both names refuse, byte-identical, and the
+        # live state burns nothing on the refused sign.
+        for path in (self.store_path, alias):
+            with self.assertRaisesRegex(
+                OutcomeV2Error, "hard links"
+            ):
+                self.restore(announcement, burn_store_path=path)
+        with self.assertRaisesRegex(OutcomeV2Error, "hard links"):
+            self.sign(state)
+        self.assertEqual(state.burned_steps, ())
+        self.assertEqual(self.file_bytes(self.store_path), before)
+        self.assertEqual(self.file_bytes(alias), before)
+        # Removing the alias restores the legitimate flow.
+        os.unlink(alias)
+        outcome = self.sign(state)
+        self.assertEqual(outcome["cet_step"], 100)
+        self.assertEqual(
+            self.restore(announcement).burned_steps, (100,)
+        )
+
+    def test_hard_linked_lock_refused_nothing_created(self):
+        planted = self.store_path + ".lock"
+        with open(planted, "wb") as handle:
+            handle.write(b"")
+        os.chmod(planted, 0o600)
+        alias = os.path.join(self._tmp.name, "lock-alias")
+        os.link(planted, alias)
+        with self.assertRaisesRegex(OutcomeV2Error, "hard links"):
+            self.make_durable_state(seed=202)
+        self.assertFalse(os.path.exists(self.store_path))
+        self.assertEqual(self.file_bytes(planted), b"")
+        # A hard link added to the lock after creation refuses
+        # the next restore/sign the same way, byte-identical.
+        os.unlink(alias)
+        state = self.make_durable_state(seed=202)
+        before = self.file_bytes(self.store_path)
+        os.link(planted, alias)
+        with self.assertRaisesRegex(OutcomeV2Error, "hard links"):
+            self.restore(state.announcement.to_dict())
+        with self.assertRaisesRegex(OutcomeV2Error, "hard links"):
+            self.sign(state)
+        self.assertEqual(state.burned_steps, ())
+        self.assertEqual(self.file_bytes(self.store_path), before)
+        os.unlink(alias)
+        self.assertEqual(self.sign(state)["cet_step"], 100)
+
+    def test_writable_non_sticky_parent_refuses_create(self):
+        for mode in (0o770, 0o777):
+            directory = self.make_dir(f"open-{mode:o}", mode)
+            store_path = os.path.join(directory, "burns.json")
+            with self.assertRaisesRegex(
+                OutcomeV2Error, "sticky"
+            ):
+                self.make_state(
+                    "normal", seed=203,
+                    burn_store_path=store_path,
+                )
+            # Refused before any store or lock file was created.
+            self.assertEqual(os.listdir(directory), [])
+
+    def test_writable_non_sticky_ancestor_refuses_create(self):
+        # The store directory itself is private (0700), but a
+        # group/other-writable non-sticky ancestor would let
+        # another local user rename the whole tree aside and
+        # substitute a rolled-back burn record.
+        ancestor = self.make_dir("ancestor-open", 0o777)
+        inner = os.path.join(ancestor, "private")
+        os.mkdir(inner)
+        os.chmod(inner, 0o700)
+        store_path = os.path.join(inner, "burns.json")
+        with self.assertRaisesRegex(
+            OutcomeV2Error, "ancestor directory"
+        ):
+            self.make_state(
+                "normal", seed=204, burn_store_path=store_path
+            )
+        self.assertEqual(os.listdir(inner), [])
+        # Fixing the ancestor mode restores the flow.
+        os.chmod(ancestor, 0o700)
+        state = self.make_state(
+            "normal", seed=204, burn_store_path=store_path
+        )
+        self.assertEqual(state.burn_store_generation, 1)
+
+    def test_writable_parent_refuses_sign_and_restore(self):
+        directory = self.make_dir("becomes-open", 0o700)
+        store_path = os.path.join(directory, "burns.json")
+        state = self.make_state(
+            "normal", seed=205, burn_store_path=store_path
+        )
+        before = self.file_bytes(store_path)
+        # The directory check runs on every lock acquisition,
+        # not only at attach: making the parent writable after
+        # creation refuses the next sign and restore, and the
+        # refused sign burns nothing.
+        os.chmod(directory, 0o777)
+        try:
+            with self.assertRaisesRegex(
+                OutcomeV2Error, "sticky"
+            ):
+                self.sign(state)
+            with self.assertRaisesRegex(
+                OutcomeV2Error, "sticky"
+            ):
+                self.restore(
+                    state.announcement.to_dict(),
+                    burn_store_path=store_path,
+                )
+        finally:
+            os.chmod(directory, 0o700)
+        self.assertEqual(state.burned_steps, ())
+        self.assertEqual(self.file_bytes(store_path), before)
+        self.assertEqual(self.sign(state)["cet_step"], 100)
+
+    def test_sticky_writable_parent_allowed(self):
+        # A sticky directory (1777, like /tmp) only lets an
+        # entry's owner unlink/rename it, so a burn store
+        # directly in one is allowed (names are visible and
+        # squattable -- denial of service only, see the
+        # foreign-owned lock test below).
+        directory = self.make_dir("sticky", 0o1777)
+        self.assertTrue(
+            os.stat(directory).st_mode & stat.S_ISVTX
+        )
+        store_path = os.path.join(directory, "burns.json")
+        state = self.make_state(
+            "normal", seed=206, burn_store_path=store_path
+        )
+        outcome = self.sign(state)
+        restored = self.restore(
+            state.announcement.to_dict(),
+            burn_store_path=store_path,
+        )
+        self.assertEqual(restored.released_outcome, outcome)
+
+    def plant_foreign(self, path, data=b"squatted"):
+        with open(path, "wb") as handle:
+            handle.write(data)
+        os.chmod(path, 0o666)
+        return self.chown_to_other(path)
+
+    def test_foreign_owned_lock_squat_refused(self):
+        # In a sticky shared directory another local user can
+        # squat the lock name world-writable: the lock inode
+        # would be theirs to unlink/replace at will (the
+        # sticky bit does not bind the file owner), defeating
+        # the exclusion, and fchmod to 0600 would fail with a
+        # raw PermissionError. Attach must refuse with
+        # OutcomeV2Error and create/change nothing.
+        directory = self.make_dir("sticky-squat", 0o1777)
+        store_path = os.path.join(directory, "burns.json")
+        squat = store_path + ".lock"
+        other_uid = self.plant_foreign(squat)
+        with self.assertRaisesRegex(
+            OutcomeV2Error, "owned by uid"
+        ):
+            self.make_state(
+                "normal", seed=207, burn_store_path=store_path
+            )
+        self.assertFalse(os.path.exists(store_path))
+        self.assertEqual(os.listdir(directory), ["burns.json.lock"])
+        self.assertEqual(self.file_bytes(squat), b"squatted")
+        self.assertEqual(
+            stat.S_IMODE(os.stat(squat).st_mode), 0o666
+        )
+        self.assertEqual(os.stat(squat).st_uid, other_uid)
+        # Clearing the squatted name restores the flow.
+        os.unlink(squat)
+        state = self.make_state(
+            "normal", seed=207, burn_store_path=store_path
+        )
+        self.assertEqual(state.burn_store_generation, 1)
+
+    def test_foreign_owned_store_and_lock_refused(self):
+        # A store/lock file owned by another uid was not
+        # written by this user; sign and restore refuse
+        # explicitly as foreign-owned (not only via mode/open
+        # failure), byte-identical, and restoring ownership
+        # restores the legitimate flow.
+        state = self.make_durable_state(seed=208)
+        announcement = state.announcement.to_dict()
+        before = self.file_bytes(self.store_path)
+        self.chown_to_other(self.store_path)
+        try:
+            with self.assertRaisesRegex(
+                OutcomeV2Error, "owned by uid"
+            ):
+                self.sign(state)
+            with self.assertRaisesRegex(
+                OutcomeV2Error, "owned by uid"
+            ):
+                self.restore(announcement)
+        finally:
+            os.chown(self.store_path, os.geteuid(), -1)
+        self.assertEqual(state.burned_steps, ())
+        self.assertEqual(self.file_bytes(self.store_path), before)
+        lock_path = self.store_path + ".lock"
+        self.chown_to_other(lock_path)
+        try:
+            with self.assertRaisesRegex(
+                OutcomeV2Error, "owned by uid"
+            ):
+                self.sign(state)
+            with self.assertRaisesRegex(
+                OutcomeV2Error, "owned by uid"
+            ):
+                self.restore(announcement)
+        finally:
+            os.chown(lock_path, os.geteuid(), -1)
+        self.assertEqual(state.burned_steps, ())
+        self.assertEqual(self.file_bytes(self.store_path), before)
+        self.assertEqual(self.sign(state)["cet_step"], 100)
+        self.assertEqual(
+            self.restore(announcement).burned_steps, (100,)
+        )
 
 
 if __name__ == "__main__":

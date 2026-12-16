@@ -6,6 +6,67 @@ contract exists, and no real funds have ever been involved. Dates
 are commit dates; details live in the linked documents and in git
 history.
 
+## 2026-12-16 — Post-v1.0 hardening: filesystem resistance for the outcome burn store
+
+- The last four hardening rounds gave durable roster
+  state/anchor directory-chain, hard-link, and
+  foreign-ownership resistance, but the outcome burn store
+  (`prototype/frost/outcome_v2.py`) and its `.lock` file had
+  none of it: only symlink/non-regular refusal and a parent
+  existence check. Burn records are nonce-burn state --
+  replacing or rolling back the store can re-sign under
+  burned nonces -- so the store now carries the same
+  resistance, reusing the shared `owner_lock.py` helpers
+  (`check_state_directory`, `refuse_hard_linked`,
+  `refuse_foreign_owned`) with refusals wrapped as
+  `OutcomeV2Error`, the type burn-store callers have always
+  caught. Every lock acquisition -- the one gate every
+  attach, load, write, and signing sequence passes through
+  -- now checks the parent/ancestor directory chain (a
+  group/other-writable non-sticky directory, or one owned
+  by neither the effective user nor root, refuses before
+  anything is created; sticky 1777 stays allowed) and any
+  existing store file (hard-linked or foreign-owned refuses
+  before the lock file is created or opened, so an alias
+  name carrying a different `.lock` cannot sign
+  concurrently over the same burn record); the lock file is
+  ownership-checked via `lstat` before opening and
+  hard-link/ownership-checked via `fstat` before any
+  `fchmod`/`flock` (a world-writable squatted lock name in
+  a sticky directory now refuses with `OutcomeV2Error`
+  instead of defeating exclusion or raising a raw
+  `PermissionError`); and the load/write paths re-check the
+  store file (`lstat` before opening, `fstat` on the opened
+  descriptor at load, `lstat` before the atomic replace at
+  write), so a hard link or foreign owner appearing
+  mid-lifetime refuses the next signing sequence
+  byte-identically and burns nothing. The temp write file
+  is the only other file the module creates (mode 0600,
+  single-linked, in the already-checked directory, gone
+  before the write returns). 8 new tests with real
+  filesystem operations (frost suite 366; the
+  foreign-ownership tests skip where chown to another uid
+  is not permitted): hard-linked store refused under both
+  names, hard-linked lock refused with nothing created and
+  again when added after creation, writable non-sticky
+  parent/ancestor refused on create with nothing created,
+  a parent made writable after creation refusing sign and
+  restore, sticky parent allowed, foreign-owned lock squat
+  and foreign-owned store/lock refused byte-identical.
+  Honest limits: flock stays advisory (cooperating
+  processes only; same-user direct edit/replacement of the
+  store/lock files and NFS/multi-host sharing are not
+  excluded); check-then-use races between checks remain;
+  sticky-directory name confidentiality and squatting
+  denial of service on not-yet-created names remain (a
+  squatted name that exists refuses, never adopted, but
+  only the operator can clear it); and a stale hard
+  link/copy left behind by an atomic-replace write, like
+  any restored older valid store, is still
+  indistinguishable from the current burn record from the
+  file alone -- rollback detection still needs a remembered
+  generation, signed state, or an external anchor.
+
 ## 2026-12-16 — Post-v1.0 hardening: durable-file ownership resistance for roster state
 
 - Directory-chain ownership was checked (entry below), but

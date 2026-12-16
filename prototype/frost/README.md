@@ -70,9 +70,28 @@ attestation: `s*G == R + e*P == T(m)` (spec §4.2/§5.3, tested).
   partial exists, the release record is fsynced before the outcome
   is returned, signing runs under an advisory file lock with the
   store re-read under it, and corrupt/foreign/missing stores fail
-  closed. Announcement
-  derivation uses Jacobian coordinates for public point arithmetic
-  (cross-checked against `bip340.py`); signing still runs through
+  closed. The store and its `<store>.lock` file carry the same
+  filesystem aliasing/replacement resistance as the durable
+  roster state below (`owner_lock.py` helpers, refusals wrapped
+  as `OutcomeV2Error`), checked on every lock acquisition --
+  the gate every attach, load, write, and signing sequence
+  passes through -- and again on the load/write paths: a
+  hard-linked store/lock file (`st_nlink != 1`; an alias name
+  carries a different `.lock` over the same burn record), a
+  store/lock file owned by a uid other than the process's
+  effective user, exactly (root-owned files not exempt; a
+  squatted lock inode is the squatter's to unlink/replace at
+  will and cannot be `fchmod`-ed to 0600 by this process), a
+  parent/ancestor directory writable by group/others without
+  the sticky bit (another local user could replace the
+  mode-0600 burn record and roll burns back, or rename the
+  whole tree aside), and a parent/ancestor directory owned by
+  neither the effective user nor root all fail closed,
+  byte-identical and creating nothing; a sticky 1777 directory
+  stays allowed, mode 0700 remains the recommendation.
+  Announcement derivation uses Jacobian coordinates for public
+  point arithmetic (cross-checked against `bip340.py`); signing
+  still runs through
   `frost.Signer`/`frost.aggregate`. The share-independent pieces
   are shared with the distributed outcome adapter in
   `auth_transport.py`: `build_outcome_announcement` (announcement
@@ -497,7 +516,15 @@ attestation: `s*G == R + e*P == T(m)` (spec §4.2/§5.3, tested).
   healed by a live state's memory, concurrent conflicting signers
   produce exactly one outcome and concurrent identical signers sign
   exactly once, store/lock mode 0600, no nonce or share material
-  in the store file).
+  in the store file; filesystem resistance with real filesystem
+  operations: hard-linked store refused under both names and
+  hard-linked lock refused with nothing created, group/other-
+  writable non-sticky parent and ancestor directories refused
+  before anything is created and a parent made writable after
+  creation refusing the next sign/restore, sticky writable
+  parent allowed, foreign-owned lock squat in a sticky
+  directory and foreign-owned store/lock refused
+  byte-identical, refusals burning nothing).
 - `tests/test_auth_transport.py` — authenticated transport suite
   (roster digest/validation, honest handshake both directions,
   impersonation by unpinned key / another participant's key / wrong
@@ -890,7 +917,13 @@ tests; the defaults are secure randomness.
   burns back undetectably from the file alone (the generation
   counter and a live state's monotonic merge only help callers who
   remember/compare; the store directory's write access is part of
-  the security boundary, as in Phase 1) — and a crash between the
+  the security boundary, as in Phase 1; the filesystem checks
+  above narrow who can substitute the file but do not close it:
+  the flock is advisory, same-user direct edit/replacement,
+  check-then-use races, sticky-directory name
+  confidentiality/squatting denial of service, a stale hard
+  link/copy left by an atomic-replace write, and NFS remain) —
+  and a crash between the
   burn write and the release write strands that step burned with
   no outcome to re-release (deliberate fail-closed liveness cost).
   The fallback outcome records `cet_locktime = maturity_at + 72h`,

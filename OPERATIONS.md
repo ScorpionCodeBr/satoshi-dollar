@@ -841,7 +841,10 @@ redeem staying open is the invariant.
   squatted -- denial of service only, cleared by the
   operator). The flock is advisory: cooperating processes
   only, no direct-edit (same user), check-then-use race,
-  stale-copy, or NFS/multi-host exclusion.
+  stale-copy, or NFS/multi-host exclusion. The outcome burn
+  store and its `<store>.lock` file carry the same filesystem
+  resistance on every lock acquisition and load/write (see the
+  burn-records bullet below).
   Provisioning, revocation, and agreement on which rotation
   chain is current remain deployment work
   (post-v1.0, §9), as does a truly external witness against
@@ -865,7 +868,38 @@ redeem staying open is the invariant.
   directory write access as part of the security boundary: the
   burn-store checksum detects tampering but does not authenticate,
   and restoring an older valid store rolls burns back
-  undetectably from the file alone.
+  undetectably from the file alone. The store and its
+  `<store>.lock` file carry the same filesystem
+  aliasing/replacement resistance as the durable roster state
+  above, checked on every lock acquisition (the gate every
+  attach, load, write, and signing sequence passes through) and
+  again on the load/write paths: a hard-linked store or lock
+  file (`st_nlink != 1` -- an alias name carries a different
+  `.lock` over the same burn record), a store or lock file
+  owned by a uid other than the process's effective user,
+  exactly (root-owned files are not exempt: a squatted lock
+  inode is the squatter's to unlink/replace at will, sticky bit
+  or not, and cannot be `fchmod`-ed to 0600 by this process, so
+  it refuses with `OutcomeV2Error`, never adopted), a parent or
+  ancestor directory writable by group/others without the
+  sticky bit (another local user could replace the mode-0600
+  burn record and roll burns back, or rename the whole tree
+  aside and substitute their own), and a parent or ancestor
+  directory owned by neither the process's effective user nor
+  root (mode bits do not bind a directory's owner) all fail
+  closed, byte-identical and creating nothing; keep each burn
+  store in a mode-0700 directory owned by this user under
+  ancestors only this user (or root) owns and only this user
+  can write (a sticky 1777 directory like `/tmp`, owned by
+  root, is allowed at any level, since only an entry's owner
+  or the trusted directory owner may unlink/rename it there,
+  but names are visible and not-yet-created names can be
+  squatted -- denial of service only, cleared by the
+  operator). The flock is advisory: cooperating processes
+  only, no direct-edit (same user), check-then-use race,
+  stale hard-link/copy after an atomic-replace write (a stale
+  copy is indistinguishable from a restored backup -- the
+  rollback limit above), or NFS/multi-host exclusion.
 
 ## 8. What operation cannot do today (honest limits)
 
