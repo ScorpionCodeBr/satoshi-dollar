@@ -1,0 +1,769 @@
+"""Tests for the TCP socket transport (Phase 2).
+
+Spec mapping: DLC_ORACLE_SPEC.md section 5.1 (signer ids bound to
+transport identities) -- ``test_auth_transport.py`` proves the
+handshake/channel over an emulated in-memory relay; this suite
+proves the same flights and frames over real loopback TCP sockets
+(127.0.0.1, ephemeral ports): length-prefixed framing, exact reads
+over partial/coalesced segments, deadlines, fail-closed teardown,
+impersonation/wrong-roster refusal, tamper/replay rejection through
+a byte-flipping proxy, and a full normal 5-of-7 signing session
+whose every wire message travels over sockets. Deterministic
+identity/ephemeral/context material is a test fixture only. The
+pure-Python handshake is slow, so each test establishes as few
+connections as the property allows.
+"""
+
+import hashlib
+import socket
+import sys
+import threading
+import time
+import unittest
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "satd-oracle"))
+
+import auth_transport  # noqa: E402
+import bip340  # noqa: E402
+import coordinator  # noqa: E402
+import socket_transport  # noqa: E402
+from auth_transport import (  # noqa: E402
+    AuthEndpoint,
+    AuthTransportError,
+    AuthenticatedCoordinator,
+    AuthenticatedParticipant,
+    FrameRejected,
+    HandshakeError,
+    Roster,
+    generate_identity,
+)
+from coordinator import SigningCoordinator, SigningParticipant  # noqa: E402
+from frost import dealer_setup  # noqa: E402
+from socket_transport import (  # noqa: E402
+    MAX_WIRE_FRAME_BYTES,
+    SocketConnection,
+    SocketTransportError,
+    connect,
+    connect_socket,
+    encode_frame,
+    listen,
+    read_framed,
+    write_framed,
+)
+
+AUX_ZERO = b"\x00" * 32
+MESSAGE_HASH = hashlib.sha256(b"SATD socket transport test message").digest()
+NORMAL_COEFFICIENTS = [1_000_003, 2_000_003, 3_000_017, 4_000_037, 5_000_011]
+LOOPBACK = "127.0.0.1"
+# Generous per-flight deadline: one pure-Python handshake flight
+# takes over a second of curve arithmetic on a loaded machine.
+HANDSHAKE_TIMEOUT = 15.0
+
+
+def identity_secret(label):
+    return hashlib.sha256(f"SATD socket test identity {label}".encode()).digest()
+
+
+def in_thread(fn):
+    box = {}
+
+    def run():
+        try:
+            box["result"] = fn()
+        except BaseException as exc:  # surfaced by join_thread
+            box["error"] = exc
+
+    thread = threading.Thread(target=run, daemon=True)
+    thread.start()
+    return thread, box
+
+
+_SHARED_FIXTURE = None
+
+
+def shared_fixture():
+    """Identities/rosters built once for every test class.
+
+    Identity generation is pure-Python curve arithmetic; rebuilding
+    it per class would multiply the suite cost for no coverage.
+    Nothing here is mutated by tests (endpoints are per-test).
+    """
+    global _SHARED_FIXTURE
+    if _SHARED_FIXTURE is None:
+        identities = {
+            participant_id: generate_identity(
+                participant_id, secret=identity_secret(participant_id)
+            )
+            for participant_id in range(6)  # coordinator 0, signers 1..5
+        }
+        attacker_signer = generate_identity(
+            1, secret=identity_secret("attacker-signer")
+        )
+        _SHARED_FIXTURE = {
+            "identities": identities,
+            "attacker_signer": attacker_signer,
+            "attacker_coordinator": generate_identity(
+                0, secret=identity_secret("attacker-coordinator")
+            ),
+            "roster": Roster.from_identities(identities.values()),
+            # A roster pinning a different key for signer 1: its
+            # digest differs, so a peer holding it is on a different
+            # roster.
+            "alt_roster": Roster({
+                participant_id: (
+                    attacker_signer.pubkey
+                    if participant_id == 1
+                    else identity.pubkey
+                )
+                for participant_id, identity in identities.items()
+            }),
+        }
+    return _SHARED_FIXTURE
+
+
+class SocketFixture(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        for name, value in shared_fixture().items():
+            setattr(cls, name, value)
+
+    def setUp(self):
+        self._counter = 0
+        self._cleanup = []
+
+    def tearDown(self):
+        for close in reversed(self._cleanup):
+            close()
+
+    def ephemeral_secret(self):
+        self._counter += 1
+        return 20_000_019 + self._counter * 1_000_003
+
+    def context_id(self):
+        self._counter += 1
+        return hashlib.sha256(
+            f"SATD socket test context {self._counter}".encode()
+        ).digest()
+
+    def endpoint(self, participant_id, identity=None, roster=None):
+        return AuthEndpoint(
+            identity or self.identities[participant_id],
+            roster or self.roster,
+        )
+
+    def join_thread(self, thread, box, timeout=30.0):
+        thread.join(timeout)
+        self.assertFalse(thread.is_alive(), "worker thread did not finish")
+        return box
+
+    def make_listener(self, timeout=HANDSHAKE_TIMEOUT):
+        listener = listen((LOOPBACK, 0), timeout=timeout)
+        self._cleanup.append(listener.close)
+        return listener
+
+    def establish_pair(self, timeout=HANDSHAKE_TIMEOUT):
+        """One established signer-1 <-> coordinator-0 socket pair."""
+        listener = self.make_listener(timeout=timeout)
+        server_ephemeral = self.ephemeral_secret()
+        thread, box = in_thread(lambda: listener.accept(
+            self.endpoint(0), timeout=timeout,
+            ephemeral_secret=server_ephemeral, aux_rand=AUX_ZERO,
+        ))
+        client = connect(
+            listener.address, self.endpoint(1), 0, timeout=timeout,
+            context_id=self.context_id(),
+            ephemeral_secret=self.ephemeral_secret(), aux_rand=AUX_ZERO,
+        )
+        self.join_thread(thread, box)
+        self.assertNotIn("error", box, repr(box.get("error")))
+        server = box["result"]
+        self._cleanup.append(client.close)
+        self._cleanup.append(server.close)
+        return client, server
+
+
+class RoundTripTests(SocketFixture):
+    def test_handshake_and_encrypted_round_trip_over_loopback(self):
+        client, server = self.establish_pair()
+        # Sender identity is handshake-derived on both ends.
+        self.assertEqual(client.local_id, 1)
+        self.assertEqual(client.peer_id, 0)
+        self.assertEqual(server.local_id, 0)
+        self.assertEqual(server.peer_id, 1)
+        self.assertEqual(client.transcript_hash, server.transcript_hash)
+        self.assertFalse(client.closed)
+        self.assertFalse(server.closed)
+
+        client.send_message(b"")
+        self.assertEqual(server.receive_message(), b"")
+        server.send_message(b"round two")
+        self.assertEqual(client.receive_message(), b"round two")
+
+        # Larger than one TCP segment / recv chunk, both directions.
+        large = bytes(range(256)) * 512  # 128 KiB
+        client.send_message(large)
+        self.assertEqual(server.receive_message(), large)
+        server.send_message(large[::-1])
+        self.assertEqual(client.receive_message(), large[::-1])
+
+        # A locally invalid plaintext is refused before sending and
+        # disturbs neither the connection nor the sequence state.
+        sequence = client.channel.next_send_sequence
+        with self.assertRaises(AuthTransportError):
+            client.send_message(
+                b"x" * (auth_transport.MAX_PLAINTEXT_BYTES + 1)
+            )
+        with self.assertRaises(AuthTransportError):
+            client.send_message("not bytes")
+        self.assertFalse(client.closed)
+        self.assertEqual(client.channel.next_send_sequence, sequence)
+        with self.assertRaises(SocketTransportError):
+            client.send_frame(b"")
+        self.assertFalse(client.closed)
+        client.send_message(b"still open")
+        self.assertEqual(server.receive_message(), b"still open")
+
+        client.close()
+        client.close()  # idempotent
+        self.assertTrue(client.closed)
+        with self.assertRaises(SocketTransportError):
+            client.send_message(b"after close")
+        with self.assertRaises(SocketTransportError):
+            client.receive_message()
+        # The peer sees EOF and fails closed too.
+        with self.assertRaises(SocketTransportError):
+            server.receive_message()
+        self.assertTrue(server.closed)
+
+    def test_timeouts_fail_closed(self):
+        # Accept with no client, and a client that connects but
+        # never sends a hello, both time out; the listener survives.
+        listener = self.make_listener(timeout=0.3)
+        with self.assertRaises(SocketTransportError):
+            listener.accept(self.endpoint(0), timeout=0.3)
+        raw = socket.create_connection(listener.address, timeout=2.0)
+        self._cleanup.append(raw.close)
+        started = time.monotonic()
+        with self.assertRaises(SocketTransportError):
+            listener.accept(self.endpoint(0), timeout=0.3)
+        self.assertLess(time.monotonic() - started, 5.0)
+        raw.close()
+
+        # An established connection whose peer goes silent: the
+        # receive deadline is terminal, not a poll.
+        client, server = self.establish_pair()
+        server.timeout = 0.3
+        started = time.monotonic()
+        with self.assertRaises(SocketTransportError):
+            server.receive_message()
+        self.assertLess(time.monotonic() - started, 5.0)
+        self.assertTrue(server.closed)
+        with self.assertRaises(SocketTransportError):
+            client.receive_message()
+        self.assertTrue(client.closed)
+
+
+class RefusalTests(SocketFixture):
+    def attempt(self, server_endpoint, client_endpoint, client_peer=0):
+        """Run one handshake attempt; return (server_box, client_error)."""
+        listener = self.make_listener()
+        server_ephemeral = self.ephemeral_secret()
+        thread, box = in_thread(lambda: listener.accept(
+            server_endpoint, timeout=HANDSHAKE_TIMEOUT,
+            ephemeral_secret=server_ephemeral, aux_rand=AUX_ZERO,
+        ))
+        client_error = None
+        try:
+            connection = connect(
+                listener.address, client_endpoint, client_peer,
+                timeout=HANDSHAKE_TIMEOUT,
+                context_id=self.context_id(),
+                ephemeral_secret=self.ephemeral_secret(), aux_rand=AUX_ZERO,
+            )
+            self._cleanup.append(connection.close)
+        except BaseException as exc:  # asserted by the caller
+            client_error = exc
+        self.join_thread(thread, box)
+        return box, client_error
+
+    def test_impersonator_initiator_refused(self):
+        # A valid key that is not pinned for signer 1: the responder
+        # is genuine, so the impersonator can sign a confirm -- with
+        # the wrong key for the claimed id. No channel is established
+        # on either side and the client socket is closed under it.
+        box, client_error = self.attempt(
+            self.endpoint(0),
+            self.endpoint(1, identity=self.attacker_signer),
+        )
+        self.assertIsInstance(box.get("error"), HandshakeError)
+        self.assertIsInstance(client_error, SocketTransportError)
+
+    def test_wrong_roster_refused(self):
+        # The initiator pins different identity keys (different
+        # roster digest): refused at the hello, before any signing.
+        box, client_error = self.attempt(
+            self.endpoint(0),
+            self.endpoint(1, roster=self.alt_roster),
+        )
+        self.assertIsInstance(box.get("error"), HandshakeError)
+        self.assertIsInstance(client_error, SocketTransportError)
+
+    def test_forged_responder_refused(self):
+        # The responder holds a key not pinned for coordinator 0:
+        # the initiator refuses its response signature.
+        box, client_error = self.attempt(
+            self.endpoint(0, identity=self.attacker_coordinator),
+            self.endpoint(1),
+        )
+        self.assertIsInstance(client_error, HandshakeError)
+        self.assertIsInstance(box.get("error"), SocketTransportError)
+
+
+class FramedProxy:
+    """Framing-aware loopback proxy that can replay/tamper one frame.
+
+    Counts client->server framed units (hello, confirm, then channel
+    frames). ``replay_client_frame`` re-injects that unit verbatim
+    right after forwarding it; ``tamper_client_frame`` flips one
+    ciphertext byte of that unit in transit. Lengths never change,
+    so the stream stays framed exactly as a network attacker who
+    cannot forge a MAC would leave it.
+    """
+
+    def __init__(self, target_address, replay_client_frame=None,
+                 tamper_client_frame=None):
+        self._target = target_address
+        self._replay = replay_client_frame
+        self._tamper = tamper_client_frame
+        self._listener = socket.create_server((LOOPBACK, 0))
+        self.address = self._listener.getsockname()[:2]
+        self._sockets = []
+        self._thread = threading.Thread(target=self._serve, daemon=True)
+        self._thread.start()
+
+    def close(self):
+        self._listener.close()
+        for sock in self._sockets:
+            try:
+                sock.shutdown(socket.SHUT_RDWR)
+            except OSError:
+                pass
+            sock.close()
+
+    def _serve(self):
+        try:
+            client, _ = self._listener.accept()
+            server = socket.create_connection(self._target, timeout=5.0)
+        except OSError:
+            return
+        self._sockets = [client, server]
+        threads = [
+            threading.Thread(
+                target=self._forward, args=(client, server, True),
+                daemon=True,
+            ),
+            threading.Thread(
+                target=self._forward, args=(server, client, False),
+                daemon=True,
+            ),
+        ]
+        for thread in threads:
+            thread.start()
+        for thread in threads:
+            thread.join()
+
+    def _forward(self, source, destination, is_client_direction):
+        count = 0
+        try:
+            while True:
+                payload = read_framed(source, timeout=HANDSHAKE_TIMEOUT)
+                count += 1
+                forwarded = payload
+                if is_client_direction and count == self._tamper:
+                    mutated = bytearray(payload)
+                    mutated[20] ^= 0x01  # inside the ciphertext
+                    forwarded = bytes(mutated)
+                write_framed(destination, forwarded,
+                             timeout=HANDSHAKE_TIMEOUT)
+                if is_client_direction and count == self._replay:
+                    write_framed(destination, payload,
+                                 timeout=HANDSHAKE_TIMEOUT)
+        except (SocketTransportError, OSError):
+            self.close()
+
+
+class AdversarialProxyTests(SocketFixture):
+    def test_tampered_and_replayed_frames_rejected_then_honest_accepted(self):
+        listener = self.make_listener()
+        # Client->server units: 1 hello, 2 confirm, 3 first message
+        # (replayed), 4 second message (tampered), 5 retransmission.
+        proxy = FramedProxy(
+            listener.address, replay_client_frame=3, tamper_client_frame=4
+        )
+        self._cleanup.append(proxy.close)
+
+        server_ephemeral = self.ephemeral_secret()
+
+        def serve():
+            server = listener.accept(
+                self.endpoint(0), timeout=HANDSHAKE_TIMEOUT,
+                ephemeral_secret=server_ephemeral, aux_rand=AUX_ZERO,
+            )
+            try:
+                assert server.peer_id == 1
+                assert server.receive_message() == b"first"
+                server.send_message(b"ack-first")
+                # The replayed copy of "first": sequence already used.
+                try:
+                    server.receive_message()
+                except FrameRejected:
+                    pass
+                else:
+                    raise AssertionError("replayed frame was accepted")
+                # The tampered "second": MAC verification fails.
+                try:
+                    server.receive_message()
+                except FrameRejected:
+                    pass
+                else:
+                    raise AssertionError("tampered frame was accepted")
+                # Neither rejection disturbed the channel: the honest
+                # retransmission of the expected frame is accepted.
+                assert server.receive_message() == b"second"
+                server.send_message(b"ack-second")
+                return server.peer_id
+            finally:
+                server.close()
+
+        thread, box = in_thread(serve)
+        client = connect(
+            proxy.address, self.endpoint(1), 0, timeout=HANDSHAKE_TIMEOUT,
+            context_id=self.context_id(),
+            ephemeral_secret=self.ephemeral_secret(), aux_rand=AUX_ZERO,
+        )
+        self._cleanup.append(client.close)
+        client.send_message(b"first")
+        self.assertEqual(client.receive_message(), b"ack-first")
+        # Send the second frame by hand so the identical frame bytes
+        # can be retransmitted after the proxy tampers the first copy.
+        second_frame = client.channel.send(b"second")
+        client.send_frame(second_frame)
+        client.send_frame(second_frame)
+        self.assertEqual(client.receive_message(), b"ack-second")
+        client.close()
+        self.join_thread(thread, box)
+        self.assertNotIn("error", box, repr(box.get("error")))
+        self.assertEqual(box["result"], 1)
+
+
+class FramingFailureTests(SocketFixture):
+    def raw_attempt(self, send_bytes, close_after=True, timeout=5.0):
+        """Feed raw bytes to an accepting endpoint; return its error."""
+        listener = self.make_listener(timeout=timeout)
+        thread, box = in_thread(lambda: listener.accept(
+            self.endpoint(0), timeout=timeout, aux_rand=AUX_ZERO,
+        ))
+        raw = socket.create_connection(listener.address, timeout=2.0)
+        self._cleanup.append(raw.close)
+        if send_bytes:
+            raw.sendall(send_bytes)
+        if close_after:
+            raw.close()
+        started = time.monotonic()
+        self.join_thread(thread, box)
+        elapsed = time.monotonic() - started
+        self.assertIn("error", box)
+        return box["error"], elapsed
+
+    def test_eof_and_truncation_fail_closed(self):
+        error, _ = self.raw_attempt(b"")  # clean EOF, no hello
+        self.assertIsInstance(error, SocketTransportError)
+        error, _ = self.raw_attempt(b"\x00\x00")  # truncated prefix
+        self.assertIsInstance(error, SocketTransportError)
+        self.assertIn("truncated", str(error))
+        # Prefix promises 10 bytes, body delivers 3, then EOF.
+        error, _ = self.raw_attempt((10).to_bytes(4, "big") + b"abc")
+        self.assertIsInstance(error, SocketTransportError)
+        self.assertIn("truncated", str(error))
+
+    def test_oversized_and_zero_length_refused_from_prefix(self):
+        # The peer keeps the socket open and sends no body: refusal
+        # must come from the prefix alone, well before the timeout.
+        oversized = (MAX_WIRE_FRAME_BYTES + 1).to_bytes(4, "big")
+        error, elapsed = self.raw_attempt(oversized, close_after=False)
+        self.assertIsInstance(error, SocketTransportError)
+        self.assertIn("exceeds", str(error))
+        self.assertLess(elapsed, 2.0)
+        error, elapsed = self.raw_attempt(
+            (0).to_bytes(4, "big"), close_after=False
+        )
+        self.assertIsInstance(error, SocketTransportError)
+        self.assertIn("zero-length", str(error))
+        self.assertLess(elapsed, 2.0)
+
+
+class FramingUnitTests(SocketFixture):
+    def test_partial_and_coalesced_segments(self):
+        left, right = socket.socketpair()
+        self._cleanup.append(left.close)
+        self._cleanup.append(right.close)
+        payloads = [b"first frame", b"second", b"third frame here"]
+
+        def writer():
+            # First frame dribbled one byte at a time (partial
+            # segments), then two frames coalesced into one write.
+            for index in range(len(encode_frame(payloads[0]))):
+                left.sendall(encode_frame(payloads[0])[index:index + 1])
+            left.sendall(encode_frame(payloads[1])
+                         + encode_frame(payloads[2]))
+
+        thread, box = in_thread(writer)
+        for payload in payloads:
+            self.assertEqual(read_framed(right, timeout=5.0), payload)
+        self.join_thread(thread, box)
+        self.assertNotIn("error", box, repr(box.get("error")))
+
+    def test_partial_writes_are_completed(self):
+        class PartialSocket:
+            def __init__(self):
+                self.data = bytearray()
+                self.send_calls = 0
+
+            def send(self, view):
+                self.send_calls += 1
+                accepted = min(3, len(view))
+                self.data += bytes(view[:accepted])
+                return accepted
+
+            def recv(self, count):  # pragma: no cover - unused
+                raise AssertionError("recv must not be called")
+
+            def settimeout(self, timeout):
+                pass
+
+            def close(self):
+                pass
+
+        fake = PartialSocket()
+        write_framed(fake, b"a payload longer than three bytes", timeout=5.0)
+        self.assertEqual(
+            bytes(fake.data),
+            encode_frame(b"a payload longer than three bytes"),
+        )
+        self.assertGreater(fake.send_calls, 1)
+
+        class StuckSocket(PartialSocket):
+            def send(self, view):
+                return 0
+
+        with self.assertRaises(SocketTransportError):
+            write_framed(StuckSocket(), b"payload", timeout=5.0)
+
+        class TimingOutSocket(PartialSocket):
+            def send(self, view):
+                raise socket.timeout("simulated")
+
+        with self.assertRaises(SocketTransportError):
+            write_framed(TimingOutSocket(), b"payload", timeout=5.0)
+
+    def test_frame_size_limits_and_bad_arguments(self):
+        self.assertEqual(
+            len(encode_frame(b"x" * MAX_WIRE_FRAME_BYTES)),
+            MAX_WIRE_FRAME_BYTES + 4,
+        )
+        with self.assertRaises(SocketTransportError):
+            encode_frame(b"x" * (MAX_WIRE_FRAME_BYTES + 1))
+        with self.assertRaises(SocketTransportError):
+            encode_frame(b"")
+        with self.assertRaises(SocketTransportError):
+            encode_frame("not bytes")
+        pair = socket.socketpair()
+        self._cleanup.append(pair[0].close)
+        self._cleanup.append(pair[1].close)
+        for bad_timeout in (0, -1, float("nan"), float("inf"), "5", True):
+            with self.assertRaises(SocketTransportError):
+                listen((LOOPBACK, 0), timeout=bad_timeout)
+            with self.assertRaises(SocketTransportError):
+                read_framed(pair[0], timeout=bad_timeout)
+        with self.assertRaises(SocketTransportError):
+            listen(("127.0.0.1", 65_536))
+        with self.assertRaises(SocketTransportError):
+            listen((LOOPBACK, 0), backlog=0)
+        with self.assertRaises(SocketTransportError):
+            SocketConnection(object(), object())
+
+    def test_connect_refused_and_unpinned_peer(self):
+        listener = self.make_listener()
+        address = listener.address
+        listener.close()
+        with self.assertRaises(SocketTransportError):
+            connect_socket(address, timeout=2.0)
+        # An unpinned peer is refused locally, before any socket opens.
+        with self.assertRaises(AuthTransportError):
+            connect(address, self.endpoint(1), 99, timeout=2.0)
+        with self.assertRaises(AuthTransportError):
+            connect(address, self.endpoint(1), 1, timeout=2.0)
+
+
+class SigningSessionSocketTests(SocketFixture):
+    def test_full_signing_session_over_sockets(self):
+        """Normal 5-of-7 session, every flight/frame over TCP."""
+        setup = dealer_setup(5, coefficients=NORMAL_COEFFICIENTS)
+        selected = (1, 2, 3, 4, 5)
+        session_id = hashlib.sha256(
+            b"SATD socket signing session"
+        ).digest()
+        coordinator_side = AuthenticatedCoordinator(
+            SigningCoordinator(
+                "normal", setup.public, session_id, MESSAGE_HASH,
+                selected, deadline=2_000.0, clock=lambda: 1_000.0,
+            ),
+            self.identities[0],
+            self.roster,
+        )
+        participants = {}
+        handshake_material = {}
+        for signer_id in selected:
+            nonce_pair = (
+                11 * 1_000_003 + signer_id * 7_919 + 13,
+                11 * 2_000_003 + signer_id * 104_729 + 19,
+            )
+            participants[signer_id] = AuthenticatedParticipant(
+                SigningParticipant(
+                    "normal", setup.public, session_id, MESSAGE_HASH,
+                    selected,
+                    setup.signer(signer_id, nonce_pair=nonce_pair),
+                ),
+                self.identities[signer_id],
+                self.roster,
+            )
+            handshake_material[signer_id] = (
+                self.context_id(), self.ephemeral_secret()
+            )
+
+        # Sequential coordinator handshakes while five signer threads
+        # contend for the GIL: deadlines must cover the whole queue.
+        timeout = 60.0
+        listener = self.make_listener(timeout=timeout)
+
+        def participant_run(participant):
+            context_id, ephemeral = handshake_material[participant.signer_id]
+            sock = connect_socket(listener.address, timeout=timeout)
+            try:
+                hello = participant.begin_handshake(
+                    context_id=context_id, ephemeral_secret=ephemeral
+                )
+                write_framed(sock, hello, timeout=timeout)
+                response = read_framed(sock, timeout=timeout)
+                confirm = participant.accept_response(
+                    response, aux_rand=AUX_ZERO
+                )
+                write_framed(sock, confirm, timeout=timeout)
+                finished = read_framed(sock, timeout=timeout)
+                participant.accept_finished(finished)
+                connection = SocketConnection(
+                    sock, participant.channel, timeout=timeout
+                )
+            except BaseException:
+                sock.close()
+                raise
+            try:
+                assert connection.peer_id == 0
+                connection.send_frame(participant.commitment_frame())
+                round2_frame = connection.receive_frame()
+                connection.send_frame(
+                    participant.receive_round2_frame(round2_frame)
+                )
+                result_frame = connection.receive_frame()
+                wire = participant.receive_result_frame(result_frame)
+                message = coordinator.decode_message(wire)
+                assert message["type"] == "result"
+                signature = bytes.fromhex(message["payload"]["signature"])
+                assert bip340.schnorr_verify(
+                    setup.public.group_pubkey, MESSAGE_HASH, signature
+                )
+                return participant.signer_id
+            finally:
+                connection.close()
+
+        threads = {
+            signer_id: in_thread(
+                lambda p=participants[signer_id]: participant_run(p)
+            )
+            for signer_id in selected
+        }
+        connections = {}
+        accepted_sockets = []
+        try:
+            for _ in selected:
+                sock = listener.accept_socket(timeout=timeout)
+                accepted_sockets.append(sock)
+                hello = read_framed(sock, timeout=timeout)
+                pending, response = coordinator_side.begin_handshake(
+                    hello, ephemeral_secret=self.ephemeral_secret(),
+                    aux_rand=AUX_ZERO,
+                )
+                write_framed(sock, response, timeout=timeout)
+                confirm = read_framed(sock, timeout=timeout)
+                channel, finished = coordinator_side.finish_handshake(
+                    pending, confirm
+                )
+                write_framed(sock, finished, timeout=timeout)
+                connections[channel.peer_id] = SocketConnection(
+                    sock, channel, timeout=timeout
+                )
+            self.assertEqual(
+                coordinator_side.connected_signer_ids, selected
+            )
+
+            round2_wire = None
+            for signer_id in selected:
+                connection = connections[signer_id]
+                reply = coordinator_side.receive_frame(
+                    connection.channel, connection.receive_frame()
+                )
+                if reply is not None:
+                    round2_wire = reply
+            self.assertIsNotNone(round2_wire)
+            self.assertEqual(
+                coordinator_side.coordinator.state, "collecting_partials"
+            )
+            for signer_id in selected:
+                connections[signer_id].send_frame(
+                    coordinator_side.frame_for(signer_id, round2_wire)
+                )
+
+            result_wire = None
+            for signer_id in selected:
+                connection = connections[signer_id]
+                reply = coordinator_side.receive_frame(
+                    connection.channel, connection.receive_frame()
+                )
+                if reply is not None:
+                    result_wire = reply
+            self.assertIsNotNone(result_wire)
+            self.assertEqual(
+                coordinator_side.coordinator.state, "complete"
+            )
+            for signer_id in selected:
+                connections[signer_id].send_frame(
+                    coordinator_side.frame_for(signer_id, result_wire)
+                )
+        finally:
+            for connection in connections.values():
+                connection.close()
+            for sock in accepted_sockets:
+                sock.close()
+            listener.close()
+
+        for signer_id in selected:
+            thread, box = threads[signer_id]
+            self.join_thread(thread, box, timeout=timeout)
+            self.assertNotIn("error", box, repr(box.get("error")))
+            self.assertEqual(box["result"], signer_id)
+
+
+if __name__ == "__main__":
+    unittest.main()

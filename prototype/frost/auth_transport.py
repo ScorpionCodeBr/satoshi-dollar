@@ -52,8 +52,10 @@ instead of assumed:
 - **Emulated adversarial relay.** ``EmulatedRelay`` is an in-memory
   pipe for tests that records frames and can drop, duplicate, hold
   (reorder), and tamper them. It is emulation only -- labelled as
-  such wherever it appears -- not sockets, TLS, or Noise, and nothing
-  here moves bytes between machines.
+  such wherever it appears -- not sockets, TLS, or Noise.
+  ``socket_transport.py`` carries these same flights and frames
+  over real TCP (length-prefixed framing, deadlines, fail-closed
+  teardown; loopback-proven, still not production transport).
 - **Signing-session adapter.** ``AuthenticatedCoordinator`` and
   ``AuthenticatedParticipant`` wire channels to
   ``coordinator.SigningCoordinator`` / ``SigningParticipant`` without
@@ -172,10 +174,12 @@ Honest limits: this is a custom, unaudited crypto composition
 (ephemeral secp256k1 ECDH reusing ``frost.bip340`` point arithmetic,
 HKDF-SHA256, HMAC keystream/MAC, BIP340 transcript signatures) in
 pure Python -- neither constant-time nor fast -- and production needs
-an audited transport (Noise/mTLS) with reviewed key handling. The
-network is an emulated in-memory relay, not a real deployment:
-framing, retransmission, timeouts, and connection management over
-sockets remain deployment work, as do identity-key provisioning,
+an audited transport (Noise/mTLS) with reviewed key handling. This
+module's own pipe is an emulated in-memory relay;
+``socket_transport.py`` adds loopback-proven TCP framing, deadlines,
+and fail-closed teardown around the same bytes, but retransmission,
+reconnection, and production connection management remain deployment
+work, as do identity-key provisioning,
 rotation, and revocation (the roster is pinned in code here; who
 pins it, and how a compromised identity key is replaced, is an
 operational decision this module cannot make). Endpoint state

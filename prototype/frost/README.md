@@ -230,6 +230,35 @@ attestation: `s*G == R + e*P == T(m)` (spec §4.2/§5.3, tested).
   cannot be replayed across announcements, steps, or sessions.
   The designated announced set and its liveness tradeoff are
   unchanged.
+- `socket_transport.py` — the same handshake flights and channel
+  frames over a real TCP connection, replacing the emulated relay
+  as the byte pipe: 4-byte big-endian length-prefixed framing with
+  a strict maximum frame size (the largest channel frame; zero or
+  oversized lengths are refused from the prefix alone, before any
+  body is read), exact reads/writes over partial and coalesced TCP
+  segments, and a whole-frame deadline for connect/accept and each
+  framed read/write (a slow-drip peer cannot hold a connection by
+  trickling inside a per-`recv` timeout). EOF, truncation,
+  oversized/zero length, timeout, and reset are terminal — socket
+  and channel close, `SocketTransportError`, no resynchronization
+  and no plaintext or unauthenticated fallback; a tampered or
+  replayed channel frame raises `FrameRejected` and leaves the
+  connection and sequence state undisturbed for an honest
+  retransmission, exactly as the in-memory channel does. Sender
+  identity is still `channel.peer_id` from the handshake — the
+  framing adds no sender field. `listen`/`SocketListener.accept`
+  and `connect` run the full mutual handshake and hand out a
+  `SocketConnection` (`send_message`/`receive_message`, plus
+  `send_frame`/`receive_frame` for adapter callers); the
+  `auth_transport` adapters compose by wrapping their established
+  channel in a `SocketConnection` after exchanging flights with
+  `write_framed`/`read_framed`, which is how the signing session
+  below is driven over sockets. Loopback-proven prototype framing
+  around a custom unaudited composition — not production
+  transport: no TLS/Noise, no retransmission/reconnection/
+  keepalive, no junk-frame rate limiting beyond the size cap and
+  deadlines, and identity provisioning/rotation/revocation remain
+  deployment work.
 - `tests/test_frost.py` — unittest suite (thresholds and subsets,
   tier separation, forged 4-of-5 aggregate, tampered partial/share,
   swapped commitment, nonce-reuse refusal, deterministic vector,
@@ -364,6 +393,22 @@ attestation: `s*G == R + e*P == T(m)` (spec §4.2/§5.3, tested).
   per-participant durable burn store; announcement equivocation
   aborting and a substituted announcement refused; adapter
   constructor and strict wire-codec validation failing closed).
+- `tests/test_socket_transport.py` — socket transport suite (full
+  mutual handshake and encrypted round-trip including empty and
+  128 KiB messages over real loopback TCP on an ephemeral port;
+  accept/handshake/receive timeouts fail-closed; impersonator with
+  an unpinned key, wrong-roster initiator, and forged responder
+  all refused with no channel established; a framing-aware
+  byte-flipping proxy replaying and tampering channel frames in
+  transit, both rejected with the honest retransmission then
+  accepted; EOF/truncated prefix/truncated body and
+  oversized/zero length prefixes refused fail-closed, the latter
+  from the prefix alone without reading a body; partial-segment
+  and coalesced-frame exact reads over a socketpair and partial
+  writes completed; frame-size limits and bad arguments failing
+  closed; and a full normal 5-of-7 signing session whose every
+  handshake flight and wire message travels over sockets, the
+  result BIP340-verified by every participant).
 
 Run: `python3 -m unittest discover -s prototype/frost/tests -v`
 (from the repo root; the pure-Python affine arithmetic is slow, so
@@ -426,7 +471,8 @@ tests; the defaults are secure randomness.
 
 ## Honest limits
 
-- **DKG prototype over an emulated authenticated transport.**
+- **DKG prototype over authenticated channels (emulated relay in
+  tests).**
   `dkg.py` removes the trusted dealer — no party holds the group
   secret — `dkg_transport.py` carries its round messages over wire
   bytes, and `auth_transport.py` now wires that session layer over
@@ -438,11 +484,14 @@ tests; the defaults are secure randomness.
   handshake-derived, never wire-claimed or coordinator-vouched.
   The coordinator is a single point for liveness, not safety, and
   its "complete" means shares were submitted, not accepted by
-  recipients. But nothing here moves bytes between machines: the
-  network is an emulated in-memory relay, production identity
-  binding is mTLS/Noise or an audited equivalent with provisioned
-  identity keys, the share encryption and the channel composition
-  are custom unaudited compositions (ephemeral ECDH + HKDF-SHA256 +
+  recipients. The DKG adapter's channels can now be carried over
+  real TCP by `socket_transport.py` (below), but only the signing
+  session is driven over sockets in tests so far; the DKG,
+  evidence, and outcome adapters are still proven over the
+  emulated in-memory relay. Production identity binding is
+  mTLS/Noise or an audited equivalent with provisioned identity
+  keys, the share encryption and the channel composition are
+  custom unaudited compositions (ephemeral ECDH + HKDF-SHA256 +
   encrypt-then-MAC), and there is no complaint/disqualification
   round: a recipient falsely claiming a bad share still cannot be
   adjudicated — the coordinator cannot decrypt the share to check
@@ -458,24 +507,35 @@ tests; the defaults are secure randomness.
   ciphersuite) with its DKG, real transport, constant-time
   arithmetic, and reviewed nonce generation. The affine pure-Python
   arithmetic here is neither constant-time nor fast.
-- **Authenticated transport over an emulated network, not a real
-  deployment.** `auth_transport.py` now builds the authentication
-  `coordinator.py` assumed: pinned identity roster, mutual
-  transcript-signing handshake, and sequenced encrypt-then-MAC
-  channels whose sender id comes from the handshake, proven
-  end-to-end on a full signing session, a full normal 5-of-7 DKG,
-  a full normal 5-of-7 attestation v2 evidence round, and a full
-  normal 5-of-7 outcome announcement/signing round through an
-  adversarial emulated relay. But the network is
-  emulated in-memory — no
-  sockets, TLS, or Noise, no framing/retransmission/timeout or
-  connection management between machines — and the composition is
-  custom and unaudited (ephemeral ECDH + HKDF-SHA256 + HMAC
-  keystream/MAC + BIP340 transcript signatures, pure Python, not
-  constant-time); production needs an audited transport. Identity
-  key provisioning, rotation, and revocation are deployment work:
-  the roster is pinned in code here, and a compromised identity key
-  is that participant until the roster changes. The DKG session
+- **Authenticated transport over loopback-proven TCP framing, not
+  a production deployment.** `auth_transport.py` now builds the
+  authentication `coordinator.py` assumed: pinned identity roster,
+  mutual transcript-signing handshake, and sequenced
+  encrypt-then-MAC channels whose sender id comes from the
+  handshake, proven end-to-end on a full signing session, a full
+  normal 5-of-7 DKG, a full normal 5-of-7 attestation v2 evidence
+  round, and a full normal 5-of-7 outcome announcement/signing
+  round through an adversarial emulated relay.
+  `socket_transport.py` now carries the same flights and frames
+  over real TCP — length-prefixed framing with a strict maximum,
+  exact reads/writes over partial/coalesced segments, whole-frame
+  deadlines, fail-closed teardown — proven on loopback
+  (127.0.0.1, ephemeral ports) including a full normal 5-of-7
+  signing session over sockets and a byte-flipping/replaying
+  proxy; the DKG, evidence, and outcome adapters compose through
+  the same `SocketConnection` wrapping but are not yet driven over
+  sockets in tests. But this is still not production transport:
+  no TLS or Noise, no retransmission, reconnection, keepalive, or
+  connection management beyond deadlines and close, no junk-frame
+  rate limiting beyond the frame-size cap and read deadline, no
+  multi-machine or hostile-network testing beyond loopback, and
+  the composition is custom and unaudited (ephemeral ECDH +
+  HKDF-SHA256 + HMAC keystream/MAC + BIP340 transcript signatures,
+  pure Python, not constant-time); production needs an audited
+  transport. Identity key provisioning, rotation, and revocation
+  are deployment work: the roster is pinned in code here, and a
+  compromised identity key is that participant until the roster
+  changes. The DKG session
   layer (`dkg_transport.py`) is now wired over these channels, but
   `coordinator.py` and `dkg_transport.py` themselves still trust
   the authenticated sender id they are handed — the adapters are
@@ -501,14 +561,14 @@ tests; the defaults are secure randomness.
   in-memory only, and there is still no complaint/disqualification
   round for a false bad-share claim.
 - **Attestation v2 is price evidence; distributed signing is over
-  the emulated transport.** `sign_attestation_v2` in
+  authenticated channels.** `sign_attestation_v2` in
   `attestation_v2.py` remains the in-process path over a collected
   setup holding every share; the evidence adapter in
   `auth_transport.py` is the distributed path (each selected signer
   holds only its own share, independently prepares the exact
   unsigned attestation, and partials travel only on
-  handshake-authenticated channels), subject to every emulated-
-  network / custom-composition / identity-provisioning limit above.
+  handshake-authenticated channels), subject to every transport /
+  custom-composition / identity-provisioning limit above.
   A verified v2 attestation still unlocks no CET by itself: the
   outcome attestation (`outcome_v2.py`) is a separate signed
   object, now also wired over the same channels by the outcome
@@ -530,8 +590,8 @@ tests; the defaults are secure randomness.
   holds every designated signer's nonce pairs in one process; the
   outcome adapter in `auth_transport.py` is the distributed path
   (each designated signer holds only its own share and pairs, the
-  coordinator only public data), subject to every emulated-network
-  / custom-composition / identity-provisioning limit above. Burns
+  coordinator only public data), subject to every transport /
+  custom-composition / identity-provisioning limit above. Burns
   are durable only when the caller opts into the burn store
   (per-announcement in-process, per-signer in the adapter;
   `burn_store_path` / `restore_outcome_v2_state`): then the nonce
