@@ -15,6 +15,7 @@ No network calls, no real funds.
 """
 import math
 import os
+import subprocess
 import sys
 import unittest
 
@@ -1412,6 +1413,73 @@ class TestRollCost(unittest.TestCase):
         self.assertAlmostEqual(t_both, -0.283, places=2)
         self.assertLess(t_free, t_mint)
         self.assertLess(t_mint, t_both)
+
+
+class TestMalformedInputsFailLoudly(unittest.TestCase):
+    """Mystery-shopper adversarial pass: malformed inputs must raise a
+    clear ValueError, never silently return nonsense payouts (negative
+    balances, a NaN attested median, a raw ZeroDivisionError)."""
+
+    def test_settle_rejects_nonpositive_or_nonfinite(self):
+        for args in [(-10_000, P0, 81_000), (0, P0, 81_000),
+                     (MINT, 0, 81_000), (MINT, P0, -1),
+                     (MINT, P0, float("nan")), (MINT, P0, float("inf")),
+                     (True, P0, 81_000), ("10000", P0, 81_000)]:
+            with self.assertRaises(ValueError, msg=str(args)):
+                settle(*args)
+
+    def test_roll_trigger_and_shortfall_reject_bad_prices(self):
+        with self.assertRaises(ValueError):
+            needs_roll(P0, -5)
+        with self.assertRaises(ValueError):
+            needs_roll(0, P0)
+        with self.assertRaises(ValueError):
+            shortfall(-MINT, P0, 1_000)
+        with self.assertRaises(ValueError):
+            roll_chain(MINT, P0, [0])
+
+    def test_stability_fee_rejects_negative_days(self):
+        with self.assertRaises(ValueError):
+            stability_fee(MINT, 0.03, -30)
+        self.assertEqual(stability_fee(MINT, 0.03, 0), 0.0)
+
+    def test_oracle_median_rejects_bad_source_prices(self):
+        for values in [[], [float("nan")] * 4, [-5, -6, -7, -8],
+                       [0, 0, 0, 0], [90_000, "90000"]]:
+            with self.assertRaises(ValueError, msg=str(values)):
+                attested_median(values)
+            with self.assertRaises(ValueError, msg=str(values)):
+                median_price(values)
+        with self.assertRaises(ValueError):
+            attested_median([90_000], tol=-0.01)
+
+    def test_monte_carlo_rejects_negative_volatility(self):
+        with self.assertRaises(ValueError):
+            hp_year_paths(0.0, -1.0, n_paths=2)
+        with self.assertRaises(ValueError):
+            hp_year_paths(0.0, 0.8, n_paths=0)
+
+
+class TestCommandLine(unittest.TestCase):
+    """`--help` and a mistyped flag must not silently run the full
+    simulation (the pre-fix behaviour ignored every argument)."""
+
+    def _run(self, *argv):
+        root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+        return subprocess.run(
+            [sys.executable, os.path.join(root, "simulate.py"), *argv],
+            capture_output=True, text=True, timeout=30)
+
+    def test_help_exits_without_running_simulation(self):
+        proc = self._run("--help")
+        self.assertEqual(proc.returncode, 0)
+        self.assertIn("--quick", proc.stdout)
+        self.assertNotIn("Single settlement", proc.stdout)
+
+    def test_unknown_argument_is_rejected(self):
+        proc = self._run("--bogus")
+        self.assertEqual(proc.returncode, 2)
+        self.assertIn("unrecognized arguments", proc.stderr)
 
 
 if __name__ == "__main__":

@@ -8,14 +8,43 @@ Model:
   At P1: user gets M/P1 BTC, HP gets T - M/P1 BTC.
   HP return = 2*(P1/P0 - 1).  Roll at +-30%, range [0.5x, 2.0x] P0.
 """
+import argparse
 import math
 import random
 import statistics
+import sys
 
 MINT = 10_000.0
 P0 = 90_000.0
 
+def _require_positive_finite(name, value):
+    """Reject inputs that cannot be a mint amount or a BTC price.
+
+    Without this, a negative or NaN price silently produced nonsense
+    payouts (a negative user balance, a NaN attested median reported
+    as a clean fallback) instead of failing loudly at the boundary.
+    """
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        raise ValueError(f"{name} must be a positive finite number, "
+                         f"not {value!r}")
+    if not math.isfinite(value) or value <= 0:
+        raise ValueError(f"{name} must be a positive finite number, "
+                         f"not {value!r}")
+    return value
+
+def _require_nonnegative_finite(name, value):
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        raise ValueError(f"{name} must be a non-negative finite number, "
+                         f"not {value!r}")
+    if not math.isfinite(value) or value < 0:
+        raise ValueError(f"{name} must be a non-negative finite number, "
+                         f"not {value!r}")
+    return value
+
 def settle(mint, p0, p1):
+    _require_positive_finite("mint", mint)
+    _require_positive_finite("p0", p0)
+    _require_positive_finite("p1", p1)
     c = mint / p0
     total = 2 * c
     user_btc = mint / p1
@@ -29,10 +58,15 @@ def settle(mint, p0, p1):
 
 def stability_fee(mint, apy, days):
     """Stability fee (USD) for `days` at `apy` (e.g. 0.03 default, 0.01-0.08)."""
+    _require_positive_finite("mint", mint)
+    _require_nonnegative_finite("apy", apy)
+    _require_nonnegative_finite("days", days)
     return mint * apy * days / 365
 
 def needs_roll(p0, p):
     """Early-roll trigger: |P / P0 - 1| >= 30% (WHITEPAPER.md section 6.2)."""
+    _require_positive_finite("p0", p0)
+    _require_positive_finite("p", p)
     return abs(p / p0 - 1) >= 0.30
 
 def shortfall(mint, p0, p1):
@@ -42,6 +76,9 @@ def shortfall(mint, p0, p1):
     Inside the range the shortfall is zero. Below the floor it is
     M * (1 - 2 * P1 / P0): it grows twice as fast as the price falls.
     """
+    _require_positive_finite("mint", mint)
+    _require_positive_finite("p0", p0)
+    _require_positive_finite("p1", p1)
     total_usd = 2 * mint * (p1 / p0)
     return max(0.0, mint - total_usd)
 
@@ -137,6 +174,8 @@ def roll_chain(mint, p0, prices):
     In a sustained downtrend the top-up obligation is uncapped: the HP
     must keep injecting $6,000 per -30% leg to keep the vault alive.
     """
+    _require_positive_finite("mint", mint)
+    _require_positive_finite("p0", p0)
     legs = []
     entry = p0
     injected = mint  # USD value of the HP's initial lock at entry
@@ -618,6 +657,11 @@ def breaker_fires_hour_over_hour(move_per_hour, threshold=0.20):
 
 def median_price(values):
     """Median of the available spot source prices."""
+    values = list(values)
+    if not values:
+        raise ValueError("at least one source price is required")
+    for v in values:
+        _require_positive_finite("source price", v)
     return statistics.median(values)
 
 def attested_median(values, tol=0.01):
@@ -630,8 +674,12 @@ def attested_median(values, tol=0.01):
     the price falls back to the unfiltered median and `all_discarded`
     is True — the caller must log that, not treat it as a clean round.
     """
+    values = list(values)
     if not values:
         raise ValueError("at least one source price is required")
+    for v in values:
+        _require_positive_finite("source price", v)
+    _require_nonnegative_finite("tol", tol)
     median = statistics.median(values)
     survivors = [v for v in values if abs(v - median) / median <= tol]
     if not survivors:
@@ -763,6 +811,10 @@ def hp_year_paths(mu_log, sigma, fee_apy=0.03, n_paths=20000,
         with the holder's (Monte Carlo estimate of the closed form)
     Deterministic for a fixed seed (random.Random + math.exp).
     """
+    _require_nonnegative_finite("sigma", sigma)
+    _require_positive_finite("mint", mint)
+    if isinstance(n_paths, bool) or not isinstance(n_paths, int) or n_paths <= 0:
+        raise ValueError(f"n_paths must be a positive integer, not {n_paths!r}")
     rng = random.Random(seed)
     mu_w = mu_log / weeks
     sig_w = sigma / math.sqrt(weeks)
@@ -1027,6 +1079,22 @@ def show(label, mint, p0, p1):
     return r
 
 if __name__ == "__main__":
+    _parser = argparse.ArgumentParser(
+        description="SATD DLC vault simulation: verifies the payout "
+                    "math in WHITEPAPER.md. No network, no real funds.")
+    _parser.add_argument(
+        "--quick", action="store_true",
+        help="run the Monte Carlo sections with fewer paths "
+             "(2,000 instead of 20,000; 200 instead of 2,000) so a "
+             "first look finishes in about a second; the printed "
+             "Monte Carlo figures are then noisier and the full run "
+             "is the reference")
+    _args = _parser.parse_args()
+    _hp_paths = 2_000 if _args.quick else 20_000
+    _roll_paths = 200 if _args.quick else 2_000
+    # Section output must appear as it is computed, not in one block
+    # at exit when stdout is a pipe or a file.
+    sys.stdout.reconfigure(line_buffering=True)
     print("== SATD DLC vault: mint $10,000 at $90,000 ==")
     print(f"Each side locks {MINT/P0:.6f} BTC, total {2*MINT/P0:.6f} BTC ($20,000)\n")
     print("-- Single settlement --")
@@ -1292,7 +1360,7 @@ if __name__ == "__main__":
           f"${r['user_usd']:,.2f} (loss {r['user_loss_frac']*100:.2f}%) — "
           f"the same lag, one hour later.")
     print("\n-- Hedge-provider economics: 1 year, 52 weekly rolls, 80% vol --")
-    print("  (Monte Carlo, 20,000 paths, seed 20261209; HP on $10,000")
+    print(f"  (Monte Carlo, {_hp_paths:,} paths, seed 20261209; HP on $10,000")
     print("   notional, 3% APY stability fee; 'hold' is $10,000 of BTC 1x.")
     print("   Ruin = cumulative P&L ever below -$10,000, i.e. the HP has")
     print("   lost its whole initial capital and injected fresh money.")
@@ -1300,7 +1368,7 @@ if __name__ == "__main__":
     print("   return with holding BTC 1x; negative means the HP already")
     print("   beats holding at a zero fee.)")
     for mu in [-0.50, -0.20, 0.00, 0.20, 0.50]:
-        s = hp_year_paths(mu, 0.80)
+        s = hp_year_paths(mu, 0.80, n_paths=_hp_paths)
         print(f"  BTC log drift {mu*100:+.0f}%/yr: HP mean "
               f"{s['hp_mean']*100:+.1f}% median {s['hp_median']*100:+.1f}% "
               f"p10 {s['hp_p10']*100:+.1f}% p90 {s['hp_p90']*100:+.1f}% | "
@@ -1313,7 +1381,7 @@ if __name__ == "__main__":
               f"{s['breakeven_fee_apy']*100:+.1f}%")
     print("  Closed-form cross-check (HP mean ex-fee / hold mean):")
     for mu in [-0.50, 0.00, 0.50]:
-        s = hp_year_paths(mu, 0.80)
+        s = hp_year_paths(mu, 0.80, n_paths=_hp_paths)
         cf_hp = hp_mean_return_closed_form(mu, 0.80, 0.03) - 0.03
         cf_hold = hold_mean_return_closed_form(mu, 0.80)
         print(f"    drift {mu*100:+.0f}%: MC HP ex-fee "
@@ -1390,8 +1458,8 @@ if __name__ == "__main__":
     print("   is only true if rolls are fee-free. Three readings:)")
     rolls_yr = maturity_rolls_per_year()
     for sigma in [0.0, 0.4, 0.8, 1.2]:
-        r = rolls_per_year_mc(sigma)
-        print(f"  Rolls/yr at {sigma:.0%} annual vol (MC, 2,000 paths): "
+        r = rolls_per_year_mc(sigma, n_paths=_roll_paths)
+        print(f"  Rolls/yr at {sigma:.0%} annual vol (MC, {_roll_paths:,} paths): "
               f"mean {r['mean']:.2f}, median {r['median']:.0f}, p90 "
               f"{r['p90']}, range {r['min']}-{r['max']} — the maturity "
               f"clock dominates; early rolls add <1/yr even at 120% vol.")

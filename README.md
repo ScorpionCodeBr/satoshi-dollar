@@ -61,10 +61,11 @@ There is also no live deployment, no audit, and no guarantee the numbers hold in
 
 ## Run the simulation
 
-The payout math in the whitepaper (§4.3, §5.2, §5.3, §5.4, §5.5, §5.6, §5.7, §6.2, §6.3, §6.4, §6.5, §7.4, §7.5, §8, §8.1) is verified by `simulate.py` and covered by a test suite in `tests/test_simulate.py` (114 tests, standard library only). No network calls, no real funds. The same five §8 settlement rows are also reproduced in integer satoshis by the Rust prototype (`prototype/satd-vault`, 82 tests) — see [PHASE1_PLAN.md](PHASE1_PLAN.md) WP2.
+The payout math in the whitepaper (§4.3, §5.2, §5.3, §5.4, §5.5, §5.6, §5.7, §6.2, §6.3, §6.4, §6.5, §7.4, §7.5, §8, §8.1) is verified by `simulate.py` and covered by a test suite in `tests/test_simulate.py` (121 tests, standard library only; Python 3.10 or newer). No network calls, no real funds. The same five §8 settlement rows are also reproduced in integer satoshis by the Rust prototype (`prototype/satd-vault`, 82 tests) — see [PHASE1_PLAN.md](PHASE1_PLAN.md) WP2.
 
 ```bash
-python3 simulate.py
+python3 simulate.py --quick   # first look, about a second
+python3 simulate.py           # full Monte Carlo reference run
 python3 -m unittest discover -s tests -v
 ```
 
@@ -81,7 +82,7 @@ It prints the settlement table ($81k / $99k / $45k / $180k / $117k), the two-leg
 | [DLC_ORACLE_SPEC.md](DLC_ORACLE_SPEC.md) | DLC / oracle interface spec: vault terms, CETs, attestation format, rollup engine, Phase 1 subset |
 | [PHASE1_PLAN.md](PHASE1_PLAN.md) | Phase 1 implementation plan: Signet DLC prototype, work packages WP1–WP7, acceptance tests, exit criteria |
 | [simulate.py](simulate.py) | DLC vault simulation (verified) |
-| [tests/test_simulate.py](tests/test_simulate.py) | Test suite for the payout, roll-chain, fee, insurance-fund, oracle-staleness, staleness-mitigation, roll-trigger-lag, CET-quantization, hedge-provider-economics, circuit-breaker-lag, median-robustness, and roll-cost math (114 tests) |
+| [tests/test_simulate.py](tests/test_simulate.py) | Test suite for the payout, roll-chain, fee, insurance-fund, oracle-staleness, staleness-mitigation, roll-trigger-lag, CET-quantization, hedge-provider-economics, circuit-breaker-lag, median-robustness, and roll-cost math (121 tests) |
 | [tests/test_signet_env.py](tests/test_signet_env.py) | Test suite for the WP1 environment check (5 tests) |
 | [prototype/satd-vault](prototype/satd-vault) | Rust crate (WP2): `VaultTerms`, the 301-CET payout grid in integer satoshis, MuSig2 key aggregation, adaptor signatures, and the hand-rolled CET transaction builder with the real BIP-341 sighash (82 tests) |
 | [prototype/RUST_DLC_EVALUATION.md](prototype/RUST_DLC_EVALUATION.md) | rust-dlc 0.8 evaluation: builds as `dlc`, does not build as `dlc-manager` on current stable Rust, and its CET machinery is ECDSA-based, not the spec's Taproot/Schnorr design |
@@ -90,6 +91,8 @@ It prints the settlement table ($81k / $99k / $45k / $180k / $117k), the two-leg
 | [DECISIONS.md](DECISIONS.md) | Decision record 2026-12-15: rollup, BULL2, oracle lag |
 | [OPERATIONS.md](OPERATIONS.md) | Operator runbook: component map, verified test commands, persistence/backup/restore, incident playbooks, key rules, pre-mainnet checklist (post-v1.0) |
 | [prototype/frost](prototype/frost) | Phase 2 threshold oracle prototype: FROST signing (normal 5-of-7 / stress 6-of-7 / fallback 4-of-7 tier keys), per-tier DKG with a transport/session layer (encrypted round 2 shares, coordinator that cannot decrypt them), signing-session coordinator, attestation v2 price evidence and per-tier outcome attestation (pre-funding nonce announcements, CET adaptor points, opt-in durable burn stores) both wired over authenticated channels where each signer holds only its own share, now carried over loopback-proven TCP socket framing (length-prefixed, deadlines, fail-closed; not production transport) plus proactive resharing (zero-constant delta polynomials, complaint disqualification with a reveal cap, same group key) wired over the authenticated peer channels with transcript-digest agreement before derivation, plus identity-key roster rotation certificates signed by both keys, chained from a pinned genesis roster and adopted by live endpoints only between sessions, optionally persisted durably with the chain re-verified from genesis on restore and guarded by a separately kept monotonic anchor that detects state-file rollback and recovers via peer chain import, with every application adapter running on that durable rotated endpoint (358 tests, unaudited) |
+| [prototype/cli](prototype/cli) | Phase 1 CLI and local ledger: drives one vault through propose/fund/activate/settle/roll/redeem against a local JSON ledger, Signet only, accounting only — it never holds BTC and mints no token (163 tests) |
+| [prototype/satd-oracle](prototype/satd-oracle) | Phase 1 single-oracle attestation tooling: announcement and attestation records for the Signet rehearsal (67 tests) |
 | [prototype/keeper](prototype/keeper) | Phase 2 keeper policy prototype: threshold-tier attestation policy, stress-TWAP selection, auto-roll checks (96 tests) |
 | [prototype/engine](prototype/engine) | Phase 2 emulated rollup engine: SATD balances, tradable per-vault BULL2 series, fee splitting with fee-sink distribution of the stability fee to the hedge provider, insurance fund, haircuts, rolls, circuit breaker, and the 7-day forced-exit escape in integer cents with an auditable event log, plus a bridge that syncs Phase 1 vault records into the engine, durable single-writer persistence, and signed user intents with replay protection persisted atomically with the ledger (150 tests, emulation only, no deployment) |
 | [LICENSE](LICENSE) | MIT |
