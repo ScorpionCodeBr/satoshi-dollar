@@ -81,8 +81,16 @@ instead of assumed:
   share wire hashes, exactly as in ``dkg_transport.py``; it cannot
   substitute share bytes a recipient will accept, because recipients
   accept shares only on the sender's own channel, plus their own
-  share by local loopback). Only DKG participants (1..7) get
-  registered channels: a fully authenticated roster peer outside
+  share by local loopback). Complaint-round broadcasts travel
+  the same way: a complaint or dealer reveal is framed to every peer
+  on the sender's own peer channels -- so each endpoint adjudicates
+  it under the sender's handshake identity through its own
+  ``dkg.ComplaintSession`` -- with a copy on the coordinator channel
+  as the session record; the coordinator never relays broadcasts,
+  because a relayed broadcast's claimed complainant/dealer would be
+  the coordinator's word, not the sender's. Only DKG
+  participants (1..7) get registered channels: a fully
+  authenticated roster peer outside
   the participant set is refused a channel it could inject DKG
   messages on.
 - **Evidence-signing adapter.** ``AuthenticatedEvidenceCoordinator``
@@ -254,13 +262,14 @@ evidence against; a deployment participant must check them against
 its own authoritative vault state and wall clock rather than
 trusting the coordinator's values. Any coordinator can stall or
 censor a session.
-Complaint adjudication exists in the DKG core
-(``dkg.ComplaintSession``) but is not wired over these channels
-yet: wiring the DKG over authenticated channels attributes a
-bad-share claim to an authenticated reporter, but until
-complaint/reveal broadcasts travel over the channels the claim
-itself remains unadjudicated here (the coordinator cannot decrypt
-the share to check it).
+Complaint adjudication is wired over these channels
+(``dkg.ComplaintSession`` at the coordinator and independently at
+every endpoint, complaint/reveal broadcasts on the sender's peer
+channels with a coordinator copy), but a valid reveal proves the
+dealer can produce the promised share, not what it sent privately,
+and a broadcast delivered to only some participants can split
+views until all-participant verdict-digest agreement lands (the
+named next slice in ``dkg_transport.py``).
 Injected identity secrets, ephemeral secrets, context ids, and
 signature aux randomness are deterministic test fixtures only --
 anyone holding an identity secret *is* that participant.
@@ -2837,8 +2846,13 @@ class AuthenticatedDkgCoordinator(_EndpointClaimedAdapter):
     check with the session undisturbed. Returns are exactly
     ``DkgCoordinator.receive``'s: the round 1 transcript wire bytes
     once every broadcast is in, a ``ShareDelivery`` routing record
-    for an accepted share submission, else ``None``. The transcript
-    leaves through ``frame_for(participant_id, wire)``, encrypted on
+    for an accepted share submission, True/False for a complaint or
+    reveal broadcast copy newly recorded / exactly retransmitted,
+    else ``None``. The coordinator adjudicates its copy as the
+    session record and never relays broadcasts to participants --
+    they travel sender-to-peer, so attribution stays the sender's
+    handshake identity. The transcript leaves through
+    ``frame_for(participant_id, wire)``, encrypted on
     that participant's channel; the participant id there selects a
     destination connection, it asserts nothing about a sender.
 
@@ -2953,8 +2967,9 @@ class AuthenticatedDkgCoordinator(_EndpointClaimedAdapter):
     def receive_frame(self, channel, frame):
         """Decrypt one frame and feed the DKG coordinator.
 
-        Returns the transcript wire bytes, a ``ShareDelivery``, or
-        ``None``, exactly as ``DkgCoordinator.receive`` does. The
+        Returns the transcript wire bytes, a ``ShareDelivery``,
+        True/False for a complaint/reveal copy, or ``None``,
+        exactly as ``DkgCoordinator.receive`` does. The
         authenticated sender id is the channel's handshake-derived
         peer id.
         """
@@ -2994,12 +3009,13 @@ class AuthenticatedDkgParticipant(_EndpointClaimedAdapter):
       transcript arrives on it and is validated by the endpoint
       (binding, digest, proofs, its own published commitment)
       before any share is produced.
-    - Peer channels: share bytes travel sender-to-recipient over a
-      channel between the two participants, so the authenticated
-      sender id handed to ``DkgParticipantEndpoint.receive_share``
-      is that channel's handshake-derived ``peer_id`` -- never the
-      sender id claimed inside the share wire message, and never
-      the coordinator vouching for a forwarded share. A participant
+    - Peer channels: share bytes and complaint-round broadcasts
+      travel sender-to-recipient over a channel between the two
+      participants, so the authenticated sender id handed to the
+      endpoint's receive methods is that channel's
+      handshake-derived ``peer_id`` -- never the sender id claimed
+      inside the wire message, and never the coordinator vouching
+      for a forwarded share or broadcast. A participant
       delivering a share wire message that claims another
       participant's id is therefore rejected by the endpoint's
       sender check with the endpoint undisturbed, and the
@@ -3361,6 +3377,88 @@ class AuthenticatedDkgParticipant(_EndpointClaimedAdapter):
             )
         wire = channel.receive(frame)
         return self._participant.receive_share(channel.peer_id, wire)
+
+    def _broadcast_frames(self, wire):
+        """One broadcast wire as frames keyed by recipient id.
+
+        Peers get it on their peer channels and the coordinator
+        gets its record copy on the coordinator channel (key
+        ``coordinator_id``); the sender's own endpoint already
+        applied the broadcast locally when producing it. Call once
+        per broadcast: each call frames fresh channel sequences.
+        """
+        # Require every channel before framing any, so a missing
+        # channel consumes no frame sequence anywhere.
+        coordinator_channel = self._require_channel()
+        peer_channels = {
+            peer_id: self._require_peer_channel(peer_id)
+            for peer_id in _DKG_PARTICIPANT_IDS
+            if peer_id != self.participant_id
+        }
+        frames = {self._coordinator_id: coordinator_channel.send(wire)}
+        for peer_id, channel in peer_channels.items():
+            frames[peer_id] = channel.send(wire)
+        return frames
+
+    def complaint_frames(self, dealer_id):
+        """Complaint against ``dealer_id`` as broadcast frames.
+
+        Returns ``{recipient_id: frame}`` covering every peer plus
+        the coordinator copy, keyed by recipient id. The endpoint
+        files the complaint in its own adjudication session first
+        (``DkgParticipantEndpoint.complaint_wire``); each receiving
+        endpoint adjudicates it under this participant's handshake
+        identity, never a wire-claimed complainant id.
+        """
+        return self._broadcast_frames(
+            self._participant.complaint_wire(dealer_id)
+        )
+
+    def reveal_frames(self, complainant_id):
+        """Dealer reveal answering ``complainant_id`` as broadcast frames.
+
+        Returns ``{recipient_id: frame}`` covering every peer plus
+        the coordinator copy. Refused by the endpoint unless a
+        complaint from that participant is actually pending against
+        this dealer, so a share is never published outside
+        adjudication.
+        """
+        return self._broadcast_frames(
+            self._participant.reveal_wire(complainant_id)
+        )
+
+    def receive_broadcast_frame(self, channel, frame):
+        """Decrypt one complaint/reveal frame from a fellow participant.
+
+        Returns True if newly adjudicated, False for an exact
+        retransmission, exactly as the endpoint does. The
+        authenticated sender id is the channel's handshake-derived
+        peer id; a broadcast claiming a different complainant/dealer
+        is rejected by the endpoint with the endpoint undisturbed,
+        and a frame on a channel this participant did not establish
+        as a peer channel is attributed to nobody. An invalid or
+        unsolicited reveal aborts the endpoint naming the dealer.
+        """
+        if self._peer_channels.get(
+            getattr(channel, "peer_id", None)
+        ) is not channel:
+            raise AuthTransportError(
+                "frame arrived on a channel this participant did not "
+                "establish as a peer channel; refusing to attribute "
+                "it to any participant"
+            )
+        wire = channel.receive(frame)
+        message = dkg_transport.decode_message(wire)
+        if message["type"] == "complaint":
+            return self._participant.receive_complaint(
+                channel.peer_id, wire
+            )
+        if message["type"] == "reveal":
+            return self._participant.receive_reveal(channel.peer_id, wire)
+        raise dkg_transport.MessageRejected(
+            f"expected a complaint/reveal broadcast, got "
+            f"{message['type']}"
+        )
 
 
 # ---------------------------------------------------------------------------

@@ -31,8 +31,8 @@ attestation: `s*G == R + e*P == T(m)` (spec §4.2/§5.3, tested).
   reconstruct its secret contribution, so at t≤2 any complaint
   aborts) and n−2 per recipient (reveals can never sum to a final
   share). Round messages are explicit data structures;
-  `dkg_transport.py` carries them over wire bytes, but complaint/
-  reveal broadcasts are not wired over the transport yet.
+  `dkg_transport.py` carries them over wire bytes, complaint/reveal
+  broadcasts included.
 - `attestation_v2.py` — the Phase 2 attestation wiring (spec
   §5.1/§5.3): the `oracle_set_id` commitment to the three tier keys
   (domain-separated SHA-256 over each tier name, threshold, oracle
@@ -144,21 +144,32 @@ attestation: `s*G == R + e*P == T(m)` (spec §4.2/§5.3, tested).
   round 2 shares encrypted to the recipient's transport public key
   (ephemeral secp256k1 ECDH reusing `bip340` point arithmetic,
   HKDF-SHA256 bound to the full session context, encrypt-then-MAC —
-  a prototype custom composition, unaudited), so a share value never
-  appears in plaintext on the wire; a `DkgCoordinator` state machine
+  a prototype custom composition, unaudited), so a round 2 share
+  value never appears in plaintext on the wire (the one plaintext
+  share in the schema is the complaint round's dealer reveal,
+  publishing it being the evidence); a `DkgCoordinator` state machine
   (collecting round 1 → collecting round 2 → complete / aborted /
   expired) that verifies each round 1 proof of knowledge on receipt,
   issues the transcript, and routes share ciphertext retaining only
   its hash — it cannot decrypt shares — with identifiable abort on
   equivocation or an invalid round 1, idempotent exact duplicates,
   rejection without disturbing the session for
-  replayed/misbound/unauthenticated/early junk, and deadline expiry
-  naming missing participants; and a `DkgParticipantEndpoint`
+  replayed/misbound/unauthenticated/early junk, deadline expiry
+  naming missing participants, and complaint-round adjudication
+  (complaint/reveal broadcasts binding a commitments digest,
+  judged through its own `dkg.ComplaintSession`: a valid reveal
+  records the false complaint, an invalid/equivocating/unsolicited
+  or absent reveal aborts naming the dealer, reveal caps abort
+  fail-closed naming nobody); and a `DkgParticipantEndpoint`
   wrapping one `dkg.DkgParticipant` plus its transport secret (never
   exposed in messages) that validates the transcript (binding,
   digest, proofs, its own published commitment) before producing
   shares, so a forged transcript is refused without burning or
-  revealing shares, decrypts shares addressed to it, and finalizes
+  revealing shares, decrypts shares addressed to it, files and
+  answers complaints and adjudicates broadcasts through its own
+  `ComplaintSession` (a valid reveal substitutes for the privately
+  received share and finalization rechecks it; finalization
+  refuses while a complaint is pending), and finalizes
   through the `dkg` Feldman path. The transport-authenticated
   sender id is an explicit parameter on every receive call, as in
   `coordinator.py`; `auth_transport.py` below now supplies it from
@@ -197,7 +208,11 @@ attestation: `s*G == R + e*P == T(m)` (spec §4.2/§5.3, tested).
   and never the coordinator vouching for a forwarded share; the
   coordinator records authenticated submissions for routing,
   equivocation detection, and completion, retaining only hashes,
-  and a participant's own share is accepted by local loopback), and
+  and a participant's own share is accepted by local loopback),
+  complaint/reveal broadcasts travel sender-to-every-peer on the
+  peer channels with a coordinator copy as the session record (the
+  coordinator never relays them, so attribution stays the sender's
+  handshake identity), and
   only DKG participants (1..7) get registered channels — a fully
   authenticated roster peer outside the participant set is refused
   a channel it could inject DKG messages on; and an evidence
@@ -499,8 +514,8 @@ attestation: `s*G == R + e*P == T(m)` (spec §4.2/§5.3, tested).
 - `tests/test_dkg_transport.py` — DKG transport suite (happy path
   normal 5-of-7 driven only through wire bytes,
   deriving the same shares/public parameters as the in-process DKG
-  and signing BIP340-verifiably; share plaintext and transport
-  secrets absent from wire bytes and coordinator state;
+  and signing BIP340-verifiably; round 2 share plaintext and
+  transport secrets absent from wire bytes and coordinator state;
   replay/cross-tier/cross-set/sender-mismatch/non-participant/
   early-share/off-curve rejection without disturbing the session;
   equivocating round 1 and share and invalid round 1
@@ -511,6 +526,11 @@ attestation: `s*G == R + e*P == T(m)` (spec §4.2/§5.3, tested).
   honest transcript accepted; tampered/misaddressed/plaintext-field
   shares failing closed; equivocating MAC-valid share aborting the
   endpoint; bad Feldman share aborting finalize naming the sender;
+  complaint round over wire bytes: false complaint exposed by the
+  dealer's reveal and finalizing byte-identical, bad/missing share
+  made whole by the reveal, invalid/malformed/unsolicited/absent
+  reveal aborting naming the dealer, reveal caps aborting
+  fail-closed naming nobody, junk complaints refused undisturbed;
   malformed wire bytes failing closed).
 - `tests/test_outcome_v2.py` — outcome v2 suite (grid math
   cross-checked against the Phase 1 oracle module, Jacobian public
@@ -587,7 +607,10 @@ attestation: `s*G == R + e*P == T(m)` (spec §4.2/§5.3, tested).
   transcript, share-submission, and share-delivery frames failing
   closed with honest retransmission recovering; replay after
   completion rejected; equivocating round 1 over an authenticated
-  channel aborting naming the participant; adapter constructor and
+  channel aborting naming the participant; false-complaint
+  broadcast adjudicated over the peer channels with a coordinator
+  copy, a forged complaint claiming another complainant rejected
+  by handshake attribution; adapter constructor and
   unestablished-channel validation failing closed).
 - `tests/test_auth_outcome_transport.py` — outcome-signing-over-
   authenticated-channels suite (full normal 5-of-7 announcement
@@ -795,14 +818,17 @@ tests; the defaults are secure randomness.
   custom unaudited compositions (ephemeral ECDH + HKDF-SHA256 +
   encrypt-then-MAC), and complaint adjudication
   (`dkg.ComplaintSession`, dealer-reveal evidence with reveal
-  caps) is not wired over the transport yet: over these channels a
-  recipient falsely claiming a bad share still cannot be
-  adjudicated — the coordinator cannot decrypt the share to check
-  the claim, so identifiable abort assumes the reporting
-  participant is honest, which a real deployment must not.
-  Carrying complaint/reveal broadcasts over the channels with
-  transcript-digest agreement on verdicts is the named next
-  slice. Even in the core, a valid reveal proves the dealer can
+  caps) is wired over the transport: complaint/reveal broadcasts
+  are judged at the coordinator and independently at every
+  endpoint, so a recipient falsely claiming a bad share is
+  exposed by the dealer's valid reveal and a dealer that cannot
+  or will not reveal a valid share is named. What remains: a
+  broadcast delivered to only some participants can split views
+  (participants who never saw a complaint can finalize while the
+  complainant cannot), and all-participant verdict-digest
+  agreement before finalization is the named next slice; griefing
+  complaints up to the reveal cap force a restart; and there is
+  no dropout recovery. Even in the core, a valid reveal proves the dealer can
   produce the promised share and makes the recipient whole; it
   does not prove what the dealer originally sent privately, so a
   dealer that first withheld a share and then reveals it is
@@ -894,10 +920,9 @@ tests; the defaults are secure randomness.
   from a stalled/aborted/expired session is a fresh session with
   fresh nonce pairs or fresh DKG polynomials, never reuse of a
   published commitment. Coordinator and participant state is
-  in-memory only, and DKG complaint adjudication
-  (`dkg.ComplaintSession`) is not yet wired over the transport, so
-  a false bad-share claim still cannot be adjudicated over the
-  channels.
+  in-memory only, and DKG complaint broadcasts, though adjudicated
+  over the channels, can still split views under selective
+  delivery until all-participant verdict-digest agreement lands.
 - **Attestation v2 is price evidence; distributed signing is over
   authenticated channels.** `sign_attestation_v2` in
   `attestation_v2.py` remains the in-process path over a collected

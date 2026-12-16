@@ -3,9 +3,10 @@
 ``dkg.py`` runs the distributed key generation math with round
 messages as in-process data structures. This module adds the session
 layer between machines, without choosing a network protocol: a
-strict canonical wire format for the three DKG session messages
+strict canonical wire format for the five DKG session messages
 (round 1 commitment broadcast, the coordinator's round 1 transcript,
-and the round 2 encrypted share), a ``DkgCoordinator`` state machine
+the round 2 encrypted share, and the complaint-round complaint and
+dealer-reveal broadcasts), a ``DkgCoordinator`` state machine
 that collects round 1 broadcasts and routes round 2 share
 ciphertexts for one tier DKG (normal 5-of-7, stress 6-of-7, fallback
 4-of-7; spec ``DLC_ORACLE_SPEC.md`` section 5.1), and a
@@ -58,9 +59,10 @@ attribution at all. ``auth_transport.py`` now wires this session
 layer over its authenticated channels
 (``AuthenticatedDkgCoordinator``/``AuthenticatedDkgParticipant``),
 supplying the handshake-derived channel peer id as
-``authenticated_sender_id`` for every message -- round 1 and share
-submissions to the coordinator, share bytes sender-to-recipient on
-peer channels -- over an emulated in-memory relay; production
+``authenticated_sender_id`` for every message -- round 1, share
+submissions, and complaint/reveal copies to the coordinator,
+share bytes and complaint/reveal broadcasts sender-to-recipient
+on peer channels -- over an emulated in-memory relay; production
 identity binding remains mTLS/Noise or an audited equivalent.
 
 Abort versus reject policy (deliberate; see also the tests):
@@ -71,8 +73,11 @@ Abort versus reject policy (deliberate; see also the tests):
   match the claimed sender id, a sender or recipient outside the
   participant set, a round 2 share before the round 1 transcript
   exists, a share addressed to a different recipient, a share whose
-  ephemeral key is off-curve, and a share whose MAC does not verify
-  at the recipient endpoint. Unauthenticated or misbound junk must
+  ephemeral key is off-curve, a share whose MAC does not verify
+  at the recipient endpoint, and a malformed, duplicate, self-,
+  unknown-participant, misbound (wrong commitments digest), or
+  late (complaint round already closed, endpoint finalized)
+  complaint. Unauthenticated or misbound junk must
   never be able to abort (denial-of-service) an honest session, and
   none of these prove misbehavior by a participant *in this
   session*.
@@ -84,15 +89,50 @@ Abort versus reject policy (deliberate; see also the tests):
   authenticated round 1 commitment that fails verification on
   receipt (wrong commitment count, off-curve commitment, or invalid
   proof of knowledge, checked with ``dkg.verify_commitment_message``),
-  and a MAC-valid share whose decrypted value is out of range.
-  These are attributable misbehavior, and continuing could only
-  produce a group key some participants never agreed to, or none.
-- Exact duplicates of an accepted round 1 commitment or share are
-  idempotent (transport retransmission), including after completion,
-  where they return the already-issued transcript or delivery. A
-  conflicting duplicate after completion is rejected without
-  changing the completed state: routed shares cannot be un-routed,
-  and participants may already have finalized.
+  a MAC-valid share whose decrypted value is out of range, and a
+  dealer whose complaint-round reveal is invalid, malformed,
+  equivocating, or unsolicited, or who does not reveal before the
+  complaint round closes (judged by ``dkg.ComplaintSession``
+  against the dealer's own round 1 commitments, at the coordinator
+  and independently at every endpoint that receives the
+  broadcasts). These are attributable misbehavior, and continuing
+  could only produce a group key some participants never agreed to,
+  or none. One abort names nobody: a complaint that would exceed a
+  reveal cap (threshold-2 per dealer, n-2 per recipient, slots
+  reserved at filing) aborts fail-closed with no participant proven
+  faulty, because adjudicating further would leak enough public
+  points to reconstruct a dealer's polynomial or a recipient's
+  final share; griefing complaints up to the cap therefore force a
+  restart, which is the honest price of evidence-carrying reveals.
+- Exact duplicates of an accepted round 1 commitment, share,
+  complaint, or reveal are idempotent (transport retransmission),
+  including after completion, where they return the already-issued
+  transcript or delivery. A conflicting duplicate after completion
+  is rejected without changing the completed state: routed shares
+  cannot be un-routed, and participants may already have finalized.
+
+Complaint round over the wire: a recipient that received a
+Feldman-invalid share (``invalid_share_senders``) or no share files
+a complaint broadcast naming the dealer; the dealer must answer
+with a reveal broadcast publishing the share it sent, which every
+receiver Feldman-checks against the transcript commitments through
+its own ``dkg.ComplaintSession`` -- the coordinator's verdict is a
+session record, never trusted in place of the endpoint's own. A
+valid reveal exposes the complaint as not upheld (recorded in
+``false_complaints``) and the revealed share replaces whatever the
+complainant privately received, so finalization rechecks it like
+any other share; a private share arriving afterwards that differs
+from the public reveal is equivocation naming the dealer. Both
+broadcasts bind the session and a commitments digest over the
+round 1 commitment set they are judged against, so a complaint
+from another session or transcript rejects. Broadcasts travel
+sender-to-every-participant (in ``auth_transport.py``, over the
+peer channels, with a copy to the coordinator): a coordinator
+relaying them could forge the claimed complainant/dealer, so it is
+never the attribution authority. Finalization refuses while a
+complaint is pending and closes a clean complaint round itself;
+``close_complaint_round`` (or the coordinator deadline) is how an
+absent reveal becomes an identifiable abort naming the dealer.
 
 The coordinator is a single point for liveness, not for safety: it
 holds only public round 1 data and share hashes, so it cannot
@@ -116,16 +156,27 @@ authenticated transport, not a network protocol; the authenticated
 transport and DKG adapter in ``auth_transport.py`` run over an
 emulated in-memory relay, not sockets/TLS/Noise, and identity-key
 provisioning/rotation/revocation remain deployment work. There is
-no persistence of coordinator or endpoint state
-across restarts, and complaint adjudication is not wired over
-this layer yet: ``dkg.ComplaintSession`` adjudicates a bad-share
-claim from public evidence in the core, but no complaint/reveal
-broadcast travels over these wire messages, so here a bad-share
-report still aborts the DKG on the reporter's word (the
-coordinator cannot decrypt the share to check the claim), which a
-real deployment must not accept. Wiring the core adjudication
-over this layer, with transcript-digest agreement on verdicts as
-``reshare_transport.py`` does, is the named next slice. The share
+no persistence of coordinator or endpoint state across restarts.
+Complaint adjudication is wired over this layer (above), but a
+valid reveal proves the dealer can produce the share its
+commitments promise and makes the recipient whole, not what it
+originally sent privately: a dealer that first withheld or
+corrupted a share and then reveals the correct one is
+indistinguishable from a false complainant without signed round 2
+evidence, and the complaint is recorded as not upheld either way.
+Broadcast delivery is still the transport's job: a complainant or
+dealer that broadcasts to only some participants (or a relay that
+selectively drops broadcasts) can split views -- participants who
+never saw a complaint can finalize while the complainant cannot,
+and a dealer never shown the complaint against it is named by
+endpoints that close the round without its reveal. All-participant
+verdict-digest agreement before finalization, as
+``reshare_transport.py`` does for resharing, is the named next
+slice; until then the coordinator copy of each broadcast is the
+operator-visible record that a complaint exists. There is likewise
+no dropout recovery: a participant that goes offline mid-session
+stalls the DKG to its deadline, and recovery is a fresh session.
+The share
 encryption is a custom unaudited composition (above), the
 pure-Python affine arithmetic is neither constant-time nor fast,
 and seeded/injected DKG or transport material is test-only.
@@ -145,7 +196,14 @@ from dataclasses import dataclass
 
 import dkg
 import frost
-from dkg import CommitmentMessage, DkgAbortError, ProofOfKnowledge, ShareMessage
+from dkg import (
+    CommitmentMessage,
+    ComplaintMessage,
+    DkgAbortError,
+    ProofOfKnowledge,
+    RevealMessage,
+    ShareMessage,
+)
 from frost import FrostError
 
 __all__ = [
@@ -161,6 +219,9 @@ __all__ = [
     "encode_round1_commitment",
     "encode_round1_transcript",
     "encode_round2_share",
+    "encode_complaint",
+    "encode_reveal",
+    "commitments_digest",
     "participant_set_digest",
     "transcript_digest",
     "generate_transport_keypair",
@@ -187,11 +248,14 @@ _TERMINAL_STATES = (STATE_COMPLETE, STATE_ABORTED, STATE_EXPIRED)
 _TYPE_ROUND1 = "round1_commitment"
 _TYPE_TRANSCRIPT = "round1_transcript"
 _TYPE_SHARE = "round2_share"
+_TYPE_COMPLAINT = "complaint"
+_TYPE_REVEAL = "reveal"
 
 _PARTICIPANT_IDS = tuple(range(1, frost.ORACLE_COUNT + 1))
 
 _SET_DIGEST_TAG = b"SATD-FROST-DKG/participant-set-v1"
 _TRANSCRIPT_TAG = b"SATD-FROST-DKG/transcript-v1"
+_COMMITMENTS_TAG = b"SATD-FROST-DKG/commitments-v1"
 _SHARE_KDF_TAG = b"SATD-FROST-DKG/share-encryption-v1"
 _SHARE_KEYSTREAM_TAG = b"SATD-FROST-DKG/share-keystream-v1"
 _SHARE_MAC_TAG = b"SATD-FROST-DKG/share-mac-v1"
@@ -218,19 +282,32 @@ class SessionAborted(DkgTransportError):
     """Identifiable abort: the session aborted naming a participant.
 
     ``participant_id`` is the authenticated participant whose
-    equivocation or invalid contribution aborted the session.
+    equivocation or invalid contribution aborted the session. It is
+    ``None`` for the one abort that proves nobody faulty: a
+    complaint exceeding a reveal cap, where adjudicating further
+    would leak reconstructing material (see the module docstring).
     """
 
     def __init__(self, participant_id, detail):
         self.participant_id = participant_id
         self.detail = detail
-        super().__init__(
-            f"DKG session aborted, participant {participant_id}: {detail}"
-        )
+        if participant_id is None:
+            super().__init__(f"DKG session aborted: {detail}")
+        else:
+            super().__init__(
+                f"DKG session aborted, participant {participant_id}: {detail}"
+            )
 
 
 def _is_int(value):
     return isinstance(value, int) and not isinstance(value, bool)
+
+
+def _abort_detail(exc):
+    """Core abort detail without its "DKG abort: participant N:" prefix."""
+    text = str(exc)
+    prefix = f"DKG abort: participant {exc.participant_id}: "
+    return text[len(prefix):] if text.startswith(prefix) else text
 
 
 def new_session_id():
@@ -350,8 +427,10 @@ def _validate_session_params(tier, session_id, transport_pubkeys):
 # Decoding fails closed on duplicate keys, unknown or missing fields,
 # wrong types, bad hex, floats, trailing data, and any non-canonical
 # encoding: the parsed value is re-encoded canonically and must
-# reproduce the input bytes exactly. There is deliberately no field
-# anywhere in the schema that could carry a plaintext share value.
+# reproduce the input bytes exactly. The only field anywhere in the
+# schema that carries a plaintext share value is the reveal
+# broadcast's ``revealed_share`` -- publishing that one share is the
+# complaint evidence itself, bounded by the reveal caps.
 # ---------------------------------------------------------------------------
 
 _COMMON_FIELDS = {
@@ -369,12 +448,16 @@ _FIELDS_BY_TYPE = {
     _TYPE_ROUND1: _COMMON_FIELDS | {"sender_id"},
     _TYPE_SHARE: _COMMON_FIELDS | {"sender_id", "recipient_id"},
     _TYPE_TRANSCRIPT: _COMMON_FIELDS,
+    _TYPE_COMPLAINT: _COMMON_FIELDS | {"sender_id"},
+    _TYPE_REVEAL: _COMMON_FIELDS | {"sender_id"},
 }
 
 _PAYLOAD_FIELDS_BY_TYPE = {
     _TYPE_ROUND1: {"commitments", "proof"},
     _TYPE_SHARE: {"ephemeral_pubkey", "ciphertext", "mac"},
     _TYPE_TRANSCRIPT: {"entries", "transcript_digest"},
+    _TYPE_COMPLAINT: {"dealer_id", "commitments_digest"},
+    _TYPE_REVEAL: {"complainant_id", "revealed_share", "commitments_digest"},
 }
 
 
@@ -502,6 +585,13 @@ def _validate_message(message):
                 "transcript entries must be sorted by distinct participant_id"
             )
         _check_hex(payload["transcript_digest"], 32, "transcript_digest")
+    elif message_type == _TYPE_COMPLAINT:
+        _check_participant_id(payload["dealer_id"], "dealer_id")
+        _check_hex(payload["commitments_digest"], 32, "commitments_digest")
+    elif message_type == _TYPE_REVEAL:
+        _check_participant_id(payload["complainant_id"], "complainant_id")
+        _check_hex(payload["revealed_share"], 32, "revealed_share")
+        _check_hex(payload["commitments_digest"], 32, "commitments_digest")
     return message
 
 
@@ -745,6 +835,101 @@ def encode_round2_share(
     return encode_message(message)
 
 
+def commitments_digest(session_id, tier, set_digest, commitment_messages):
+    """Domain-separated SHA-256 over the binding + commitment set.
+
+    The digest complaint and reveal broadcasts bind: exactly the
+    round 1 commitments a complaint is judged against, without the
+    proofs of knowledge (a transcript differing only in proofs
+    yields identical verdicts, and every endpoint verifies the
+    proofs of the transcript it accepted before judging). Binding
+    the session, tier, threshold, participant count, and
+    participant-set digest means a broadcast from one session can
+    never be presented as another session's complaint.
+    """
+    _base_message(_TYPE_COMPLAINT, session_id, tier, set_digest)
+    commitment_messages = tuple(
+        sorted(commitment_messages, key=lambda m: m.sender_id)
+    )
+    ids = [m.sender_id for m in commitment_messages]
+    if len(set(ids)) != len(ids):
+        raise DkgTransportError("duplicate participant id in commitments")
+    hasher = hashlib.sha256()
+    hasher.update(_COMMITMENTS_TAG)
+    hasher.update(b"\x00")
+    hasher.update(session_id)
+    hasher.update(tier.encode("ascii"))
+    hasher.update(b"\x00")
+    hasher.update(frost.TIER_THRESHOLDS[tier].to_bytes(4, "big"))
+    hasher.update(frost.ORACLE_COUNT.to_bytes(4, "big"))
+    hasher.update(set_digest)
+    hasher.update(len(commitment_messages).to_bytes(4, "big"))
+    for commitment_message in commitment_messages:
+        _check_commitment_message(commitment_message)
+        hasher.update(commitment_message.sender_id.to_bytes(4, "big"))
+        hasher.update(len(commitment_message.commitments).to_bytes(4, "big"))
+        for encoded in commitment_message.commitments:
+            hasher.update(encoded)
+    return hasher.digest()
+
+
+def _check_digest_arg(value, what):
+    if not isinstance(value, bytes) or len(value) != 32:
+        raise DkgTransportError(f"{what} must be exactly 32 bytes")
+    return value
+
+
+def encode_complaint(
+    session_id, tier, set_digest, commitments_digest_value,
+    dealer_id, complainant_id,
+):
+    """Wire bytes for one complaint broadcast (sender = complainant).
+
+    Low-level codec entry point: an honest endpoint produces its
+    complaint through ``DkgParticipantEndpoint.complaint_wire``,
+    which also applies it to its own adjudication session. The
+    payload names the dealer and binds the commitments digest the
+    complaint is judged against; it carries no secret.
+    """
+    _check_digest_arg(commitments_digest_value, "commitments_digest")
+    message = _base_message(_TYPE_COMPLAINT, session_id, tier, set_digest)
+    message["sender_id"] = complainant_id
+    message["payload"] = {
+        "dealer_id": dealer_id,
+        "commitments_digest": commitments_digest_value.hex(),
+    }
+    return encode_message(message)
+
+
+def encode_reveal(
+    session_id, tier, set_digest, commitments_digest_value,
+    dealer_id, complainant_id, revealed_value,
+):
+    """Wire bytes for one dealer reveal broadcast (sender = dealer).
+
+    Low-level codec entry point: an honest endpoint produces its
+    reveal through ``DkgParticipantEndpoint.reveal_wire``, which
+    refuses to publish a share outside a pending complaint. Any
+    32-byte value encodes here -- including an out-of-range or
+    Feldman-invalid one -- because judging the reveal (and aborting
+    naming the dealer when it is wrong) is the adjudication
+    session's job, not the codec's.
+    """
+    _check_digest_arg(commitments_digest_value, "commitments_digest")
+    if not _is_int(revealed_value) or not 0 <= revealed_value < 2**256:
+        raise DkgTransportError(
+            "revealed share value must be an integer in [0, 2^256)"
+        )
+    message = _base_message(_TYPE_REVEAL, session_id, tier, set_digest)
+    message["sender_id"] = dealer_id
+    message["payload"] = {
+        "complainant_id": complainant_id,
+        "revealed_share": revealed_value.to_bytes(32, "big").hex(),
+        "commitments_digest": commitments_digest_value.hex(),
+    }
+    return encode_message(message)
+
+
 # ---------------------------------------------------------------------------
 # Round 2 share encryption (prototype custom composition, unaudited).
 #
@@ -977,7 +1162,13 @@ class DkgCoordinator:
     with ``dkg.verify_commitment_message``), else ``None``.
     ``receive_share`` returns a ``ShareDelivery`` routing instruction
     for the transport; the coordinator records only the share wire
-    hash and cannot decrypt the share. Rejections raise
+    hash and cannot decrypt the share. ``receive_complaint`` /
+    ``receive_reveal`` adjudicate the complaint round through a
+    ``dkg.ComplaintSession`` over the round 1 transcript and return
+    True for a newly recorded broadcast, False for an exact
+    retransmission; the broadcast itself travels participant to
+    participant (the coordinator copy is the session record, never
+    the attribution authority). Rejections raise
     ``MessageRejected`` (or ``WireError``) with the session
     undisturbed; attributable misbehavior raises ``SessionAborted``
     naming the participant and moves the session to ``aborted``.
@@ -1006,6 +1197,10 @@ class DkgCoordinator:
         self._share_hashes = {}  # (sender_id, recipient_id) -> sha256(wire)
         self._transcript_wire = None
         self._transcript_digest = None
+        self._commitments_digest = None
+        self._complaint_session = None
+        self._complaint_wires = {}  # (dealer_id, complainant_id) -> wire
+        self._reveal_wires = {}  # (dealer_id, complainant_id) -> wire
         self._culprit_participant_id = None
         self._failure_reason = None
         self._missing_at_expiry = ()
@@ -1054,6 +1249,32 @@ class DkgCoordinator:
         let alone plaintext.
         """
         return dict(self._share_hashes)
+
+    @property
+    def commitments_digest(self):
+        """Digest complaint/reveal broadcasts bind, once round 2 opens."""
+        return self._commitments_digest
+
+    @property
+    def pending_complaints(self):
+        """(dealer_id, complainant_id) pairs awaiting a dealer reveal."""
+        if self._complaint_session is None:
+            return ()
+        return self._complaint_session.pending_complaints
+
+    @property
+    def false_complaints(self):
+        """Complaint pairs a valid dealer reveal proved not upheld."""
+        if self._complaint_session is None:
+            return ()
+        return self._complaint_session.false_complaints
+
+    @property
+    def complaint_round_closed(self):
+        return (
+            self._complaint_session is not None
+            and self._complaint_session.is_closed
+        )
 
     @property
     def culprit_participant_id(self):
@@ -1107,13 +1328,33 @@ class DkgCoordinator:
     def check_expiry(self):
         """Expire the session if the deadline has passed.
 
-        Returns True if this call expired the session. An expired
-        session names the missing participants (dropout handling);
-        recovery is a fresh session with fresh polynomials.
+        Returns True if this call expired or aborted the session. An
+        expired session names the missing participants (dropout
+        handling); a complaint still unanswered at the deadline is
+        an absent reveal and aborts naming the dealer instead, even
+        after every share was routed. Recovery is a fresh session
+        with fresh polynomials.
         """
-        if self._state in _TERMINAL_STATES:
+        if self._state in (STATE_ABORTED, STATE_EXPIRED):
             return False
         if self._clock() < self._deadline:
+            return False
+        if self._complaint_session is not None and (
+            self._complaint_session.pending_complaints
+        ):
+            dealer_id, complainant_id = (
+                self._complaint_session.pending_complaints[0]
+            )
+            self._state = STATE_ABORTED
+            self._culprit_participant_id = dealer_id
+            self._failure_reason = (
+                f"participant {dealer_id}: no reveal answering the "
+                f"complaint from participant {complainant_id} before "
+                f"the session deadline; absent reveal proves the "
+                f"dealer faulty, complaint upheld"
+            )
+            return True
+        if self._state == STATE_COMPLETE:
             return False
         if self._state == STATE_COLLECTING_ROUND1:
             self._missing_at_expiry = tuple(
@@ -1158,6 +1399,13 @@ class DkgCoordinator:
         self._failure_reason = f"participant {participant_id}: {detail}"
         raise SessionAborted(participant_id, detail)
 
+    def _abort_unnamed(self, detail):
+        # Reveal-cap abort: nobody is proven faulty, adjudication
+        # simply cannot continue without leaking (module docstring).
+        self._state = STATE_ABORTED
+        self._failure_reason = detail
+        raise SessionAborted(None, detail)
+
     # -- receive path ------------------------------------------------------
 
     def _check_binding(self, message):
@@ -1200,6 +1448,10 @@ class DkgCoordinator:
             return self.receive_round1(authenticated_sender_id, wire)
         if message["type"] == _TYPE_SHARE:
             return self.receive_share(authenticated_sender_id, wire)
+        if message["type"] == _TYPE_COMPLAINT:
+            return self.receive_complaint(authenticated_sender_id, wire)
+        if message["type"] == _TYPE_REVEAL:
+            return self.receive_reveal(authenticated_sender_id, wire)
         raise MessageRejected(
             f"coordinator does not accept {message['type']} messages"
         )
@@ -1264,6 +1516,12 @@ class DkgCoordinator:
         )
         self._transcript_wire = encode_round1_transcript(
             self._session_id, self._tier, self._set_digest, ordered
+        )
+        self._commitments_digest = commitments_digest(
+            self._session_id, self._tier, self._set_digest, ordered
+        )
+        self._complaint_session = dkg.ComplaintSession(
+            self._threshold, _PARTICIPANT_IDS, ordered
         )
         self._state = STATE_COLLECTING_ROUND2
         return self._transcript_wire
@@ -1339,6 +1597,152 @@ class DkgCoordinator:
             session_complete=complete,
         )
 
+    # -- complaint round ----------------------------------------------------
+
+    def _check_complaint_open(self, message):
+        """Shared complaint/reveal gates; session undisturbed on refusal."""
+        self._check_live()
+        self._check_binding(message)
+        if self._complaint_session is None:
+            raise MessageRejected(
+                "complaint round opens with the round 1 transcript; "
+                f"session is {self._state}"
+            )
+        if message["payload"]["commitments_digest"] != (
+            self._commitments_digest.hex()
+        ):
+            raise MessageRejected(
+                "broadcast binds a different commitments digest "
+                "(judged against a different round 1 transcript)"
+            )
+        if self._clock() >= self._deadline:
+            # _check_live already aborted on a pending complaint;
+            # with none pending the round simply closes at the
+            # deadline and a late broadcast is refused.
+            if not self._complaint_session.is_closed:
+                self._complaint_session.close()
+            raise MessageRejected(
+                "complaint round closed at the session deadline; "
+                "late broadcast refused"
+            )
+        if self._complaint_session.is_closed:
+            raise MessageRejected(
+                "complaint round already closed; late broadcast refused"
+            )
+
+    def receive_complaint(self, authenticated_sender_id, wire):
+        """Record and adjudicate one complaint broadcast copy.
+
+        The complainant is the authenticated sender; the payload
+        names the dealer. Returns True when newly recorded, False
+        for an exact retransmission. Malformed, misbound, self-,
+        unknown-dealer, duplicate-pair, and late complaints are
+        rejected with the session undisturbed; a complaint that
+        would exceed a reveal cap aborts the session fail-closed
+        naming nobody (``SessionAborted.participant_id is None``).
+        The dealer must answer with ``receive_reveal`` before
+        ``close_complaint_round`` or the deadline.
+        """
+        message = decode_message(wire)
+        if message["type"] != _TYPE_COMPLAINT:
+            raise MessageRejected("expected a complaint message")
+        self._check_complaint_open(message)
+        self._check_sender(authenticated_sender_id, message)
+        complainant_id = message["sender_id"]
+        dealer_id = message["payload"]["dealer_id"]
+        if dealer_id not in _PARTICIPANT_IDS:
+            raise MessageRejected(
+                f"dealer {dealer_id} is not in the participant set"
+            )
+        if dealer_id == complainant_id:
+            raise MessageRejected(
+                "self-complaint refused: a dealer holds its own "
+                "polynomial and cannot claim its own share was bad"
+            )
+        pair = (dealer_id, complainant_id)
+        existing = self._complaint_wires.get(pair)
+        if existing is not None:
+            if existing == bytes(wire):
+                return False
+            raise MessageRejected(
+                f"duplicate complaint from participant {complainant_id} "
+                f"against dealer {dealer_id}; one reveal is never "
+                "counted twice"
+            )
+        try:
+            self._complaint_session.complain(
+                ComplaintMessage(
+                    dealer_id=dealer_id, complainant_id=complainant_id
+                )
+            )
+        except FrostError as exc:
+            if self._complaint_session.is_aborted:
+                self._abort_unnamed(str(exc))
+            raise MessageRejected(str(exc)) from exc
+        self._complaint_wires[pair] = bytes(wire)
+        return True
+
+    def receive_reveal(self, authenticated_sender_id, wire):
+        """Judge one dealer reveal broadcast copy.
+
+        The dealer is the authenticated sender; the payload names
+        the complainant and publishes the revealed share. Returns
+        True when newly judged, False for an exact retransmission.
+        A Feldman-valid reveal records the complaint as not upheld
+        (``false_complaints``); an invalid, malformed, equivocating,
+        or unsolicited reveal aborts the session naming the dealer.
+        """
+        message = decode_message(wire)
+        if message["type"] != _TYPE_REVEAL:
+            raise MessageRejected("expected a reveal message")
+        self._check_complaint_open(message)
+        self._check_sender(authenticated_sender_id, message)
+        dealer_id = message["sender_id"]
+        complainant_id = message["payload"]["complainant_id"]
+        if complainant_id not in _PARTICIPANT_IDS:
+            raise MessageRejected(
+                f"complainant {complainant_id} is not in the "
+                "participant set"
+            )
+        pair = (dealer_id, complainant_id)
+        existing = self._reveal_wires.get(pair)
+        if existing is not None and existing == bytes(wire):
+            return False
+        value = int(message["payload"]["revealed_share"], 16)
+        try:
+            self._complaint_session.reveal(
+                RevealMessage(
+                    dealer_id=dealer_id,
+                    complainant_id=complainant_id,
+                    value=value,
+                )
+            )
+        except DkgAbortError as exc:
+            self._abort_naming(exc.participant_id, _abort_detail(exc))
+        except FrostError as exc:
+            raise MessageRejected(str(exc)) from exc
+        self._reveal_wires[pair] = bytes(wire)
+        return True
+
+    def close_complaint_round(self):
+        """Close the complaint round; absent reveal aborts naming dealer.
+
+        With no pending complaints the round closes cleanly and no
+        further complaint or reveal is accepted. A complaint still
+        unanswered is an absent reveal: the session aborts naming
+        the dealer (``SessionAborted``). Closing twice is a no-op.
+        """
+        self._check_live()
+        if self._complaint_session is None:
+            raise MessageRejected(
+                "complaint round opens with the round 1 transcript; "
+                f"session is {self._state}"
+            )
+        try:
+            self._complaint_session.close()
+        except DkgAbortError as exc:
+            self._abort_naming(exc.participant_id, _abort_detail(exc))
+
 
 # ---------------------------------------------------------------------------
 # Participant endpoint.
@@ -1367,7 +1771,12 @@ class DkgParticipantEndpoint:
     ``produce_share_wires`` returns the per-recipient encrypted
     round 2 wire bytes (cached, so retransmission is byte-identical);
     ``receive_share`` decrypts and stores shares addressed to this
-    participant; ``finalize`` runs the ``dkg`` finalize path
+    participant; the complaint round (``complaint_wire`` /
+    ``reveal_wire`` production, ``receive_complaint`` /
+    ``receive_reveal`` adjudication through this endpoint's own
+    ``dkg.ComplaintSession`` over the accepted transcript) resolves
+    a bad or missing share from public evidence before
+    finalization; ``finalize`` runs the ``dkg`` finalize path
     (Feldman verification of every share against the transcript)
     and returns ``(Share, GroupPublic)``. One endpoint is one
     session: after finalize or abort it is burned, and recovery is
@@ -1424,6 +1833,11 @@ class DkgParticipantEndpoint:
         self._share_wires = None  # dict recipient_id -> wire bytes
         self._received_shares = {}  # sender_id -> ShareMessage
         self._received_share_hashes = {}  # sender_id -> sha256(wire)
+        self._commitments_digest = None
+        self._complaint_session = None
+        self._complaint_wires = {}  # (dealer_id, complainant_id) -> wire
+        self._reveal_wires = {}  # (dealer_id, complainant_id) -> wire
+        self._revealed_senders = set()  # dealers whose reveal filled my slot
         self._finalized = False
         self._aborted_reason = None
         self._culprit_participant_id = None
@@ -1492,6 +1906,61 @@ class DkgParticipantEndpoint:
             if sender_id not in self._received_shares
         )
 
+    @property
+    def invalid_share_senders(self):
+        """Senders whose received share fails Feldman verification.
+
+        Empty before the transcript is accepted. These are the
+        dealers an honest endpoint files a complaint against (a
+        missing share after round 2 is the other complaint ground);
+        the complaint itself proves nothing -- the dealer's reveal
+        is the evidence.
+        """
+        if self._commitment_messages is None:
+            return ()
+        invalid = []
+        for sender_id in _PARTICIPANT_IDS:
+            received = self._received_shares.get(sender_id)
+            if received is None:
+                continue
+            commitments = self._commitment_messages[
+                sender_id - 1
+            ].commitments
+            if not frost.verify_share(
+                frost.Share(
+                    signer_id=self._participant_id, value=received.value
+                ),
+                commitments,
+            ):
+                invalid.append(sender_id)
+        return tuple(invalid)
+
+    @property
+    def commitments_digest(self):
+        """Digest complaint/reveal broadcasts bind, once accepted."""
+        return self._commitments_digest
+
+    @property
+    def pending_complaints(self):
+        """(dealer_id, complainant_id) pairs awaiting a dealer reveal."""
+        if self._complaint_session is None:
+            return ()
+        return self._complaint_session.pending_complaints
+
+    @property
+    def false_complaints(self):
+        """Complaint pairs a valid dealer reveal proved not upheld."""
+        if self._complaint_session is None:
+            return ()
+        return self._complaint_session.false_complaints
+
+    @property
+    def complaint_round_closed(self):
+        return (
+            self._complaint_session is not None
+            and self._complaint_session.is_closed
+        )
+
     # -- internal guards ----------------------------------------------------
 
     def _check_not_aborted(self):
@@ -1505,6 +1974,11 @@ class DkgParticipantEndpoint:
         self._aborted_reason = f"participant {participant_id}: {detail}"
         self._culprit_participant_id = participant_id
         raise SessionAborted(participant_id, detail)
+
+    def _abort_unnamed(self, detail):
+        # Reveal-cap abort: nobody is proven faulty (module docstring).
+        self._aborted_reason = detail
+        raise SessionAborted(None, detail)
 
     def _check_binding(self, message):
         if (
@@ -1610,6 +2084,13 @@ class DkgParticipantEndpoint:
                 ) from exc
         self._commitment_messages = commitment_messages
         self._transcript_wire = bytes(wire)
+        self._commitments_digest = commitments_digest(
+            self._session_id, self._tier, self._set_digest,
+            commitment_messages,
+        )
+        self._complaint_session = dkg.ComplaintSession(
+            self._threshold, _PARTICIPANT_IDS, commitment_messages
+        )
         return True
 
     # -- round 2 --------------------------------------------------------------
@@ -1696,7 +2177,12 @@ class DkgParticipantEndpoint:
         MAC-valid share from the same authenticated sender is
         equivocation and aborts the endpoint naming the sender.
         Feldman validity is checked at ``finalize`` through the
-        ``dkg`` path, against the accepted transcript.
+        ``dkg`` path, against the accepted transcript (and early,
+        for complaint filing, through ``invalid_share_senders``).
+        A share arriving after the dealer's public reveal filled
+        this slot is idempotent when its value matches the reveal
+        and equivocation naming the dealer when it does not: the
+        revealed share is the one finalization rechecks.
         """
         self._check_not_aborted()
         if self._finalized:
@@ -1742,6 +2228,15 @@ class DkgParticipantEndpoint:
             )
         except SessionAborted as exc:
             self._abort_naming(exc.participant_id, exc.detail)
+        if sender_id in self._revealed_senders:
+            if value == self._received_shares[sender_id].value:
+                return False
+            self._abort_naming(
+                sender_id,
+                "equivocated: private share to participant "
+                f"{self._participant_id} differs from the share the "
+                "dealer publicly revealed in the complaint round",
+            )
         if existing_hash is not None:
             self._abort_naming(
                 sender_id,
@@ -1756,23 +2251,296 @@ class DkgParticipantEndpoint:
         self._received_share_hashes[sender_id] = wire_hash
         return True
 
+    # -- complaint round ------------------------------------------------------
+
+    def _check_complaint_open(self, message):
+        """Shared complaint/reveal gates; endpoint undisturbed on refusal."""
+        self._check_not_aborted()
+        if self._finalized:
+            raise MessageRejected(
+                "endpoint already finalized; complaint round is closed "
+                "and a late broadcast cannot be adjudicated"
+            )
+        self._check_binding(message)
+        if self._complaint_session is None:
+            raise MessageRejected(
+                "accept the round 1 transcript before the complaint round"
+            )
+        if message["payload"]["commitments_digest"] != (
+            self._commitments_digest.hex()
+        ):
+            raise MessageRejected(
+                "broadcast binds a different commitments digest "
+                "(judged against a different round 1 transcript)"
+            )
+        if self._complaint_session.is_closed:
+            raise MessageRejected(
+                "complaint round already closed; late broadcast refused"
+            )
+
+    def complaint_wire(self, dealer_id):
+        """Complaint broadcast wire bytes against ``dealer_id`` (cached).
+
+        Files the complaint in this endpoint's own adjudication
+        session first, then returns the wire bytes for the caller
+        to broadcast to every participant and the coordinator.
+        Filing is the caller's decision -- an honest endpoint files
+        for a dealer in ``invalid_share_senders`` or, after round 2,
+        ``missing_share_senders`` -- and the claim alone proves
+        nothing: the dealer's reveal is the evidence. A complaint
+        that would exceed a reveal cap aborts this endpoint
+        fail-closed naming nobody, and no wire is produced.
+        Retransmission returns the identical bytes.
+        """
+        pair = (dealer_id, self._participant_id)
+        existing = self._complaint_wires.get(pair)
+        if existing is not None:
+            return existing
+        self._check_not_aborted()
+        if self._finalized:
+            raise MessageRejected(
+                "endpoint already finalized; complaint round is closed"
+            )
+        if self._complaint_session is None:
+            raise MessageRejected(
+                "accept the round 1 transcript before filing a complaint"
+            )
+        if self._complaint_session.is_closed:
+            raise MessageRejected(
+                "complaint round already closed; late complaint refused"
+            )
+        if dealer_id not in _PARTICIPANT_IDS:
+            raise MessageRejected(
+                f"dealer {dealer_id!r} is not in the participant set"
+            )
+        if dealer_id == self._participant_id:
+            raise MessageRejected(
+                "self-complaint refused: a dealer holds its own "
+                "polynomial and cannot claim its own share was bad"
+            )
+        try:
+            self._complaint_session.complain(
+                ComplaintMessage(
+                    dealer_id=dealer_id,
+                    complainant_id=self._participant_id,
+                )
+            )
+        except FrostError as exc:
+            if self._complaint_session.is_aborted:
+                self._abort_unnamed(str(exc))
+            raise MessageRejected(str(exc)) from exc
+        wire = encode_complaint(
+            self._session_id, self._tier, self._set_digest,
+            self._commitments_digest, dealer_id, self._participant_id,
+        )
+        self._complaint_wires[pair] = wire
+        return wire
+
+    def reveal_wire(self, complainant_id):
+        """Reveal broadcast wire bytes answering a pending complaint.
+
+        Only for a complaint this endpoint has actually received
+        naming it as dealer: a share is never published outside
+        adjudication, so an unsolicited reveal is refused before
+        any value is produced. The reveal is judged in this
+        endpoint's own session first (an honest dealer's reveal is
+        Feldman-valid by construction and records the complaint as
+        not upheld locally), then returned for broadcast to every
+        participant and the coordinator. Cached; retransmission is
+        byte-identical. Refused after finalization, when the
+        polynomial is burned and no reveal is possible.
+        """
+        pair = (self._participant_id, complainant_id)
+        existing = self._reveal_wires.get(pair)
+        if existing is not None:
+            return existing
+        self._check_not_aborted()
+        if self._finalized:
+            raise MessageRejected(
+                "endpoint already finalized; its polynomial is burned "
+                "and no reveal is possible -- start a fresh DKG session"
+            )
+        if self._complaint_session is None:
+            raise MessageRejected(
+                "accept the round 1 transcript before revealing"
+            )
+        if pair not in self._complaint_session.pending_complaints:
+            raise MessageRejected(
+                f"no pending complaint from participant "
+                f"{complainant_id!r} against this dealer; a share is "
+                "never published outside adjudication"
+            )
+        try:
+            reveal = self._participant.reveal_message_for(complainant_id)
+        except FrostError as exc:
+            raise MessageRejected(str(exc)) from exc
+        self._complaint_session.reveal(reveal)
+        wire = encode_reveal(
+            self._session_id, self._tier, self._set_digest,
+            self._commitments_digest, self._participant_id,
+            complainant_id, reveal.value,
+        )
+        self._reveal_wires[pair] = wire
+        return wire
+
+    def receive_complaint(self, authenticated_sender_id, wire):
+        """Adjudicate one complaint broadcast from its complainant.
+
+        Returns True when newly recorded, False for an exact
+        retransmission (including the echo of this endpoint's own
+        complaint). Malformed, misbound, self-, unknown-dealer,
+        duplicate-pair, and late complaints are rejected with the
+        endpoint undisturbed; a complaint exceeding a reveal cap
+        aborts the endpoint fail-closed naming nobody. When the
+        complaint names this participant as dealer, answer it with
+        ``reveal_wire``.
+        """
+        message = decode_message(wire)
+        if message["type"] != _TYPE_COMPLAINT:
+            raise MessageRejected("expected a complaint message")
+        self._check_complaint_open(message)
+        if authenticated_sender_id != message["sender_id"]:
+            raise MessageRejected(
+                f"transport-authenticated sender "
+                f"{authenticated_sender_id!r} does not match claimed "
+                f"sender_id {message['sender_id']}"
+            )
+        complainant_id = message["sender_id"]
+        if complainant_id not in _PARTICIPANT_IDS:
+            raise MessageRejected(
+                f"complainant {complainant_id} is not in the "
+                "participant set"
+            )
+        dealer_id = message["payload"]["dealer_id"]
+        if dealer_id not in _PARTICIPANT_IDS:
+            raise MessageRejected(
+                f"dealer {dealer_id} is not in the participant set"
+            )
+        if dealer_id == complainant_id:
+            raise MessageRejected(
+                "self-complaint refused: a dealer holds its own "
+                "polynomial and cannot claim its own share was bad"
+            )
+        pair = (dealer_id, complainant_id)
+        existing = self._complaint_wires.get(pair)
+        if existing is not None:
+            if existing == bytes(wire):
+                return False
+            raise MessageRejected(
+                f"duplicate complaint from participant {complainant_id} "
+                f"against dealer {dealer_id}; one reveal is never "
+                "counted twice"
+            )
+        try:
+            self._complaint_session.complain(
+                ComplaintMessage(
+                    dealer_id=dealer_id, complainant_id=complainant_id
+                )
+            )
+        except FrostError as exc:
+            if self._complaint_session.is_aborted:
+                self._abort_unnamed(str(exc))
+            raise MessageRejected(str(exc)) from exc
+        self._complaint_wires[pair] = bytes(wire)
+        return True
+
+    def receive_reveal(self, authenticated_sender_id, wire):
+        """Judge one dealer reveal broadcast against the transcript.
+
+        Returns True when newly judged, False for an exact
+        retransmission (including the echo of this endpoint's own
+        reveal). A Feldman-valid reveal records the complaint as
+        not upheld (``false_complaints``); when this endpoint is
+        the complainant, the revealed share replaces whatever it
+        privately received from that dealer, so ``finalize``
+        rechecks the revealed value. An invalid, malformed,
+        equivocating, or unsolicited reveal aborts the endpoint
+        naming the dealer.
+        """
+        message = decode_message(wire)
+        if message["type"] != _TYPE_REVEAL:
+            raise MessageRejected("expected a reveal message")
+        self._check_complaint_open(message)
+        if authenticated_sender_id != message["sender_id"]:
+            raise MessageRejected(
+                f"transport-authenticated sender "
+                f"{authenticated_sender_id!r} does not match claimed "
+                f"sender_id {message['sender_id']}"
+            )
+        dealer_id = message["sender_id"]
+        if dealer_id not in _PARTICIPANT_IDS:
+            raise MessageRejected(
+                f"dealer {dealer_id} is not in the participant set"
+            )
+        complainant_id = message["payload"]["complainant_id"]
+        if complainant_id not in _PARTICIPANT_IDS:
+            raise MessageRejected(
+                f"complainant {complainant_id} is not in the "
+                "participant set"
+            )
+        pair = (dealer_id, complainant_id)
+        existing = self._reveal_wires.get(pair)
+        if existing is not None and existing == bytes(wire):
+            return False
+        value = int(message["payload"]["revealed_share"], 16)
+        try:
+            revealed = self._complaint_session.reveal(
+                RevealMessage(
+                    dealer_id=dealer_id,
+                    complainant_id=complainant_id,
+                    value=value,
+                )
+            )
+        except DkgAbortError as exc:
+            self._abort_naming(exc.participant_id, _abort_detail(exc))
+        except FrostError as exc:
+            raise MessageRejected(str(exc)) from exc
+        self._reveal_wires[pair] = bytes(wire)
+        if complainant_id == self._participant_id:
+            self._received_shares[dealer_id] = revealed
+            self._revealed_senders.add(dealer_id)
+        return True
+
+    def close_complaint_round(self):
+        """Close the complaint round; absent reveal aborts naming dealer.
+
+        With no pending complaints the round closes cleanly and no
+        further complaint or reveal is accepted. A complaint still
+        unanswered is an absent reveal: the endpoint aborts naming
+        the dealer (``SessionAborted``). Closing twice is a no-op.
+        """
+        self._check_not_aborted()
+        if self._finalized:
+            raise MessageRejected(
+                "endpoint already finalized; complaint round is closed"
+            )
+        if self._complaint_session is None:
+            raise MessageRejected(
+                "accept the round 1 transcript before closing the "
+                "complaint round"
+            )
+        try:
+            self._complaint_session.close()
+        except DkgAbortError as exc:
+            self._abort_naming(exc.participant_id, _abort_detail(exc))
+
     # -- finalize ---------------------------------------------------------------
 
     def finalize(self):
         """Verify the full transcript and derive (own Share, GroupPublic).
 
-        Requires the accepted transcript and one received share per
-        sender; missing shares are named in a ``MessageRejected``
-        without burning the endpoint. Otherwise the ``dkg`` finalize
-        path Feldman-verifies every share against the transcript and
-        derives the public parameters: a missing/invalid contribution
-        aborts naming its sender (``dkg.DkgAbortError``) and burns
-        the endpoint, because recovery is a fresh DKG with fresh
-        polynomials. Note the transport limit: core complaint
-        adjudication (``dkg.ComplaintSession``) is not wired over
-        this layer yet, so this endpoint's claim that a share is bad
-        cannot be checked by the coordinator, which cannot decrypt
-        shares.
+        Requires the accepted transcript, no pending complaint, and
+        one received share per sender (a valid dealer reveal fills
+        its slot); pending complaints and missing shares are named
+        in a ``MessageRejected`` without burning the endpoint, so
+        the reveal or share can still arrive. A clean complaint
+        round is closed by finalization itself. Otherwise the
+        ``dkg`` finalize path Feldman-verifies every share against
+        the transcript -- revealed shares included, rechecked like
+        any other -- and derives the public parameters: an invalid
+        contribution aborts naming its sender (``dkg.DkgAbortError``)
+        and burns the endpoint, because recovery is a fresh DKG
+        with fresh polynomials.
         """
         self._check_not_aborted()
         if self._finalized:
@@ -1783,11 +2551,19 @@ class DkgParticipantEndpoint:
             raise MessageRejected(
                 "accept the round 1 transcript before finalizing"
             )
+        pending = self._complaint_session.pending_complaints
+        if pending:
+            raise MessageRejected(
+                f"complaints still awaiting a dealer reveal: "
+                f"{list(pending)}; finalize after the reveal or "
+                "close_complaint_round() to abort on an absent reveal"
+            )
         missing = self.missing_share_senders
         if missing:
             raise MessageRejected(
                 f"missing shares from participants {list(missing)}"
             )
+        self._complaint_session.close()
         self._finalized = True
         share_messages = tuple(
             self._received_shares[sender_id]

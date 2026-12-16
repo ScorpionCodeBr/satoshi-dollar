@@ -73,8 +73,9 @@ store, monotonic anchor, adopted rotation certificates -- composes
 directly, since this layer takes the endpoint object; provisioning
 and revocation remain deployment work), no retransmission,
 reconnection, keepalive, or connection pooling, no junk-frame
-rate limiting, and the DKG core's complaint adjudication
-(``dkg.ComplaintSession``) is not wired over these sockets yet. Production needs an audited transport with
+rate limiting, and the DKG adapter (complaint-round broadcasts
+included) composes through the same framing but is not yet driven
+over sockets in tests. Production needs an audited transport with
 reviewed key handling. Injected ephemeral secrets, context ids,
 and signature aux randomness are deterministic test fixtures only.
 Signet/test design only -- no mainnet keys, no real funds, no token.

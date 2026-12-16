@@ -987,12 +987,15 @@ redeem staying open is the invariant.
   are attested, not L1-anchored.
 - The threshold oracle's transport is an emulated in-memory relay
   with a custom unaudited composition; DKG complaint adjudication
-  exists in the core (`dkg.ComplaintSession`: dealer-reveal
-  evidence, reveal caps, false complaints recorded, faulty
-  dealers named) but is not wired over the transport yet, so over
-  the channels identifiable abort still assumes the reporting
-  participant is honest. Coordinators are single points for
-  liveness, not safety.
+  (`dkg.ComplaintSession`: dealer-reveal evidence, reveal caps,
+  false complaints recorded, faulty dealers named) is wired over
+  the transport -- complaint/reveal broadcasts judged at the
+  coordinator and independently at every endpoint -- but a
+  broadcast delivered to only some participants can still split
+  views until all-participant verdict-digest agreement lands, and
+  a valid reveal proves the dealer can produce the promised
+  share, not what it sent privately. Coordinators are single
+  points for liveness, not safety.
 - Open design readings stay open in operation: roll fee
   (spec §11.7 — rolls charge zero and record it explicitly),
   mint/redeem fee-sink recipient (undistributed protocol balance,
@@ -1021,8 +1024,8 @@ Sources: [WHITEPAPER.md](WHITEPAPER.md) §12,
       DKG, constant-time arithmetic, and reviewed nonce generation
       replacing the pure-Python prototype; audited transport
       (mTLS/Noise or equivalent) with identity provisioning,
-      rotation, and revocation procedures; DKG
-      complaint/disqualification round.
+      rotation, and revocation procedures, including the DKG
+      complaint round in the audited implementation.
 - [ ] Forced exit demonstrated on the target rollup's testnet, not
       assumed from documentation; if it cannot be demonstrated,
       the rollup decision reopens (DECISIONS.md §1). L1 anchoring

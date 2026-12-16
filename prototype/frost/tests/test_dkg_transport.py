@@ -36,7 +36,9 @@ from dkg_transport import (  # noqa: E402
     SessionAborted,
     WireError,
     decode_message,
+    encode_complaint,
     encode_message,
+    encode_reveal,
     encode_round1_transcript,
     generate_transport_keypair,
     participant_set_digest,
@@ -1002,6 +1004,341 @@ class WireCodecTests(DkgTransportFixture):
             )
             self.assertEqual(
                 coordinator.missing_participants, PARTICIPANT_IDS, msg=name
+            )
+
+
+class ComplaintRoundTransportTests(DkgTransportFixture):
+    """Complaint/reveal adjudication over wire bytes.
+
+    Broadcasts are judged independently by the coordinator and by
+    each endpoint against the round 1 commitments: a false
+    complaint is exposed by the dealer's valid reveal and the
+    complainant finalizes on the revealed share, an invalid or
+    absent reveal aborts naming the dealer, reveal caps abort
+    fail-closed naming nobody, and malformed/duplicate/self/
+    unknown/late broadcasts are refused with the session
+    undisturbed.
+    """
+
+    def coordinator_in_round2(self, clock=None):
+        coordinator = self.fresh_coordinator(clock=clock)
+        self.drive_coordinator_to_round2(coordinator)
+        self.assertEqual(coordinator.state, "collecting_round2")
+        return coordinator
+
+    def crafted_complaint(self, coordinator, dealer_id, complainant_id):
+        return encode_complaint(
+            self.session["session_id"], "normal", SET_DIGEST,
+            coordinator.commitments_digest, dealer_id, complainant_id,
+        )
+
+    def crafted_reveal(self, coordinator, dealer_id, complainant_id, value):
+        return encode_reveal(
+            self.session["session_id"], "normal", SET_DIGEST,
+            coordinator.commitments_digest, dealer_id, complainant_id,
+            value,
+        )
+
+    def deliver_shares(self, endpoint, substitutions=None, skip=()):
+        substitutions = substitutions or {}
+        for sender_id in PARTICIPANT_IDS:
+            if sender_id in skip:
+                continue
+            wire = substitutions.get(
+                sender_id,
+                self.session["share_wires"][sender_id][
+                    endpoint.participant_id
+                ],
+            )
+            self.assertTrue(endpoint.receive_share(sender_id, wire))
+
+    def bad_share_wire(self, sender_id, recipient_id, value):
+        return dkg_transport._encrypt_share_value(
+            value,
+            session_id=self.session["session_id"],
+            tier="normal",
+            set_digest=SET_DIGEST,
+            sender_id=sender_id,
+            recipient_id=recipient_id,
+            recipient_pubkey=TRANSPORT_PUBKEYS[recipient_id],
+            ephemeral_secret=0xBAD_0000 + sender_id * 7_919 + recipient_id,
+        )
+
+    def test_false_complaint_over_wire_exposed_and_finalizes_identical(self):
+        coordinator = self.coordinator_in_round2()
+        # Complaints are also accepted after every share is routed.
+        for sender_id in PARTICIPANT_IDS:
+            for recipient_id in PARTICIPANT_IDS:
+                coordinator.receive_share(
+                    sender_id,
+                    self.session["share_wires"][sender_id][recipient_id],
+                )
+        self.assertEqual(coordinator.state, "complete")
+        complainant = self.endpoint_with_transcript(6)
+        dealer = self.endpoint_with_transcript(2)
+        observer = self.endpoint_with_transcript(3)
+        # Same commitments, so the same digest the broadcasts bind.
+        self.assertEqual(
+            complainant.commitments_digest, coordinator.commitments_digest
+        )
+        self.deliver_shares(complainant)
+        self.assertEqual(complainant.invalid_share_senders, ())
+        # Participant 6 falsely claims dealer 2's share was bad.
+        complaint = complainant.complaint_wire(2)
+        self.assertEqual(complainant.complaint_wire(2), complaint)
+        self.assertTrue(coordinator.receive_complaint(6, complaint))
+        self.assertFalse(coordinator.receive_complaint(6, complaint))
+        self.assertTrue(dealer.receive_complaint(6, complaint))
+        self.assertTrue(observer.receive_complaint(6, complaint))
+        self.assertEqual(coordinator.pending_complaints, ((2, 6),))
+        # Finalization refuses while the reveal is outstanding,
+        # without burning the endpoint.
+        with self.assertRaises(MessageRejected):
+            complainant.finalize()
+        self.assertFalse(complainant.is_finalized)
+        reveal = dealer.reveal_wire(6)
+        self.assertEqual(dealer.reveal_wire(6), reveal)
+        self.assertTrue(coordinator.receive_reveal(2, reveal))
+        self.assertFalse(coordinator.receive_reveal(2, reveal))
+        self.assertTrue(complainant.receive_reveal(2, reveal))
+        self.assertTrue(observer.receive_reveal(2, reveal))
+        for judge in (coordinator, complainant, dealer, observer):
+            self.assertEqual(judge.pending_complaints, ())
+            self.assertEqual(judge.false_complaints, ((2, 6),))
+        share, public = complainant.finalize()
+        self.assertEqual(share, self.session["finalized"][6][0])
+        self.assertEqual(public, self.session["finalized"][6][1])
+        # Late broadcasts after finalization are refused.
+        with self.assertRaises(MessageRejected):
+            complainant.receive_complaint(3, complaint)
+        coordinator.close_complaint_round()
+        self.assertTrue(coordinator.complaint_round_closed)
+        late = self.crafted_complaint(coordinator, 3, 6)
+        with self.assertRaises(MessageRejected):
+            coordinator.receive_complaint(6, late)
+        self.assertEqual(coordinator.state, "complete")
+
+    def test_bad_share_complaint_reveal_substitutes_and_finalizes(self):
+        complainant = self.endpoint_with_transcript(6)
+        dealer = self.endpoint_with_transcript(2)
+        self.deliver_shares(
+            complainant,
+            substitutions={2: self.bad_share_wire(2, 6, 999_979)},
+        )
+        self.assertEqual(complainant.invalid_share_senders, (2,))
+        complaint = complainant.complaint_wire(2)
+        self.assertTrue(dealer.receive_complaint(6, complaint))
+        reveal = dealer.reveal_wire(6)
+        self.assertTrue(complainant.receive_reveal(2, reveal))
+        self.assertEqual(complainant.false_complaints, ((2, 6),))
+        self.assertEqual(complainant.invalid_share_senders, ())
+        # The honest private share arriving late matches the reveal
+        # and is idempotent; finalization rechecks the revealed
+        # share and derives the identical result.
+        self.assertFalse(
+            complainant.receive_share(
+                2, self.session["share_wires"][2][6]
+            )
+        )
+        share, public = complainant.finalize()
+        self.assertEqual(share, self.session["finalized"][6][0])
+        self.assertEqual(public, self.session["finalized"][6][1])
+
+    def test_missing_share_reveal_fills_slot_private_equivocation_aborts(self):
+        complainant = self.endpoint_with_transcript(6)
+        dealer = self.endpoint_with_transcript(2)
+        self.deliver_shares(complainant, skip=(2,))
+        self.assertEqual(complainant.missing_share_senders, (2,))
+        complaint = complainant.complaint_wire(2)
+        self.assertTrue(dealer.receive_complaint(6, complaint))
+        self.assertTrue(
+            complainant.receive_reveal(2, dealer.reveal_wire(6))
+        )
+        self.assertEqual(complainant.missing_share_senders, ())
+        self.assertFalse(
+            complainant.receive_share(
+                2, self.session["share_wires"][2][6]
+            )
+        )
+        # A private share differing from the public reveal is
+        # equivocation naming the dealer.
+        with self.assertRaises(SessionAborted) as caught:
+            complainant.receive_share(2, self.bad_share_wire(2, 6, 999_971))
+        self.assertEqual(caught.exception.participant_id, 2)
+        self.assertTrue(complainant.is_aborted)
+        self.assertEqual(complainant.culprit_participant_id, 2)
+
+    def test_invalid_malformed_unsolicited_reveal_aborts_naming_dealer(self):
+        honest_value = share_value(NORMAL_COEFFICIENTS, 2, 6)
+        for value in (honest_value + 1, 0):
+            coordinator = self.coordinator_in_round2()
+            complaint = self.crafted_complaint(coordinator, 2, 6)
+            self.assertTrue(coordinator.receive_complaint(6, complaint))
+            reveal = self.crafted_reveal(coordinator, 2, 6, value)
+            with self.assertRaises(SessionAborted) as caught:
+                coordinator.receive_reveal(2, reveal)
+            self.assertEqual(caught.exception.participant_id, 2)
+            self.assertEqual(coordinator.state, "aborted")
+            self.assertEqual(coordinator.culprit_participant_id, 2)
+        # Unsolicited reveal at the coordinator aborts naming the
+        # dealer; an honest endpoint refuses to even produce one.
+        coordinator = self.coordinator_in_round2()
+        reveal = self.crafted_reveal(coordinator, 2, 6, honest_value)
+        with self.assertRaises(SessionAborted) as caught:
+            coordinator.receive_reveal(2, reveal)
+        self.assertEqual(caught.exception.participant_id, 2)
+        dealer = self.endpoint_with_transcript(2)
+        with self.assertRaises(MessageRejected):
+            dealer.reveal_wire(6)
+        self.assertFalse(dealer.is_aborted)
+        # Invalid reveal at the complainant endpoint aborts it.
+        complainant = self.endpoint_with_transcript(6)
+        complainant.complaint_wire(2)
+        bad_reveal = encode_reveal(
+            self.session["session_id"], "normal", SET_DIGEST,
+            complainant.commitments_digest, 2, 6, honest_value + 1,
+        )
+        with self.assertRaises(SessionAborted) as caught:
+            complainant.receive_reveal(2, bad_reveal)
+        self.assertEqual(caught.exception.participant_id, 2)
+        self.assertTrue(complainant.is_aborted)
+
+    def test_absent_reveal_close_and_deadline_abort_naming_dealer(self):
+        complainant = self.endpoint_with_transcript(6)
+        complainant.complaint_wire(2)
+        with self.assertRaises(SessionAborted) as caught:
+            complainant.close_complaint_round()
+        self.assertEqual(caught.exception.participant_id, 2)
+        self.assertTrue(complainant.is_aborted)
+        coordinator = self.coordinator_in_round2()
+        complaint = self.crafted_complaint(coordinator, 2, 6)
+        self.assertTrue(coordinator.receive_complaint(6, complaint))
+        with self.assertRaises(SessionAborted) as caught:
+            coordinator.close_complaint_round()
+        self.assertEqual(caught.exception.participant_id, 2)
+        self.assertEqual(coordinator.state, "aborted")
+        # Deadline with a pending complaint: absent reveal abort
+        # naming the dealer, even though shares may be complete.
+        clock = FakeClock()
+        coordinator = self.coordinator_in_round2(clock=clock)
+        complaint = self.crafted_complaint(coordinator, 2, 6)
+        self.assertTrue(coordinator.receive_complaint(6, complaint))
+        clock.now = 2_000.0
+        self.assertEqual(coordinator.state, "aborted")
+        self.assertEqual(coordinator.culprit_participant_id, 2)
+        self.assertIn("absent reveal", coordinator.failure_reason)
+        reveal = self.crafted_reveal(
+            coordinator, 2, 6, share_value(NORMAL_COEFFICIENTS, 2, 6)
+        )
+        with self.assertRaises(MessageRejected):
+            coordinator.receive_reveal(2, reveal)
+
+    def test_reveal_caps_abort_fail_closed_over_wire(self):
+        # Normal tier: dealer cap threshold-2 = 3, recipient cap
+        # n-2 = 5, slots reserved at filing.
+        coordinator = self.coordinator_in_round2()
+        for complainant_id in (3, 4, 5):
+            complaint = self.crafted_complaint(
+                coordinator, 2, complainant_id
+            )
+            self.assertTrue(
+                coordinator.receive_complaint(complainant_id, complaint)
+            )
+        complaint = self.crafted_complaint(coordinator, 2, 6)
+        with self.assertRaises(SessionAborted) as caught:
+            coordinator.receive_complaint(6, complaint)
+        self.assertIsNone(caught.exception.participant_id)
+        self.assertEqual(coordinator.state, "aborted")
+        self.assertIsNone(coordinator.culprit_participant_id)
+        # Recipient cap at the endpoint: five complaints by
+        # participant 6 file, the sixth aborts fail-closed.
+        complainant = self.endpoint_with_transcript(6)
+        for dealer_id in (1, 2, 3, 4, 5):
+            complainant.complaint_wire(dealer_id)
+        self.assertEqual(len(complainant.pending_complaints), 5)
+        with self.assertRaises(SessionAborted) as caught:
+            complainant.complaint_wire(7)
+        self.assertIsNone(caught.exception.participant_id)
+        self.assertTrue(complainant.is_aborted)
+        self.assertIsNone(complainant.culprit_participant_id)
+
+    def test_junk_complaints_refused_without_disturbing_session(self):
+        coordinator = self.coordinator_in_round2()
+        digest = coordinator.commitments_digest
+        cases = [
+            # Self-complaint.
+            (2, self.crafted_complaint(coordinator, 2, 2)),
+            # Unknown dealer.
+            (6, self.crafted_complaint(coordinator, 9, 6)),
+            # Unknown complainant (authenticated sender outside set).
+            (9, self.crafted_complaint(coordinator, 2, 9)),
+            # Authenticated sender does not match claimed complainant.
+            (3, self.crafted_complaint(coordinator, 2, 6)),
+            # Bound to a different commitments digest.
+            (6, encode_complaint(
+                self.session["session_id"], "normal", SET_DIGEST,
+                hashlib.sha256(b"other transcript").digest(), 2, 6,
+            )),
+            # Bound to a different session.
+            (6, encode_complaint(
+                session_id("other"), "normal", SET_DIGEST, digest, 2, 6,
+            )),
+        ]
+        for authenticated_id, wire in cases:
+            with self.assertRaises(MessageRejected):
+                coordinator.receive_complaint(authenticated_id, wire)
+            self.assertEqual(coordinator.state, "collecting_round2")
+            self.assertEqual(coordinator.pending_complaints, ())
+        with self.assertRaises(WireError):
+            coordinator.receive_complaint(6, b"complaint please")
+        # Complaint before the transcript exists is refused, then
+        # the honest complaint still lands on the live session.
+        early = self.fresh_coordinator()
+        with self.assertRaises(MessageRejected):
+            early.receive_complaint(
+                6, self.crafted_complaint(coordinator, 2, 6)
+            )
+        complaint = self.crafted_complaint(coordinator, 2, 6)
+        self.assertTrue(coordinator.receive_complaint(6, complaint))
+        self.assertFalse(coordinator.receive_complaint(6, complaint))
+        self.assertEqual(coordinator.pending_complaints, ((2, 6),))
+        # Equivocating second reveal after a valid one aborts
+        # naming the dealer; the exact duplicate was idempotent.
+        value = share_value(NORMAL_COEFFICIENTS, 2, 6)
+        reveal = self.crafted_reveal(coordinator, 2, 6, value)
+        self.assertTrue(coordinator.receive_reveal(2, reveal))
+        self.assertFalse(coordinator.receive_reveal(2, reveal))
+        equivocating = self.crafted_reveal(coordinator, 2, 6, value + 1)
+        with self.assertRaises(SessionAborted) as caught:
+            coordinator.receive_reveal(2, equivocating)
+        self.assertEqual(caught.exception.participant_id, 2)
+        self.assertEqual(coordinator.state, "aborted")
+
+    def test_complaint_reveal_codec_canonical(self):
+        coordinator = self.coordinator_in_round2()
+        complaint = self.crafted_complaint(coordinator, 2, 6)
+        decoded = decode_message(complaint)
+        self.assertEqual(decoded["type"], "complaint")
+        self.assertEqual(decoded["sender_id"], 6)
+        self.assertNotIn("revealed_share", decoded["payload"])
+        self.assertEqual(encode_message(decoded), complaint)
+        reveal = self.crafted_reveal(
+            coordinator, 2, 6, share_value(NORMAL_COEFFICIENTS, 2, 6)
+        )
+        decoded = decode_message(reveal)
+        self.assertEqual(decoded["type"], "reveal")
+        self.assertEqual(decoded["sender_id"], 2)
+        self.assertEqual(encode_message(decoded), reveal)
+        spaced = json.dumps(decoded, sort_keys=True).encode()
+        with self.assertRaises(WireError):
+            decode_message(spaced)
+        extra = json.loads(json.dumps(decoded))
+        extra["payload"]["surprise"] = 1
+        with self.assertRaises(WireError):
+            decode_message(
+                json.dumps(
+                    extra, sort_keys=True, separators=(",", ":")
+                ).encode()
             )
 
 

@@ -82,12 +82,15 @@ indistinguishable here from a false complainant (the protocol
 records the complaint as not upheld either way; transferable
 evidence of the private delivery would need signed round 2
 messages, which this core does not have). Second, the complaint
-round is not yet wired over the wire/session layer:
-``dkg_transport.py`` and the authenticated adapters still abort on
-a bad-share report without adjudication, and carrying complaint
-and reveal broadcasts over those channels (with transcript-digest
-agreement on the verdicts, as ``reshare_transport.py`` does for
-resharing) is the named next slice. Dropout recovery is likewise
+round is wired over the wire/session layer (``dkg_transport.py``
+complaint/reveal broadcasts judged by a ``ComplaintSession`` at
+the coordinator and independently at every endpoint, carried
+sender-to-peer over the authenticated adapters), but broadcast
+delivery can still split views: a complaint or reveal delivered
+to only some participants leaves the others to finalize or abort
+without it, and all-participant verdict-digest agreement before
+finalization, as ``reshare_transport.py`` does for resharing, is
+the named next slice. Dropout recovery is likewise
 not implemented. A failed DKG restarts from scratch with fresh
 polynomials; shares, reveals, and proof nonces from an aborted run
 must never be reused.

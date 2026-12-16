@@ -47,6 +47,7 @@ from dkg_transport import (  # noqa: E402
     DkgParticipantEndpoint,
     MessageRejected,
     SessionAborted,
+    encode_complaint,
     transport_pubkey_from_secret,
 )
 from frost import threshold_sign  # noqa: E402
@@ -818,6 +819,96 @@ class EquivocationAndValidationTests(AuthDkgFixture):
         )
         self.assertEqual(dkg_transport.STATE_COLLECTING_ROUND1,
                          coordinator_side.coordinator.state)
+
+
+class ComplaintBroadcastTests(AuthDkgFixture):
+    def test_false_complaint_broadcast_adjudicated_over_channels(self):
+        _session, coordinator_side, participants = self.make_session(
+            "complaint"
+        )
+        relay = EmulatedRelay()
+        channels = self.connect_all(coordinator_side, participants, relay)
+        transcript_wire = self.drive_round1(
+            coordinator_side, participants, channels, relay
+        )
+        self.broadcast_transcript(
+            coordinator_side, participants, transcript_wire, relay
+        )
+        for sender_id in PARTICIPANT_IDS:
+            self.submit_shares(
+                coordinator_side,
+                participants[sender_id],
+                channels[sender_id],
+                relay,
+            )
+            self.deliver_shares(participants, sender_id, relay)
+        coordinator = coordinator_side.coordinator
+        self.assertEqual(coordinator.state, "complete")
+        # Participant 3 cannot frame a complaint claiming to be
+        # participant 6: the receiving endpoint attributes the
+        # broadcast to participant 3's handshake identity and
+        # rejects the mismatch with its session undisturbed.
+        forged = encode_complaint(
+            participants[3].participant.session_id,
+            "normal",
+            participants[3].participant.participant_set_digest,
+            participants[3].participant.commitments_digest,
+            2,
+            6,
+        )
+        frame = participants[3].peer_channel_for(4).send(forged)
+        (frame,) = relay.transmit("participant3->participant4", frame)
+        with self.assertRaises(MessageRejected):
+            participants[4].receive_broadcast_frame(
+                participants[4].peer_channel_for(3), frame
+            )
+        self.assertEqual(participants[4].participant.pending_complaints, ())
+        # Participant 6 falsely complains about dealer 2; the
+        # broadcast travels on its own peer channels with a
+        # coordinator copy, and every endpoint adjudicates it.
+        frames = participants[6].complaint_frames(2)
+        self.assertEqual(sorted(frames), [0, 1, 2, 3, 4, 5, 7])
+        (frame,) = relay.transmit("participant6->coordinator", frames[0])
+        self.assertTrue(
+            coordinator_side.receive_frame(channels[6], frame)
+        )
+        for peer_id in PARTICIPANT_IDS:
+            if peer_id == 6:
+                continue
+            (frame,) = relay.transmit(
+                f"participant6->participant{peer_id}", frames[peer_id]
+            )
+            self.assertTrue(
+                participants[peer_id].receive_broadcast_frame(
+                    participants[peer_id].peer_channel_for(6), frame
+                )
+            )
+        self.assertEqual(coordinator.pending_complaints, ((2, 6),))
+        # Dealer 2's reveal exposes the false complaint everywhere;
+        # the complainant finalizes on the revealed share and every
+        # participant derives the in-process result.
+        frames = participants[2].reveal_frames(6)
+        (frame,) = relay.transmit("participant2->coordinator", frames[0])
+        self.assertTrue(
+            coordinator_side.receive_frame(channels[2], frame)
+        )
+        for peer_id in PARTICIPANT_IDS:
+            if peer_id == 2:
+                continue
+            (frame,) = relay.transmit(
+                f"participant2->participant{peer_id}", frames[peer_id]
+            )
+            self.assertTrue(
+                participants[peer_id].receive_broadcast_frame(
+                    participants[peer_id].peer_channel_for(2), frame
+                )
+            )
+        self.assertEqual(coordinator.false_complaints, ((2, 6),))
+        for participant_id in PARTICIPANT_IDS:
+            endpoint = participants[participant_id].participant
+            self.assertEqual(endpoint.pending_complaints, ())
+            self.assertEqual(endpoint.false_complaints, ((2, 6),))
+        self.assert_finalized_matches_in_process(participants)
 
 
 if __name__ == "__main__":

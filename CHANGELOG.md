@@ -6,6 +6,63 @@ contract exists, and no real funds have ever been involved. Dates
 are commit dates; details live in the linked documents and in git
 history.
 
+## 2026-12-16 — Post-v1.0 hardening: DKG complaint adjudication over the transport
+
+- The core complaint round below named its next slice: over the
+  wire a bad-share report still aborted on the reporter's word,
+  because no complaint/reveal broadcast traveled over
+  `dkg_transport.py` or the authenticated adapters. This round
+  wires it. Two wire messages join the strict canonical codec —
+  a complaint broadcast (sender = complainant, payload naming
+  the dealer) and a dealer reveal broadcast (sender = dealer,
+  payload naming the complainant and publishing the revealed
+  share, the one plaintext share in the schema, publishing it
+  being the evidence) — each binding the session and a
+  commitments digest over the round 1 commitment set it is
+  judged against. The coordinator adjudicates its copy through
+  its own `dkg.ComplaintSession` as the session record, and
+  every participant endpoint adjudicates independently through
+  its own session over the accepted transcript, so no verdict is
+  trusted from the coordinator (which still cannot decrypt round
+  2 shares). A valid reveal exposes the complaint as not upheld
+  everywhere it is received and the revealed share replaces
+  whatever the complainant privately received — bad share made
+  whole, missing share filled, false complaint finalizing
+  byte-identical — with finalization rechecking the revealed
+  value and refusing while a complaint is pending; a private
+  share arriving after the reveal that differs from it is
+  equivocation naming the dealer. An invalid, malformed,
+  equivocating, or unsolicited reveal, or no reveal before
+  `close_complaint_round` or the coordinator deadline, aborts
+  naming the dealer; a complaint exceeding a reveal cap
+  (threshold−2 per dealer, n−2 per recipient, slots reserved at
+  filing) aborts fail-closed naming nobody, so griefing up to
+  the cap forces a restart. Malformed, duplicate, self-,
+  unknown-participant, misbound, and late broadcasts are refused
+  with the session undisturbed, exact retransmissions are
+  idempotent, and an honest endpoint refuses to produce an
+  unsolicited reveal at all. Over the authenticated channels the
+  broadcasts travel sender-to-every-peer on the peer channels
+  with a coordinator copy — the coordinator never relays them,
+  because a relayed broadcast's claimed complainant/dealer would
+  be the coordinator's word instead of the sender's handshake
+  identity, and a forged complaint claiming another complainant
+  is rejected by that attribution. Honest limits, recorded not
+  claimed: a valid reveal proves the dealer can produce the
+  promised share and makes the recipient whole, not what it
+  originally sent privately, so a dealer that first withheld or
+  corrupted a share and then reveals the correct one is
+  indistinguishable from a false complainant without signed
+  round 2 evidence; a broadcast delivered to only some
+  participants can split views (participants who never saw a
+  complaint can finalize while the complainant cannot, and a
+  dealer never shown the complaint is named by endpoints closing
+  without its reveal), so all-participant verdict-digest
+  agreement before finalization, as `reshare_transport.py` does,
+  is the named next slice; and there is still no dropout
+  recovery. 9 new tests (8 transport, 1 authenticated-channel;
+  frost suite 389).
+
 ## 2026-12-16 — Post-v1.0 hardening: DKG complaint adjudication in the core
 
 - The DKG core (`prototype/frost/dkg.py`) carried a named limit

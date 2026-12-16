@@ -518,14 +518,18 @@ witnesses; that the oracle attested the CET's step remains the
   share bytes delivered sender-to-recipient over peer channels, the
   coordinator recording authenticated submissions by hash only), but
   production needs mTLS/Noise or an audited equivalent with
-  provisioned identity keys; complaint adjudication exists in
-  the DKG core (`dkg.ComplaintSession`: public complaint, dealer
-  reveal checked against its Feldman commitments, reveal caps,
-  false complainants recorded, faulty dealers named) but is not
-  wired over this transport yet, so over the wire a false
-  bad-share claim still cannot be adjudicated (the coordinator
-  cannot decrypt the share to check it), session state is
-  in-memory, and production requires an audited FROST
+  provisioned identity keys; complaint adjudication
+  (`dkg.ComplaintSession`: public complaint, dealer reveal
+  checked against its Feldman commitments, reveal caps, false
+  complainants recorded, faulty dealers named) is wired over
+  this transport -- broadcasts judged at the coordinator and
+  independently at every endpoint, carried sender-to-peer over
+  the authenticated channels with a coordinator copy -- but a
+  broadcast delivered to only some participants can split views
+  until all-participant verdict-digest agreement lands, a valid
+  reveal proves the dealer can produce the promised share rather
+  than what it sent privately, session state is in-memory, and
+  production requires an audited FROST
   implementation (RFC 9591 ciphersuite) with its DKG and real
   transport.
 - **Signing-session coordination (recorded 2026-12-15, from the
@@ -629,9 +633,9 @@ witnesses; that the oracle attested the CET's step remains the
   and agreement on the current rotation chain are deployment
   work); both coordinators remain
   single points
-  for liveness, not safety, and DKG complaint adjudication
-  (`dkg.ComplaintSession` in the core) is not yet wired over the
-  transport for a false bad-share claim.
+  for liveness, not safety, and DKG complaint broadcasts can
+  still split views under selective delivery until
+  all-participant verdict-digest agreement lands.
 - **Key rotation:** a new oracle set means a new `oracle_set_id` (new
   tier keys included) and new vaults only. Existing vaults keep the set
   they were created with. Rotation is a material change and requires a

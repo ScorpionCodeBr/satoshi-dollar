@@ -62,11 +62,11 @@ selected set is fixed when the session is created.
 
 Honest limits: this is session coordination over an abstract
 authenticated transport, not a network protocol. There is no
-transport, no signer authentication, no DKG transport (``dkg.py``
-messages still move in-process), no persistence of coordinator or
-participant state across restarts, and no complaint round beyond the
-identifiable aborts above (DKG complaint adjudication lives in
-``dkg.ComplaintSession`` and is not wired over this coordinator). Custom prototype crypto, not audited, not
+transport or signer authentication in this module (the DKG
+session layer, including its complaint round, is the separate
+``dkg_transport.py``), no persistence of coordinator or
+participant state across restarts, and no complaint round beyond
+the identifiable aborts above. Custom prototype crypto, not audited, not
 for production. Signet/test design only -- no mainnet keys, no real
 funds, no token.
 """
