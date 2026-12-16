@@ -212,6 +212,329 @@ class LedgerError(Exception):
     """A rejected operation. The ledger state is left unchanged."""
 
 
+# Filesystem aliasing/replacement resistance (2026-12-16, parity
+# with the engine store in prototype/engine/engine_store.py and
+# the frost durable stores, reimplemented locally so this CLI
+# component stays standalone -- it imports neither). The save
+# lock is keyed by path and held only across save's
+# check-and-replace (unlike the engine store's lifetime lock),
+# and load happens in __init__ without the lock, so the checks
+# sit at the points this structure actually has: an existing
+# ledger file is classified/ownership/hard-link-checked on load
+# and again before the lock file is created or opened on save
+# (a hard-linked or symlinked alias name carries a different
+# ``<alias>.lock``, so two writers could otherwise hold
+# "different" locks over one ledger and fork it silently at the
+# first atomic-replace write, resurrecting spent vaults on one
+# fork); the parent/ancestor directory chain is checked before
+# the lock is created or opened, again once the lock is held
+# (the blocking flock wait is a window too), and again before
+# the atomic rename; the lock file is classified and
+# ownership-checked via lstat before opening and
+# hard-link/ownership-checked via fstat before fchmod/flock;
+# and save re-checks the ledger file and the held lock inode
+# before the temp write and before the rename, so aliasing
+# appearing mid-save refuses byte-identically. Every refusal is
+# LedgerError, the type CLI callers have always caught, and a
+# refusal creates and modifies nothing. Honest limits: flock is
+# advisory (cooperating processes only; a same-user process can
+# still edit/replace the files directly, and NFS/multi-host
+# sharing is not excluded); check-then-use races between checks
+# remain (caught at the next load/save, not retroactively); a
+# sticky shared directory still exposes file names and lets
+# others squat on not-yet-created ledger/lock names (denial of
+# service, not silent substitution: a squatted name that exists
+# is refused, never adopted, but only the operator can clear
+# it); a stale hard link/copy left behind by an atomic-replace
+# write is an older valid ledger under another name, and
+# restoring it is indistinguishable from restoring a backup --
+# rollback detection still needs a remembered digest/generation
+# or an external anchor; and a process running with a different
+# effective user than the ledger owner refuses until the tree
+# is chowned. The oracle attest store does not yet carry this
+# resistance (recorded in CHANGELOG.md, not claimed here).
+
+
+def _refuse_hard_linked(info, path, description):
+    """Refuse a durable file with ``st_nlink != 1``.
+
+    ``info`` is an fstat/lstat result for ``path``; callers pass
+    fstat of the opened descriptor wherever they hold one, so
+    the inode checked is the inode used. A hard-linked ledger
+    is reachable under a second name whose lock is a different
+    file, so two writers could hold "different" locks over one
+    ledger and fork it at the first atomic-replace write; a
+    hard-linked (or unlinked, ``st_nlink`` 0) lock file can be
+    replaced through its alias, or no longer be the inode a
+    newcomer locks. Either way the operator must restore
+    exactly one name -- the ledger never unlinks anything on
+    the operator's behalf.
+    """
+    if info.st_nlink != 1:
+        raise LedgerError(
+            f"{description} file {path} has {info.st_nlink} "
+            "hard links; refusing -- a hard-linked alias reaches "
+            "the same file under a name with a different lock, "
+            "bypassing the save lock. Remove the extra hard "
+            "link(s) (keep exactly one name for the file), then "
+            "retry")
+
+
+def _refuse_foreign_owned(info, path, description):
+    """Refuse a durable file not owned by the effective user.
+
+    ``info`` is an fstat/lstat result for ``path``; callers pass
+    fstat of the opened descriptor wherever they hold one, so
+    the inode checked is the inode used, and additionally lstat
+    an existing ledger/lock name before opening it, so a
+    foreign-owned file that cannot even be opened (mode 0600
+    under another uid, or fs.protected_regular in a sticky
+    directory) still refuses explicitly as foreign-owned. The
+    match is exact: root-owned files are not exempt, unlike
+    directories in _check_ledger_directory_chain, because the
+    lock semantics require owning the lock inode -- its owner
+    can unlink/replace it at will (the sticky bit does not bind
+    the file owner), defeating the save lock, and a non-owner
+    cannot fchmod it to 0600. A foreign-owned ledger likewise
+    was not written by this user. A root process has effective
+    uid 0 and matches root-owned files. Where there is no
+    effective uid (non-POSIX, where fcntl is unavailable anyway
+    and save refuses) the comparison has nothing to compare
+    against and is skipped.
+    """
+    if not hasattr(os, "geteuid"):
+        return
+    effective_uid = os.geteuid()
+    if info.st_uid != effective_uid:
+        raise LedgerError(
+            f"{description} file {path} is owned by uid "
+            f"{info.st_uid}, not this process's effective user "
+            f"(uid {effective_uid}); refusing -- a lock inode "
+            "owned by another user can be unlinked or replaced "
+            "by that user at will (the sticky bit does not bind "
+            "the file owner), defeating the save lock, and a "
+            "foreign-owned ledger was not written by this user. "
+            "Remove the foreign-owned file (for example a "
+            "squatted lock name in a shared directory), chown "
+            "it to this user, or run as the owning user, then "
+            "retry")
+
+
+def _check_ledger_directory_chain(path):
+    """Refuse an unsafe directory chain for the ledger file.
+
+    The parent directory must exist, and neither it nor any
+    ancestor directory up to the filesystem root may be writable
+    by group or others unless it has the sticky bit: in a
+    writable non-sticky parent another local user can unlink
+    and replace the mode-0600 ledger and lock files despite
+    their permissions, and in a writable non-sticky ancestor
+    they can rename the whole ledger directory aside and
+    substitute their own tree, defeating the same lock one
+    level up. Sticky writable directories (1777, like /tmp) are
+    allowed at any level because only an entry's owner (or the
+    directory owner) may unlink/rename it there. Every
+    directory in the chain must additionally be owned by this
+    process's effective user or by root: a directory's owner
+    can change its mode and rename entries in it regardless of
+    the mode bits (the sticky bit does not bind the directory
+    owner), so another user's directory anywhere in the chain
+    could substitute the ledger tree even with every mode
+    safe. The chain is walked on the resolved (symlink-free)
+    parent path, each directory checked via fstat on an opened
+    descriptor so the directory checked is the one the path
+    resolves into. Mode 0700 for the ledger directory remains
+    the recommendation; the checks are the floor, not the goal.
+    """
+    parent = os.path.dirname(os.path.abspath(path))
+    resolved_parent = os.path.realpath(parent)
+    chain = []
+    current = resolved_parent
+    while True:
+        chain.append(current)
+        ancestor = os.path.dirname(current)
+        if ancestor == current:
+            break
+        current = ancestor
+    flags = os.O_RDONLY | getattr(os, "O_DIRECTORY", 0)
+    effective_uid = os.geteuid() if hasattr(os, "geteuid") else None
+    for index, directory in enumerate(chain):
+        try:
+            fd = os.open(directory, flags)
+        except OSError as exc:
+            if index == 0:
+                raise LedgerError(
+                    f"ledger directory {parent} does not exist "
+                    "or cannot be opened; create it (mode 0700 "
+                    "recommended) before saving -- the ledger "
+                    f"does not create directories implicitly "
+                    f"({exc})") from None
+            raise LedgerError(
+                f"ledger ancestor directory {directory} cannot "
+                "be opened to verify it is safe for the ledger "
+                f"({exc}); refusing") from None
+        try:
+            info = os.fstat(fd)
+        finally:
+            os.close(fd)
+        if not stat.S_ISDIR(info.st_mode):
+            raise LedgerError(
+                f"ledger directory {directory} is not a "
+                "directory; refusing")
+        if effective_uid is not None and info.st_uid not in (
+                0, effective_uid):
+            where = ("directory" if index == 0
+                     else "ancestor directory")
+            raise LedgerError(
+                f"ledger {where} {directory} is owned by uid "
+                f"{info.st_uid}, neither this process's "
+                f"effective user (uid {effective_uid}) nor root; "
+                "refusing -- that user could rename the ledger "
+                "tree aside and substitute their own despite "
+                "the mode-0600 ledger and lock files. Keep the "
+                "ledger under directories owned by this user "
+                "(mode 0700 recommended for the ledger directory "
+                "itself) or by root")
+        if info.st_mode & 0o022 and not info.st_mode & stat.S_ISVTX:
+            if index == 0:
+                raise LedgerError(
+                    f"ledger directory {parent} is writable by "
+                    "group or others (mode "
+                    f"{stat.S_IMODE(info.st_mode):04o}) without "
+                    "the sticky bit; refusing -- another local "
+                    "user could unlink and replace the ledger "
+                    "and lock files despite their mode 0600. Use "
+                    "a directory only this user can write (mode "
+                    "0700 recommended), or a sticky shared "
+                    "directory (mode 1777)")
+            raise LedgerError(
+                f"ledger ancestor directory {directory} is "
+                "writable by group or others (mode "
+                f"{stat.S_IMODE(info.st_mode):04o}) without the "
+                "sticky bit; refusing -- another local user "
+                "could rename the ledger directory aside and "
+                "substitute their own tree despite the mode-0600 "
+                "ledger and lock files. Keep the ledger under "
+                "ancestors only this user can write (mode 0700 "
+                "recommended for the ledger directory itself), "
+                "or under a sticky shared directory (mode 1777)")
+
+
+def _classify_ledger_file(path):
+    """lstat-classify the ledger path, refusing an unsafe name.
+
+    Returns the lstat result, or None when nothing exists at
+    ``path`` yet. A symlink (an alias name carrying a different
+    lock, exactly like a hard link), a non-regular file, a
+    foreign-owned file, or a hard-linked file refuses. This is
+    the name-level check; callers that open the file re-check
+    via fstat on the descriptor they actually use, with the
+    inode compared against this lstat.
+    """
+    try:
+        info = os.lstat(path)
+    except FileNotFoundError:
+        return None
+    except OSError as exc:
+        raise LedgerError(
+            f"cannot stat ledger file {path}: {exc}; refusing") \
+            from None
+    if stat.S_ISLNK(info.st_mode):
+        raise LedgerError(
+            f"ledger path {path} is a symlink; refusing -- a "
+            "symlinked alias reaches the same ledger under a "
+            "name with a different lock, bypassing the save "
+            "lock. Use the ledger's real path (exactly one "
+            "name), then retry")
+    if not stat.S_ISREG(info.st_mode):
+        raise LedgerError(
+            f"ledger path {path} is not a regular file; refusing")
+    _refuse_foreign_owned(info, path, "ledger")
+    _refuse_hard_linked(info, path, "ledger")
+    return info
+
+
+def _check_existing_ledger_file(path):
+    """Refuse an aliased/foreign ledger before any lock is made.
+
+    Returns True when a regular ledger file exists at ``path``,
+    False when nothing does (creation takes the name later, at
+    the atomic rename). Ownership is checked on the lstat
+    first, so a foreign-owned file this process cannot even
+    open (mode 0600 under another uid) refuses explicitly as
+    foreign-owned rather than as a bare open failure, and again
+    with fstat on the opened descriptor; the inode is compared
+    with the lstat that classified the path, so a file swapped
+    in between refuses instead of being checked in place of the
+    file that will be used. Nothing is read beyond metadata,
+    and nothing is created or modified on refusal -- in
+    particular no lock file, so a refused alias name leaves no
+    ``<alias>.lock`` behind.
+    """
+    before = _classify_ledger_file(path)
+    if before is None:
+        return False
+    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0)
+    try:
+        fd = os.open(path, flags)
+    except OSError as exc:
+        raise LedgerError(
+            f"cannot open ledger file {path} to verify its "
+            f"ownership and hard links: {exc}; refusing") \
+            from None
+    try:
+        info = os.fstat(fd)
+    finally:
+        os.close(fd)
+    if not stat.S_ISREG(info.st_mode) or (
+            (info.st_dev, info.st_ino)
+            != (before.st_dev, before.st_ino)):
+        raise LedgerError(
+            f"ledger file {path} changed while it was being "
+            "checked; refusing -- retry once the directory is "
+            "quiet")
+    _refuse_foreign_owned(info, path, "ledger")
+    _refuse_hard_linked(info, path, "ledger")
+    return True
+
+
+def _check_held_ledger_lock(fd, lock_path):
+    """Refuse a save under a lock inode that was tampered with.
+
+    The held descriptor must still name a regular file with
+    exactly one hard link, owned by this user, and the lock
+    path must still name that same inode: a lock file unlinked
+    (``st_nlink`` 0), hard-linked, chowned, or replaced
+    mid-save means a newcomer would lock a different inode and
+    save concurrently, so the write refuses instead of
+    persisting unexcluded. (The lock is held only across one
+    save, so the window is small; the check is the same one
+    the engine store makes on every save.)
+    """
+    info = os.fstat(fd)
+    if not stat.S_ISREG(info.st_mode):
+        raise LedgerError(
+            f"ledger lock {lock_path} is not a regular file")
+    _refuse_foreign_owned(info, lock_path, "ledger lock")
+    _refuse_hard_linked(info, lock_path, "ledger lock")
+    try:
+        named = os.lstat(lock_path)
+    except OSError as exc:
+        raise LedgerError(
+            f"cannot stat ledger lock file {lock_path}: {exc}; "
+            "refusing to save under a lock whose name is gone") \
+            from None
+    if not stat.S_ISREG(named.st_mode) or (
+            (named.st_dev, named.st_ino)
+            != (info.st_dev, info.st_ino)):
+        raise LedgerError(
+            f"ledger lock {lock_path} no longer names the lock "
+            "inode this save holds; refusing to save -- the "
+            "lock file was replaced mid-save, so another writer "
+            "could hold the replacement concurrently. Retry "
+            "once the directory is quiet")
+
+
 def _strict_json_object(pairs):
     """object_pairs_hook refusing duplicate keys at any depth.
 
@@ -308,10 +631,44 @@ def _load_ledger_file(path):
     file missing "vaults" loaded and crashed status() with
     KeyError, and version 999 (or true, which equals 1) loaded
     and operated as version 1 -- every one a traceback or a silent
-    misread instead of a refusal the CLI can report."""
+    misread instead of a refusal the CLI can report.
+
+    The name is classified before opening (symlink, non-regular,
+    foreign-owned, or hard-linked refuses -- an alias name
+    carries a different save lock and would fork the ledger at
+    the first atomic-replace write), and the descriptor actually
+    read is re-checked via fstat with its inode compared
+    against the classifying lstat, so the file checked is the
+    file loaded. Load holds no lock (the lock is save-only), so
+    this is a point-in-time check; save re-checks everything
+    under the lock before writing."""
+    checked = _classify_ledger_file(path)
+    if checked is None:
+        raise LedgerError(
+            f"cannot read ledger file {path}: no such file")
     try:
-        with open(path, "rb") as f:
-            raw = f.read()
+        fd = os.open(path, os.O_RDONLY
+                     | getattr(os, "O_NOFOLLOW", 0))
+        try:
+            info = os.fstat(fd)
+            if not stat.S_ISREG(info.st_mode) or (
+                    (info.st_dev, info.st_ino)
+                    != (checked.st_dev, checked.st_ino)):
+                raise LedgerError(
+                    f"ledger file {path} changed while it was "
+                    "being checked; refusing to load -- retry "
+                    "once the directory is quiet")
+            _refuse_foreign_owned(info, path, "ledger")
+            _refuse_hard_linked(info, path, "ledger")
+            chunks = []
+            while True:
+                chunk = os.read(fd, 65536)
+                if not chunk:
+                    break
+                chunks.append(chunk)
+            raw = b"".join(chunks)
+        finally:
+            os.close(fd)
         data = json.loads(
             raw.decode("utf-8"),
             object_pairs_hook=_strict_json_object,
@@ -460,7 +817,11 @@ class Ledger:
         # (None: no file existed at load). save() refuses when
         # the file no longer matches it (lost-update gate).
         self._loaded_digest = None
-        if path and os.path.exists(path):
+        # lexists, not exists: a dangling symlink at the ledger
+        # path is a planted alias name, not "no ledger yet" --
+        # it must refuse at load instead of starting empty and
+        # replacing the link on save.
+        if path and os.path.lexists(path):
             self.data, self._loaded_digest = _load_ledger_file(path)
             # WP6 fields, absent in pre-WP6 ledger files.
             self.data.setdefault("insurance_fund_sats", 0)
@@ -494,6 +855,22 @@ class Ledger:
         inodes); an empty ``<ledger>.lock`` file beside the ledger
         is expected. Without ``fcntl`` (non-POSIX) saving refuses
         rather than writing unlocked.
+
+        An existing lock name is classified and ownership-checked
+        via lstat before it is opened: a symlink or non-regular
+        squat (fifo, directory, device) refuses instead of being
+        flocked, and a foreign-owned squat may not even open
+        (fs.protected_regular in a sticky directory, or mode
+        0600) and must refuse explicitly as foreign-owned, never
+        be adopted -- its owner could unlink/replace the inode
+        at will (the sticky bit does not bind the file owner),
+        defeating the save lock. After opening, the descriptor
+        actually locked is hard-link/ownership-checked via fstat
+        before any fchmod/flock: a squatted world-writable lock
+        name opens fine but fchmod would fail, and a hard-linked
+        lock can be replaced through its alias. Yields the held
+        lock descriptor so save() can re-verify the held inode
+        before the rename.
         """
         if fcntl is None:
             raise LedgerError(
@@ -501,6 +878,23 @@ class Ledger:
                 "lost-update lock cannot be held; refusing to "
                 "save unlocked -- run the CLI on a POSIX machine")
         lock_path = self.path + ".lock"
+        try:
+            existing = os.lstat(lock_path)
+        except FileNotFoundError:
+            existing = None
+        except OSError as exc:
+            raise LedgerError(
+                f"cannot stat ledger lock file {lock_path}: "
+                f"{exc}; refusing") from None
+        if existing is not None:
+            if stat.S_ISLNK(existing.st_mode):
+                raise LedgerError(
+                    f"ledger lock {lock_path} is a symlink; "
+                    "refusing")
+            if not stat.S_ISREG(existing.st_mode):
+                raise LedgerError(
+                    f"ledger lock {lock_path} is not a regular file")
+            _refuse_foreign_owned(existing, lock_path, "ledger lock")
         try:
             fd = os.open(lock_path,
                          os.O_RDWR | os.O_CREAT
@@ -511,11 +905,20 @@ class Ledger:
                 f"cannot open ledger lock {lock_path}: {exc}") \
                 from None
         try:
-            if not stat.S_ISREG(os.fstat(fd).st_mode):
+            info = os.fstat(fd)
+            if not stat.S_ISREG(info.st_mode):
                 raise LedgerError(
                     f"ledger lock {lock_path} is not a regular file")
-            fcntl.flock(fd, fcntl.LOCK_EX)
-            yield
+            _refuse_foreign_owned(info, lock_path, "ledger lock")
+            _refuse_hard_linked(info, lock_path, "ledger lock")
+            try:
+                os.fchmod(fd, 0o600)
+                fcntl.flock(fd, fcntl.LOCK_EX)
+            except OSError as exc:
+                raise LedgerError(
+                    f"cannot lock ledger lock {lock_path}: {exc}") \
+                    from None
+            yield fd
         finally:
             os.close(fd)  # closing releases the flock
 
@@ -553,6 +956,22 @@ class Ledger:
         state was loaded from, so the stale writer reloads and
         retries instead of overwriting. The lock is held only
         for the save itself, never across node/API reads.
+
+        Filesystem aliasing/replacement resistance (2026-12-16,
+        parity with the engine store; see the helpers above):
+        before the lock file is created or opened, the
+        parent/ancestor directory chain and any existing ledger
+        file (hard-linked, symlinked, non-regular, or
+        foreign-owned refuses, with no lock created) are
+        checked, so an alias name carrying a different lock
+        cannot save over the same ledger concurrently and fork
+        it at the atomic rename. Once the lock is held -- the
+        blocking flock wait is a window too -- the chain, the
+        held lock inode, and the ledger file (lstat, then fstat
+        plus inode comparison on the descriptor the digest is
+        read from) are re-checked before the temp write, and
+        again before the rename, so aliasing appearing mid-save
+        refuses byte-identically with the temp file removed.
         """
         if not self.path:
             return
@@ -566,16 +985,73 @@ class Ledger:
                 f"ledger state is not writable JSON: {exc}") \
                 from None
         directory = os.path.dirname(os.path.abspath(self.path))
-        with self._ledger_lock():
-            try:
-                with open(self.path, "rb") as f:
-                    current = hashlib.sha256(f.read()).hexdigest()
-            except FileNotFoundError:
+        # Aliasing/replacement resistance first, before the lock
+        # file is created or opened: an unsafe directory chain
+        # or a hard-linked/symlinked/foreign-owned ledger
+        # refuses with nothing created, so an alias name
+        # carrying a different lock cannot save over the same
+        # ledger concurrently and fork it at the rename.
+        _check_ledger_directory_chain(self.path)
+        _check_existing_ledger_file(self.path)
+        with self._ledger_lock() as lock_fd:
+            # Re-verify once the lock is held: the blocking
+            # flock wait is a window in which the chain could
+            # have been made writable or the ledger aliased.
+            _check_ledger_directory_chain(self.path)
+            _check_held_ledger_lock(lock_fd, self.path + ".lock")
+            checked = _classify_ledger_file(self.path)
+            mode = 0o600
+            if checked is None:
                 current = None
-            except OSError as exc:
-                raise LedgerError(
-                    f"cannot re-read ledger file {self.path} "
-                    f"before saving: {exc}") from None
+            else:
+                # The digest is read from the descriptor that
+                # was ownership/hard-link-checked via fstat,
+                # with its inode compared against the lstat
+                # that classified the path.
+                try:
+                    fd = os.open(
+                        self.path,
+                        os.O_RDONLY
+                        | getattr(os, "O_NOFOLLOW", 0))
+                except FileNotFoundError:
+                    # Vanished between stat and open: not the
+                    # file this state was loaded from.
+                    current = None
+                except OSError as exc:
+                    raise LedgerError(
+                        f"cannot re-read ledger file {self.path} "
+                        f"before saving: {exc}") from None
+                else:
+                    try:
+                        info = os.fstat(fd)
+                        if not stat.S_ISREG(info.st_mode) or (
+                                (info.st_dev, info.st_ino)
+                                != (checked.st_dev,
+                                    checked.st_ino)):
+                            raise LedgerError(
+                                f"ledger file {self.path} changed "
+                                "while it was being checked; "
+                                "refusing to save -- retry once "
+                                "the directory is quiet")
+                        _refuse_foreign_owned(
+                            info, self.path, "ledger")
+                        _refuse_hard_linked(
+                            info, self.path, "ledger")
+                        mode = stat.S_IMODE(info.st_mode)
+                        digest = hashlib.sha256()
+                        while True:
+                            chunk = os.read(fd, 65536)
+                            if not chunk:
+                                break
+                            digest.update(chunk)
+                        current = digest.hexdigest()
+                    except OSError as exc:
+                        raise LedgerError(
+                            f"cannot re-read ledger file "
+                            f"{self.path} before saving: {exc}") \
+                            from None
+                    finally:
+                        os.close(fd)
             if current != self._loaded_digest:
                 raise LedgerError(
                     "ledger file changed since it was loaded "
@@ -583,10 +1059,6 @@ class Ledger:
                     "was edited or removed); refusing to "
                     "overwrite it from stale state -- reload "
                     "and retry the operation")
-            try:
-                mode = stat.S_IMODE(os.stat(self.path).st_mode)
-            except OSError:
-                mode = 0o600
             fd, tmp = tempfile.mkstemp(
                 dir=directory,
                 prefix=os.path.basename(self.path) + ".",
@@ -597,6 +1069,25 @@ class Ledger:
                     f.write(payload)
                     f.flush()
                     os.fsync(f.fileno())
+                # Re-check immediately before the rename: a
+                # directory made writable, a lock unlinked or
+                # replaced, or a symlink/hard link/foreign owner
+                # swapped in after the checks above must still
+                # be refused byte-identically (the temp file is
+                # removed by the handler below), never renamed
+                # over.
+                _check_ledger_directory_chain(self.path)
+                _check_held_ledger_lock(
+                    lock_fd, self.path + ".lock")
+                named = _classify_ledger_file(self.path)
+                if (named is None) != (checked is None) or (
+                        named is not None
+                        and (named.st_dev, named.st_ino)
+                        != (checked.st_dev, checked.st_ino)):
+                    raise LedgerError(
+                        f"ledger file {self.path} was replaced "
+                        "while saving; refusing to rename over "
+                        "it -- reload and retry the operation")
                 os.replace(tmp, self.path)
             except BaseException:
                 try:

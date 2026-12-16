@@ -26,7 +26,7 @@ prototype/
     satd.py                  # propose / fund / activate / settle / roll / redeem / status
     ledger.py                # spec section 2 state machine + fee/fund accounting
     vault_address.py         # MuSig2/Taproot funding + payout address derivation (WP4/WP5 binding)
-    tests/test_cli.py        # 163 tests
+    tests/test_cli.py        # 174 tests
   satd-oracle/               # WP3: single-oracle attestation service (Python)
     bip340.py                # pure-Python BIP340 Schnorr sign/verify
     oracle.py                # fetchers, median/discard, TWAP, price + outcome attestation, breaker
@@ -1031,7 +1031,7 @@ prototype/
   `P0 > u64::MAX / 2` (`MAX_P0_CENTS`, boundary `P0 =
   u64::MAX / 2` still proposes at 2e8 sats/side) and
   `_terms_mismatches` flags a hand-edited record past the bound.
-  163 CLI tests.
+  174 CLI tests.
 
 - Party-key point gate in the terms (premise check 2026-12-15):
   `VaultTerms::new`/`validate` judged only the shared-x rule, so

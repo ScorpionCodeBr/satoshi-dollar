@@ -352,7 +352,18 @@ store backups accordingly.
 
 - **CLI ledger:** one JSON file; saves are atomic (temp file,
   fsync, rename, directory fsync) under the `<ledger>.lock`
-  advisory lock, mode 0600 for a new ledger. A command refused
+  advisory lock, mode 0600 for a new ledger. The ledger and
+  lock files carry the same filesystem aliasing/replacement
+  resistance as the engine store (§4.1): a hard-linked,
+  symlinked, non-regular, or foreign-owned ledger or lock
+  file refuses on load and on save (an alias name would carry
+  a different lock and fork the ledger at the rename), as
+  does a group/other-writable non-sticky parent or ancestor
+  directory or one owned by neither the effective user nor
+  root (sticky 1777 stays allowed; mode 0700 for the ledger
+  directory is the recommendation) — keep the ledger under
+  exactly one name, owned by the operator's effective user,
+  and copy (never hard-link) it for backups. A command refused
   because the ledger "changed since it was loaded" means another
   writer booked first (or the file was edited): check `status`,
   then rerun so the command judges current state. `status`

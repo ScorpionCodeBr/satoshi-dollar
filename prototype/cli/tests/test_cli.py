@@ -14,11 +14,13 @@ import contextlib
 import io
 import json
 import os
+import stat
 import subprocess
 import sys
 import tempfile
 import time
 import unittest
+from unittest import mock
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 CLI_DIR = os.path.dirname(HERE)
@@ -3639,6 +3641,427 @@ class TestLedgerSaveGate(unittest.TestCase):
                 self.assertEqual(f.read(), "ORIGINAL")
             self.assertFalse(os.path.exists(linked_path))
 
+
+
+class TestLedgerFilesystemResistance(unittest.TestCase):
+    """Aliasing/replacement resistance for the CLI ledger store,
+    parity with the engine/frost durable stores, adapted to this
+    structure: the lock is held only across save's
+    check-and-replace and load happens in __init__ without it.
+
+    Real filesystem operations only: hard links, symlinks,
+    directory modes, and chown to another uid (skipping where
+    chown is not permitted rather than faking the filesystem,
+    the same pattern as the engine-store tests). Every refusal
+    is LedgerError and byte-identical: nothing created (in
+    particular no alias lock), nothing modified.
+    """
+
+    def make_dir(self, base, name, mode):
+        path = os.path.join(base, name)
+        os.mkdir(path)
+        os.chmod(path, mode)
+
+        def restore_mode():
+            # Runs after the TemporaryDirectory context exits,
+            # so the directory may already be gone.
+            try:
+                os.chmod(path, 0o700)
+            except OSError:
+                pass
+
+        self.addCleanup(restore_mode)
+        return path
+
+    def chown_to_other(self, path):
+        other_uid = 65534 if os.geteuid() != 65534 else 65533
+        try:
+            os.chown(path, other_uid, -1)
+        except (PermissionError, OSError) as exc:
+            self.skipTest(
+                f"cannot chown to another uid here: {exc}")
+        self.assertEqual(os.stat(path).st_uid, other_uid)
+        return other_uid
+
+    @staticmethod
+    def read_bytes(path):
+        with open(path, "rb") as f:
+            return f.read()
+
+    def test_hard_linked_ledger_refused_load_and_save_both_names(self):
+        with tempfile.TemporaryDirectory() as d:
+            path = os.path.join(d, "ledger.json")
+            alias = os.path.join(d, "alias.json")
+            led = ledger_mod.Ledger(path)
+            led.save()
+            # Loaded under the alias name before the alias exists,
+            # so its save reaches the save path (load under a
+            # hard-linked name refuses in the constructor).
+            alias_led = ledger_mod.Ledger(alias)
+            before = self.read_bytes(path)
+            os.link(path, alias)
+            # An alias name carries a different .lock, so a writer
+            # under it could save concurrently over one ledger
+            # and fork it at the atomic-replace write; both names
+            # refuse on load and on save, byte-identical, and no
+            # alias lock is created by the refused save.
+            for name in (path, alias):
+                with self.assertRaisesRegex(
+                        ledger_mod.LedgerError, "hard links"):
+                    ledger_mod.Ledger(name)
+            with self.assertRaisesRegex(
+                    ledger_mod.LedgerError, "hard links"):
+                led.save()
+            with self.assertRaisesRegex(
+                    ledger_mod.LedgerError, "hard links"):
+                alias_led.save()
+            self.assertFalse(os.path.exists(alias + ".lock"))
+            self.assertEqual(self.read_bytes(path), before)
+            self.assertEqual(self.read_bytes(alias), before)
+            # Removing the alias restores the legitimate flow.
+            os.unlink(alias)
+            led.data["insurance_fund_cents"] = 7
+            led.save()
+            self.assertEqual(
+                ledger_mod.Ledger(path).data["insurance_fund_cents"],
+                7)
+
+    def test_hard_linked_lock_refused_and_after_load(self):
+        with tempfile.TemporaryDirectory() as d:
+            path = os.path.join(d, "ledger.json")
+            lock = path + ".lock"
+            alias = os.path.join(d, "lock-alias")
+            with open(lock, "wb"):
+                pass
+            os.link(lock, alias)
+            with self.assertRaisesRegex(
+                    ledger_mod.LedgerError, "hard links"):
+                ledger_mod.Ledger(path).save()
+            # Nothing was created by the refused save.
+            self.assertFalse(os.path.exists(path))
+            os.unlink(alias)
+            led = ledger_mod.Ledger(path)
+            led.save()
+            before = self.read_bytes(path)
+            # A hard link added to the lock after load refuses
+            # the next save instead of persisting under an
+            # aliased lock, byte-identical, no temp litter.
+            os.link(lock, alias)
+            led.data["insurance_fund_cents"] = 9
+            with self.assertRaisesRegex(
+                    ledger_mod.LedgerError, "hard links"):
+                led.save()
+            self.assertEqual(self.read_bytes(path), before)
+            self.assertEqual(
+                sorted(os.listdir(d)),
+                ["ledger.json", "ledger.json.lock", "lock-alias"])
+            os.unlink(alias)
+            led.save()
+            self.assertEqual(
+                ledger_mod.Ledger(path).data["insurance_fund_cents"],
+                9)
+
+    def test_symlink_and_nonregular_ledger_refused(self):
+        with tempfile.TemporaryDirectory() as d:
+            path = os.path.join(d, "ledger.json")
+            ledger_mod.Ledger(path).save()
+            before = self.read_bytes(path)
+            # A symlinked alias carries a different .lock, exactly
+            # like a hard link: load and save refuse, the target
+            # is untouched, and no alias lock is created.
+            alias = os.path.join(d, "alias.json")
+            alias_led = ledger_mod.Ledger(alias)
+            os.symlink(path, alias)
+            with self.assertRaisesRegex(
+                    ledger_mod.LedgerError, "symlink"):
+                ledger_mod.Ledger(alias)
+            with self.assertRaisesRegex(
+                    ledger_mod.LedgerError, "symlink"):
+                alias_led.save()
+            self.assertFalse(os.path.exists(alias + ".lock"))
+            self.assertEqual(self.read_bytes(path), before)
+            # A dangling symlink is a planted alias name, not
+            # "no ledger yet": it refuses instead of starting
+            # empty and replacing the link on save.
+            dangling = os.path.join(d, "dangling.json")
+            os.symlink(os.path.join(d, "missing.json"), dangling)
+            with self.assertRaisesRegex(
+                    ledger_mod.LedgerError, "symlink"):
+                ledger_mod.Ledger(dangling)
+            # A fifo/directory at the ledger path refuses as
+            # non-regular instead of blocking on open or
+            # crashing; the save path refuses the same way.
+            fifo = os.path.join(d, "fifo.json")
+            fifo_led = ledger_mod.Ledger(fifo)
+            os.mkfifo(fifo)
+            with self.assertRaisesRegex(
+                    ledger_mod.LedgerError, "not a regular file"):
+                ledger_mod.Ledger(fifo)
+            with self.assertRaisesRegex(
+                    ledger_mod.LedgerError, "not a regular file"):
+                fifo_led.save()
+            self.assertFalse(os.path.exists(fifo + ".lock"))
+            with self.assertRaisesRegex(
+                    ledger_mod.LedgerError, "not a regular file"):
+                ledger_mod.Ledger(d)
+
+    def test_writable_non_sticky_parent_refused_nothing_created(self):
+        with tempfile.TemporaryDirectory() as d:
+            for mode in (0o770, 0o777):
+                directory = self.make_dir(
+                    d, f"open-{mode:o}", mode)
+                path = os.path.join(directory, "ledger.json")
+                with self.assertRaisesRegex(
+                        ledger_mod.LedgerError, "sticky"):
+                    ledger_mod.Ledger(path).save()
+                # Nothing created inside the unsafe directory:
+                # no ledger, no lock.
+                self.assertEqual(os.listdir(directory), [])
+
+    def test_writable_non_sticky_ancestor_refused(self):
+        with tempfile.TemporaryDirectory() as d:
+            ancestor = self.make_dir(d, "ancestor-open", 0o777)
+            inner = os.path.join(ancestor, "private")
+            os.mkdir(inner)
+            os.chmod(inner, 0o700)
+            path = os.path.join(inner, "ledger.json")
+            with self.assertRaisesRegex(
+                    ledger_mod.LedgerError, "ancestor directory"):
+                ledger_mod.Ledger(path).save()
+            self.assertEqual(os.listdir(inner), [])
+            # Fixing the ancestor mode restores the flow.
+            os.chmod(ancestor, 0o700)
+            ledger_mod.Ledger(path).save()
+            self.assertEqual(
+                ledger_mod.Ledger(path).data["version"], 1)
+
+    def test_parent_made_writable_after_load_refuses_save(self):
+        with tempfile.TemporaryDirectory() as d:
+            path = os.path.join(d, "ledger.json")
+            led = ledger_mod.Ledger(path)
+            led.save()
+            before = self.read_bytes(path)
+            os.chmod(d, 0o777)
+            try:
+                led.data["insurance_fund_cents"] = 11
+                with self.assertRaisesRegex(
+                        ledger_mod.LedgerError, "sticky"):
+                    led.save()
+            finally:
+                os.chmod(d, 0o700)
+            self.assertEqual(self.read_bytes(path), before)
+            led.save()
+            self.assertEqual(
+                ledger_mod.Ledger(path).data["insurance_fund_cents"],
+                11)
+
+    def test_sticky_writable_parent_allowed(self):
+        # A sticky directory (1777, like /tmp) only lets an
+        # entry's owner unlink/rename it, so a ledger may live
+        # there (the squatted-name case is refused separately by
+        # the foreign-ownership check).
+        with tempfile.TemporaryDirectory() as d:
+            directory = self.make_dir(d, "sticky", 0o1777)
+            path = os.path.join(directory, "ledger.json")
+            led = ledger_mod.Ledger(path)
+            led.save()
+            led.data["insurance_fund_cents"] = 13
+            led.save()
+            self.assertEqual(
+                ledger_mod.Ledger(path).data["insurance_fund_cents"],
+                13)
+            self.assertEqual(
+                stat.S_IMODE(os.stat(path).st_mode), 0o600)
+            self.assertEqual(
+                stat.S_IMODE(os.stat(path + ".lock").st_mode),
+                0o600)
+
+    def test_foreign_owned_directory_refused(self):
+        # A directory owned by another user can be chmodded and
+        # its entries renamed by that user regardless of mode
+        # bits (the sticky bit does not bind the directory
+        # owner), so the chain refuses it even at mode 0700.
+        with tempfile.TemporaryDirectory() as d:
+            directory = self.make_dir(d, "foreign", 0o700)
+            path = os.path.join(directory, "ledger.json")
+            self.chown_to_other(directory)
+
+            def restore_owner():
+                try:
+                    os.chown(directory, os.geteuid(), -1)
+                except OSError:
+                    pass
+
+            self.addCleanup(restore_owner)
+            try:
+                with self.assertRaisesRegex(
+                        ledger_mod.LedgerError, "owned by uid"):
+                    ledger_mod.Ledger(path).save()
+            finally:
+                os.chown(directory, os.geteuid(), -1)
+            # Nothing was created inside it, and restoring
+            # ownership restores the flow.
+            self.assertEqual(os.listdir(directory), [])
+            ledger_mod.Ledger(path).save()
+            self.assertEqual(
+                ledger_mod.Ledger(path).data["version"], 1)
+
+    def test_foreign_owned_lock_squat_refused(self):
+        # In a sticky shared directory another local user can
+        # squat the lock name world-writable: the lock inode
+        # would be theirs to unlink/replace at will (the sticky
+        # bit does not bind the file owner), defeating the save
+        # lock. Save must refuse with LedgerError and
+        # create/change nothing.
+        with tempfile.TemporaryDirectory() as d:
+            directory = self.make_dir(d, "sticky-squat", 0o1777)
+            path = os.path.join(directory, "ledger.json")
+            squat = path + ".lock"
+            with open(squat, "wb") as handle:
+                handle.write(b"squatted")
+            os.chmod(squat, 0o666)
+            other_uid = self.chown_to_other(squat)
+            with self.assertRaisesRegex(
+                    ledger_mod.LedgerError, "owned by uid"):
+                ledger_mod.Ledger(path).save()
+            self.assertFalse(os.path.exists(path))
+            self.assertEqual(
+                os.listdir(directory), ["ledger.json.lock"])
+            self.assertEqual(self.read_bytes(squat), b"squatted")
+            self.assertEqual(
+                stat.S_IMODE(os.stat(squat).st_mode), 0o666)
+            self.assertEqual(os.stat(squat).st_uid, other_uid)
+            # Clearing the squatted name restores the flow (the
+            # directory owner may unlink it in a sticky dir).
+            os.unlink(squat)
+            ledger_mod.Ledger(path).save()
+            self.assertEqual(
+                ledger_mod.Ledger(path).data["version"], 1)
+
+    def test_foreign_owned_ledger_and_lock_refused(self):
+        # A ledger/lock file owned by another uid was not
+        # written by this user; load and save refuse explicitly
+        # as foreign-owned (not only via mode/open failure),
+        # byte-identical, and restoring ownership restores the
+        # legitimate flow.
+        with tempfile.TemporaryDirectory() as d:
+            path = os.path.join(d, "ledger.json")
+            led = ledger_mod.Ledger(path)
+            led.save()
+            before = self.read_bytes(path)
+            self.chown_to_other(path)
+            try:
+                with self.assertRaisesRegex(
+                        ledger_mod.LedgerError, "owned by uid"):
+                    ledger_mod.Ledger(path)
+                led.data["insurance_fund_cents"] = 17
+                with self.assertRaisesRegex(
+                        ledger_mod.LedgerError, "owned by uid"):
+                    led.save()
+                self.assertEqual(self.read_bytes(path), before)
+            finally:
+                os.chown(path, os.geteuid(), -1)
+            led.save()
+            before = self.read_bytes(path)
+            lock = path + ".lock"
+            self.chown_to_other(lock)
+            try:
+                led.data["insurance_fund_cents"] = 19
+                with self.assertRaisesRegex(
+                        ledger_mod.LedgerError, "owned by uid"):
+                    led.save()
+                self.assertEqual(self.read_bytes(path), before)
+            finally:
+                os.chown(lock, os.geteuid(), -1)
+            led.save()
+            self.assertEqual(
+                ledger_mod.Ledger(path).data["insurance_fund_cents"],
+                19)
+
+    def test_aliasing_mid_save_refuses_before_rename(self):
+        # The lock is held only across one save, so there is no
+        # lifetime in which to tamper between operations; the
+        # mid-save window is reached by wrapping the temp-file
+        # creation save() itself calls (a test-side mock, no
+        # production hook): the tamper lands after the
+        # before-temp checks and must be caught by the
+        # before-rename re-checks, byte-identical with the temp
+        # file removed, and clearing it restores the flow.
+        with tempfile.TemporaryDirectory() as d:
+            path = os.path.join(d, "ledger.json")
+            lock = path + ".lock"
+            led = ledger_mod.Ledger(path)
+            led.save()
+            real_mkstemp = ledger_mod.tempfile.mkstemp
+
+            def save_tampering(action):
+                def wrapper(*args, **kwargs):
+                    result = real_mkstemp(*args, **kwargs)
+                    action()
+                    return result
+                with mock.patch.object(
+                        ledger_mod.tempfile, "mkstemp", wrapper):
+                    led.save()
+
+            # Hard link added to the ledger mid-save.
+            alias = os.path.join(d, "alias.json")
+            before = self.read_bytes(path)
+            led.data["insurance_fund_cents"] = 21
+            with self.assertRaisesRegex(
+                    ledger_mod.LedgerError, "hard links"):
+                save_tampering(lambda: os.link(path, alias))
+            self.assertEqual(self.read_bytes(path), before)
+            self.assertEqual(self.read_bytes(alias), before)
+            self.assertEqual(
+                sorted(os.listdir(d)),
+                ["alias.json", "ledger.json", "ledger.json.lock"])
+            os.unlink(alias)
+            led.save()
+            # Lock replaced mid-save: the lock path no longer
+            # names the held inode, so a newcomer could hold the
+            # replacement concurrently.
+            moved = lock + ".moved"
+            before = self.read_bytes(path)
+            led.data["insurance_fund_cents"] = 23
+
+            def replace_lock():
+                os.rename(lock, moved)
+                with open(lock, "wb"):
+                    pass
+
+            with self.assertRaisesRegex(
+                    ledger_mod.LedgerError, "no longer names"):
+                save_tampering(replace_lock)
+            self.assertEqual(self.read_bytes(path), before)
+            os.unlink(lock)
+            os.rename(moved, lock)
+            led.save()
+            # Lock unlinked mid-save (st_nlink 0 on the held
+            # inode) refuses the same way.
+            before = self.read_bytes(path)
+            led.data["insurance_fund_cents"] = 25
+            with self.assertRaisesRegex(
+                    ledger_mod.LedgerError, "hard links"):
+                save_tampering(lambda: os.unlink(lock))
+            self.assertEqual(self.read_bytes(path), before)
+            led.save()  # recreates the lock name
+            # Parent made writable mid-save.
+            before = self.read_bytes(path)
+            led.data["insurance_fund_cents"] = 27
+            try:
+                with self.assertRaisesRegex(
+                        ledger_mod.LedgerError, "sticky"):
+                    save_tampering(lambda: os.chmod(d, 0o777))
+            finally:
+                os.chmod(d, 0o700)
+            self.assertEqual(self.read_bytes(path), before)
+            led.save()
+            self.assertEqual(
+                ledger_mod.Ledger(path).data["insurance_fund_cents"],
+                27)
+            self.assertEqual(
+                sorted(os.listdir(d)),
+                ["ledger.json", "ledger.json.lock"])
 
 
 class TestCliBoundaryGate(unittest.TestCase):

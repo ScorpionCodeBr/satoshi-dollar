@@ -6,6 +6,86 @@ contract exists, and no real funds have ever been involved. Dates
 are commit dates; details live in the linked documents and in git
 history.
 
+## 2026-12-16 — Post-v1.0 hardening: filesystem resistance for the CLI ledger
+
+- The engine store entry below recorded that the CLI ledger
+  and oracle attest stores did not yet carry the frost durable
+  stores' directory-chain, hard-link, and foreign-ownership
+  resistance. This round closes the CLI ledger half
+  (`prototype/cli/ledger.py`); the oracle attest store still
+  does not carry it (recorded for a later round, not claimed
+  here). The CLI ledger had only symlink refusal at the lock
+  path: a hard-linked or symlinked alias of the ledger file
+  carries a different `<alias>.lock`, so a second writer could
+  save concurrently over the same ledger and fork it silently
+  at the first atomic-replace write (resurrecting spent vaults
+  on one fork); a squatted foreign-owned lock name in a sticky
+  directory would be its owner's to unlink/replace at will;
+  and a group/other-writable non-sticky parent or ancestor, or
+  one owned by another user, let the whole ledger tree be
+  replaced despite the mode-0600 files. The ledger now carries
+  the same resistance, reimplemented locally (the CLI
+  component stays standalone; it imports neither the engine
+  nor the frost package) with refusals as `LedgerError`, the
+  type CLI callers have always caught, adapted honestly to
+  this structure -- the lock is held only across save's
+  check-and-replace, not for the object's lifetime, and load
+  happens in `__init__` without the lock: an existing ledger
+  file is classified and ownership/hard-link-checked on load
+  (`lstat` before opening, `fstat` plus inode comparison on
+  the descriptor actually read; symlink and non-regular names
+  refuse too, a dangling symlink included) and again before
+  the lock file is created or opened on save, so a refused
+  alias name leaves no `<alias>.lock` behind; the
+  parent/ancestor directory chain (group/other-writable
+  non-sticky, or owned by neither the effective user nor
+  root, refuses; sticky 1777 stays allowed) is checked before
+  the lock is created or opened, again once the lock is held
+  (the blocking flock wait is a window too), and again before
+  the atomic rename; the lock file is classified and
+  ownership-checked via `lstat` before opening and
+  hard-link/ownership-checked via `fstat` before any
+  `fchmod`/`flock`; and save re-checks the held lock inode
+  (single link, this user, still the inode the lock path
+  names) and the ledger file (the digest is read from the
+  checked descriptor; existence/inode re-compared before the
+  rename) before the temp write and again before the rename,
+  so aliasing appearing mid-save refuses byte-identically
+  with the temp file removed. Existing behavior is otherwise
+  preserved: mode 0600 for a new ledger (an existing ledger's
+  mode still preserved on rewrite), atomic replace with
+  fsyncs, lost-update digest detection, and the in-memory
+  (`path=None`) mode untouched. 11 new tests with real
+  filesystem operations (CLI suite 174; the
+  foreign-ownership tests skip where chown to another uid is
+  not permitted): hard-linked ledger refused on load and on
+  save under both names with no alias lock created,
+  hard-linked lock refused with nothing created and again
+  after load, symlink/dangling-symlink/fifo/directory ledger
+  names refused, writable non-sticky parent/ancestor refused
+  with nothing created, a parent made writable after load
+  refusing the save, sticky parent allowed, foreign-owned
+  directory refused, foreign-owned lock squat and
+  foreign-owned ledger/lock refused byte-identical, and
+  aliasing appearing mid-save (hard link added, lock replaced
+  or unlinked, parent made writable -- reached by wrapping
+  the temp-file creation `save()` itself calls, no production
+  test hook) refusing before the rename. Honest limits:
+  `flock` stays advisory (cooperating processes only;
+  same-user direct edit/replacement and NFS/multi-host
+  sharing are not excluded); load is a point-in-time check
+  without the lock, and check-then-use races between checks
+  remain (caught at the next load/save, not retroactively);
+  sticky-directory name confidentiality and squatting denial
+  of service on not-yet-created names remain (a squatted name
+  that exists refuses, never adopted, but only the operator
+  can clear it); a stale hard link/copy left behind by an
+  atomic-replace write is still an older valid ledger under
+  another name -- restoring it is indistinguishable from
+  restoring a backup, and rollback detection still needs a
+  remembered digest/generation or an external anchor; and the
+  oracle attest store still does not carry this resistance.
+
 ## 2026-12-16 — Post-v1.0 hardening: filesystem resistance for the engine store
 
 - The frost durable stores (roster state/anchor, outcome burn

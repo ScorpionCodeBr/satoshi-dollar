@@ -105,7 +105,7 @@ section 4 is pinned by the CLI suite).
 python3 simulate.py            # exit 0; last line: "All rows match
                                # WHITEPAPER.md sections 4.3, ... 8, 8.1."
 python3 -m unittest discover -s tests            # 119 tests, OK
-cd prototype/cli        && python3 -m unittest discover -s tests   # 163 tests, OK
+cd prototype/cli        && python3 -m unittest discover -s tests   # 174 tests, OK
 cd ../satd-oracle       && python3 -m unittest discover -s tests   # 67 tests, OK
 cd ..                   && cargo test --offline  # 82 tests passed
 ```

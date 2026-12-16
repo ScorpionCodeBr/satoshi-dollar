@@ -506,11 +506,33 @@ the file changed since it was loaded; the stale command
 reloads and retries instead of overwriting. Without `fcntl`
 (non-POSIX) saving refuses rather than writing unlocked.
 
+The ledger and lock files also carry filesystem
+aliasing/replacement resistance (parity with the engine and
+frost durable stores, reimplemented locally): a hard-linked or
+symlinked alias of the ledger would carry a different
+`<alias>.lock` and fork the ledger at the atomic-replace
+write, so a hard-linked, symlinked, non-regular, or
+foreign-owned ledger or lock file refuses on load and on save
+(before any lock file is created for an alias name), as does a
+group/other-writable non-sticky parent or ancestor directory
+or one owned by neither the effective user nor root (sticky
+1777 stays allowed; mode 0700 for the ledger directory is the
+recommendation). Save re-checks the directory chain, the held
+lock inode, and the ledger file before the temp write and
+again before the rename, so aliasing appearing mid-save
+refuses byte-identically. Honest limits: `flock` is advisory
+(cooperating processes only; same-user direct edit and NFS are
+not excluded), check-then-use races remain, a sticky directory
+still allows squatting denial of service on not-yet-created
+names, and a stale copy/hard link left by an atomic-replace
+write is an older valid ledger whose restore is
+indistinguishable from a backup restore.
+
 ## Tests
 
 ```
 cd prototype/cli
-python3 -m unittest discover -s tests -v   # 163 tests, no network
+python3 -m unittest discover -s tests -v   # 174 tests, no network
 ```
 
 Test keys in the tests are the integers 1, 2, 3 as secrets — public,
