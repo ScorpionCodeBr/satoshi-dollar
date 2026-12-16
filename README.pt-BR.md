@@ -5,7 +5,7 @@
 1 SATD = US$ 1,00. O BTC nunca sai do Bitcoin. O hedge é peer-to-peer. As regras são código imutável.
 
 > **Status: Design v0.1 — não implantado, não auditado, nenhum token existe, nenhum fundo real.**
-> Este repositório contém um documento de design e uma simulação. Não envie fundos para nenhum endereço que afirme ser SATD.
+> Este repositório contém o documento de design, uma simulação verificada e protótipos não auditados: a Fase 1 roda na Signet, só com moedas de teste, e a Fase 2 (oráculo de limiar, keeper e motor do rollup) é emulação local. Nada disso é mainnet. Não envie fundos para nenhum endereço que afirme ser SATD.
 
 Versão em inglês: [README.md](README.md) · Design completo: [WHITEPAPER.pt-BR.md](WHITEPAPER.pt-BR.md) · [WHITEPAPER.md](WHITEPAPER.md)
 
@@ -61,7 +61,7 @@ Também não há implantação ativa, auditoria nem garantia de que os números 
 
 ## Rodar a simulação
 
-A matemática de pagamento do whitepaper (§4.3, §5.2, §5.3, §5.4, §5.5, §5.6, §5.7, §6.2, §6.3, §6.4, §6.5, §7.4, §7.5, §8, §8.1) é verificada por `simulate.py` e coberta por uma suíte de testes em `tests/test_simulate.py` (114 testes, só biblioteca padrão). Sem chamadas de rede, sem fundos reais. As mesmas cinco linhas de liquidação da §8 também são reproduzidas em satoshis inteiros pelo protótipo Rust (`prototype/satd-vault`, 31 testes) — ver [PHASE1_PLAN.md](PHASE1_PLAN.md) WP2.
+A matemática de pagamento do whitepaper (§4.3, §5.2, §5.3, §5.4, §5.5, §5.6, §5.7, §6.2, §6.3, §6.4, §6.5, §7.4, §7.5, §8, §8.1) é verificada por `simulate.py` e coberta por uma suíte de testes em `tests/test_simulate.py` (114 testes, só biblioteca padrão). Sem chamadas de rede, sem fundos reais. As mesmas cinco linhas de liquidação da §8 também são reproduzidas em satoshis inteiros pelo protótipo Rust (`prototype/satd-vault`, 82 testes) — ver [PHASE1_PLAN.md](PHASE1_PLAN.md) WP2.
 
 ```bash
 python3 simulate.py
@@ -83,13 +83,20 @@ Ele imprime a tabela de liquidação (US$ 81 mil / 99 mil / 45 mil / 180 mil / 1
 | [simulate.py](simulate.py) | Simulação do vault DLC (verificada) |
 | [tests/test_simulate.py](tests/test_simulate.py) | Suíte de testes da matemática de pagamento, cadeia de rolls, taxas, fundo de seguro, defasagem do oráculo, mitigações da defasagem, atraso do gatilho de roll, quantização das CETs, economia do hedge provider, atraso do circuit breaker, robustez da mediana e custo do roll (114 testes) |
 | [tests/test_signet_env.py](tests/test_signet_env.py) | Suíte de testes da verificação de ambiente do WP1 (5 testes) |
-| [prototype/satd-vault](prototype/satd-vault) | Crate Rust (WP2): `VaultTerms`, a grade de 301 CETs em satoshis inteiros, agregação de chaves MuSig2, assinaturas adaptadoras e o construtor manual de transações CET com o sighash BIP-341 real (31 testes) |
+| [prototype/satd-vault](prototype/satd-vault) | Crate Rust (WP2): `VaultTerms`, a grade de 301 CETs em satoshis inteiros, agregação de chaves MuSig2, assinaturas adaptadoras e o construtor manual de transações CET com o sighash BIP-341 real (82 testes) |
 | [prototype/RUST_DLC_EVALUATION.md](prototype/RUST_DLC_EVALUATION.md) | Avaliação do rust-dlc 0.8: compila como `dlc`, não compila como `dlc-manager` no Rust estável atual, e sua maquinaria de CETs é baseada em ECDSA, não no desenho Taproot/Schnorr da especificação |
 | [scripts/check_signet_env.py](scripts/check_signet_env.py) | Verificação de ambiente do WP1: informa quais pré-requisitos da Signet estão presentes na máquina |
+| [scripts/check_docs.py](scripts/check_docs.py) | Verificação de consistência da documentação: links relativos, contagens de testes declaradas no README e documentos obrigatórios linkados |
 | [prototype/WP1_ENVIRONMENT.md](prototype/WP1_ENVIRONMENT.md) | Preparação do WP1: resultado da verificação de ambiente, passos de instalação, regras de faucet e de chaves |
+| [DECISIONS.md](DECISIONS.md) | Registro de decisões de 15/12/2026 (em inglês): rollup, BULL2, atraso do oráculo |
+| [OPERATIONS.md](OPERATIONS.md) | Manual do operador (em inglês): mapa de componentes, comandos de teste verificados, persistência/backup/restauração de estado, roteiros de incidente (circuit breaker, defasagem do oráculo/níveis de fallback, saque do fundo de seguro/haircut, forced exit, estado corrompido, recuperação de nonce queimado), regras de manuseio de chaves, sinais de monitoramento e a checklist de prontidão pré-mainnet pós-v1.0 |
+| [prototype/frost](prototype/frost) | Protótipo do oráculo de limiar da Fase 2: assinatura FROST (chaves por nível — normal 5-de-7 / estresse 6-de-7 / fallback 4-de-7), DKG por nível com camada de transporte/sessão (shares da rodada 2 criptografadas, coordenador sem poder descriptografá-las), coordenador de sessão de assinatura, evidência de preço da atestação v2 e atestação de resultado por nível (anúncios de nonce pré-financiamento, pontos adaptadores das CETs, registros duráveis de queima opt-in), tudo sobre canais autenticados em que cada assinante detém só a própria share, agora também sobre framing TCP por socket comprovado em loopback (prefixo de comprimento, prazos, fail-closed; não é transporte de produção) (221 testes, não auditado) |
+| [prototype/keeper](prototype/keeper) | Protótipo da política do keeper da Fase 2: política de atestação por nível de limiar, seleção do TWAP de estresse, verificações de auto-roll (96 testes) |
+| [prototype/engine](prototype/engine) | Motor emulado do rollup da Fase 2: saldos de SATD, séries de BULL2 negociáveis por vault, divisão de taxas com distribuição da taxa de estabilidade ao provedor de hedge pelo fee sink, fundo de seguro, haircuts, rolls, circuit breaker e o forced exit de 7 dias em centavos inteiros com registro de eventos auditável, além de uma ponte que sincroniza os registros de vault da Fase 1 para o motor, persistência durável de escritor único e intenções de usuário assinadas com proteção contra replay persistidas atomicamente com o ledger (150 testes, só emulação, sem implantação) |
 | [LICENSE](LICENSE) | MIT |
 | [CONTRIBUTING.md](CONTRIBUTING.md) | Como contribuir |
 | [SECURITY.md](SECURITY.md) | Como reportar vulnerabilidades |
+| [CHANGELOG.md](CHANGELOG.md) | Histórico de mudanças (em inglês): design, simulação, Signet e emulação local, por data |
 
 ## Decisões
 

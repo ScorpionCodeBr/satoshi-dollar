@@ -21,7 +21,8 @@ Companion docs: [README.md](README.md) (overview),
 oracle lag), [PHASE1_PLAN.md](PHASE1_PLAN.md) (WP1–WP7),
 [prototype/RUNBOOK.md](prototype/RUNBOOK.md) (step-by-step Phase 1
 acceptance procedure), [SECURITY.md](SECURITY.md) (vulnerability
-reporting).
+reporting), [CHANGELOG.md](CHANGELOG.md) (what landed when).
+`scripts/check_docs.py` verifies doc links and claimed test counts.
 
 Two operating principles run through everything below:
 
