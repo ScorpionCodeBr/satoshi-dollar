@@ -269,10 +269,26 @@ attestation: `s*G == R + e*P == T(m)` (spec §4.2/§5.3, tested).
   least threshold required, contributions bound to a session id
   hashing the old sharing and epoch (replay across epochs/tiers
   refused), new public parameters derivable from public data alone.
-  In-process message exchange like `dkg.py`; subshares must ride the
-  authenticated confidential channels on a real transport (next
-  slice), and old-share deletion is unprovable -- resharing only
-  bounds a per-epoch adversary.
+  Old-share deletion is unprovable -- resharing only bounds a
+  per-epoch adversary.
+- `reshare_transport.py` — resharing over the authenticated peer
+  channels (post-v1.0): each participant holds only its own old
+  share; a contribution frame carries the dealer's public delta
+  commitments plus exactly that recipient's subshare (own subshare
+  by local loopback, transcript holds commitments only), complaints
+  are broadcast evidence judged by the core with duplicate pairs
+  refused so one reveal never counts twice against the cap, and
+  derivation requires a transcript digest (session, all
+  commitments, disqualified/qualified sets) from every participant,
+  all equal -- an equivocating dealer, partial delivery, or an
+  unseen complaint makes digests disagree or never arrive and
+  nobody derives, old sharing in force. Sender identity is the
+  channel's handshake-derived peer id (claimed dealer/complainant/
+  sender must match), non-participants get no peer channel, every
+  message binds the session id, and contributions/complaints close
+  once a participant sends its digest. Full participation is
+  required to derive -- one offline participant stalls the epoch,
+  safely, since the old sharing stays valid.
 - `tests/test_frost.py` — unittest suite (thresholds and subsets,
   tier separation, forged 4-of-5 aggregate, tampered partial/share,
   swapped commitment, nonce-reuse refusal, deterministic vector,
@@ -429,6 +445,14 @@ attestation: `s*G == R + e*P == T(m)` (spec §4.2/§5.3, tested).
   dealer subset, second epoch, disqualification and false complaints,
   reveal-cap abort, too-few-qualified abort, replay/duplicate/
   non-participant refusals).
+- `tests/test_reshare_transport.py` — resharing-over-channels suite
+  (full 5-of-7 epoch deriving byte-identical shares/public
+  parameters to the in-process core and signing BIP340-verifiably,
+  bad-dealer complaint disqualifying over broadcast evidence,
+  equivocating dealer blocking derivation everywhere, outsider/
+  impersonation/misaddressed/wrong-session/replay refusals,
+  partial-transcript and missing-digest refusals, threshold-2
+  reveal-cap abort).
 
 Run: `python3 -m unittest discover -s prototype/frost/tests -v`
 (from the repo root; the pure-Python affine arithmetic is slow, so

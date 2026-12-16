@@ -14,7 +14,8 @@ replacement for a fresh DKG after a suspected threshold compromise:
 if ``threshold`` or more shares of one epoch may have leaked, the
 group secret itself must be assumed gone and only a new key helps.
 
-Protocol (in-process core; transport is a later slice):
+Protocol (in-process core; ``reshare_transport.py`` wires it over
+the authenticated channels):
 
 1. Each contributing dealer ``d`` picks a delta polynomial
    ``g_d(x) = sum_{j=1}^{t-1} b_{d,j} x^j``. The constant term is
@@ -66,7 +67,7 @@ sessions, so monotonicity across sessions is the operator's duty
 Honest limits: old-share deletion cannot be proven -- a participant
 who secretly keeps its old share keeps whatever it could do with it,
 which is why resharing only helps against adversaries bounded per
-epoch. There is no transport, persistence, or epoch scheduling here.
+epoch. Persistence and epoch scheduling live outside this module.
 Test design only. No mainnet keys, no real funds, no token.
 """
 
@@ -136,6 +137,9 @@ class ReshareContribution:
     what makes shifting the group secret structurally impossible.
     ``subshares`` maps recipient id to ``g(recipient_id)`` and is
     secret: on a transport each entry goes only to its recipient.
+    A public-only contribution (what a recipient may hold of another
+    dealer's contribution) carries ``subshares == ()``: commitments
+    only, no secret material.
     """
 
     dealer_id: int
@@ -262,6 +266,10 @@ class ReshareSession:
         return self._session
 
     @property
+    def epoch(self) -> int:
+        return self._epoch
+
+    @property
     def disqualified(self) -> tuple:
         return tuple(sorted(self._disqualified))
 
@@ -316,11 +324,32 @@ class ReshareSession:
             )
         for encoded in contribution.delta_commitments:
             frost._decode_point(encoded, "delta commitment")
-        if tuple(i for i, _ in contribution.subshares) != tuple(
-            self._public.participant_ids
-        ):
-            raise FrostError("subshares must cover exactly the participants")
+        if contribution.subshares and tuple(
+            i for i, _ in contribution.subshares
+        ) != tuple(self._public.participant_ids):
+            raise FrostError(
+                "subshares must cover exactly the participants, or be "
+                "empty for a public-only contribution"
+            )
         self._contributions[contribution.dealer_id] = contribution
+
+    def add_public_contribution(
+        self, dealer_id: int, session: bytes, delta_commitments
+    ) -> None:
+        """Accept only a dealer's public delta commitments.
+
+        This is the form a transport recipient holds: the commitments
+        are broadcast data, while each subshare travels confidentially
+        to its one recipient and never enters the shared transcript.
+        """
+        self.add_contribution(
+            ReshareContribution(
+                dealer_id=dealer_id,
+                session=session,
+                delta_commitments=tuple(delta_commitments),
+                subshares=(),
+            )
+        )
 
     def complain(
         self, dealer_id: int, recipient_id: int, revealed_value

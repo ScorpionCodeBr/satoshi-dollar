@@ -6,6 +6,21 @@ contract exists, and no real funds have ever been involved. Dates
 are commit dates; details live in the linked documents and in git
 history.
 
+## 2026-12-16 — Post-v1.0 hardening: resharing over authenticated channels
+
+- `prototype/frost/reshare_transport.py`: the resharing core wired
+  over the authenticated peer channels -- each participant holds
+  only its own old share, contribution frames carry public delta
+  commitments plus exactly that recipient's subshare (transcript
+  holds commitments only), complaints are broadcast evidence with
+  duplicate pairs refused, and derivation requires every
+  participant's transcript digest to agree, so an equivocating
+  dealer or partial delivery fails closed with the old sharing in
+  force. 12 new tests (frost suite 249), deriving byte-identical
+  shares/public parameters to the in-process core. Full
+  participation is required to derive; old-share deletion remains
+  unprovable.
+
 ## 2026-12-16 — Post-v1.0 hardening: proactive share resharing
 
 - `prototype/frost/reshare.py`: in-process proactive resharing core
