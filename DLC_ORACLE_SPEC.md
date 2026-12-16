@@ -631,7 +631,11 @@ witnesses; that the oracle attested the CET's step remains the
   connect-created connection -- fresh handshake to the same
   pinned peer, nothing resent automatically, no
   automatic/background reconnection, backoff, pooling, or
-  session resumption) is deployment work, as are
+  session resumption; heartbeat only as a manual `ping()`
+  primitive -- authenticated ping/pong, the peer must be
+  servicing `receive_message()` / `ping()` to pong, no
+  automatic/background heartbeat, no liveness guarantee) is
+  deployment work, as are
   identity-key provisioning and revocation (rotation
   certificates signed by both keys are adopted by endpoints only
   between sessions and, with the durable roster-state store and
@@ -891,8 +895,11 @@ network deployment -- no TLS/Noise, reconnection only as a
 manual `reconnect()` of a closed connect-created connection
 (fresh handshake to the same pinned peer, nothing resent
 automatically; no automatic/background reconnection, backoff,
-pooling, or session resumption/replay), retransmission only
-as a manual last-frame
+pooling, or session resumption/replay), heartbeat only as a
+manual `ping()` primitive (authenticated ping/pong, the peer
+must be servicing `receive_message()` / `ping()` to pong; no
+automatic/background heartbeat, no liveness guarantee),
+retransmission only as a manual last-frame
 primitive (`resend_last_frame()`; no ACK/NACK protocol, no
 automatic retransmission, no multi-frame buffer); custom unaudited
 composition; identity provisioning/revocation and agreement on
@@ -1005,8 +1012,12 @@ only -- no TLS/Noise, reconnection only as a manual
 `reconnect()` of a closed connect-created connection (fresh
 handshake to the same pinned peer, nothing resent
 automatically; no automatic/background reconnection, backoff,
-pooling, or session resumption/replay), retransmission only
-as a manual last-frame primitive (`resend_last_frame()`; no
+pooling, or session resumption/replay), heartbeat only as a
+manual `ping()` primitive (authenticated ping/pong, the peer
+must be servicing `receive_message()` / `ping()` to pong; no
+automatic/background heartbeat, no liveness guarantee),
+retransmission only as a manual last-frame primitive
+(`resend_last_frame()`; no
 ACK/NACK protocol, no automatic retransmission, no
 multi-frame buffer),
 custom unaudited composition, identity

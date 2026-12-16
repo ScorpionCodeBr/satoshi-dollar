@@ -116,8 +116,9 @@ connection teardown -- is exercised instead of emulated:
   deterministic handshake material (``context_id`` /
   ``ephemeral_secret`` / ``aux_rand`` are not retained). Nothing
   carries over: the retained last frame, retransmission and
-  junk-frame counters, and rate-limit window history all start
-  empty, and nothing is automatically resent -- the application
+  junk-frame counters, rate-limit window history, and heartbeat
+  buffer/counters/sequence all start empty, and nothing is
+  automatically resent -- the application
   decides what to send on the new session, and whether a message
   sent just before the failure was delivered is ambiguous
   (at-most-once vs at-least-once is the application's problem).
@@ -127,6 +128,33 @@ connection teardown -- is exercised instead of emulated:
   reconnect (peer down, handshake failure) raises
   ``SocketTransportError``, leaves no half-open socket, keeps
   the old connection closed, and may simply be retried.
+- **Manual application-level heartbeat.** ``ping()`` sends an
+  authenticated heartbeat ping over the established channel and
+  waits, under one overall deadline, for the matching pong,
+  returning the elapsed seconds. Heartbeat plaintexts carry a
+  reserved prefix that ``send_message`` refuses, so application
+  plaintext can never be mistaken for one. A peer servicing
+  ``receive_message()`` (or itself inside ``ping()``, so
+  simultaneous pings cross and both complete) answers a ping
+  with a pong automatically and keeps waiting; an unsolicited
+  or stale pong is consumed silently, and a malformed heartbeat
+  (reserved prefix, bad kind/length) is fail-closed. Authenticated
+  application messages that arrive while ``ping()`` waits are
+  buffered FIFO and returned by the next ``receive_message()``
+  calls, in order, before any further network read; ``close()``
+  drops the buffer. Heartbeat frames are authenticated accepted
+  frames, so they reset the rejected-frame streak like any other
+  accepted frame, and a ping becomes the retained last frame,
+  like any other sent frame. This is a manual primitive only:
+  no automatic or background heartbeat and no liveness
+  guarantee -- the peer must be in ``receive_message()`` /
+  ``ping()`` to pong, so a busy-but-alive peer can false-positive
+  a timeout, and a failed ping closes the connection (the
+  caller picks the timeout). ``ping()`` must only be used while
+  the peer is servicing ``receive_message()`` / ``ping()``, never
+  mid-adapter-round: the ``receive_frame()`` / ``send_frame()``
+  adapter path is unfiltered, so an adapter would see the
+  heartbeat plaintext and reject it as malformed protocol.
 
 API shape: ``listen(address)`` returns a ``SocketListener`` whose
 ``accept(endpoint)`` runs the responder side of the full mutual
@@ -134,7 +162,8 @@ handshake on the next connection; ``connect(address, endpoint,
 peer_id)`` runs the initiator side. Both return a
 ``SocketConnection`` wrapping the established channel, with
 ``send_message`` / ``receive_message`` for plaintext (encrypted and
-authenticated by the channel), ``send_frame`` / ``receive_frame``
+authenticated by the channel), ``ping`` for the manual heartbeat
+above, ``send_frame`` / ``receive_frame``
 for callers that already hold authenticated frames, and
 ``resend_last_frame`` for manual retransmission of the exact bytes
 of the last frame sent -- the
@@ -164,13 +193,20 @@ and restarted sequences, nothing is resent automatically, and
 delivery of anything sent before the failure stays ambiguous
 for the application to resolve. Keepalive is the opt-in above
 only: off by
-default, kernel probes only (no application-level heartbeat, so a
-live kernel with a wedged peer process still looks alive), tuning
+default, kernel probes only (a live kernel with a wedged peer
+process still looks alive to keepalive), tuning
 only where the platform exposes ``TCP_KEEPIDLE`` /
 ``TCP_KEEPINTVL`` / ``TCP_KEEPCNT``, and a dead peer is detected
 only after idle + interval x probe_count, at which point the next
 read/write fails closed as usual -- keepalive neither reconnects
-nor replays anything. Retransmission is a manual,
+nor replays anything. Heartbeat is the manual ``ping()``
+primitive above only: no automatic or background heartbeat, no
+liveness guarantee (the peer must be servicing
+``receive_message()`` / ``ping()`` to pong, so a busy-but-alive
+peer can false-positive a timeout), a failed ping closes the
+connection, and it must not be used mid-adapter-round, where the
+unfiltered adapter path would reject the heartbeat plaintext as
+malformed protocol. Retransmission is a manual,
 last-frame-only primitive: ``SocketConnection`` retains an
 immutable copy of the last frame successfully handed to the
 socket (via ``send_frame``, so ``send_message`` is covered) and
@@ -211,6 +247,7 @@ from __future__ import annotations
 import math
 import socket
 import time
+from collections import deque
 
 import auth_transport
 from auth_transport import (
@@ -249,6 +286,16 @@ MAX_WIRE_FRAME_BYTES = 17 + auth_transport.MAX_PLAINTEXT_BYTES + 32
 DEFAULT_TIMEOUT_SECONDS = 10.0
 
 _RECV_CHUNK_BYTES = 65_536
+
+#: Reserved plaintext prefix for application-level heartbeat
+#: frames: prefix + b"ping"/b"pong" + an 8-byte big-endian
+#: per-connection sequence. ``send_message`` refuses plaintext
+#: starting with this prefix, so application plaintext can never
+#: be mistaken for a heartbeat. Not exported: callers use
+#: ``SocketConnection.ping`` and never build these by hand.
+_HEARTBEAT_PREFIX = b"\x00SATD-HEARTBEAT-v1\x00"
+_HEARTBEAT_KINDS = (b"ping", b"pong")
+_HEARTBEAT_PAYLOAD_BYTES = len(_HEARTBEAT_PREFIX) + 4 + 8
 
 
 class SocketTransportError(AuthTransportError):
@@ -571,8 +618,12 @@ def write_framed(sock, payload, timeout=DEFAULT_TIMEOUT_SECONDS):
     """
     _check_socket_like(sock)
     timeout = _check_timeout(timeout)
-    _write_all(sock, encode_frame(payload), _deadline(timeout),
-               "framed write")
+    _write_framed_before(sock, payload, _deadline(timeout))
+
+
+def _write_framed_before(sock, payload, deadline):
+    """``write_framed`` against an existing overall deadline."""
+    _write_all(sock, encode_frame(payload), deadline, "framed write")
 
 
 def read_framed(sock, timeout=DEFAULT_TIMEOUT_SECONDS):
@@ -586,7 +637,11 @@ def read_framed(sock, timeout=DEFAULT_TIMEOUT_SECONDS):
     """
     _check_socket_like(sock)
     timeout = _check_timeout(timeout)
-    deadline = _deadline(timeout)
+    return _read_framed_before(sock, _deadline(timeout))
+
+
+def _read_framed_before(sock, deadline):
+    """``read_framed`` against an existing overall deadline."""
     prefix = _read_exactly(sock, LENGTH_PREFIX_BYTES, deadline,
                            "framed read")
     length = int.from_bytes(prefix, "big")
@@ -699,6 +754,18 @@ class SocketConnection:
         # close(). The counter counts successful resends only.
         self._last_frame = None
         self._last_frame_retransmissions = 0
+        # Manual heartbeat state: the next ping sequence (starts
+        # at 1, increments per ping, modulo 2^64), the read-only
+        # counters, and the FIFO of authenticated application
+        # messages that arrived while ping() waited for its pong
+        # (returned by receive_message() before any network read;
+        # dropped by close()). A reconnected connection is a new
+        # object, so none of this carries over.
+        self._heartbeat_next_sequence = 1
+        self._heartbeat_pings_sent = 0
+        self._heartbeat_pongs_sent = 0
+        self._heartbeat_pongs_received = 0
+        self._buffered_messages = deque()
         # Dial target remembered by connect() for manual
         # reconnect(): (address, endpoint, peer_id), or None for
         # accepted / directly constructed connections. The
@@ -809,6 +876,26 @@ class SocketConnection:
         return self._last_frame_retransmissions
 
     @property
+    def heartbeat_pings_sent(self):
+        """Heartbeat pings successfully sent by ``ping()``."""
+        return self._heartbeat_pings_sent
+
+    @property
+    def heartbeat_pongs_sent(self):
+        """Heartbeat pongs sent automatically answering a ping."""
+        return self._heartbeat_pongs_sent
+
+    @property
+    def heartbeat_pongs_received(self):
+        """Matching pongs that completed a ``ping()``.
+
+        Only the pong whose sequence matches the outstanding
+        ping counts; unsolicited, stale, or non-matching pongs
+        are consumed silently and do not count.
+        """
+        return self._heartbeat_pongs_received
+
+    @property
     def timeout(self):
         """Deadline in seconds for each framed read/write."""
         return self._timeout
@@ -828,10 +915,12 @@ class SocketConnection:
         """Close the socket and the channel; idempotent.
 
         Drops the retained last-frame bytes (``has_last_frame`` is
-        ``False`` afterwards); the retransmission counter may
-        persist.
+        ``False`` afterwards) and any application messages
+        buffered while ``ping()`` waited; the retransmission and
+        heartbeat counters may persist.
         """
         self._last_frame = None
+        self._buffered_messages.clear()
         if self._closed:
             return
         self._closed = True
@@ -858,8 +947,11 @@ class SocketConnection:
         sessions applies to the fresh handshake).
 
         No replay: the retained last frame, retransmission and
-        junk-frame counters, and rate-limit window history do not
-        carry over, and nothing is automatically resent. The
+        junk-frame counters, rate-limit window history, and
+        heartbeat buffer/counters/sequence do not carry over --
+        the new connection starts with an empty buffer, zeroed
+        counters, and ping sequence 1 -- and nothing is
+        automatically resent. The
         application decides what to send on the new session;
         whether a message sent just before the failure was
         delivered is ambiguous, so at-most-once vs at-least-once
@@ -937,10 +1029,21 @@ class SocketConnection:
         buffer).
         """
         self._require_open()
+        self._send_frame_before(frame, _deadline(self._timeout))
+
+    def _send_frame_before(self, frame, deadline):
+        """``send_frame`` against an existing overall deadline.
+
+        Same semantics: a locally invalid frame raises before
+        anything is sent, leaving the connection and the retained
+        last frame untouched; a socket/framing failure (including
+        the deadline expiring) closes the connection; on success
+        the frame becomes the retained last frame.
+        """
         encode_frame(frame)  # local validation only; bytes discarded
         payload = bytes(frame)
         try:
-            write_framed(self._sock, payload, timeout=self._timeout)
+            _write_framed_before(self._sock, payload, deadline)
         except SocketTransportError:
             self.close()
             raise
@@ -992,11 +1095,20 @@ class SocketConnection:
         For adapter callers feeding ``receive_frame(channel, frame)``
         on their side. A socket/framing failure closes the
         connection; frame authentication is the adapter/channel's
-        check on the returned bytes.
+        check on the returned bytes. No filtering happens here:
+        a heartbeat frame from a peer ``ping()`` would surface as
+        heartbeat plaintext on the adapter's channel and be
+        rejected there as malformed protocol, so ``ping()`` must
+        only be used while the peer is servicing
+        ``receive_message()`` / ``ping()``, never mid-adapter-round.
         """
         self._require_open()
+        return self._receive_frame_before(_deadline(self._timeout))
+
+    def _receive_frame_before(self, deadline):
+        """``receive_frame`` against an existing overall deadline."""
         try:
-            return read_framed(self._sock, timeout=self._timeout)
+            return _read_framed_before(self._sock, deadline)
         except SocketTransportError:
             self.close()
             raise
@@ -1007,11 +1119,23 @@ class SocketConnection:
         A locally invalid plaintext (not bytes, or over the channel
         maximum) raises ``AuthTransportError`` before anything is
         sent and leaves the connection and sequence state untouched.
-        A socket/framing failure closes the connection. On success
-        the encrypted frame becomes the retained last frame for
-        ``resend_last_frame()``.
+        Plaintext starting with the reserved heartbeat prefix is
+        refused with ``SocketTransportError`` before the channel is
+        touched, likewise leaving the connection, the sequence
+        state, and the retained last frame undisturbed, so
+        application plaintext can never be mistaken for a
+        heartbeat. A socket/framing failure closes the connection.
+        On success the encrypted frame becomes the retained last
+        frame for ``resend_last_frame()``.
         """
         self._require_open()
+        if isinstance(plaintext, (bytes, bytearray)) \
+                and bytes(plaintext).startswith(_HEARTBEAT_PREFIX):
+            raise SocketTransportError(
+                "plaintext starts with the reserved heartbeat "
+                "prefix; refusing to send it as an application "
+                "message"
+            )
         frame = self._channel.send(plaintext)
         self.send_frame(frame)
 
@@ -1124,8 +1248,179 @@ class SocketConnection:
             self._prune_rejected_frame_timestamps(self._now())
         return 0
 
+    def _send_heartbeat(self, kind, sequence, deadline):
+        """Send one heartbeat frame before ``deadline``.
+
+        Goes through ``channel.send`` plus the ``send_frame``
+        path, so the heartbeat is authenticated like any other
+        frame and becomes the retained last frame. The matching
+        counter increments only once the frame has been handed
+        to the socket; a socket/framing failure closes the
+        connection, as in ``send_frame``.
+        """
+        payload = _HEARTBEAT_PREFIX + kind \
+            + sequence.to_bytes(8, "big")
+        frame = self._channel.send(payload)
+        self._send_frame_before(frame, deadline)
+        if kind == b"ping":
+            self._heartbeat_pings_sent += 1
+        else:
+            self._heartbeat_pongs_sent += 1
+
+    def _parse_heartbeat(self, plaintext):
+        """Classify one accepted plaintext.
+
+        Returns ``None`` for an application message, or
+        ``(kind, sequence)`` for a well-formed heartbeat. A
+        plaintext carrying the reserved prefix but a bad kind or
+        length is malformed heartbeat: fail-closed, the
+        connection is closed and ``SocketTransportError`` raised
+        -- an authenticated peer sending one is broken or
+        hostile, and there is no safe resynchronization.
+        """
+        if not plaintext.startswith(_HEARTBEAT_PREFIX):
+            return None
+        kind = plaintext[len(_HEARTBEAT_PREFIX):
+                         len(_HEARTBEAT_PREFIX) + 4]
+        if len(plaintext) != _HEARTBEAT_PAYLOAD_BYTES \
+                or kind not in _HEARTBEAT_KINDS:
+            self.close()
+            raise SocketTransportError(
+                "malformed heartbeat frame (reserved prefix with "
+                "bad kind or length); connection closed"
+            )
+        sequence = int.from_bytes(plaintext[-8:], "big")
+        return kind, sequence
+
+    def _receive_plaintext_before(self, deadline):
+        """Receive and authenticate one frame before ``deadline``.
+
+        Returns the plaintext (application or heartbeat). A
+        rejected frame is reported via ``record_frame_rejected``
+        (an exhausted junk-frame limit closes the connection and
+        raises ``SocketTransportError`` chained from the
+        ``FrameRejected``) and otherwise re-raised as
+        ``FrameRejected`` with the connection undisturbed; an
+        accepted frame -- heartbeat frames included, they are
+        authenticated accepted frames -- resets the streak via
+        ``record_frame_accepted``. A socket/framing failure
+        closes the connection.
+        """
+        frame = self._receive_frame_before(deadline)
+        try:
+            plaintext = self._channel.receive(frame)
+        except FrameRejected as rejected:
+            try:
+                self.record_frame_rejected()
+            except SocketTransportError as exhausted:
+                raise exhausted from rejected
+            raise
+        self.record_frame_accepted()
+        return plaintext
+
+    def ping(self, timeout=None):
+        """Manual application-level heartbeat; return elapsed seconds.
+
+        Sends an authenticated heartbeat ping (reserved prefix,
+        per-connection sequence starting at 1 and incrementing
+        per ping, modulo 2^64) and waits for the matching pong
+        under one overall deadline covering the send and the
+        wait: ``timeout`` seconds, or this connection's
+        ``timeout`` when ``timeout`` is ``None``. An invalid
+        explicit ``timeout`` raises before anything is sent,
+        leaving the connection undisturbed; a closed connection
+        raises. While waiting, authenticated application
+        messages arriving before the pong are buffered FIFO and
+        returned by the next ``receive_message()`` calls, in
+        order, without network reads; a ping from the peer
+        (simultaneous ping) is answered with a pong
+        automatically and waiting continues; a pong with a
+        non-matching sequence is consumed and ignored (it does
+        not count toward ``heartbeat_pongs_received``, which
+        counts only the matching pong completing a ping); a
+        rejected frame is reported via ``record_frame_rejected``
+        -- an exhausted junk-frame limit closes the connection
+        and raises, chained -- and otherwise waiting continues
+        until the deadline. A malformed heartbeat, a
+        socket/framing failure, or deadline expiry (``heartbeat
+        ping timed out``) closes the connection and raises
+        ``SocketTransportError``. The ping becomes the retained
+        last frame, like any other sent frame.
+
+        Honest limits: manual primitive only -- no automatic or
+        background heartbeat and no liveness guarantee. The peer
+        must be servicing ``receive_message()`` / ``ping()`` to
+        pong, so a busy-but-alive peer can false-positive a
+        timeout, and a failed ping closes the connection; the
+        caller picks the timeout. Only use ``ping()`` while the
+        peer is in ``receive_message()`` / ``ping()``, never
+        mid-adapter-round: the ``receive_frame()`` /
+        ``send_frame()`` adapter path is unfiltered, so an
+        adapter would see the heartbeat plaintext and reject it
+        as malformed protocol. Still loopback-proven prototype
+        framing, no TLS/Noise -- not production transport.
+        """
+        self._require_open()
+        if timeout is None:
+            timeout = self._timeout
+        else:
+            timeout = _check_timeout(timeout)
+        start = time.monotonic()
+        deadline = start + timeout
+        sequence = self._heartbeat_next_sequence
+        try:
+            self._send_heartbeat(b"ping", sequence, deadline)
+            self._heartbeat_next_sequence = \
+                (sequence + 1) % (1 << 64)
+            while True:
+                if time.monotonic() >= deadline:
+                    self.close()
+                    raise SocketTransportError(
+                        "heartbeat ping timed out; connection closed"
+                    )
+                try:
+                    plaintext = self._receive_plaintext_before(
+                        deadline
+                    )
+                except FrameRejected:
+                    continue
+                heartbeat = self._parse_heartbeat(plaintext)
+                if heartbeat is None:
+                    self._buffered_messages.append(plaintext)
+                    continue
+                kind, peer_sequence = heartbeat
+                if kind == b"ping":
+                    self._send_heartbeat(
+                        b"pong", peer_sequence, deadline
+                    )
+                    continue
+                if peer_sequence == sequence:
+                    self._heartbeat_pongs_received += 1
+                    return time.monotonic() - start
+                # Non-matching pong: consumed, ignored, uncounted.
+        except SocketTransportError as exc:
+            if str(exc).endswith("timed out") \
+                    and "heartbeat ping timed out" not in str(exc):
+                raise SocketTransportError(
+                    "heartbeat ping timed out; connection closed"
+                ) from exc
+            raise
+
     def receive_message(self):
         """Receive, verify, and decrypt one plaintext message.
+
+        Application messages buffered while ``ping()`` waited
+        for its pong are returned first, FIFO, without network
+        reads. Otherwise frames are read under one overall
+        deadline of this connection's ``timeout`` for the whole
+        call (each frame gets only the remaining time): a
+        heartbeat ping from the peer is answered with a pong
+        automatically and waiting continues, an unsolicited or
+        stale pong is consumed silently and waiting continues,
+        and a malformed heartbeat closes the connection and
+        raises ``SocketTransportError``. Heartbeat frames are
+        authenticated accepted frames, so they reset the
+        rejected-frame streak like any other accepted frame.
 
         A tampered/replayed/reordered frame raises ``FrameRejected``
         and leaves the connection and sequence state undisturbed, so
@@ -1139,20 +1434,22 @@ class SocketConnection:
         ``FrameRejected``. An accepted frame resets the
         rejected-frame streak but not the window history. A
         socket/framing failure (EOF, truncation, oversized
-        length, timeout) closes the
-        connection.
+        length, deadline expiry) closes the connection.
         """
-        frame = self.receive_frame()
-        try:
-            plaintext = self._channel.receive(frame)
-        except FrameRejected as rejected:
-            try:
-                self.record_frame_rejected()
-            except SocketTransportError as exhausted:
-                raise exhausted from rejected
-            raise
-        self.record_frame_accepted()
-        return plaintext
+        self._require_open()
+        if self._buffered_messages:
+            return self._buffered_messages.popleft()
+        deadline = _deadline(self._timeout)
+        while True:
+            plaintext = self._receive_plaintext_before(deadline)
+            heartbeat = self._parse_heartbeat(plaintext)
+            if heartbeat is None:
+                return plaintext
+            kind, sequence = heartbeat
+            if kind == b"ping":
+                self._send_heartbeat(b"pong", sequence, deadline)
+            # A pong here is unsolicited/stale: consume silently
+            # and keep waiting under the same overall deadline.
 
 
 def connect_socket(address, timeout=DEFAULT_TIMEOUT_SECONDS):

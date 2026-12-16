@@ -318,10 +318,22 @@ attestation: `s*G == R + e*P == T(m)` (spec §4.2/§5.3, tested).
   refused during validation where it does not, never silently
   downgraded; default off, listener default inherited by
   `accept` with explicit override including `False` for off,
-  kernel probes only with no application-level heartbeat, and a
+  kernel probes only, and a
   dead peer surfaces only after idle + interval x probe_count
   as a fail-closed socket error; keepalive itself neither
-  reconnects nor replays anything),
+  reconnects nor replays anything), heartbeat only as a manual
+  primitive (`ping()` sends an authenticated ping over the
+  channel and waits under one overall deadline for the matching
+  pong, auto-ponged by a peer servicing `receive_message()` /
+  `ping()` -- simultaneous pings cross and both complete --
+  with application messages arriving during the ping buffered
+  FIFO for the next `receive_message()` and the reserved
+  heartbeat prefix refused by `send_message`; no
+  automatic/background heartbeat, no liveness guarantee, a
+  busy-but-alive peer can false-positive a timeout and a failed
+  ping closes the connection; never mid-adapter-round, where
+  the unfiltered adapter path would reject the heartbeat
+  plaintext as malformed protocol),
   retransmission only as a manual last-frame primitive
   (`SocketConnection` retains an immutable copy of the last
   frame successfully handed to the socket, `send_message`
@@ -947,9 +959,15 @@ tests; the defaults are secure randomness.
   `(idle_seconds, interval_seconds, probe_count)` tuple where
   the platform exposes `TCP_KEEPIDLE`/`TCP_KEEPINTVL`/
   `TCP_KEEPCNT`, refused rather than silently downgraded where
-  it does not; default off, kernel probes only, no
-  application-level heartbeat, dead-peer detection only after
-  idle + interval x probe_count),
+  it does not; default off, kernel probes only, dead-peer
+  detection only after idle + interval x probe_count),
+  heartbeat only as a manual primitive (`ping()`: authenticated
+  ping/pong under one overall deadline, auto-ponged by a peer
+  servicing `receive_message()` / `ping()`, application
+  messages arriving during the ping buffered FIFO; no
+  automatic/background heartbeat, no liveness guarantee, a
+  busy-but-alive peer can false-positive a timeout and a failed
+  ping closes the connection; never mid-adapter-round),
   retransmission only as a manual last-frame primitive
   (`resend_last_frame()` rewrites the exact bytes of the last
   frame sent, retained immutably by `SocketConnection` and

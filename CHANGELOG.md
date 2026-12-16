@@ -6,6 +6,40 @@ contract exists, and no real funds have ever been involved. Dates
 are commit dates; details live in the linked documents and in git
 history.
 
+## 2026-12-16 — Post-v1.0 hardening: manual application-level heartbeat ping/pong
+
+- The socket transport recorded "no application-level
+  heartbeat" as an honest limit: keepalive's kernel probes
+  cannot tell a live peer process from a wedged one.
+  `SocketConnection.ping()` now sends an authenticated
+  heartbeat ping over the established channel (reserved
+  plaintext prefix that `send_message` refuses, per-connection
+  sequence starting at 1) and waits under one overall deadline
+  for the matching pong, returning the elapsed seconds. A peer
+  servicing `receive_message()` -- or itself inside `ping()`,
+  so simultaneous pings cross and both complete -- answers
+  with a pong automatically and keeps waiting; application
+  messages arriving during a ping are buffered FIFO for the
+  next `receive_message()`, non-matching pongs are consumed
+  and ignored, rejected frames count toward the junk-frame
+  limits as usual, and a malformed heartbeat is fail-closed.
+  Read-only counters (`heartbeat_pings_sent`,
+  `heartbeat_pongs_sent`, `heartbeat_pongs_received` --
+  matching pongs only) report the traffic; `close()` drops
+  the buffer, and a reconnected connection starts with an
+  empty buffer, zeroed counters, and sequence 1. Honest
+  limits, recorded not claimed: manual primitive only -- no
+  automatic or background heartbeat, no liveness guarantee
+  (the peer must be in `receive_message()` / `ping()` to
+  pong, so a busy-but-alive peer can false-positive a
+  timeout, and a failed ping closes the connection; the
+  caller picks the timeout); `ping()` must not be used
+  mid-adapter-round, where the unfiltered
+  `receive_frame()` / `send_frame()` path would reject the
+  heartbeat plaintext as malformed protocol; still
+  loopback-only, no TLS/Noise -- not production transport.
+  4 new tests (frost suite 418).
+
 ## 2026-12-16 — Post-v1.0 hardening: manual socket reconnection
 
 - The socket transport recorded "no reconnection" as an honest

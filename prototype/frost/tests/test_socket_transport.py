@@ -9,7 +9,9 @@ over partial/coalesced segments, deadlines, fail-closed teardown,
 impersonation/wrong-roster refusal, tamper/replay rejection through
 a byte-flipping proxy, the manual last-frame retransmission
 primitive (``resend_last_frame``), manual reconnection of a
-closed ``connect``-created connection (``reconnect``), the opt-in
+closed ``connect``-created connection (``reconnect``), the manual
+application-level heartbeat ping/pong primitive (``ping``), the
+opt-in
 consecutive-rejected-frame
 (junk-frame) budget and sliding time-window junk-frame rate
 limit, the opt-in TCP keepalive, a full normal 5-of-7 signing
@@ -2661,6 +2663,121 @@ class ReconnectionTests(SocketFixture):
         self.assertEqual(new_client.peer_id, 0)
         new_client.send_message(b"genuine again")
         self.assertEqual(new_server.receive_message(), b"genuine again")
+
+
+class HeartbeatTests(SocketFixture):
+    """Manual application-level heartbeat ping/pong (``ping``)."""
+
+    def test_ping_pong_round_trip_and_simultaneous_ping(self):
+        client, server = self.establish_pair()
+
+        # Server servicing receive_message() auto-pongs and keeps
+        # waiting for the application message.
+        thread, box = in_thread(server.receive_message)
+        elapsed = client.ping()
+        self.assertGreaterEqual(elapsed, 0.0)
+        self.assertEqual(client.heartbeat_pings_sent, 1)
+        self.assertEqual(client.heartbeat_pongs_received, 1)
+        self.assertEqual(client.heartbeat_pongs_sent, 0)
+        self.assertTrue(client.has_last_frame)
+        client.send_message(b"after ping")
+        self.join_thread(thread, box)
+        self.assertNotIn("error", box, repr(box.get("error")))
+        self.assertEqual(box["result"], b"after ping")
+        self.assertEqual(server.heartbeat_pongs_sent, 1)
+        self.assertEqual(server.heartbeat_pings_sent, 0)
+
+        # Simultaneous pings cross: each side auto-pongs the
+        # other's ping while waiting for its own matching pong.
+        thread, box = in_thread(
+            lambda: server.ping(timeout=HANDSHAKE_TIMEOUT)
+        )
+        elapsed = client.ping(timeout=HANDSHAKE_TIMEOUT)
+        self.assertGreaterEqual(elapsed, 0.0)
+        self.join_thread(thread, box)
+        self.assertNotIn("error", box, repr(box.get("error")))
+        self.assertGreaterEqual(box["result"], 0.0)
+        self.assertEqual(client.heartbeat_pings_sent, 2)
+        self.assertEqual(client.heartbeat_pongs_sent, 1)
+        self.assertEqual(client.heartbeat_pongs_received, 2)
+        self.assertEqual(server.heartbeat_pings_sent, 1)
+        self.assertEqual(server.heartbeat_pongs_sent, 2)
+        self.assertEqual(server.heartbeat_pongs_received, 1)
+
+        # Application traffic is undisturbed afterwards.
+        server.send_message(b"still alive")
+        self.assertEqual(client.receive_message(), b"still alive")
+
+    def test_app_message_during_ping_buffered_fifo(self):
+        client, server = self.establish_pair()
+
+        # The server's application message is already in flight
+        # when the client pings; the server then services
+        # receive_message() so it auto-pongs.
+        server.send_message(b"first")
+        thread, box = in_thread(server.receive_message)
+        elapsed = client.ping(timeout=HANDSHAKE_TIMEOUT)
+        self.assertGreaterEqual(elapsed, 0.0)
+        self.assertEqual(client.heartbeat_pongs_received, 1)
+
+        # The message that arrived during the ping is returned
+        # from the buffer, in order, before any network read.
+        self.assertEqual(client.receive_message(), b"first")
+
+        # A message sent after the ping is received normally.
+        client.send_message(b"ack")
+        self.join_thread(thread, box)
+        self.assertNotIn("error", box, repr(box.get("error")))
+        self.assertEqual(box["result"], b"ack")
+        server.send_message(b"second")
+        self.assertEqual(client.receive_message(), b"second")
+
+    def test_ping_validation_and_wedged_peer_timeout(self):
+        client, server = self.establish_pair()
+
+        # Invalid timeouts are refused before anything is sent,
+        # leaving the connection open and undisturbed.
+        for bad_timeout in (0, -1, "x", True):
+            with self.assertRaises(SocketTransportError):
+                client.ping(timeout=bad_timeout)
+            self.assertFalse(client.closed)
+        self.assertEqual(client.heartbeat_pings_sent, 0)
+        self.assertFalse(client.has_last_frame)
+
+        # A peer that accepted but never reads never pongs: the
+        # ping times out under its overall deadline and the
+        # connection is closed fail-closed.
+        with self.assertRaises(SocketTransportError) as caught:
+            client.ping(timeout=0.5)
+        self.assertIn("heartbeat ping timed out",
+                      str(caught.exception))
+        self.assertTrue(client.closed)
+        with self.assertRaises(SocketTransportError):
+            client.ping(timeout=0.5)
+        server.close()
+
+    def test_reserved_prefix_refused_and_malformed_heartbeat(self):
+        client, server = self.establish_pair()
+        prefix = socket_transport._HEARTBEAT_PREFIX
+
+        # Application plaintext may not use the reserved prefix;
+        # the refusal leaves connection and sequence undisturbed.
+        with self.assertRaises(SocketTransportError):
+            client.send_message(prefix + b"hello")
+        self.assertFalse(client.closed)
+        self.assertFalse(client.has_last_frame)
+        client.send_message(b"normal message")
+        self.assertEqual(server.receive_message(), b"normal message")
+
+        # A malformed heartbeat injected through the channel is
+        # fail-closed on the receiving side.
+        frame = server.channel.send(prefix + b"junk")
+        server.send_frame(frame)
+        with self.assertRaises(SocketTransportError) as caught:
+            client.receive_message()
+        self.assertIn("malformed heartbeat", str(caught.exception))
+        self.assertTrue(client.closed)
+        server.close()
 
 
 if __name__ == "__main__":
