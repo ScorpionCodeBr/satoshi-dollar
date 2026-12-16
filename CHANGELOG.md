@@ -6,6 +6,42 @@ contract exists, and no real funds have ever been involved. Dates
 are commit dates; details live in the linked documents and in git
 history.
 
+## 2026-12-16 — Post-v1.0 hardening: bounded reconnect with backoff
+
+- The socket transport recorded "no automatic/background
+  reconnection, backoff, or retry loop" as an honest limit: a
+  caller whose peer was briefly down had to hand-roll retries
+  around `reconnect()`. A closed `connect`-created connection
+  now also offers the opt-in, bounded, caller-driven
+  `reconnect_with_backoff(max_attempts=5,
+  initial_delay_seconds=0.5, max_delay_seconds=30.0,
+  backoff_multiplier=2.0)`: it retries that same manual
+  `reconnect()` -- each attempt a full fresh dial and fresh
+  mutual handshake still pinning the same `peer_id`, so an
+  impersonator just fails the pinned handshake on every
+  attempt, fail-closed -- sleeping between attempts on a
+  deterministic exponential schedule (initial delay,
+  multiplied after each failure, capped at the maximum; no
+  jitter, first attempt immediate, no sleep after the last).
+  Parameters are strictly validated before any socket is
+  touched (`max_attempts` a positive integer no larger than
+  the exported `MAX_RECONNECT_ATTEMPTS` bound of 100, delays
+  finite and non-negative with initial no larger than the
+  cap, multiplier finite and at least 1, bools refused), and a
+  still-open connection or one with no dial target is refused
+  undisturbed, exactly as `reconnect()` refuses. Success
+  returns the new connection; exhaustion raises
+  `SocketTransportError` chained from the last failure, the
+  old object stays closed, and the helper may simply be
+  called again. Honest limits, recorded not claimed:
+  caller-driven and blocking only -- no background thread, no
+  automatic reconnection on a send/receive failure, no
+  connection pooling, no session resumption or replay
+  (nothing is resent automatically and pre-failure delivery
+  stays ambiguous); callers choose the attempt bound and
+  delays; still loopback-only, no TLS/Noise -- not production
+  transport. 4 new tests (frost suite 422).
+
 ## 2026-12-16 — Post-v1.0 hardening: manual application-level heartbeat ping/pong
 
 - The socket transport recorded "no application-level

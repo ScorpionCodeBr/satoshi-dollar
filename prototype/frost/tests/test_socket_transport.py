@@ -9,7 +9,9 @@ over partial/coalesced segments, deadlines, fail-closed teardown,
 impersonation/wrong-roster refusal, tamper/replay rejection through
 a byte-flipping proxy, the manual last-frame retransmission
 primitive (``resend_last_frame``), manual reconnection of a
-closed ``connect``-created connection (``reconnect``), the manual
+closed ``connect``-created connection (``reconnect``) and its
+opt-in bounded retry-with-backoff helper
+(``reconnect_with_backoff``), the manual
 application-level heartbeat ping/pong primitive (``ping``), the
 opt-in
 consecutive-rejected-frame
@@ -70,6 +72,7 @@ from dkg_transport import (  # noqa: E402
 )
 from frost import dealer_setup, threshold_sign  # noqa: E402
 from socket_transport import (  # noqa: E402
+    MAX_RECONNECT_ATTEMPTS,
     MAX_WIRE_FRAME_BYTES,
     SocketConnection,
     SocketTransportError,
@@ -2663,6 +2666,233 @@ class ReconnectionTests(SocketFixture):
         self.assertEqual(new_client.peer_id, 0)
         new_client.send_message(b"genuine again")
         self.assertEqual(new_server.receive_message(), b"genuine again")
+
+    def test_reconnect_with_backoff_schedule_cap_exhaustion_retry(self):
+        listener = self.make_listener()
+        address = listener.address
+        client, server = self.establish(listener)
+        client.send_message(b"before outage")
+        self.assertEqual(server.receive_message(), b"before outage")
+        client.close()
+        server.close()
+        listener.close()
+
+        # Dead peer: every attempt fails fast, the injected sleep
+        # records the deterministic capped exponential schedule
+        # (0.5, 1.0, then capped at 1.5; no sleep before the
+        # first attempt or after the last), and exhaustion raises
+        # chained from the last failure, old object still closed.
+        sleeps = []
+        with self.assertRaises(SocketTransportError) as caught:
+            client.reconnect_with_backoff(
+                max_attempts=5, initial_delay_seconds=0.5,
+                max_delay_seconds=1.5, backoff_multiplier=2.0,
+                _sleep=sleeps.append,
+            )
+        self.assertEqual(sleeps, [0.5, 1.0, 1.5, 1.5])
+        self.assertIn("all 5 attempt(s) failed",
+                      str(caught.exception))
+        self.assertIsInstance(
+            caught.exception.__cause__, SocketTransportError
+        )
+        self.assertTrue(client.closed)
+
+        # The peer returns on the same address: the exhausted
+        # connection is retryable, the first attempt succeeds
+        # (defaults exercised), no sleep happens, and messages
+        # flow on the fresh session to the same pinned peer.
+        listener2 = listen(address, timeout=HANDSHAKE_TIMEOUT)
+        self._cleanup.append(listener2.close)
+        server_ephemeral = self.ephemeral_secret()
+        thread, box = in_thread(lambda: listener2.accept(
+            self.endpoint(0), timeout=HANDSHAKE_TIMEOUT,
+            ephemeral_secret=server_ephemeral, aux_rand=AUX_ZERO,
+        ))
+        new_client = client.reconnect_with_backoff(
+            _sleep=sleeps.append
+        )
+        self.join_thread(thread, box)
+        self.assertNotIn("error", box, repr(box.get("error")))
+        new_server = box["result"]
+        self._cleanup.append(new_client.close)
+        self._cleanup.append(new_server.close)
+        self.assertEqual(sleeps, [0.5, 1.0, 1.5, 1.5])
+        self.assertIsNot(new_client, client)
+        self.assertTrue(client.closed)
+        self.assertEqual(new_client.peer_id, 0)
+        new_client.send_message(b"peer is back")
+        self.assertEqual(new_server.receive_message(), b"peer is back")
+        new_server.send_message(b"back indeed")
+        self.assertEqual(new_client.receive_message(), b"back indeed")
+
+    def test_reconnect_with_backoff_success_after_failures(self):
+        # The schedule/retry logic isolated with a fake reconnect
+        # (the real dial + fresh pinned handshake per attempt is
+        # covered by the test above and the reconnect() tests).
+        client, server = self.establish_pair()
+        client.close()
+        server.close()
+        sentinel = object()
+        attempts = []
+        sleeps = []
+
+        def flaky_reconnect():
+            attempts.append(1)
+            if len(attempts) < 3:
+                raise SocketTransportError(
+                    f"attempt {len(attempts)} failed"
+                )
+            return sentinel
+
+        client.reconnect = flaky_reconnect
+        result = client.reconnect_with_backoff(
+            max_attempts=5, initial_delay_seconds=0.25,
+            max_delay_seconds=10.0, backoff_multiplier=3.0,
+            _sleep=sleeps.append,
+        )
+        self.assertIs(result, sentinel)
+        self.assertEqual(len(attempts), 3)
+        self.assertEqual(sleeps, [0.25, 0.75])
+        self.assertTrue(client.closed)
+
+        # Success on the first attempt: no sleep at all.
+        attempts.clear()
+        sleeps.clear()
+        client.reconnect = lambda: sentinel
+        self.assertIs(
+            client.reconnect_with_backoff(_sleep=sleeps.append),
+            sentinel,
+        )
+        self.assertEqual(sleeps, [])
+
+        # Exhaustion chains the exact last failure; a constant
+        # zero-delay schedule (multiplier applied to 0) still
+        # sleeps between attempts only.
+        failures = [
+            SocketTransportError(f"failure {index}")
+            for index in range(3)
+        ]
+        remaining = iter(failures)
+
+        def always_fails():
+            raise next(remaining)
+
+        client.reconnect = always_fails
+        with self.assertRaises(SocketTransportError) as caught:
+            client.reconnect_with_backoff(
+                max_attempts=3, initial_delay_seconds=0,
+                max_delay_seconds=0, backoff_multiplier=2.0,
+                _sleep=sleeps.append,
+            )
+        self.assertIs(caught.exception.__cause__, failures[-1])
+        self.assertEqual(sleeps, [0.0, 0.0])
+        self.assertTrue(client.closed)
+
+    def test_reconnect_with_backoff_validation(self):
+        client, server = self.establish_pair()
+        client.close()
+        server.close()
+        attempts = []
+        sleeps = []
+
+        def forbidden_reconnect():
+            attempts.append(1)
+            raise AssertionError("reconnect attempted")
+
+        client.reconnect = forbidden_reconnect
+        nan = float("nan")
+        inf = float("inf")
+        bad_kwargs = [
+            dict(max_attempts=value)
+            for value in (
+                0, -1, True, 2.0, "3", None,
+                MAX_RECONNECT_ATTEMPTS + 1,
+            )
+        ] + [
+            dict(initial_delay_seconds=value)
+            for value in (
+                -0.1, nan, inf, -inf, True, "0.5", None, 10 ** 400,
+            )
+        ] + [
+            dict(max_delay_seconds=value)
+            for value in (-1, nan, inf, False, "30", None)
+        ] + [
+            # Initial delay above the cap.
+            dict(initial_delay_seconds=2.0, max_delay_seconds=1.0),
+        ] + [
+            dict(backoff_multiplier=value)
+            for value in (0, 0.5, -2.0, nan, inf, True, "2", None)
+        ] + [
+            dict(_sleep=value) for value in (None, 42, "sleep")
+        ]
+        for kwargs in bad_kwargs:
+            kwargs.setdefault("_sleep", sleeps.append)
+            with self.assertRaises(SocketTransportError, msg=repr(kwargs)):
+                client.reconnect_with_backoff(**kwargs)
+        # Validation happens before any socket is touched: no
+        # attempt, no sleep, old connection stays closed.
+        self.assertEqual(attempts, [])
+        self.assertEqual(sleeps, [])
+        self.assertTrue(client.closed)
+
+        # The bounds themselves are inclusive: the maximum
+        # attempt count, zero delays, and a multiplier of 1 are
+        # all accepted (first attempt succeeds via the fake).
+        sentinel = object()
+        client.reconnect = lambda: sentinel
+        self.assertIs(
+            client.reconnect_with_backoff(
+                max_attempts=MAX_RECONNECT_ATTEMPTS,
+                initial_delay_seconds=0, max_delay_seconds=0,
+                backoff_multiplier=1, _sleep=sleeps.append,
+            ),
+            sentinel,
+        )
+        self.assertEqual(sleeps, [])
+
+    def test_reconnect_with_backoff_refused_open_and_no_target(self):
+        client, server = self.establish_pair()
+        sleeps = []
+
+        # Still open: refused undisturbed, no attempt or sleep;
+        # invalid parameters are likewise refused undisturbed.
+        with self.assertRaises(SocketTransportError) as caught:
+            client.reconnect_with_backoff(_sleep=sleeps.append)
+        self.assertIn("still open", str(caught.exception))
+        with self.assertRaises(SocketTransportError):
+            client.reconnect_with_backoff(
+                max_attempts=0, _sleep=sleeps.append
+            )
+        self.assertEqual(sleeps, [])
+        self.assertFalse(client.closed)
+        client.send_message(b"still open")
+        self.assertEqual(server.receive_message(), b"still open")
+        server.send_message(b"undisturbed")
+        self.assertEqual(client.receive_message(), b"undisturbed")
+
+        # Accepted connection: no dial target is known, refused
+        # clearly even once closed, without sleeping.
+        server.close()
+        with self.assertRaises(SocketTransportError) as caught:
+            server.reconnect_with_backoff(_sleep=sleeps.append)
+        self.assertIn("accepted or directly constructed",
+                      str(caught.exception))
+        self.assertEqual(sleeps, [])
+        client.close()
+
+        # Directly constructed connection: same refusal.
+        channel = self.in_memory_channel()
+        sock, peer_sock = socket.socketpair()
+        self._cleanup.append(sock.close)
+        self._cleanup.append(peer_sock.close)
+        direct = SocketConnection(sock, channel)
+        self._cleanup.append(direct.close)
+        direct.close()
+        with self.assertRaises(SocketTransportError) as caught:
+            direct.reconnect_with_backoff(_sleep=sleeps.append)
+        self.assertIn("accepted or directly constructed",
+                      str(caught.exception))
+        self.assertEqual(sleeps, [])
 
 
 class HeartbeatTests(SocketFixture):

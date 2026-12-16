@@ -128,6 +128,34 @@ connection teardown -- is exercised instead of emulated:
   reconnect (peer down, handshake failure) raises
   ``SocketTransportError``, leaves no half-open socket, keeps
   the old connection closed, and may simply be retried.
+- **Opt-in bounded reconnect with backoff.**
+  ``reconnect_with_backoff(...)`` (``max_attempts``,
+  ``initial_delay_seconds``, ``max_delay_seconds``,
+  ``backoff_multiplier``) on a closed ``connect``-created
+  connection retries that same manual
+  ``reconnect()`` -- each attempt a full fresh dial and fresh
+  mutual handshake still pinning the same ``peer_id`` -- up to a
+  caller-chosen bounded number of attempts, sleeping between
+  attempts on a deterministic exponential schedule
+  (``initial_delay_seconds``, multiplied by
+  ``backoff_multiplier`` after each failure, capped at
+  ``max_delay_seconds``; the first attempt runs immediately, with
+  no preceding sleep, and there is no jitter). Parameters are
+  strictly validated before any socket is touched, and a
+  still-open connection or one with no dial target is refused
+  undisturbed, exactly as ``reconnect()`` refuses. On success the
+  new connection is returned; after the last attempt fails,
+  ``SocketTransportError`` is raised chained from that last
+  failure, the old object stays closed, and the whole helper may
+  simply be called again. Retrying against an impersonator just
+  fails the pinned handshake on every attempt (fail-closed);
+  retrying never weakens authentication. This is a caller-driven
+  helper only: it blocks the calling thread, spawns no
+  background thread, never reconnects automatically on a
+  send/receive failure, and adds no session resumption or
+  replay -- the caller chooses the attempt bound and delays, and
+  the no-replay / ambiguous-delivery terms of ``reconnect()``
+  apply unchanged.
 - **Manual application-level heartbeat.** ``ping()`` sends an
   authenticated heartbeat ping over the established channel and
   waits, under one overall deadline, for the matching pong,
@@ -163,7 +191,8 @@ peer_id)`` runs the initiator side. Both return a
 ``SocketConnection`` wrapping the established channel, with
 ``send_message`` / ``receive_message`` for plaintext (encrypted and
 authenticated by the channel), ``ping`` for the manual heartbeat
-above, ``send_frame`` / ``receive_frame``
+above, ``reconnect`` / ``reconnect_with_backoff`` for the manual
+reconnection above once closed, ``send_frame`` / ``receive_frame``
 for callers that already hold authenticated frames, and
 ``resend_last_frame`` for manual retransmission of the exact bytes
 of the last frame sent -- the
@@ -183,15 +212,22 @@ provisioning (a durable, rotated ``AuthEndpoint`` -- roster-state
 store, monotonic anchor, adopted rotation certificates -- composes
 directly, since this layer takes the endpoint object; provisioning
 and revocation remain deployment work), and no
-connection pooling. Reconnection is the manual primitive above
+connection pooling. Reconnection is the manual primitives above
 only: ``connect``-created connections only (accepted and
 directly constructed connections cannot reconnect), caller-driven
-with no automatic or background reconnection, no backoff or
-retry loop, and no session resumption or replay -- a reconnect
-is a fresh TCP connection and a fresh handshake with new keys
-and restarted sequences, nothing is resent automatically, and
+-- ``reconnect()`` for a single attempt, or the opt-in bounded
+``reconnect_with_backoff()`` retrying it with a deterministic
+capped exponential delay schedule between attempts, blocking the
+calling thread -- with no background thread, no automatic
+reconnection on a send/receive failure, and no session
+resumption or replay. A reconnect is a fresh TCP connection and
+a fresh handshake with new keys and restarted sequences (against
+an impersonator, every retry attempt just fails that pinned
+handshake, fail-closed), nothing is resent automatically, and
 delivery of anything sent before the failure stays ambiguous
-for the application to resolve. Keepalive is the opt-in above
+for the application to resolve; callers choose the attempt bound
+and delays, and an exhausted ``reconnect_with_backoff()`` leaves
+the old connection closed and retryable. Keepalive is the opt-in above
 only: off by
 default, kernel probes only (a live kernel with a wedged peer
 process still looks alive to keepalive), tuning
@@ -270,6 +306,7 @@ __all__ = [
     "LENGTH_PREFIX_BYTES",
     "MAX_WIRE_FRAME_BYTES",
     "DEFAULT_TIMEOUT_SECONDS",
+    "MAX_RECONNECT_ATTEMPTS",
 ]
 
 #: Bytes in the big-endian length prefix preceding every payload.
@@ -284,6 +321,12 @@ MAX_WIRE_FRAME_BYTES = 17 + auth_transport.MAX_PLAINTEXT_BYTES + 32
 #: Default deadline, in seconds, for connect/accept and for each
 #: framed read or write to complete as a whole.
 DEFAULT_TIMEOUT_SECONDS = 10.0
+
+#: Largest ``max_attempts`` ``reconnect_with_backoff`` accepts.
+#: The helper is deliberately bounded: a caller that wants to
+#: keep retrying past this calls it again, so no single call can
+#: block its thread on an effectively unbounded retry loop.
+MAX_RECONNECT_ATTEMPTS = 100
 
 _RECV_CHUNK_BYTES = 65_536
 
@@ -472,6 +515,87 @@ def _check_clock(clock):
     if not callable(clock):
         raise SocketTransportError("_clock must be callable")
     return clock
+
+
+def _check_sleep(sleep):
+    if not callable(sleep):
+        raise SocketTransportError("_sleep must be callable")
+    return sleep
+
+
+def _check_finite_number(value, name, requirement):
+    """Normalize ``value`` to a finite float, or raise.
+
+    Bools and non-numbers are refused, as are NaN, infinities,
+    and integers too large to represent as a float; ``requirement``
+    completes the error message (``"<name> must be ..."``).
+    """
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        raise SocketTransportError(f"{name} must be {requirement}")
+    try:
+        value = float(value)
+    except OverflowError:
+        raise SocketTransportError(
+            f"{name} must be {requirement}"
+        ) from None
+    if not math.isfinite(value):
+        raise SocketTransportError(f"{name} must be {requirement}")
+    return value
+
+
+def _check_reconnect_backoff(max_attempts, initial_delay_seconds,
+                             max_delay_seconds, backoff_multiplier):
+    """Validate ``reconnect_with_backoff`` parameters, or raise.
+
+    Returns the normalized ``(max_attempts, initial_delay_seconds,
+    max_delay_seconds, backoff_multiplier)`` with the delays and
+    multiplier as floats. Everything is checked here, before any
+    socket is touched: ``max_attempts`` is a positive integer no
+    larger than ``MAX_RECONNECT_ATTEMPTS`` (the helper is bounded
+    by design), both delays are finite and non-negative with
+    ``initial_delay_seconds <= max_delay_seconds``, and
+    ``backoff_multiplier`` is finite and at least 1 (a multiplier
+    below 1 would shrink the delay after each failure, which is
+    not backoff). Bools are refused everywhere.
+    """
+    if isinstance(max_attempts, bool) \
+            or not isinstance(max_attempts, int) \
+            or not 1 <= max_attempts <= MAX_RECONNECT_ATTEMPTS:
+        raise SocketTransportError(
+            "max_attempts must be a positive integer no larger "
+            f"than {MAX_RECONNECT_ATTEMPTS}"
+        )
+    initial_delay_seconds = _check_finite_number(
+        initial_delay_seconds, "initial_delay_seconds",
+        "a finite non-negative number of seconds",
+    )
+    max_delay_seconds = _check_finite_number(
+        max_delay_seconds, "max_delay_seconds",
+        "a finite non-negative number of seconds",
+    )
+    if initial_delay_seconds < 0 or max_delay_seconds < 0:
+        raise SocketTransportError(
+            "initial_delay_seconds and max_delay_seconds must be "
+            "finite non-negative numbers of seconds"
+        )
+    if initial_delay_seconds > max_delay_seconds:
+        raise SocketTransportError(
+            "initial_delay_seconds must not exceed max_delay_seconds"
+        )
+    backoff_multiplier = _check_finite_number(
+        backoff_multiplier, "backoff_multiplier",
+        "a finite number of at least 1",
+    )
+    if backoff_multiplier < 1:
+        raise SocketTransportError(
+            "backoff_multiplier must be a finite number of at least 1"
+        )
+    return (
+        max_attempts,
+        initial_delay_seconds,
+        max_delay_seconds,
+        backoff_multiplier,
+    )
 
 
 def _check_address(address):
@@ -677,8 +801,10 @@ class SocketConnection:
     peer identity is ``channel.peer_id`` from the handshake; nothing
     on the wire can assert a different sender. A ``connect``-created
     connection additionally remembers its dial target, so once
-    closed it can ``reconnect()`` manually (see that method);
-    accepted and directly constructed connections cannot. Not
+    closed it can ``reconnect()`` manually, or retry that attempt
+    bounded with backoff via ``reconnect_with_backoff()`` (see
+    those methods); accepted and directly constructed
+    connections cannot. Not
     thread-safe: one thread per connection, or external locking.
     """
 
@@ -927,6 +1053,25 @@ class SocketConnection:
         self._channel.close()
         _close_quietly(self._sock)
 
+    def _check_reconnectable(self):
+        """Refuse reconnection without a dial target or while open.
+
+        Shared by ``reconnect()`` and ``reconnect_with_backoff()``;
+        either refusal leaves the connection undisturbed.
+        """
+        if self._reconnect_target is None:
+            raise SocketTransportError(
+                "cannot reconnect: this connection was accepted or "
+                "directly constructed, so no dial target or pinned "
+                "peer is known; only connect()-created connections "
+                "can reconnect"
+            )
+        if not self._closed:
+            raise SocketTransportError(
+                "cannot reconnect: connection is still open; "
+                "close it first"
+            )
+
     def reconnect(self):
         """Manually reconnect to the same peer; return a new connection.
 
@@ -956,9 +1101,10 @@ class SocketConnection:
         whether a message sent just before the failure was
         delivered is ambiguous, so at-most-once vs at-least-once
         delivery is the application's problem. There is no
-        automatic or background reconnection, no backoff or
-        retry loop, and no connection pooling -- this is a manual
-        primitive only.
+        automatic or background reconnection and no connection
+        pooling -- this is a manual primitive only; for bounded
+        caller-driven retries of this same attempt with backoff
+        between them, see ``reconnect_with_backoff()``.
 
         Raises ``SocketTransportError`` if this connection has no
         remembered dial target (accepted or directly constructed:
@@ -970,18 +1116,7 @@ class SocketConnection:
         connection closed, and ``reconnect()`` may simply be
         retried.
         """
-        if self._reconnect_target is None:
-            raise SocketTransportError(
-                "cannot reconnect: this connection was accepted or "
-                "directly constructed, so no dial target or pinned "
-                "peer is known; only connect()-created connections "
-                "can reconnect"
-            )
-        if not self._closed:
-            raise SocketTransportError(
-                "cannot reconnect: connection is still open; "
-                "close it first"
-            )
+        self._check_reconnectable()
         address, endpoint, peer_id = self._reconnect_target
         try:
             return connect(
@@ -1007,6 +1142,87 @@ class SocketConnection:
                 f"reconnect to peer {peer_id} at "
                 f"{address[0]}:{address[1]} failed: {exc}"
             ) from exc
+
+    def reconnect_with_backoff(self, max_attempts=5,
+                               initial_delay_seconds=0.5,
+                               max_delay_seconds=30.0,
+                               backoff_multiplier=2.0,
+                               _sleep=time.sleep):
+        """Reconnect with bounded retries and backoff; return new.
+
+        Opt-in, caller-driven retry loop around ``reconnect()``:
+        up to ``max_attempts`` full reconnect attempts (each a
+        fresh dial and fresh mutual handshake still pinning the
+        same ``peer_id``, with this connection's effective
+        options), sleeping between attempts on a deterministic
+        exponential schedule -- ``initial_delay_seconds`` after
+        the first failure, multiplied by ``backoff_multiplier``
+        after each further failure, capped at
+        ``max_delay_seconds``, with no jitter. The first attempt
+        runs immediately, with no preceding sleep, and no sleep
+        follows the last attempt. On success the new
+        ``SocketConnection`` is returned, exactly as
+        ``reconnect()`` returns it (fresh session keys, restarted
+        sequences, nothing carried over or resent automatically,
+        pre-failure delivery still ambiguous for the
+        application); this connection stays closed either way.
+
+        Parameters are strictly validated before any socket is
+        touched: ``max_attempts`` must be a positive integer no
+        larger than ``MAX_RECONNECT_ATTEMPTS`` (callers choose
+        the bound; a caller wanting more retries calls again),
+        both delays must be finite non-negative numbers with
+        ``initial_delay_seconds <= max_delay_seconds``, and
+        ``backoff_multiplier`` must be finite and at least 1;
+        bools are refused everywhere. A still-open connection or
+        one with no remembered dial target (accepted or directly
+        constructed) is then refused undisturbed, exactly as
+        ``reconnect()`` refuses, before any attempt or sleep.
+
+        After the last attempt fails, ``SocketTransportError`` is
+        raised chained from that last failure; the old object
+        stays closed and the helper may simply be called again.
+        Retrying against an impersonator just fails the pinned
+        handshake on every attempt (fail-closed) -- retrying
+        never weakens authentication, and each failed attempt
+        leaves no half-open socket. Honest limits: this blocks
+        the calling thread (sleeps included), spawns no
+        background thread, and never reconnects automatically
+        on a send/receive failure; there is no session
+        resumption or replay and no connection pooling.
+
+        ``_sleep`` is a private test seam (like ``_clock``):
+        production callers leave the ``time.sleep`` default;
+        tests inject a recording callable so the schedule is
+        proven without actually waiting. An exception from
+        ``_sleep`` propagates as-is, leaving this connection
+        closed and retryable.
+        """
+        (max_attempts, initial_delay_seconds, max_delay_seconds,
+         backoff_multiplier) = _check_reconnect_backoff(
+            max_attempts, initial_delay_seconds, max_delay_seconds,
+            backoff_multiplier,
+        )
+        _sleep = _check_sleep(_sleep)
+        self._check_reconnectable()
+        delay = initial_delay_seconds
+        last_failure = None
+        for attempt in range(1, max_attempts + 1):
+            try:
+                return self.reconnect()
+            except SocketTransportError as exc:
+                last_failure = exc
+            if attempt == max_attempts:
+                break
+            _sleep(delay)
+            # Cap after multiplying; a product overflowing to
+            # infinity still caps to max_delay_seconds.
+            delay = min(max_delay_seconds, delay * backoff_multiplier)
+        raise SocketTransportError(
+            f"reconnect_with_backoff: all {max_attempts} "
+            "attempt(s) failed; connection stays closed and may "
+            "be retried"
+        ) from last_failure
 
     def _require_open(self):
         if self._closed:

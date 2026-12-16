@@ -302,15 +302,20 @@ attestation: `s*G == R + e*P == T(m)` (spec §4.2/§5.3, tested).
   evidence, and outcome sessions below are driven over sockets.
   Loopback-proven prototype framing
   around a custom unaudited composition — not production
-  transport: no TLS/Noise, reconnection only as a manual
-  primitive (a closed `connect`-created connection can
+  transport: no TLS/Noise, reconnection only as manual
+  primitives (a closed `connect`-created connection can
   `reconnect()` to the same pinned peer -- fresh TCP
   connection and fresh handshake, new keys, restarted
   sequences, effective options reused, nothing resent
-  automatically and pre-failure delivery ambiguous;
+  automatically and pre-failure delivery ambiguous -- or retry
+  that attempt bounded with backoff via the opt-in
+  caller-driven `reconnect_with_backoff(...)`, a deterministic
+  capped exponential delay schedule between attempts, each a
+  full fresh pinned handshake an impersonator just fails;
   accepted/directly constructed connections cannot, and there
-  is no automatic/background reconnection, backoff, pooling,
-  or session resumption/replay), keepalive only as an
+  is no background thread, no automatic reconnection on
+  send/receive failure, no pooling, and no session
+  resumption/replay), keepalive only as an
   opt-in (`keepalive=True` for `SO_KEEPALIVE` with OS-default
   tuning, or `keepalive=(idle_seconds, interval_seconds,
   probe_count)` for `TCP_KEEPIDLE`/`TCP_KEEPINTVL`/`TCP_KEEPCNT`
@@ -951,10 +956,14 @@ tests; the defaults are secure randomness.
   `connect`-created connection (`reconnect()`: fresh handshake
   to the same pinned peer, new keys and restarted sequences,
   nothing resent automatically, pre-failure delivery
-  ambiguous; no automatic/background reconnection, backoff,
-  pooling, or session resumption/replay, and
-  accepted/directly constructed connections cannot
-  reconnect), and opt-in TCP
+  ambiguous; plus the opt-in bounded caller-driven
+  `reconnect_with_backoff(...)` retrying that attempt with a
+  deterministic capped exponential delay schedule, each
+  attempt a full fresh pinned handshake an impersonator just
+  fails; no background thread, no automatic reconnection on
+  send/receive failure, no pooling, no session
+  resumption/replay, and accepted/directly constructed
+  connections cannot reconnect), and opt-in TCP
   keepalive (`keepalive=True` for OS-default tuning or a tuned
   `(idle_seconds, interval_seconds, probe_count)` tuple where
   the platform exposes `TCP_KEEPIDLE`/`TCP_KEEPINTVL`/

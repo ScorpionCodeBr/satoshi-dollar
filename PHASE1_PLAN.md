@@ -2383,11 +2383,15 @@ in-memory otherwise) and in-memory session state, outcome policy
 inputs carried by the signing request (a deployment participant
 must check them against its own authoritative state), authenticated transport
 over loopback-proven TCP framing but no production network
-deployment (no TLS/Noise, reconnection only as a manual
-`reconnect()` of a closed connect-created connection -- fresh
-handshake to the same pinned peer, nothing resent
-automatically, no automatic/background reconnection, backoff,
-pooling, or session resumption; heartbeat only as a manual
+deployment (no TLS/Noise, reconnection only as manual
+primitives -- `reconnect()` of a closed connect-created
+connection, plus the opt-in bounded caller-driven
+`reconnect_with_backoff(...)` retrying it with a deterministic
+capped exponential delay schedule -- fresh handshake to the
+same pinned peer on every attempt (an impersonator just fails
+it each time), nothing resent automatically, no background
+thread, no automatic reconnection on send/receive failure, no
+pooling, no session resumption/replay; heartbeat only as a manual
 `ping()` primitive -- authenticated ping/pong, the peer must be
 servicing `receive_message()` / `ping()` to pong, no
 automatic/background heartbeat, no liveness guarantee -- or

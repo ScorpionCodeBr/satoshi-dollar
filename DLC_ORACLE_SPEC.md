@@ -627,11 +627,15 @@ witnesses; that the oracle attested the CET's step remains the
   proven byte-flipped in transit, rejected fail-closed, and
   accepted on honest retransmission -- while production
   connection management (TLS/Noise, provisioning;
-  reconnection only as a manual `reconnect()` of a closed
-  connect-created connection -- fresh handshake to the same
-  pinned peer, nothing resent automatically, no
-  automatic/background reconnection, backoff, pooling, or
-  session resumption; heartbeat only as a manual `ping()`
+  reconnection only as manual primitives -- `reconnect()` of a
+  closed connect-created connection, plus the opt-in bounded
+  caller-driven `reconnect_with_backoff(...)` retrying it with
+  a deterministic capped exponential delay schedule -- fresh
+  handshake to the same pinned peer on every attempt (an
+  impersonator just fails it each time), nothing resent
+  automatically, no background thread, no automatic
+  reconnection on send/receive failure, no pooling, no
+  session resumption/replay; heartbeat only as a manual `ping()`
   primitive -- authenticated ping/pong, the peer must be
   servicing `receive_message()` / `ping()` to pong, no
   automatic/background heartbeat, no liveness guarantee) is
@@ -891,11 +895,15 @@ forge a partial for a signer who did not send it — proven
 byte-identical to the in-process signer for the same fields and
 nonce pairs, through an adversarial emulated relay and over
 loopback TCP sockets (loopback-proven framing only, not a real
-network deployment -- no TLS/Noise, reconnection only as a
-manual `reconnect()` of a closed connect-created connection
-(fresh handshake to the same pinned peer, nothing resent
-automatically; no automatic/background reconnection, backoff,
-pooling, or session resumption/replay), heartbeat only as a
+network deployment -- no TLS/Noise, reconnection only as
+manual primitives (`reconnect()` of a closed connect-created
+connection, plus the opt-in bounded caller-driven
+`reconnect_with_backoff(...)` retrying it with a deterministic
+capped exponential delay schedule; fresh handshake to the same
+pinned peer on every attempt, an impersonator just failing it
+each time, nothing resent automatically; no background thread,
+no automatic reconnection on send/receive failure, no
+pooling, no session resumption/replay), heartbeat only as a
 manual `ping()` primitive (authenticated ping/pong, the peer
 must be servicing `receive_message()` / `ping()` to pong; no
 automatic/background heartbeat, no liveness guarantee),
@@ -1008,11 +1016,15 @@ in-process signer's for the same announcement, evidence, and nonce
 pairs. Honest limits: the in-process signer over collected shares
 remains the local path; the transport is proven over an
 adversarial emulated relay and loopback TCP sockets (loopback
-only -- no TLS/Noise, reconnection only as a manual
-`reconnect()` of a closed connect-created connection (fresh
-handshake to the same pinned peer, nothing resent
-automatically; no automatic/background reconnection, backoff,
-pooling, or session resumption/replay), heartbeat only as a
+only -- no TLS/Noise, reconnection only as manual primitives
+(`reconnect()` of a closed connect-created connection, plus
+the opt-in bounded caller-driven `reconnect_with_backoff(...)`
+retrying it with a deterministic capped exponential delay
+schedule; fresh handshake to the same pinned peer on every
+attempt, an impersonator just failing it each time, nothing
+resent automatically; no background thread, no automatic
+reconnection on send/receive failure, no pooling, no session
+resumption/replay), heartbeat only as a
 manual `ping()` primitive (authenticated ping/pong, the peer
 must be servicing `receive_message()` / `ping()` to pong; no
 automatic/background heartbeat, no liveness guarantee),
