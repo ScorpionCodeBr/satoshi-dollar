@@ -6,6 +6,40 @@ contract exists, and no real funds have ever been involved. Dates
 are commit dates; details live in the linked documents and in git
 history.
 
+## 2026-12-16 — Post-v1.0 hardening: adapters run on the durable endpoint
+
+- Every application adapter (`AuthenticatedCoordinator`,
+  `AuthenticatedParticipant`, the DKG, evidence, and outcome
+  coordinator/participant pairs in
+  `prototype/frost/auth_transport.py`, and
+  `AuthenticatedReshareParticipant` in
+  `prototype/frost/reshare_transport.py`) now accepts an optional
+  `endpoint=`: the caller's durable `AuthEndpoint` -- roster-state
+  store, monotonic anchor, adopted rotation certificates,
+  quarantine state, ephemeral-reuse tracking -- used as that
+  object itself (`adapter.endpoint is endpoint`) for one session
+  and reused sequentially across sessions, instead of a fresh
+  in-memory endpoint per session that could never carry an
+  adopted rotation. A supplied endpoint must match the supplied
+  identity (participant id and identity key) and pin the same
+  roster digest as the supplied roster -- a split roster
+  (endpoint rotated, adapter handed the genesis roster, or the
+  reverse) refuses instead of silently diverging -- and a
+  quarantined endpoint (`roster_recovery_required`) refuses
+  adapter construction immediately, before evidence/outcome
+  session preparation, nonce generation, or burn-store
+  attachment. `endpoint=None` (the default) preserves the
+  previous fresh-endpoint behavior exactly; one live adapter per
+  endpoint at a time is the caller's discipline, and rotation
+  adoption still refuses while an adapter's channels/handshakes
+  are live. 16 new tests (frost suite 316), including a full
+  normal 5-of-7 signing session on endpoints that adopted a
+  signer rotation between sessions, with the retired identity
+  refused. Honest limits unchanged: identity provisioning and
+  revocation, agreement on which rotation chain is current, and
+  rolling back both durable files (or every peer) remain
+  deployment/post-v1.0 work.
+
 ## 2026-12-16 — Post-v1.0 hardening: monotonic roster anchor and chain recovery
 
 - `prototype/frost/roster_anchor.py`: a durable high-water mark

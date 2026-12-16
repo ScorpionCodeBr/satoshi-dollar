@@ -69,11 +69,11 @@ import bip340
 import frost
 import reshare
 from auth_transport import (
-    AuthEndpoint,
     AuthTransportError,
     HandshakeError,
     ResponderHandshake,
     Roster,
+    _adapter_endpoint,
 )
 from frost import FrostError, GroupPublic, Share
 from reshare import ReshareAbortError, ReshareSession
@@ -205,15 +205,34 @@ class AuthenticatedReshareParticipant:
     ``receive_frame`` (contributions, then complaints via
     ``complaint_frames``) -> ``transcript_frames`` ->
     ``receive_frame`` (digests) -> ``derive``.
+
+    ``endpoint`` optionally supplies the durable ``AuthEndpoint``
+    (roster-state store, monotonic anchor, adopted rotations)
+    this epoch runs on; the adapter is one session on that
+    endpoint, which the caller reuses sequentially across
+    sessions -- one live adapter per endpoint at a time is the
+    caller's discipline, and rotation adoption still refuses
+    while this adapter's channels/handshakes are live. The
+    endpoint must match ``identity`` (participant id and identity
+    key) and pin the same roster digest as ``roster``, and a
+    quarantined endpoint refuses construction; mismatches raise
+    ``ReshareTransportError``. ``endpoint=None`` (the default)
+    builds a fresh in-memory endpoint, exactly as before.
     """
 
-    def __init__(self, public, epoch, share, identity, roster):
+    def __init__(self, public, epoch, share, identity, roster, *,
+                 endpoint=None):
         if not isinstance(public, GroupPublic):
             raise ReshareTransportError("public must be a GroupPublic value")
         if not isinstance(share, Share):
             raise ReshareTransportError("share must be a Share value")
-        if not isinstance(roster, Roster):
-            raise ReshareTransportError("roster must be a Roster value")
+        # Endpoint next (before share verification): a
+        # mismatched/quarantined durable endpoint, and garbage
+        # identity/roster values, refuse as ReshareTransportError.
+        try:
+            endpoint = _adapter_endpoint(identity, roster, endpoint)
+        except AuthTransportError as exc:
+            raise ReshareTransportError(str(exc)) from exc
         if identity.participant_id != share.signer_id:
             raise ReshareTransportError(
                 "identity participant id must equal the share signer id"
@@ -234,7 +253,7 @@ class AuthenticatedReshareParticipant:
             )
         self._public = public
         self._share = share
-        self._endpoint = AuthEndpoint(identity, roster)
+        self._endpoint = endpoint
         self._session = ReshareSession(public, epoch)
         self._commitments = {}  # dealer_id -> delta commitments seen
         self._received = {}  # dealer_id -> subshare addressed to me
@@ -250,6 +269,11 @@ class AuthenticatedReshareParticipant:
     @property
     def participant_id(self):
         return self._share.signer_id
+
+    @property
+    def endpoint(self):
+        """The (possibly durable, caller-supplied) AuthEndpoint."""
+        return self._endpoint
 
     @property
     def session_id(self):

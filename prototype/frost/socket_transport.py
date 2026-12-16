@@ -67,10 +67,13 @@ connection, or external locking.
 
 Honest limits: this is loopback-proven prototype framing around a
 custom, unaudited crypto composition -- not production transport.
-There is no TLS or Noise, no certificate or identity provisioning
-(the roster is still pinned in code; rotation/revocation remain
-deployment work), no retransmission, reconnection, keepalive, or
-connection pooling, no junk-frame rate limiting, and no complaint
+There is no TLS or Noise and no certificate or identity
+provisioning (a durable, rotated ``AuthEndpoint`` -- roster-state
+store, monotonic anchor, adopted rotation certificates -- composes
+directly, since this layer takes the endpoint object; provisioning
+and revocation remain deployment work), no retransmission,
+reconnection, keepalive, or connection pooling, no junk-frame
+rate limiting, and no complaint
 round for the DKG. Production needs an audited transport with
 reviewed key handling. Injected ephemeral secrets, context ids,
 and signature aux randomness are deterministic test fixtures only.

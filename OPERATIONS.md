@@ -791,10 +791,19 @@ redeem staying open is the invariant.
   changes are operator ceremonies, recorded and published, never
   silent edits. Rotation certificates signed by both keys exist
   in the prototype and endpoints adopt them only between
-  sessions, but provisioning, revocation, agreement on the
-  current rotation chain, and persisting an adopted rotation
-  (endpoint state is in-memory only; a rollback revives the
-  pre-rotation roster) are deployment work (post-v1.0, §9).
+  sessions; with the durable roster-state store attached, each
+  adopted certificate persists atomically before it takes effect
+  and restore re-verifies the whole chain from genesis (a
+  retired key cannot resurrect an endpoint), and the separately
+  kept monotonic anchor detects a rolled-back or forked store,
+  with recovery by importing the current chain from an honest
+  peer. Every application adapter takes that durable endpoint
+  directly (`endpoint=`), so sessions run under the adopted
+  rotation; a quarantined endpoint refuses adapter construction
+  until it recovers. Provisioning, revocation, and agreement on
+  which rotation chain is current remain deployment work
+  (post-v1.0, §9), as does a truly external witness against
+  rolling back both durable files.
 - **Phase 1 keys.** Fresh testnet keys, generated locally, never
   reused on mainnet. The oracle key is generated once
   (`attest.py keygen`), stored outside the repo at mode 0600, and

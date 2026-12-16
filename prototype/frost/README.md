@@ -363,6 +363,26 @@ attestation: `s*G == R + e*P == T(m)` (spec §4.2/§5.3, tested).
   consistently, or every peer, remains undetectable -- a truly
   external witness is still post-v1.0 -- and a missing/corrupt
   anchor fails closed, never silently resetting the mark.
+- Adapter endpoint injection (post-v1.0): every application
+  adapter -- signing, DKG, evidence, and outcome
+  coordinator/participant pairs in `auth_transport.py`, plus
+  `AuthenticatedReshareParticipant` in `reshare_transport.py` --
+  accepts an optional `endpoint=`, the caller's durable
+  `AuthEndpoint` (roster-state store, monotonic anchor, adopted
+  rotation certificates, quarantine state, ephemeral-reuse
+  tracking), and runs its one session on that object itself
+  (`adapter.endpoint is endpoint`), reused sequentially across
+  sessions. The endpoint must match the supplied identity
+  (participant id and identity key) and pin the same roster
+  digest as the supplied roster -- a split roster in either
+  direction refuses instead of silently diverging -- and a
+  quarantined endpoint refuses adapter construction immediately,
+  before evidence/outcome session preparation, nonce generation,
+  or burn-store attachment. `endpoint=None` (the default) builds
+  a fresh in-memory endpoint, exactly as before; one live
+  adapter per endpoint at a time is the caller's discipline, and
+  rotation adoption still refuses while an adapter's
+  channels/handshakes are live.
 - `tests/test_frost.py` — unittest suite (thresholds and subsets,
   tier separation, forged 4-of-5 aggregate, tampered partial/share,
   swapped commitment, nonce-reuse refusal, deterministic vector,
@@ -565,6 +585,17 @@ attestation: `s*G == R + e*P == T(m)` (spec §4.2/§5.3, tested).
   change, import during an open channel refused, injected
   anchor-observe failure ordering, no-anchor behavior
   unchanged).
+- `tests/test_adapter_endpoint.py` — adapter endpoint-injection
+  suite (every signing/DKG/evidence/outcome/reshare adapter
+  running on the supplied durable endpoint object itself,
+  fresh-endpoint default unchanged, non-endpoint /
+  participant-id / same-id-different-key / split-roster in both
+  directions / quarantined-endpoint refusals -- the last before
+  outcome burn-store side effects -- garbage identity/roster
+  failing closed, a full normal 5-of-7 signing session on
+  endpoints that adopted a signer rotation between sessions
+  with the retired identity refused, and sequential endpoint
+  reuse across sessions keeping ephemeral-reuse tracking).
 
 Run: `python3 -m unittest discover -s prototype/frost/tests -v`
 (from the repo root; the pure-Python affine arithmetic is slow, so
@@ -704,7 +735,11 @@ tests; the defaults are secure randomness.
   rolling the store file alone back is detected on restore and
   the current chain can be re-imported from any honest peer;
   rolling back both files, or every peer, remains undetectable
-  without a truly external witness (still post-v1.0).
+  without a truly external witness (still post-v1.0). The
+  application adapters take that durable endpoint directly
+  (`endpoint=`), so an adopted rotation is what real sessions
+  run under; a quarantined endpoint refuses adapter
+  construction until it recovers.
   The DKG session
   layer (`dkg_transport.py`) is now wired over these channels, but
   `coordinator.py` and `dkg_transport.py` themselves still trust

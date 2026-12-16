@@ -606,11 +606,16 @@ witnesses; that the oracle attested the CET's step remains the
   unaudited composition in pure Python (not constant-time),
   emulated network only -- framing, retransmission, timeouts, and
   connection management over sockets are deployment work, as are
-  identity-key provisioning and revocation (the roster is pinned
-  in code; rotation certificates signed by both keys are adopted
-  by endpoints only between sessions, but a compromised identity
-  key is that participant until the roster is re-pinned out of
-  band, and adoption is in-memory only); both coordinators remain
+  identity-key provisioning and revocation (rotation
+  certificates signed by both keys are adopted by endpoints only
+  between sessions and, with the durable roster-state store and
+  separately kept monotonic anchor attached, persist before
+  taking effect with rollback/fork detection and peer chain
+  recovery, every application adapter running on that durable
+  endpoint; but a compromised identity key is that participant
+  until a rotation is adopted, and provisioning, revocation,
+  and agreement on the current rotation chain are deployment
+  work); both coordinators remain
   single points
   for liveness, not safety, and there is still no
   complaint/disqualification round for a false bad-share claim.
@@ -955,8 +960,10 @@ remains the local path; the transport is emulated-relay only (no
 sockets/TLS/Noise, custom unaudited composition, identity
 provisioning/revocation and agreement on the current rotation
 chain are deployment work, rotation certificates being adopted
-by endpoints only between sessions and in memory only, the
-coordinator is liveness only); burns are durable only via the
+by endpoints only between sessions and persisted durably with
+anchor-guarded rollback detection when the endpoint opts in,
+the adapters running on that durable endpoint, the coordinator
+is liveness only); burns are durable only via the
 opt-in store above; the signing request carries the policy inputs
 each participant verifies evidence against, which a deployment
 participant must check against its own authoritative vault state

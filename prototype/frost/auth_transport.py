@@ -169,6 +169,20 @@ instead of assumed:
   cannot be replayed across announcements, steps, or sessions.
   The designated announced set and its liveness tradeoff are
   unchanged: only the announced ``t`` signers can sign.
+- **Durable endpoint injection.** Every application adapter above
+  (and ``AuthenticatedReshareParticipant`` in
+  ``reshare_transport.py``) accepts an optional ``endpoint=``: the
+  caller's durable ``AuthEndpoint`` -- roster-state store,
+  monotonic anchor, adopted rotation certificates, quarantine
+  state, ephemeral-reuse tracking -- that this one session runs
+  on, reused sequentially across sessions. The endpoint must
+  match the supplied identity (participant id and identity key)
+  and pin the same roster digest as the supplied roster, and a
+  quarantined endpoint refuses adapter construction immediately;
+  ``endpoint=None`` (the default) builds a fresh in-memory
+  endpoint, exactly as before. One live adapter per endpoint at
+  a time is the caller's discipline, and rotation adoption still
+  refuses while an adapter's channels/handshakes are live.
 
 Honest limits: this is a custom, unaudited crypto composition
 (ephemeral secp256k1 ECDH reusing ``frost.bip340`` point arithmetic,
@@ -1085,6 +1099,11 @@ class AuthEndpoint:
     @property
     def participant_id(self):
         return self._identity.participant_id
+
+    @property
+    def identity_pubkey(self):
+        """32-byte x-only identity public key (never the secret)."""
+        return self._identity.pubkey
 
     @property
     def roster(self):
@@ -2156,6 +2175,81 @@ class EmulatedRelay:
 
 
 # ---------------------------------------------------------------------------
+# Durable endpoint injection, shared by every application adapter.
+# ---------------------------------------------------------------------------
+
+
+def _adapter_endpoint(identity, roster, endpoint):
+    """The endpoint one adapter session runs on, validated.
+
+    ``endpoint=None`` builds a fresh in-memory
+    ``AuthEndpoint(identity, roster)`` -- exactly the historical
+    adapter behavior. A supplied ``endpoint`` is the caller's
+    durable identity: the adapter uses that object itself, so its
+    roster-state store, monotonic anchor, adopted rotation
+    certificates, quarantine state, and ephemeral-reuse tracking
+    are the ones the session actually runs under, and the caller
+    reuses it sequentially across sessions (one live adapter per
+    endpoint at a time is the caller's discipline; rotation
+    adoption still refuses while an adapter's channels or
+    handshakes are live, per ``AuthEndpoint``).
+
+    A supplied endpoint must be an ``AuthEndpoint`` whose
+    participant id and identity public key equal ``identity``'s
+    and whose pinned roster digest equals ``roster``'s: session
+    preparation derives state from the ``roster`` argument, so a
+    split roster (endpoint rotated, adapter handed the genesis
+    roster, or the reverse) refuses instead of silently
+    diverging. A quarantined endpoint
+    (``roster_recovery_required``) refuses immediately, before
+    any session preparation or side effect: recover it with
+    ``import_roster_chain`` first. Garbage ``identity``/``roster``
+    values raise ``AuthTransportError``, never ``AttributeError``.
+    """
+    if not isinstance(identity, Identity):
+        raise AuthTransportError("identity must be an Identity value")
+    if not isinstance(roster, Roster):
+        raise AuthTransportError("roster must be a Roster value")
+    if endpoint is None:
+        return AuthEndpoint(identity, roster)
+    if not isinstance(endpoint, AuthEndpoint):
+        raise AuthTransportError(
+            "endpoint must be an AuthEndpoint value (or None for "
+            "a fresh in-memory endpoint)"
+        )
+    if endpoint.participant_id != identity.participant_id:
+        raise AuthTransportError(
+            f"endpoint participant {endpoint.participant_id} does "
+            f"not match identity participant "
+            f"{identity.participant_id}; refusing to run this "
+            "session on another participant's durable endpoint"
+        )
+    if not hmac.compare_digest(endpoint.identity_pubkey, identity.pubkey):
+        raise AuthTransportError(
+            "endpoint identity key does not match the supplied "
+            f"identity for participant {identity.participant_id} "
+            "(a retired pre-rotation key, or the wrong secret); "
+            "refusing to run this session on a mismatched endpoint"
+        )
+    if not hmac.compare_digest(endpoint.roster.digest, roster.digest):
+        raise AuthTransportError(
+            "endpoint pinned roster does not match the roster "
+            "supplied for this session (split roster: one side "
+            "rotated, the other not); refusing to let session "
+            "state and handshake state diverge -- pass the "
+            "endpoint's current roster"
+        )
+    if endpoint.roster_recovery_required:
+        raise AuthTransportError(
+            "endpoint roster state is quarantined behind (or "
+            "forked from) its monotonic anchor; refusing to "
+            "construct an adapter on it -- import the current "
+            "certificate chain with import_roster_chain first"
+        )
+    return endpoint
+
+
+# ---------------------------------------------------------------------------
 # Signing-session adapter (coordinator.py semantics unchanged).
 # ---------------------------------------------------------------------------
 
@@ -2182,9 +2276,23 @@ class AuthenticatedCoordinator:
     ``FrameRejected`` before the coordinator sees anything, leaving
     the session undisturbed; coordinator-level rejection/abort
     semantics are exactly ``coordinator.py``'s.
+
+    ``endpoint`` optionally supplies the durable ``AuthEndpoint``
+    (roster-state store, monotonic anchor, adopted rotations)
+    this session runs on; the adapter is one session on that
+    endpoint, which the caller reuses sequentially across
+    sessions -- one live adapter per endpoint at a time is the
+    caller's discipline, and rotation adoption still refuses
+    while this adapter's channels/handshakes are live. The
+    endpoint must match ``identity`` (participant id and identity
+    key) and pin the same roster digest as ``roster``, and a
+    quarantined endpoint refuses construction. ``endpoint=None``
+    (the default) builds a fresh in-memory endpoint, exactly as
+    before.
     """
 
-    def __init__(self, signing_coordinator, identity, roster):
+    def __init__(self, signing_coordinator, identity, roster, *,
+                 endpoint=None):
         if not isinstance(
             signing_coordinator, coordinator.SigningCoordinator
         ):
@@ -2192,7 +2300,7 @@ class AuthenticatedCoordinator:
                 "signing_coordinator must be a coordinator.SigningCoordinator"
             )
         self._coordinator = signing_coordinator
-        self._endpoint = AuthEndpoint(identity, roster)
+        self._endpoint = _adapter_endpoint(identity, roster, endpoint)
         self._channels = {}  # authenticated signer_id -> channel
 
     @property
@@ -2276,21 +2384,35 @@ class AuthenticatedParticipant:
     Round-2 requests and results arrive as frames and are decrypted
     on the channel; the participant's own binding/digest checks in
     ``coordinator.py`` still run on the plaintext wire bytes.
+
+    ``endpoint`` optionally supplies the durable ``AuthEndpoint``
+    (roster-state store, monotonic anchor, adopted rotations)
+    this session runs on; the adapter is one session on that
+    endpoint, which the caller reuses sequentially across
+    sessions -- one live adapter per endpoint at a time is the
+    caller's discipline, and rotation adoption still refuses
+    while this adapter's channels/handshakes are live. The
+    endpoint must match ``identity`` (participant id and identity
+    key) and pin the same roster digest as ``roster``, and a
+    quarantined endpoint refuses construction. ``endpoint=None``
+    (the default) builds a fresh in-memory endpoint, exactly as
+    before.
     """
 
     def __init__(self, participant, identity, roster,
-                 coordinator_id=COORDINATOR_ID):
+                 coordinator_id=COORDINATOR_ID, *, endpoint=None):
         if not isinstance(participant, coordinator.SigningParticipant):
             raise AuthTransportError(
                 "participant must be a coordinator.SigningParticipant"
             )
+        endpoint = _adapter_endpoint(identity, roster, endpoint)
         if identity.participant_id != participant.signer_id:
             raise AuthTransportError(
                 "identity participant id must equal the participant's "
                 "signer id"
             )
         self._participant = participant
-        self._endpoint = AuthEndpoint(identity, roster)
+        self._endpoint = endpoint
         self._coordinator_id = coordinator_id
         self._pending = None
         self._channel = None
@@ -2422,21 +2544,35 @@ class AuthenticatedDkgCoordinator:
     Retransmission after a dropped frame means resending the exact
     frame bytes: a fresh frame for the same wire message would
     arrive past the expected sequence and fail closed.
+
+    ``endpoint`` optionally supplies the durable ``AuthEndpoint``
+    (roster-state store, monotonic anchor, adopted rotations)
+    this session runs on; the adapter is one session on that
+    endpoint, which the caller reuses sequentially across
+    sessions -- one live adapter per endpoint at a time is the
+    caller's discipline, and rotation adoption still refuses
+    while this adapter's channels/handshakes are live. The
+    endpoint must match ``identity`` (participant id and identity
+    key) and pin the same roster digest as ``roster``, and a
+    quarantined endpoint refuses construction. ``endpoint=None``
+    (the default) builds a fresh in-memory endpoint, exactly as
+    before.
     """
 
     def __init__(self, dkg_coordinator, identity, roster,
-                 coordinator_id=COORDINATOR_ID):
+                 coordinator_id=COORDINATOR_ID, *, endpoint=None):
         if not isinstance(dkg_coordinator, dkg_transport.DkgCoordinator):
             raise AuthTransportError(
                 "dkg_coordinator must be a dkg_transport.DkgCoordinator"
             )
         _check_participant_id(coordinator_id, "coordinator_id")
+        endpoint = _adapter_endpoint(identity, roster, endpoint)
         if identity.participant_id != coordinator_id:
             raise AuthTransportError(
                 "identity participant id must equal the coordinator id"
             )
         self._coordinator = dkg_coordinator
-        self._endpoint = AuthEndpoint(identity, roster)
+        self._endpoint = endpoint
         self._channels = {}  # authenticated participant_id -> channel
 
     @property
@@ -2570,10 +2706,23 @@ class AuthenticatedDkgParticipant:
     endpoint sees anything; endpoint-level rejection/abort semantics
     are exactly ``dkg_transport.py``'s. Retransmission after a
     dropped frame means resending the exact frame bytes.
+
+    ``endpoint`` optionally supplies the durable ``AuthEndpoint``
+    (roster-state store, monotonic anchor, adopted rotations)
+    this session runs on; the adapter is one session on that
+    endpoint, which the caller reuses sequentially across
+    sessions -- one live adapter per endpoint at a time is the
+    caller's discipline, and rotation adoption still refuses
+    while this adapter's channels/handshakes are live. The
+    endpoint must match ``identity`` (participant id and identity
+    key) and pin the same roster digest as ``roster``, and a
+    quarantined endpoint refuses construction. ``endpoint=None``
+    (the default) builds a fresh in-memory endpoint, exactly as
+    before.
     """
 
     def __init__(self, participant, identity, roster,
-                 coordinator_id=COORDINATOR_ID):
+                 coordinator_id=COORDINATOR_ID, *, endpoint=None):
         if not isinstance(
             participant, dkg_transport.DkgParticipantEndpoint
         ):
@@ -2581,6 +2730,7 @@ class AuthenticatedDkgParticipant:
                 "participant must be a "
                 "dkg_transport.DkgParticipantEndpoint"
             )
+        endpoint = _adapter_endpoint(identity, roster, endpoint)
         if identity.participant_id != participant.participant_id:
             raise AuthTransportError(
                 "identity participant id must equal the participant's "
@@ -2592,7 +2742,7 @@ class AuthenticatedDkgParticipant:
                 "coordinator id must differ from the participant id"
             )
         self._participant = participant
-        self._endpoint = AuthEndpoint(identity, roster)
+        self._endpoint = endpoint
         self._coordinator_id = coordinator_id
         self._pending = None
         self._channel = None
@@ -3073,6 +3223,20 @@ class AuthenticatedEvidenceCoordinator:
     partial. Retransmission after a dropped frame means resending
     the exact frame bytes: a fresh frame for the same wire message
     would arrive past the expected sequence and fail closed.
+
+    ``endpoint`` optionally supplies the durable ``AuthEndpoint``
+    (roster-state store, monotonic anchor, adopted rotations)
+    this session runs on; the adapter is one session on that
+    endpoint, which the caller reuses sequentially across
+    sessions -- one live adapter per endpoint at a time is the
+    caller's discipline, and rotation adoption still refuses
+    while this adapter's channels/handshakes are live. The
+    endpoint must match ``identity`` (participant id and identity
+    key) and pin the same roster digest as ``roster``, and a
+    quarantined endpoint refuses construction -- validated
+    before the evidence session is prepared. ``endpoint=None``
+    (the default) builds a fresh in-memory endpoint, exactly as
+    before.
     """
 
     def __init__(self, *, tier, public, tier_pubkeys, signer_ids,
@@ -3082,9 +3246,10 @@ class AuthenticatedEvidenceCoordinator:
                  twap_window_seconds, twap_start, twap_end, sources,
                  breaker_active=None, maturity_at=None,
                  quorum_reached_within_24h=None, now=None,
-                 p0_cents=None):
-        if not isinstance(identity, Identity):
-            raise AuthTransportError("identity must be an Identity value")
+                 p0_cents=None, endpoint=None):
+        # Endpoint first: a mismatched/quarantined durable
+        # endpoint refuses before any session preparation.
+        endpoint = _adapter_endpoint(identity, roster, endpoint)
         _check_participant_id(coordinator_id, "coordinator_id")
         if identity.participant_id != coordinator_id:
             raise AuthTransportError(
@@ -3112,7 +3277,7 @@ class AuthenticatedEvidenceCoordinator:
             tier, public, session_id, message_hash, selected, deadline,
             **signing_coordinator_kwargs,
         )
-        self._endpoint = AuthEndpoint(identity, roster)
+        self._endpoint = endpoint
         self._channels = {}  # authenticated signer_id -> channel
         self._tier = tier
         self._tier_pubkeys = dict(tier_pubkeys)
@@ -3303,6 +3468,20 @@ class AuthenticatedEvidenceParticipant:
     coordinator cannot substitute a different attestation or
     signature at result time either. Retransmission after a dropped
     frame means resending the exact frame bytes.
+
+    ``endpoint`` optionally supplies the durable ``AuthEndpoint``
+    (roster-state store, monotonic anchor, adopted rotations)
+    this session runs on; the adapter is one session on that
+    endpoint, which the caller reuses sequentially across
+    sessions -- one live adapter per endpoint at a time is the
+    caller's discipline, and rotation adoption still refuses
+    while this adapter's channels/handshakes are live. The
+    endpoint must match ``identity`` (participant id and identity
+    key) and pin the same roster digest as ``roster``, and a
+    quarantined endpoint refuses construction -- validated
+    before the evidence session is prepared. ``endpoint=None``
+    (the default) builds a fresh in-memory endpoint, exactly as
+    before.
     """
 
     def __init__(self, *, tier, public, tier_pubkeys, signer_ids,
@@ -3312,9 +3491,10 @@ class AuthenticatedEvidenceParticipant:
                  twap_window_seconds, twap_start, twap_end, sources,
                  breaker_active=None, maturity_at=None,
                  quorum_reached_within_24h=None, now=None,
-                 p0_cents=None):
-        if not isinstance(identity, Identity):
-            raise AuthTransportError("identity must be an Identity value")
+                 p0_cents=None, endpoint=None):
+        # Endpoint first: a mismatched/quarantined durable
+        # endpoint refuses before any session preparation.
+        endpoint = _adapter_endpoint(identity, roster, endpoint)
         if not isinstance(signer, frost.Signer):
             raise AuthTransportError(
                 "signer must be a frost.Signer value holding only "
@@ -3348,7 +3528,7 @@ class AuthenticatedEvidenceParticipant:
         self._participant = coordinator.SigningParticipant(
             tier, public, session_id, message_hash, selected, signer
         )
-        self._endpoint = AuthEndpoint(identity, roster)
+        self._endpoint = endpoint
         self._coordinator_id = coordinator_id
         self._pending = None
         self._channel = None
@@ -4329,14 +4509,29 @@ class AuthenticatedOutcomeCoordinator:
     participant's identical-outcome re-release frame is likewise
     verified before it completes the session. Retransmission after
     a dropped frame means resending the exact frame bytes.
+
+    ``endpoint`` optionally supplies the durable ``AuthEndpoint``
+    (roster-state store, monotonic anchor, adopted rotations)
+    this session runs on; the adapter is one session on that
+    endpoint, which the caller reuses sequentially across
+    sessions -- one live adapter per endpoint at a time is the
+    caller's discipline, and rotation adoption still refuses
+    while this adapter's channels/handshakes are live. The
+    endpoint must match ``identity`` (participant id and identity
+    key) and pin the same roster digest as ``roster``, and a
+    quarantined endpoint refuses construction -- validated
+    before the outcome session is prepared. ``endpoint=None``
+    (the default) builds a fresh in-memory endpoint, exactly as
+    before.
     """
 
     def __init__(self, *, tier, public, tier_pubkeys, signer_ids,
                  vault_id, p0_cents, session_id, identity, roster,
                  steps=None, coordinator_id=COORDINATOR_ID,
-                 announcement=None):
-        if not isinstance(identity, Identity):
-            raise AuthTransportError("identity must be an Identity value")
+                 announcement=None, endpoint=None):
+        # Endpoint first: a mismatched/quarantined durable
+        # endpoint refuses before any session preparation.
+        endpoint = _adapter_endpoint(identity, roster, endpoint)
         _check_participant_id(coordinator_id, "coordinator_id")
         if identity.participant_id != coordinator_id:
             raise AuthTransportError(
@@ -4350,7 +4545,7 @@ class AuthenticatedOutcomeCoordinator:
                 coordinator_id=coordinator_id, roster=roster,
             )
         )
-        self._endpoint = AuthEndpoint(identity, roster)
+        self._endpoint = endpoint
         self._channels = {}  # authenticated signer_id -> channel
         self._tier = tier
         self._public = public
@@ -4971,15 +5166,33 @@ class AuthenticatedOutcomeParticipant:
     commitments or partials. A failed handshake attempt is
     terminal and cleared, so recovery is a fresh ``begin_handshake``
     with a fresh context and ephemeral keys.
+
+    ``endpoint`` optionally supplies the durable ``AuthEndpoint``
+    (roster-state store, monotonic anchor, adopted rotations)
+    this session runs on; the adapter is one session on that
+    endpoint, which the caller reuses sequentially across
+    sessions -- one live adapter per endpoint at a time is the
+    caller's discipline, and rotation adoption still refuses
+    while this adapter's channels/handshakes are live. The
+    endpoint must match ``identity`` (participant id and identity
+    key) and pin the same roster digest as ``roster``, and a
+    quarantined endpoint refuses construction -- validated
+    before the outcome session is prepared, any nonce pair is
+    generated, or a burn store is attached. ``endpoint=None``
+    (the default) builds a fresh in-memory endpoint, exactly as
+    before.
     """
 
     def __init__(self, *, tier, public, tier_pubkeys, signer_ids,
                  vault_id, p0_cents, session_id, share, identity,
                  roster, steps=None, coordinator_id=COORDINATOR_ID,
                  nonce_pairs_by_step=None, burn_store_path=None,
-                 burn_store_must_exist=False, announcement=None):
-        if not isinstance(identity, Identity):
-            raise AuthTransportError("identity must be an Identity value")
+                 burn_store_must_exist=False, announcement=None,
+                 endpoint=None):
+        # Endpoint first: a mismatched/quarantined durable
+        # endpoint refuses before session preparation, nonce
+        # generation, or burn-store attachment.
+        endpoint = _adapter_endpoint(identity, roster, endpoint)
         if not isinstance(share, frost.Share):
             raise AuthTransportError(
                 "share must be a frost.Share value holding only "
@@ -5047,7 +5260,7 @@ class AuthenticatedOutcomeParticipant:
                 )
             seen_values.update(pair)
             nonce_pairs[step] = pair
-        self._endpoint = AuthEndpoint(identity, roster)
+        self._endpoint = endpoint
         self._coordinator_id = coordinator_id
         self._pending = None
         self._channel = None
