@@ -318,10 +318,17 @@ attestation: `s*G == R + e*P == T(m)` (spec §4.2/§5.3, tested).
   pooling only as the opt-in caller-driven `SocketConnectionPool`
   (bounded idle connections per pinned peer, optional idle expiry,
   exclusive checkout; closed/buffered-message/expired connections
-  discarded, never pooled; no background thread, no health-check ping
-  on checkout so liveness is unproven and a stale connection may fail
-  fail-closed on first use for the caller to discard and retry, no
-  automatic reconnection or replacement; borrowers share one
+  discarded, never pooled; no background thread, and a health-check
+  ping on checkout only when the caller opts in with
+  `health_check_timeout` -- each idle candidate is then pinged
+  before handout and discarded/replaced on failure or on buffering
+  an application message, but the peer must be servicing
+  `receive_message()`/`ping()` to pong, so a busy-but-alive peer can
+  false-positive and lose its healthy idle connection; without the
+  opt-in liveness is unproven and a stale connection may fail
+  fail-closed on first use for the caller to discard and retry; no
+  automatic reconnection or replacement of a checked-out
+  connection; borrowers share one
   authenticated session -- sequences, session keys, retained last
   frame, and counters carry over -- so pool only within one
   trust/application context), and no session resumption/replay),
@@ -983,10 +990,17 @@ tests; the defaults are secure randomness.
   pooling only as the opt-in caller-driven `SocketConnectionPool`
   (bounded idle connections per pinned peer, optional idle expiry,
   exclusive checkout; closed/buffered-message/expired connections
-  discarded, never pooled; no background thread, no health-check ping
-  on checkout so liveness is unproven and a stale connection may fail
-  fail-closed on first use for the caller to discard and retry, no
-  automatic reconnection or replacement; borrowers share one
+  discarded, never pooled; no background thread, and a health-check
+  ping on checkout only when the caller opts in with
+  `health_check_timeout` -- each idle candidate is then pinged
+  before handout and discarded/replaced on failure or on buffering
+  an application message, but the peer must be servicing
+  `receive_message()`/`ping()` to pong, so a busy-but-alive peer can
+  false-positive and lose its healthy idle connection; without the
+  opt-in liveness is unproven and a stale connection may fail
+  fail-closed on first use for the caller to discard and retry; no
+  automatic reconnection or replacement of a checked-out
+  connection; borrowers share one
   authenticated session -- sequences, session keys, retained last
   frame, and counters carry over -- so pool only within one
   trust/application context), no session resumption/replay,

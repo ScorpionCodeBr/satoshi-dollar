@@ -684,6 +684,28 @@ def _check_pool_max_idle_seconds(value):
     return value
 
 
+def _check_pool_health_check_timeout(value):
+    """Normalize a pool ``health_check_timeout``, or raise.
+
+    ``None`` (the default) stays ``None``: checkout runs no
+    health check. Otherwise a positive finite number of
+    seconds, normalized to ``float``; bools are refused.
+    """
+    if value is None:
+        return None
+    value = _check_finite_number(
+        value, "health_check_timeout",
+        "None (no health check) or a positive finite number "
+        "of seconds",
+    )
+    if value <= 0:
+        raise SocketTransportError(
+            "health_check_timeout must be None (no health "
+            "check) or a positive finite number of seconds"
+        )
+    return value
+
+
 def _check_pool_peer_id(peer_id):
     """Validate a pool ``peer_id``, or raise.
 
@@ -1824,13 +1846,28 @@ class SocketConnectionPool:
     connection not pooled or checked out anywhere else -- the
     pool can only detect its own tracking.
 
+    With ``health_check_timeout`` set, ``acquire`` additionally
+    runs the manual heartbeat ``ping()`` -- outside the pool
+    lock, under that timeout -- on each idle candidate before
+    handing it out: a candidate whose ping fails, or that
+    buffers an application message while pinging, is closed
+    and discarded and the next idle candidate (or the
+    factory) is tried, so a stale idle connection is replaced
+    at checkout instead of failing on the borrower's first
+    use. Factory-fresh connections are not pinged: the
+    handshake just proved the peer live. Read-only counters
+    track health checks run and failed.
+
     Honest limits: caller-driven primitive only -- no
-    background thread, no health-check ping on checkout (the
-    peer must be servicing ``receive_message()`` / ``ping()``
-    to pong, so checkout cannot prove liveness; a stale idle
-    connection may fail fail-closed on first use, and the
-    caller releases/discards it and retries), no automatic
-    reconnection or replacement, and no session resumption or
+    background thread, and the health check is opt-in and
+    manual: the peer must be servicing ``receive_message()``
+    / ``ping()`` to pong, so a busy-but-alive peer can
+    false-positive a checkout timeout and have its healthy
+    idle connection discarded and replaced; without
+    ``health_check_timeout`` checkout proves no liveness and
+    a stale idle connection may fail fail-closed on first
+    use. No automatic reconnection or replacement of a
+    checked-out connection, and no session resumption or
     replay. Borrowers of one pooled connection share that one
     authenticated session: session keys, sequences, the
     retained last frame, and the counters carry over between
@@ -1840,6 +1877,7 @@ class SocketConnectionPool:
     """
 
     def __init__(self, max_idle_per_peer=4, max_idle_seconds=None,
+                 health_check_timeout=None,
                  _clock=time.monotonic):
         self._max_idle_per_peer = _check_pool_max_idle_per_peer(
             max_idle_per_peer
@@ -1847,6 +1885,8 @@ class SocketConnectionPool:
         self._max_idle_seconds = _check_pool_max_idle_seconds(
             max_idle_seconds
         )
+        self._health_check_timeout = \
+            _check_pool_health_check_timeout(health_check_timeout)
         # Test seam: monotonic clock for idle expiry, like
         # SocketConnection's _clock. Production callers leave
         # the default; tests inject a fake clock so expiry
@@ -1864,6 +1904,8 @@ class SocketConnectionPool:
         self._created_count = 0
         self._reused_count = 0
         self._discarded_count = 0
+        self._health_check_count = 0
+        self._health_check_failure_count = 0
 
     @property
     def max_idle_per_peer(self):
@@ -1874,6 +1916,11 @@ class SocketConnectionPool:
     def max_idle_seconds(self):
         """Idle expiry in seconds; ``None`` means no expiry."""
         return self._max_idle_seconds
+
+    @property
+    def health_check_timeout(self):
+        """Checkout ping timeout; ``None`` means no check."""
+        return self._health_check_timeout
 
     @property
     def closed(self):
@@ -1923,6 +1970,23 @@ class SocketConnectionPool:
         """
         with self._lock:
             return self._discarded_count
+
+    @property
+    def health_check_count(self):
+        """Checkout health-check pings run on idle candidates."""
+        with self._lock:
+            return self._health_check_count
+
+    @property
+    def health_check_failure_count(self):
+        """Idle candidates discarded by a failed health check.
+
+        Counts both a ping that raised and a ping that
+        succeeded while buffering an application message
+        (which must never leak to the next borrower).
+        """
+        with self._lock:
+            return self._health_check_failure_count
 
     def __enter__(self):
         return self
@@ -1987,10 +2051,15 @@ class SocketConnectionPool:
         ``SocketConnection``) and refused with
         ``SocketTransportError``, and an exception from
         ``factory`` propagates as-is. The returned connection
-        is exclusively the borrower's until ``release``; no
-        health check runs on checkout (see the class limits),
-        so a stale connection may fail fail-closed on first
-        use -- release it and acquire again. Raises
+        is exclusively the borrower's until ``release``. When
+        the pool was built with ``health_check_timeout``, each
+        idle candidate is pinged under that timeout (outside
+        the pool lock) before handout and discarded on failure
+        or on buffering an application message, trying the
+        next idle candidate or the factory; without it, no
+        health check runs and a stale connection may fail
+        fail-closed on first use -- release it and acquire
+        again. Raises
         ``SocketTransportError`` if the pool is closed,
         including when ``close()`` raced the ``factory`` call
         (the fresh connection is then closed, never leaked or
@@ -1999,35 +2068,69 @@ class SocketConnectionPool:
         peer_id = _check_pool_peer_id(peer_id)
         if not callable(factory):
             raise SocketTransportError("factory must be callable")
-        discards = []
-        chosen = None
-        with self._lock:
-            if self._closed:
-                raise SocketTransportError("connection pool is closed")
-            idle = self._idle.get(peer_id)
-            if idle:
-                now = self._now() \
-                    if self._max_idle_seconds is not None else None
-                while idle:
-                    parked_at, connection = idle.pop()
-                    if connection.closed \
-                            or connection.buffered_message_count \
-                            or (now is not None
-                                and now - parked_at
-                                >= self._max_idle_seconds):
-                        discards.append(connection)
-                        self._discarded_count += 1
-                        continue
-                    chosen = connection
-                    break
-                if not idle:
-                    del self._idle[peer_id]
-            if chosen is not None:
-                self._checked_out[id(chosen)] = chosen
-                self._reused_count += 1
-        self._close_discards(discards)
-        if chosen is not None:
-            return chosen
+        while True:
+            discards = []
+            chosen = None
+            with self._lock:
+                if self._closed:
+                    raise SocketTransportError(
+                        "connection pool is closed"
+                    )
+                idle = self._idle.get(peer_id)
+                if idle:
+                    now = self._now() \
+                        if self._max_idle_seconds is not None \
+                        else None
+                    while idle:
+                        parked_at, connection = idle.pop()
+                        if connection.closed \
+                                or connection.buffered_message_count \
+                                or (now is not None
+                                    and now - parked_at
+                                    >= self._max_idle_seconds):
+                            discards.append(connection)
+                            self._discarded_count += 1
+                            continue
+                        chosen = connection
+                        break
+                    if not idle:
+                        del self._idle[peer_id]
+                if chosen is not None:
+                    # Exclusive from here on, including while a
+                    # health-check ping runs outside the lock.
+                    self._checked_out[id(chosen)] = chosen
+                    if self._health_check_timeout is None:
+                        self._reused_count += 1
+            self._close_discards(discards)
+            if chosen is None:
+                break
+            if self._health_check_timeout is None:
+                return chosen
+            with self._lock:
+                self._health_check_count += 1
+            healthy = True
+            try:
+                chosen.ping(timeout=self._health_check_timeout)
+            except SocketTransportError:
+                healthy = False
+            if healthy and chosen.buffered_message_count:
+                healthy = False
+            with self._lock:
+                if healthy and not self._closed:
+                    self._reused_count += 1
+                    return chosen
+                del self._checked_out[id(chosen)]
+                self._discarded_count += 1
+                if healthy:
+                    problem = "connection pool is closed"
+                else:
+                    self._health_check_failure_count += 1
+                    problem = None
+            self._close_discards([chosen])
+            if problem is not None:
+                raise SocketTransportError(problem)
+            # Unhealthy idle candidate discarded: try the next
+            # idle candidate, or fall through to the factory.
         connection = factory()
         problem = None
         if not isinstance(connection, SocketConnection):

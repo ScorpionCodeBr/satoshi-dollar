@@ -6,6 +6,32 @@ contract exists, and no real funds have ever been involved. Dates
 are commit dates; details live in the linked documents and in git
 history.
 
+## 2026-12-16 — Post-v1.0 hardening: opt-in pool health check
+
+- The connection pool recorded "no health-check ping on
+  checkout" as an honest limit: a stale idle connection was
+  handed out and failed fail-closed on the borrower's first
+  use. `SocketConnectionPool` now accepts an opt-in
+  `health_check_timeout`: when set, `acquire` runs the manual
+  heartbeat `ping()` on each idle candidate (outside the pool
+  lock, candidate exclusively checked out meanwhile) before
+  handout, and a candidate whose ping fails -- or that
+  buffers an application message while pinging, which must
+  never leak to the next borrower -- is closed and discarded
+  while the next idle candidate, or the factory, is tried.
+  Factory-fresh connections are not pinged (the handshake
+  just proved the peer live); read-only counters track
+  health checks run and failed. Honest limits, recorded not
+  claimed: caller-driven and opt-in only -- no background
+  thread, the peer must be servicing `receive_message()` /
+  `ping()` to pong so a busy-but-alive peer can
+  false-positive a checkout timeout and lose its healthy
+  idle connection, without the opt-in checkout still proves
+  no liveness, no automatic reconnection or replacement of
+  a checked-out connection, no session resumption or
+  replay; still loopback-only, no TLS/Noise -- not
+  production transport. 4 new tests (frost suite 432).
+
 ## 2026-12-16 — Post-v1.0 hardening: bounded connection pool
 
 - The socket transport recorded "no connection pooling" as an

@@ -3271,5 +3271,110 @@ class ConnectionPoolTests(SocketFixture):
         pool.release(fresh)
 
 
+    def test_pool_health_check_healthy_idle_reused(self):
+        listener = self.make_listener()
+        factory, state = self.make_factory(listener)
+        pool = SocketConnectionPool(
+            health_check_timeout=HANDSHAKE_TIMEOUT
+        )
+        self._cleanup.append(pool.close)
+        self.assertEqual(
+            pool.health_check_timeout, HANDSHAKE_TIMEOUT
+        )
+        first = pool.acquire(0, factory)
+        # Factory-fresh connections are not pinged.
+        self.assertEqual(pool.health_check_count, 0)
+        pool.release(first)
+        # The peer services receive_message(), so it pongs the
+        # checkout ping and then receives the next message.
+        thread, box = in_thread(state["servers"][0].receive_message)
+        again = pool.acquire(0, factory)
+        self.assertIs(again, first)
+        self.assertEqual(state["calls"], 1)
+        self.assertEqual(pool.health_check_count, 1)
+        self.assertEqual(pool.health_check_failure_count, 0)
+        self.assertEqual(pool.reused_count, 1)
+        again.send_message(b"after health check")
+        self.join_thread(thread, box)
+        self.assertNotIn("error", box, repr(box.get("error")))
+        self.assertEqual(box["result"], b"after health check")
+        pool.release(again)
+
+    def test_pool_health_check_stale_idle_replaced_by_factory(self):
+        listener = self.make_listener()
+        factory, state = self.make_factory(listener)
+        pool = SocketConnectionPool(health_check_timeout=5)
+        self._cleanup.append(pool.close)
+        stale = pool.acquire(0, factory)
+        pool.release(stale)
+        state["servers"][0].close()  # peer dies while idle
+        fresh = pool.acquire(0, factory)
+        self.assertIsNot(fresh, stale)
+        self.assertTrue(stale.closed)
+        self.assertEqual(state["calls"], 2)
+        self.assertEqual(pool.health_check_count, 1)
+        self.assertEqual(pool.health_check_failure_count, 1)
+        self.assertEqual(pool.discarded_count, 1)
+        self.assertEqual(pool.reused_count, 0)
+        self.assertEqual(pool.created_count, 2)
+        fresh.send_message(b"replacement works")
+        self.assertEqual(
+            state["servers"][1].receive_message(),
+            b"replacement works",
+        )
+        pool.release(fresh)
+
+    def test_pool_health_check_buffered_message_discarded(self):
+        listener = self.make_listener()
+        factory, state = self.make_factory(listener)
+        pool = SocketConnectionPool(
+            health_check_timeout=HANDSHAKE_TIMEOUT
+        )
+        self._cleanup.append(pool.close)
+        first = pool.acquire(0, factory)
+        pool.release(first)
+        server = state["servers"][0]
+        # An application message arriving during the checkout
+        # ping would buffer on the idle connection; it must
+        # not leak to the next borrower, so the candidate is
+        # discarded even though the ping itself succeeds.
+        server.send_message(b"for nobody")
+        thread, box = in_thread(server.receive_message)
+        fresh = pool.acquire(0, factory)
+        self.assertIsNot(fresh, first)
+        self.assertTrue(first.closed)
+        self.assertEqual(pool.health_check_count, 1)
+        self.assertEqual(pool.health_check_failure_count, 1)
+        self.assertEqual(fresh.buffered_message_count, 0)
+        fresh.send_message(b"clean borrower")
+        # Discarding the candidate closed its socket, so the
+        # old server's pending receive ends in error; the
+        # fresh connection talks to the second server.
+        self.join_thread(thread, box)
+        self.assertIn("error", box)
+        self.assertEqual(
+            state["servers"][1].receive_message(), b"clean borrower"
+        )
+        pool.release(fresh)
+
+    def test_pool_health_check_validation_and_default_off(self):
+        for bad in (0, -1, True, "x", float("inf"), float("nan")):
+            with self.assertRaises(SocketTransportError):
+                SocketConnectionPool(health_check_timeout=bad)
+        self.assertIsNone(SocketConnectionPool().health_check_timeout)
+        # Default off: reuse needs no peer servicing, exactly
+        # as before, and no health check is counted.
+        listener = self.make_listener()
+        factory, state = self.make_factory(listener)
+        pool = SocketConnectionPool()
+        self._cleanup.append(pool.close)
+        first = pool.acquire(0, factory)
+        pool.release(first)
+        again = pool.acquire(0, factory)
+        self.assertIs(again, first)
+        self.assertEqual(pool.health_check_count, 0)
+        self.assertEqual(pool.health_check_failure_count, 0)
+        pool.release(again)
+
 if __name__ == "__main__":
     unittest.main()
