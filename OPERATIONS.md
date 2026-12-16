@@ -789,8 +789,12 @@ redeem staying open is the invariant.
   and there is no unauthenticated fallback. A compromised identity
   key *is* that participant until the roster changes — roster
   changes are operator ceremonies, recorded and published, never
-  silent edits. Provisioning, rotation, and revocation procedures
-  are deployment work (post-v1.0, §9).
+  silent edits. Rotation certificates signed by both keys exist
+  in the prototype and endpoints adopt them only between
+  sessions, but provisioning, revocation, agreement on the
+  current rotation chain, and persisting an adopted rotation
+  (endpoint state is in-memory only; a rollback revives the
+  pre-rotation roster) are deployment work (post-v1.0, §9).
 - **Phase 1 keys.** Fresh testnet keys, generated locally, never
   reused on mainnet. The oracle key is generated once
   (`attest.py keygen`), stored outside the repo at mode 0600, and

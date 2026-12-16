@@ -38,7 +38,14 @@ This module adds that handover as a *rotation certificate*:
 After applying a rotation, peers pin the successor roster: the
 new identity completes handshakes under the same participant id,
 and the old identity no longer matches the pin, so its handshakes
-fail exactly like an impersonator's.
+fail exactly like an impersonator's. A live endpoint adopts a
+certificate between sessions through
+``AuthEndpoint.apply_roster_rotation`` (which tracks the current
+roster and epoch, refuses adoption while a handshake it started
+or answered is in flight or a channel it established is open, and
+requires the successor identity to be supplied when the endpoint
+itself rotates); :func:`apply_rotation` remains the pure
+verification step underneath it.
 
 Honest limits, recorded rather than papered over:
 
@@ -65,6 +72,11 @@ Honest limits, recorded rather than papered over:
 - Nothing here provisions keys: generating the new secret, storing
   it, and destroying the old one remain operational duties, and
   old-key destruction is unprovable, as with reshared shares.
+- Endpoint adoption is in-memory only: ``AuthEndpoint`` persists
+  nothing, so rolling an endpoint back to saved pre-rotation
+  state revives the pre-rotation roster (and identity). A
+  deployment that persists endpoint state must persist an adopted
+  rotation atomically with it; no such persistence exists here.
 
 Custom unaudited prototype cryptography, like the rest of this
 package. No token, no deployment, no real funds.

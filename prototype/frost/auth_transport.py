@@ -179,11 +179,19 @@ module's own pipe is an emulated in-memory relay;
 ``socket_transport.py`` adds loopback-proven TCP framing, deadlines,
 and fail-closed teardown around the same bytes, but retransmission,
 reconnection, and production connection management remain deployment
-work, as do identity-key provisioning,
-rotation, and revocation (the roster is pinned in code here; who
-pins it, and how a compromised identity key is replaced, is an
-operational decision this module cannot make). Endpoint state
-(including the local ephemeral-reuse guard) is in-memory only. The
+work, as do identity-key provisioning and revocation (the roster
+is pinned in code here; who pins it, and how a compromised
+identity key is replaced, is an operational decision this module
+cannot make). Identity-key rotation certificates
+(``roster_rotation.py``) can be adopted by a live endpoint between
+sessions via ``AuthEndpoint.apply_roster_rotation``, but that
+proves continuity, not legitimacy: a compromised old key rotates
+to the attacker just as validly, a lost key cannot rotate, there
+is no revocation or membership change, and agreement on which
+certificate chain is current is deployment work. Endpoint state
+(including the local ephemeral-reuse guard and any adopted roster
+epoch) is in-memory only, so rolling an endpoint back to saved
+pre-rotation state revives the pre-rotation roster. The
 coordinators remain single points for liveness, not safety: the
 signing coordinator (and the evidence coordinator built on it)
 holds only public data and partials and now also
@@ -222,6 +230,7 @@ import hashlib
 import hmac
 import json
 import secrets
+import weakref
 from dataclasses import dataclass, field
 
 import attestation_v2
@@ -872,16 +881,39 @@ class AuthEndpoint:
     The endpoint remembers the ephemeral public keys it has used and
     refuses reuse: an ephemeral secret must never serve two
     handshakes. That state is in-memory only.
+
+    ``roster_epoch`` is the epoch of the pinned roster in the
+    ``roster_rotation.py`` chain (genesis is 0, the default, so
+    existing construction is unchanged). A deployment that pins a
+    successor roster directly must pass its epoch, or rotation
+    certificates will be judged against the wrong epoch and refused.
+    ``apply_roster_rotation`` adopts a verified successor roster
+    (and, for a self-rotation, the successor identity) between
+    sessions; see its docstring for the rules and honest limits.
     """
 
-    def __init__(self, identity, roster):
+    def __init__(self, identity, roster, roster_epoch=0):
         if not isinstance(identity, Identity):
             raise AuthTransportError("identity must be an Identity value")
         if not isinstance(roster, Roster):
             raise AuthTransportError("roster must be a Roster value")
+        if not _is_int(roster_epoch) or not (
+            0 <= roster_epoch <= (1 << 64) - 1
+        ):
+            raise AuthTransportError(
+                "roster_epoch must be an integer in [0, 2^64 - 1]"
+            )
         self._identity = identity
         self._roster = roster
+        self._roster_epoch = roster_epoch
         self._used_ephemeral_pubkeys = set()
+        # Weak registries of the handshakes/channels this endpoint
+        # established, so rotation adoption can refuse to run
+        # mid-session. Weak: a dropped handshake/channel is gone
+        # and cannot be used, so it must not block adoption forever;
+        # a live one is held by its caller and stays visible here.
+        self._handshakes = weakref.WeakSet()
+        self._channels = weakref.WeakSet()
 
     @property
     def participant_id(self):
@@ -890,6 +922,134 @@ class AuthEndpoint:
     @property
     def roster(self):
         return self._roster
+
+    @property
+    def roster_epoch(self):
+        """Epoch of the pinned roster (genesis 0, +1 per rotation)."""
+        return self._roster_epoch
+
+    def _register_handshake(self, handshake):
+        self._handshakes.add(handshake)
+        return handshake
+
+    def _register_channel(self, channel):
+        self._channels.add(channel)
+        return channel
+
+    def _has_active_session(self):
+        if any(
+            handshake._state
+            in ("awaiting_response", "awaiting_finished",
+                "awaiting_confirm")
+            for handshake in list(self._handshakes)
+        ):
+            return True
+        return any(
+            not channel.closed for channel in list(self._channels)
+        )
+
+    def apply_roster_rotation(self, certificate, new_identity=None):
+        """Adopt a verified identity-key rotation; return new epoch.
+
+        The certificate (``roster_rotation.RotationCertificate``) is
+        verified against the roster and epoch this endpoint
+        currently pins, at exactly ``roster_epoch + 1``, by
+        ``roster_rotation.apply_rotation``: a gap, replay, forged or
+        reflected signature, foreign predecessor roster, membership
+        change, or key aliasing raises ``RosterRotationError`` and
+        changes nothing. Adoption is only between sessions: while
+        any handshake this endpoint started or answered is still in
+        flight, or any channel it established is still open, this
+        raises ``AuthTransportError`` and changes nothing -- close
+        the channels (and let in-flight attempts finish or fail)
+        first. Handshakes/channels created outside this endpoint
+        are not tracked and cannot be gated here; serializing
+        adoption against the deployment's own session management
+        remains the caller's duty.
+
+        If the rotating participant is this endpoint itself, the
+        caller must supply ``new_identity``: an ``Identity`` for the
+        same participant id whose public key is exactly the
+        certificate's new key. The endpoint then handshakes under
+        the new key and the old key no longer works as this
+        endpoint. Rotating another participant must not supply an
+        identity. Either mistake raises ``AuthTransportError`` with
+        no state change. On success the successor roster, the
+        incremented epoch, and (for a self-rotation) the new
+        identity replace the old ones together; later handshakes
+        pin the successor roster, so the rotated participant's new
+        key is accepted and its old key is refused like an
+        impersonator's, and a peer still on the previous epoch
+        fails the handshake on roster digest.
+
+        Honest limits: rotation proves continuity, not legitimacy
+        -- whoever holds the old secret (including an attacker who
+        compromised it) can rotate the id to any key, so recovery
+        from compromise is an out-of-band re-pin of a new genesis
+        roster, not a certificate. A lost old key cannot rotate;
+        there is no revocation and no membership change here.
+        Agreement on which certificate chain is current
+        (distribution, ordering, fork choice) is deployment work.
+        Endpoint state is in-memory only and nothing is persisted
+        here, so rolling this endpoint back to saved pre-rotation
+        state revives the pre-rotation roster and identity; a
+        deployment that persists endpoint state must persist an
+        adopted rotation atomically with it.
+        """
+        # Imported here, not at module level: roster_rotation
+        # imports this module for Roster/Identity, so a top-level
+        # import would be circular.
+        from roster_rotation import apply_rotation
+
+        if self._has_active_session():
+            raise AuthTransportError(
+                "roster rotation refused while a handshake is in "
+                "flight or a channel established by this endpoint "
+                "is open; adopt rotations only between sessions"
+            )
+        successor, new_epoch = apply_rotation(
+            self._roster, self._roster_epoch, certificate
+        )
+        if certificate.participant_id == self.participant_id:
+            if new_identity is None:
+                raise AuthTransportError(
+                    "self-rotation requires supplying the new "
+                    "identity for this participant; refusing to "
+                    "adopt a roster this endpoint cannot "
+                    "authenticate under"
+                )
+            if not isinstance(new_identity, Identity):
+                raise AuthTransportError(
+                    "new_identity must be an Identity value"
+                )
+            if new_identity.participant_id != self.participant_id:
+                raise AuthTransportError(
+                    "new_identity is for participant "
+                    f"{new_identity.participant_id}, not "
+                    f"{self.participant_id}; rotation keeps the id"
+                )
+            if not hmac.compare_digest(
+                new_identity.pubkey, certificate.new_pubkey
+            ):
+                raise AuthTransportError(
+                    "new_identity public key is not the "
+                    "certificate's new key for this participant"
+                )
+        elif new_identity is not None:
+            raise AuthTransportError(
+                "new_identity supplied while rotating participant "
+                f"{certificate.participant_id}, not this endpoint "
+                f"({self.participant_id}); refusing to swap this "
+                "endpoint's identity on another participant's "
+                "rotation"
+            )
+        # All checks passed; swap together, nothing above mutated
+        # endpoint state.
+        if certificate.participant_id == self.participant_id:
+            self._identity = new_identity
+        self._roster = successor
+        self._roster_epoch = new_epoch
+        return new_epoch
 
     def identity_matches_roster(self):
         """True when this endpoint's key is the roster pin for its id."""
@@ -941,13 +1101,13 @@ class AuthEndpoint:
         if not isinstance(context_id, bytes) or len(context_id) != 32:
             raise AuthTransportError("context_id must be exactly 32 bytes")
         secret, pubkey = self._fresh_ephemeral(ephemeral_secret)
-        return InitiatorHandshake(
+        return self._register_handshake(InitiatorHandshake(
             endpoint=self,
             peer_id=peer_id,
             context_id=context_id,
             ephemeral_secret=secret,
             ephemeral_pubkey=pubkey,
-        )
+        ))
 
     def respond(self, hello, ephemeral_secret=None, aux_rand=None):
         """Answer a hello flight; returns ResponderHandshake.
@@ -987,7 +1147,7 @@ class AuthEndpoint:
         except frost.FrostError as exc:
             raise HandshakeError(str(exc)) from exc
         secret, pubkey = self._fresh_ephemeral(ephemeral_secret)
-        return ResponderHandshake(
+        return self._register_handshake(ResponderHandshake(
             endpoint=self,
             initiator_id=fields["initiator_id"],
             context_id=fields["context_id"],
@@ -996,7 +1156,7 @@ class AuthEndpoint:
             ephemeral_secret=secret,
             ephemeral_pubkey=pubkey,
             aux_rand=aux_rand,
-        )
+        ))
 
 
 class InitiatorHandshake:
@@ -1172,7 +1332,7 @@ class InitiatorHandshake:
         channel = self._pending_channel
         self._pending_channel = None
         self._state = "established"
-        return channel
+        return self._endpoint._register_channel(channel)
 
 
 class ResponderHandshake:
@@ -1315,7 +1475,7 @@ class ResponderHandshake:
         )
         self._state = "established"
         self._ephemeral_secret = None
-        return channel, finished
+        return self._endpoint._register_channel(channel), finished
 
 
 # ---------------------------------------------------------------------------

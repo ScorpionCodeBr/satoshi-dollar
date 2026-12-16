@@ -298,13 +298,23 @@ attestation: `s*G == R + e*P == T(m)` (spec §4.2/§5.3, tested).
   roster (same participant set, exactly one key changed, successor
   digest recomputed). Chains verify from a pinned genesis roster;
   replay/gap/reorder, membership changes, key aliasing, and forged
-  or reflected signatures fail closed. After applying, the new key
-  handshakes under the same id and the old key is refused like an
-  impersonator. Rotation proves continuity, not legitimacy: a
-  compromised old key rotates to the attacker just as validly, a
-  lost key cannot rotate (no revocation/recovery certificate, by
-  design), and agreement on which chain is current is deployment
-  work.
+  or reflected signatures fail closed. A live endpoint adopts a
+  certificate via `AuthEndpoint.apply_roster_rotation`: it tracks
+  its roster epoch (genesis 0 by default), adopts only between
+  sessions (refused while a handshake it started or answered is
+  in flight or a channel it established is open) and only at
+  exactly the next epoch, and a self-rotation requires supplying
+  the successor identity (same id, the certificate's new key)
+  while rotating another participant refuses one. After adoption,
+  handshakes pin the successor roster: the new key handshakes
+  under the same id, the old key is refused like an impersonator,
+  and mixed-epoch peers fail. Adoption is in-memory only, so
+  rolling an endpoint back to saved pre-rotation state revives
+  the pre-rotation roster. Rotation proves continuity, not
+  legitimacy: a compromised old key rotates to the attacker just
+  as validly, a lost key cannot rotate (no revocation/recovery
+  certificate, by design), and agreement on which chain is
+  current is deployment work.
 - `tests/test_frost.py` — unittest suite (thresholds and subsets,
   tier separation, forged 4-of-5 aggregate, tampered partial/share,
   swapped commitment, nonce-reuse refusal, deterministic vector,
@@ -475,6 +485,15 @@ attestation: `s*G == R + e*P == T(m)` (spec §4.2/§5.3, tested).
   gap/reorder, other-roster, forged/reflected signatures, tampered
   fields, membership/aliasing refusals, strict wire round-trip,
   mixed-epoch handshake refusal).
+- `tests/test_roster_rotation_endpoint.py` — endpoint-adoption
+  suite (adopting another participant's rotation and a
+  self-rotation with the successor identity, new key handshaking
+  while the old key is refused at the adopted peer, missing/wrong
+  successor identity and identity-on-another's-rotation refusals
+  with no state change, gap/replay/forged/foreign refusals, a
+  two-rotation chain, refusal during an in-flight handshake and
+  with an open channel, mixed-epoch refusal, constructor epoch
+  for a directly pinned successor roster).
 
 Run: `python3 -m unittest discover -s prototype/frost/tests -v`
 (from the repo root; the pure-Python affine arithmetic is slow, so
@@ -601,9 +620,12 @@ tests; the defaults are secure randomness.
   transport. Identity key provisioning and revocation are
   deployment work: the roster is pinned in code here, rotation
   certificates (`roster_rotation.py`) hand an id to a fresh key
-  with both keys signing, but a compromised identity key can
-  rotate to the attacker just as validly -- it is that participant
-  until the roster is re-pinned out of band. The DKG session
+  with both keys signing and endpoints adopt them only between
+  sessions, but a compromised identity key can rotate to the
+  attacker just as validly -- it is that participant until the
+  roster is re-pinned out of band -- and adoption is in-memory
+  only, so an endpoint rolled back to pre-rotation state revives
+  the pre-rotation roster. The DKG session
   layer (`dkg_transport.py`) is now wired over these channels, but
   `coordinator.py` and `dkg_transport.py` themselves still trust
   the authenticated sender id they are handed — the adapters are

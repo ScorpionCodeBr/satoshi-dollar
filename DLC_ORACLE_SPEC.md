@@ -606,9 +606,12 @@ witnesses; that the oracle attested the CET's step remains the
   unaudited composition in pure Python (not constant-time),
   emulated network only -- framing, retransmission, timeouts, and
   connection management over sockets are deployment work, as are
-  identity-key provisioning, rotation, and revocation (the roster
-  is pinned in code; a compromised identity key is that participant
-  until the roster changes); both coordinators remain single points
+  identity-key provisioning and revocation (the roster is pinned
+  in code; rotation certificates signed by both keys are adopted
+  by endpoints only between sessions, but a compromised identity
+  key is that participant until the roster is re-pinned out of
+  band, and adoption is in-memory only); both coordinators remain
+  single points
   for liveness, not safety, and there is still no
   complaint/disqualification round for a false bad-share claim.
 - **Key rotation:** a new oracle set means a new `oracle_set_id` (new
@@ -844,8 +847,10 @@ forge a partial for a signer who did not send it — proven
 byte-identical to the in-process signer for the same fields and
 nonce pairs, through an adversarial emulated relay (emulated
 relay only, not a real network deployment; custom unaudited
-composition; identity provisioning/rotation/revocation is
-deployment work; the coordinator is liveness only). It remains
+composition; identity provisioning/revocation and agreement on
+the current rotation chain are deployment work, rotation
+certificates being adopted by endpoints only between sessions
+and in memory only; the coordinator is liveness only). It remains
 price evidence only (the outcome attestation above remains
 separate, with its designated-set liveness tradeoff unchanged),
 not wired into Phase 1 signing.
@@ -948,7 +953,9 @@ in-process signer's for the same announcement, evidence, and nonce
 pairs. Honest limits: the in-process signer over collected shares
 remains the local path; the transport is emulated-relay only (no
 sockets/TLS/Noise, custom unaudited composition, identity
-provisioning/rotation/revocation is deployment work, the
+provisioning/revocation and agreement on the current rotation
+chain are deployment work, rotation certificates being adopted
+by endpoints only between sessions and in memory only, the
 coordinator is liveness only); burns are durable only via the
 opt-in store above; the signing request carries the policy inputs
 each participant verifies evidence against, which a deployment

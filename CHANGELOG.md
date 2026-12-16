@@ -6,6 +6,29 @@ contract exists, and no real funds have ever been involved. Dates
 are commit dates; details live in the linked documents and in git
 history.
 
+## 2026-12-16 — Post-v1.0 hardening: roster rotation adopted by live endpoints
+
+- `AuthEndpoint.apply_roster_rotation`
+  (`prototype/frost/auth_transport.py`): an endpoint tracks its
+  pinned roster and epoch (genesis 0 by default) and adopts a
+  rotation certificate only between sessions -- refused while a
+  handshake it started or answered is in flight or a channel it
+  established is open -- and only if the certificate verifies
+  against its current roster at exactly the next epoch
+  (gap/replay/forged/foreign refused with no state change). A
+  self-rotation requires supplying the successor identity (same
+  id, the certificate's new key); rotating another participant
+  refuses a supplied identity. After adoption handshakes pin the
+  successor roster: the new key is accepted, the old key is
+  refused like an impostor's, mixed-epoch peers fail, and a
+  second rotation chains. 10 new tests (frost suite 273).
+  Adoption is in-memory only, so rolling an endpoint back to
+  saved pre-rotation state revives the pre-rotation roster;
+  continuity is not legitimacy (a compromised old key rotates to
+  the attacker; recovery is an out-of-band re-pin), a lost key
+  cannot rotate, there is no revocation or membership change,
+  and agreement on the current chain remains deployment work.
+
 ## 2026-12-16 — Post-v1.0 hardening: identity-key roster rotation
 
 - `prototype/frost/roster_rotation.py`: a participant hands its id
