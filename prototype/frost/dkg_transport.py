@@ -117,11 +117,15 @@ transport and DKG adapter in ``auth_transport.py`` run over an
 emulated in-memory relay, not sockets/TLS/Noise, and identity-key
 provisioning/rotation/revocation remain deployment work. There is
 no persistence of coordinator or endpoint state
-across restarts, and no complaint/disqualification adjudication: a
-recipient that falsely claims a bad share still cannot be
-adjudicated here -- the coordinator cannot decrypt the share to
-check the claim, so a bad-share report aborts the DKG on the
-reporter's word, which a real deployment must not accept. The share
+across restarts, and complaint adjudication is not wired over
+this layer yet: ``dkg.ComplaintSession`` adjudicates a bad-share
+claim from public evidence in the core, but no complaint/reveal
+broadcast travels over these wire messages, so here a bad-share
+report still aborts the DKG on the reporter's word (the
+coordinator cannot decrypt the share to check the claim), which a
+real deployment must not accept. Wiring the core adjudication
+over this layer, with transcript-digest agreement on verdicts as
+``reshare_transport.py`` does, is the named next slice. The share
 encryption is a custom unaudited composition (above), the
 pure-Python affine arithmetic is neither constant-time nor fast,
 and seeded/injected DKG or transport material is test-only.
@@ -1764,9 +1768,11 @@ class DkgParticipantEndpoint:
         derives the public parameters: a missing/invalid contribution
         aborts naming its sender (``dkg.DkgAbortError``) and burns
         the endpoint, because recovery is a fresh DKG with fresh
-        polynomials. Note the unadjudicated-complaint limit: this
-        endpoint's claim that a share is bad cannot be checked by the
-        coordinator, which cannot decrypt shares.
+        polynomials. Note the transport limit: core complaint
+        adjudication (``dkg.ComplaintSession``) is not wired over
+        this layer yet, so this endpoint's claim that a share is bad
+        cannot be checked by the coordinator, which cannot decrypt
+        shares.
         """
         self._check_not_aborted()
         if self._finalized:

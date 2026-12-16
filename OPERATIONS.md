@@ -986,10 +986,13 @@ redeem staying open is the invariant.
   Sequencer-side inputs are trusted calls. Forced-exit timestamps
   are attested, not L1-anchored.
 - The threshold oracle's transport is an emulated in-memory relay
-  with a custom unaudited composition; the DKG has no
-  complaint/disqualification round, so identifiable abort assumes
-  the reporting participant is honest. Coordinators are single
-  points for liveness, not safety.
+  with a custom unaudited composition; DKG complaint adjudication
+  exists in the core (`dkg.ComplaintSession`: dealer-reveal
+  evidence, reveal caps, false complaints recorded, faulty
+  dealers named) but is not wired over the transport yet, so over
+  the channels identifiable abort still assumes the reporting
+  participant is honest. Coordinators are single points for
+  liveness, not safety.
 - Open design readings stay open in operation: roll fee
   (spec §11.7 — rolls charge zero and record it explicitly),
   mint/redeem fee-sink recipient (undistributed protocol balance,

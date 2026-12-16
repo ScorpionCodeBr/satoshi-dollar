@@ -254,10 +254,13 @@ evidence against; a deployment participant must check them against
 its own authoritative vault state and wall clock rather than
 trusting the coordinator's values. Any coordinator can stall or
 censor a session.
-There is still no complaint/disqualification round: wiring the DKG
-over authenticated channels attributes a bad-share claim to an
-authenticated reporter, but the claim itself remains unadjudicated
-(the coordinator cannot decrypt the share to check it).
+Complaint adjudication exists in the DKG core
+(``dkg.ComplaintSession``) but is not wired over these channels
+yet: wiring the DKG over authenticated channels attributes a
+bad-share claim to an authenticated reporter, but until
+complaint/reveal broadcasts travel over the channels the claim
+itself remains unadjudicated here (the coordinator cannot decrypt
+the share to check it).
 Injected identity secrets, ephemeral secrets, context ids, and
 signature aux randomness are deterministic test fixtures only --
 anyone holding an identity secret *is* that participant.

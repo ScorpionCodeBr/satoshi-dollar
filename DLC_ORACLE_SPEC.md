@@ -518,12 +518,16 @@ witnesses; that the oracle attested the CET's step remains the
   share bytes delivered sender-to-recipient over peer channels, the
   coordinator recording authenticated submissions by hash only), but
   production needs mTLS/Noise or an audited equivalent with
-  provisioned identity keys; there is no
-  complaint/disqualification round to
-  adjudicate a false bad-share claim (the coordinator cannot
-  decrypt the share to check it), session state is in-memory, and
-  production requires an audited FROST implementation (RFC 9591
-  ciphersuite) with its DKG and real transport.
+  provisioned identity keys; complaint adjudication exists in
+  the DKG core (`dkg.ComplaintSession`: public complaint, dealer
+  reveal checked against its Feldman commitments, reveal caps,
+  false complainants recorded, faulty dealers named) but is not
+  wired over this transport yet, so over the wire a false
+  bad-share claim still cannot be adjudicated (the coordinator
+  cannot decrypt the share to check it), session state is
+  in-memory, and production requires an audited FROST
+  implementation (RFC 9591 ciphersuite) with its DKG and real
+  transport.
 - **Signing-session coordination (recorded 2026-12-15, from the
   local prototype).** `prototype/frost/coordinator.py` prototypes
   the session layer between the signing math and a transport: a
@@ -625,8 +629,9 @@ witnesses; that the oracle attested the CET's step remains the
   and agreement on the current rotation chain are deployment
   work); both coordinators remain
   single points
-  for liveness, not safety, and there is still no
-  complaint/disqualification round for a false bad-share claim.
+  for liveness, not safety, and DKG complaint adjudication
+  (`dkg.ComplaintSession` in the core) is not yet wired over the
+  transport for a false bad-share claim.
 - **Key rotation:** a new oracle set means a new `oracle_set_id` (new
   tier keys included) and new vaults only. Existing vaults keep the set
   they were created with. Rotation is a material change and requires a

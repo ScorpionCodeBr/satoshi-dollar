@@ -65,7 +65,8 @@ authenticated transport, not a network protocol. There is no
 transport, no signer authentication, no DKG transport (``dkg.py``
 messages still move in-process), no persistence of coordinator or
 participant state across restarts, and no complaint round beyond the
-identifiable aborts above. Custom prototype crypto, not audited, not
+identifiable aborts above (DKG complaint adjudication lives in
+``dkg.ComplaintSession`` and is not wired over this coordinator). Custom prototype crypto, not audited, not
 for production. Signet/test design only -- no mainnet keys, no real
 funds, no token.
 """

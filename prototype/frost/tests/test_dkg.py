@@ -28,9 +28,13 @@ import dkg  # noqa: E402
 import frost  # noqa: E402
 from dkg import (  # noqa: E402
     CommitmentMessage,
+    ComplaintMessage,
+    ComplaintSession,
     DkgAbortError,
     DkgParticipant,
+    DkgResult,
     ProofOfKnowledge,
+    RevealMessage,
     ShareMessage,
     generate_tier_dkgs,
     run_dkg,
@@ -491,6 +495,287 @@ class TestDegenerateInputs(unittest.TestCase):
         with mock.patch.object(dkg, "run_dkg", return_value=stub):
             with self.assertRaises(FrostError):
                 generate_tier_dkgs(seed=b"collision-fixture")
+
+
+class ComplaintFixture(unittest.TestCase):
+    """A small DKG transcript plus its complaint session.
+
+    Default shape is 3-of-5 with small injected coefficients (see
+    module docstring): dealer reveal cap t-2 = 1, recipient reveal
+    cap n-2 = 3.
+    """
+
+    threshold = 3
+    participant_ids = tuple(range(1, 6))
+
+    def build(self, threshold=None, participant_ids=None):
+        threshold = self.threshold if threshold is None else threshold
+        participant_ids = (
+            self.participant_ids if participant_ids is None else participant_ids
+        )
+        participants = [
+            DkgParticipant(
+                pid,
+                threshold,
+                participant_ids,
+                coefficients=tuple(
+                    10_000 * pid + 1_009 * j + 11 for j in range(threshold)
+                ),
+            )
+            for pid in participant_ids
+        ]
+        commitments = tuple(p.commitment_message() for p in participants)
+        session = ComplaintSession(threshold, participant_ids, commitments)
+        return participants, commitments, session
+
+    def assert_session_aborts_naming(self, participant_id, action):
+        with self.assertRaises(DkgAbortError) as caught:
+            action()
+        self.assertEqual(caught.exception.participant_id, participant_id)
+
+
+class TestComplaintAdjudication(ComplaintFixture):
+    def test_false_complaint_exposed_by_valid_reveal(self):
+        participants, _commitments, session = self.build()
+        # Participant 2 received a valid share from dealer 1 but
+        # claims it was bad: the dealer's reveal exposes the claim.
+        session.complain(ComplaintMessage(dealer_id=1, complainant_id=2))
+        self.assertEqual(session.pending_complaints, ((1, 2),))
+        revealed = session.reveal(participants[0].reveal_message_for(2))
+        self.assertEqual(revealed, participants[0].share_message_for(2))
+        self.assertEqual(session.false_complaints, ((1, 2),))
+        self.assertEqual(session.pending_complaints, ())
+        self.assertEqual(session.revealed_share(1, 2), revealed)
+        session.close()
+        self.assertTrue(session.is_closed)
+
+    def test_adjudicated_dkg_finalizes_identical_and_signs(self):
+        participants, commitments, session = self.build()
+        shares_to = {
+            pid: [p.share_message_for(pid) for p in participants]
+            for pid in self.participant_ids
+        }
+        # Dealer 1's share to participant 2 arrives corrupted.
+        honest_value = shares_to[2][0].value
+        shares_to[2][0] = replace(shares_to[2][0], value=honest_value + 1)
+        session.complain(ComplaintMessage(dealer_id=1, complainant_id=2))
+        revealed = session.reveal(participants[0].reveal_message_for(2))
+        session.close()
+        shares_to[2][0] = revealed
+        shares, publics = [], []
+        for participant in participants:
+            share, public = participant.finalize(
+                commitments, shares_to[participant.participant_id]
+            )
+            shares.append(share)
+            publics.append(public)
+        # Byte-identical public parameters for every participant,
+        # including the complainant who finalized on the reveal.
+        self.assertTrue(all(public == publics[0] for public in publics))
+        result = DkgResult(public=publics[0], shares=tuple(shares))
+        message = msg("adjudicated")
+        signature = threshold_sign(
+            result, (2, 3, 5), message, nonce_pairs=nonce_pairs(31, (2, 3, 5))
+        )
+        self.assertTrue(
+            bip340.schnorr_verify(result.group_pubkey, message, signature)
+        )
+
+    def test_missing_share_complaint_resolved_by_reveal(self):
+        participants, commitments, session = self.build()
+        # Participant 3 never received dealer 1's share.
+        received = [p.share_message_for(3) for p in participants[1:]]
+        session.complain(ComplaintMessage(dealer_id=1, complainant_id=3))
+        revealed = session.reveal(participants[0].reveal_message_for(3))
+        session.close()
+        shares_to_other = [p.share_message_for(2) for p in participants]
+        share, public = participants[2].finalize(
+            commitments, [revealed] + received
+        )
+        _other_share, other_public = participants[1].finalize(
+            commitments, shares_to_other
+        )
+        self.assertEqual(public, other_public)
+        self.assertTrue(verify_share(share, public.commitments))
+
+    def test_invalid_reveal_upholds_complaint_naming_dealer(self):
+        participants, _commitments, session = self.build()
+        session.complain(ComplaintMessage(dealer_id=1, complainant_id=2))
+        bad_reveal = replace(
+            participants[0].reveal_message_for(2),
+            value=participants[0].share_message_for(2).value + 1,
+        )
+        self.assert_session_aborts_naming(1, lambda: session.reveal(bad_reveal))
+        self.assertTrue(session.is_aborted)
+        # After the abort every operation re-raises naming the dealer.
+        self.assert_session_aborts_naming(
+            1,
+            lambda: session.complain(
+                ComplaintMessage(dealer_id=3, complainant_id=2)
+            ),
+        )
+        self.assert_session_aborts_naming(1, session.close)
+
+    def test_absent_reveal_at_close_names_dealer(self):
+        _participants, _commitments, session = self.build()
+        session.complain(ComplaintMessage(dealer_id=4, complainant_id=2))
+        self.assert_session_aborts_naming(4, session.close)
+        self.assertTrue(session.is_aborted)
+
+    def test_malformed_reveal_names_dealer(self):
+        for bad_value in (0, bip340._N, -1, True, "share"):
+            with self.subTest(bad_value=bad_value):
+                _participants, _commitments, session = self.build()
+                session.complain(
+                    ComplaintMessage(dealer_id=1, complainant_id=2)
+                )
+                self.assert_session_aborts_naming(
+                    1,
+                    lambda: session.reveal(
+                        RevealMessage(
+                            dealer_id=1, complainant_id=2, value=bad_value
+                        )
+                    ),
+                )
+
+    def test_dealer_reveal_cap_aborts_fail_closed(self):
+        participants, _commitments, session = self.build()
+        # t=3: cap t-2 = 1 reveal per dealer. The first complaint is
+        # adjudicated; a second against the same dealer would put a
+        # second public point on its degree-2 polynomial, which with
+        # any participant's own share reconstructs it.
+        session.complain(ComplaintMessage(dealer_id=1, complainant_id=2))
+        session.reveal(participants[0].reveal_message_for(2))
+        with self.assertRaises(FrostError) as caught:
+            session.complain(ComplaintMessage(dealer_id=1, complainant_id=3))
+        self.assertIn("threshold-2", str(caught.exception))
+        self.assertTrue(session.is_aborted)
+
+    def test_pending_complaints_reserve_cap_slots(self):
+        _participants, _commitments, session = self.build()
+        # Cap slots are reserved at filing: two pending complaints
+        # against one dealer at t=3 cannot both be adjudicated, so
+        # the second filing already aborts instead of overshooting
+        # the cap when both reveals land.
+        session.complain(ComplaintMessage(dealer_id=1, complainant_id=2))
+        with self.assertRaises(FrostError):
+            session.complain(ComplaintMessage(dealer_id=1, complainant_id=3))
+        self.assertTrue(session.is_aborted)
+
+    def test_threshold_two_any_complaint_aborts_cap_zero(self):
+        _participants, _commitments, session = self.build(
+            threshold=2, participant_ids=(1, 2, 3)
+        )
+        self.assertEqual(session.dealer_reveal_cap, 0)
+        with self.assertRaises(FrostError):
+            session.complain(ComplaintMessage(dealer_id=1, complainant_id=2))
+        self.assertTrue(session.is_aborted)
+
+    def test_recipient_reveal_cap_aborts_fail_closed(self):
+        participants, _commitments, session = self.build(
+            threshold=3, participant_ids=(1, 2, 3, 4)
+        )
+        # n=4: cap n-2 = 2 reveals naming one recipient, so public
+        # reveals can never sum to participant 2's final share.
+        self.assertEqual(session.recipient_reveal_cap, 2)
+        for dealer in (participants[0], participants[2]):
+            session.complain(
+                ComplaintMessage(
+                    dealer_id=dealer.participant_id, complainant_id=2
+                )
+            )
+            session.reveal(dealer.reveal_message_for(2))
+        with self.assertRaises(FrostError) as caught:
+            session.complain(ComplaintMessage(dealer_id=4, complainant_id=2))
+        self.assertIn("n-2", str(caught.exception))
+        self.assertTrue(session.is_aborted)
+
+    def test_malformed_duplicate_and_late_complaints_refused(self):
+        participants, _commitments, session = self.build()
+        session.complain(ComplaintMessage(dealer_id=1, complainant_id=2))
+        refused = (
+            # Duplicate of the pending complaint.
+            ComplaintMessage(dealer_id=1, complainant_id=2),
+            # Self-complaint.
+            ComplaintMessage(dealer_id=2, complainant_id=2),
+            # Unknown dealer / complainant.
+            ComplaintMessage(dealer_id=99, complainant_id=2),
+            ComplaintMessage(dealer_id=1, complainant_id=99),
+            # Non-integer ids.
+            ComplaintMessage(dealer_id="1", complainant_id=2),
+            ComplaintMessage(dealer_id=1, complainant_id=True),
+        )
+        for message in refused:
+            with self.subTest(message=message):
+                with self.assertRaises(FrostError):
+                    session.complain(message)
+        with self.assertRaises(FrostError):
+            session.complain("not a complaint")
+        # None of the junk disturbed the session: the pending
+        # complaint still adjudicates, its replay is refused, and
+        # after close no new complaint is accepted.
+        session.reveal(participants[0].reveal_message_for(2))
+        with self.assertRaises(FrostError):
+            session.complain(ComplaintMessage(dealer_id=1, complainant_id=2))
+        session.close()
+        with self.assertRaises(FrostError):
+            session.complain(ComplaintMessage(dealer_id=3, complainant_id=2))
+        with self.assertRaises(FrostError):
+            session.reveal(participants[2].reveal_message_for(2))
+
+    def test_equivocating_and_unsolicited_reveals_name_dealer(self):
+        participants, _commitments, session = self.build()
+        session.complain(ComplaintMessage(dealer_id=1, complainant_id=2))
+        reveal = participants[0].reveal_message_for(2)
+        session.reveal(reveal)
+        # Identical duplicate reveal: refused, session undisturbed,
+        # cap not double-counted.
+        with self.assertRaises(FrostError):
+            session.reveal(reveal)
+        self.assertFalse(session.is_aborted)
+        # A second, different reveal for the same pair is dealer
+        # equivocation and aborts naming the dealer.
+        self.assert_session_aborts_naming(
+            1, lambda: session.reveal(replace(reveal, value=reveal.value + 1))
+        )
+        # Unsolicited reveal (no pending complaint) in a fresh
+        # session likewise aborts naming the dealer: shares are
+        # never published outside adjudication.
+        participants, _commitments, session = self.build()
+        self.assert_session_aborts_naming(
+            1, lambda: session.reveal(participants[0].reveal_message_for(2))
+        )
+
+    def test_reveal_after_finalize_refused(self):
+        participants, commitments, _session = self.build()
+        dealer = participants[0]
+        with self.assertRaises(FrostError):
+            dealer.reveal_message_for(99)
+        dealer.finalize(
+            commitments, [p.share_message_for(1) for p in participants]
+        )
+        # Finalization burned the polynomial: no reveal afterwards.
+        with self.assertRaises(FrostError):
+            dealer.reveal_message_for(2)
+
+    def test_complaint_session_validates_transcript(self):
+        participants, commitments, _session = self.build()
+        # Missing commitment: abort naming the missing participant,
+        # exactly as finalize does.
+        with self.assertRaises(DkgAbortError) as caught:
+            ComplaintSession(
+                self.threshold, self.participant_ids, commitments[1:]
+            )
+        self.assertEqual(caught.exception.participant_id, 1)
+        # Duplicate commitment: abort naming the duplicated sender.
+        with self.assertRaises(DkgAbortError) as caught:
+            ComplaintSession(
+                self.threshold,
+                self.participant_ids,
+                commitments + (commitments[1],),
+            )
+        self.assertEqual(caught.exception.participant_id, 2)
+        del participants
 
 
 if __name__ == "__main__":

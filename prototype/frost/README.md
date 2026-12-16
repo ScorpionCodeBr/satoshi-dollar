@@ -18,9 +18,21 @@ attestation: `s*G == R + e*P == T(m)` (spec §4.2/§5.3, tested).
 - `dkg.py` — distributed key generation replacing the trusted
   dealer for prototype purposes: each participant contributes its
   own polynomial, no party ever holds the group secret, faulty
-  contributions abort naming the participant. Round messages are
-  explicit data structures; `dkg_transport.py` carries them over
-  wire bytes.
+  contributions abort naming the participant, and a bad/missing
+  share claim is adjudicated from public evidence
+  (`ComplaintSession`): the complaint broadcast names dealer and
+  complainant, the dealer must publicly reveal the share it sent,
+  a Feldman-valid reveal proves the complaint not upheld (false
+  complainant recorded, recipient finalizes on the revealed
+  share), and an invalid, equivocating, unsolicited, or absent
+  reveal aborts naming the dealer. Reveals are capped fail-closed
+  at threshold−2 per dealer (public points on its degree-(t−1)
+  polynomial; t−1 reveals plus one participant's own share would
+  reconstruct its secret contribution, so at t≤2 any complaint
+  aborts) and n−2 per recipient (reveals can never sum to a final
+  share). Round messages are explicit data structures;
+  `dkg_transport.py` carries them over wire bytes, but complaint/
+  reveal broadcasts are not wired over the transport yet.
 - `attestation_v2.py` — the Phase 2 attestation wiring (spec
   §5.1/§5.3): the `oracle_set_id` commitment to the three tier keys
   (domain-separated SHA-256 over each tier name, threshold, oracle
@@ -463,7 +475,12 @@ attestation: `s*G == R + e*P == T(m)` (spec §4.2/§5.3, tested).
 - `tests/test_dkg.py` — DKG suite (honest DKG per tier + signing,
   t−1 cannot sign or reconstruct, identifiable abort on tampered
   share/commitment/proof and missing/duplicate/misaddressed
-  messages, even-y normalization, seeded determinism).
+  messages, complaint adjudication: false complaint exposed by
+  valid reveal, invalid/absent/malformed/equivocating/unsolicited
+  reveal naming the dealer, per-dealer and per-recipient reveal
+  caps aborting fail-closed, malformed/duplicate/late complaints
+  refused, adjudicated DKG finalizing byte-identical and signing,
+  even-y normalization, seeded determinism).
 - `tests/test_attestation_v2.py` — attestation v2 suite
   (`oracle_set_id` determinism/tier-swap/refusals, end-to-end
   sign+verify per tier mixing dealer and DKG setups, tamper and
@@ -776,11 +793,21 @@ tests; the defaults are secure randomness.
   mTLS/Noise or an audited equivalent with provisioned identity
   keys, the share encryption and the channel composition are
   custom unaudited compositions (ephemeral ECDH + HKDF-SHA256 +
-  encrypt-then-MAC), and there is no complaint/disqualification
-  round: a recipient falsely claiming a bad share still cannot be
+  encrypt-then-MAC), and complaint adjudication
+  (`dkg.ComplaintSession`, dealer-reveal evidence with reveal
+  caps) is not wired over the transport yet: over these channels a
+  recipient falsely claiming a bad share still cannot be
   adjudicated — the coordinator cannot decrypt the share to check
   the claim, so identifiable abort assumes the reporting
-  participant is honest, which a real deployment must not. A failed
+  participant is honest, which a real deployment must not.
+  Carrying complaint/reveal broadcasts over the channels with
+  transcript-digest agreement on verdicts is the named next
+  slice. Even in the core, a valid reveal proves the dealer can
+  produce the promised share and makes the recipient whole; it
+  does not prove what the dealer originally sent privately, so a
+  dealer that first withheld a share and then reveals it is
+  indistinguishable from a false complainant without signed
+  round 2 evidence. A failed
   DKG restarts from scratch with fresh polynomials and ephemeral
   keys. The dealer path in `frost.py` remains for comparison and
   still knows the group secret; never use it for keys that protect
@@ -867,8 +894,10 @@ tests; the defaults are secure randomness.
   from a stalled/aborted/expired session is a fresh session with
   fresh nonce pairs or fresh DKG polynomials, never reuse of a
   published commitment. Coordinator and participant state is
-  in-memory only, and there is still no complaint/disqualification
-  round for a false bad-share claim.
+  in-memory only, and DKG complaint adjudication
+  (`dkg.ComplaintSession`) is not yet wired over the transport, so
+  a false bad-share claim still cannot be adjudicated over the
+  channels.
 - **Attestation v2 is price evidence; distributed signing is over
   authenticated channels.** `sign_attestation_v2` in
   `attestation_v2.py` remains the in-process path over a collected

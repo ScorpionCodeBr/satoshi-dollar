@@ -26,6 +26,21 @@ the shape of the FROST DKG in RFC 9591):
   are explicit data structures, and ``dkg_transport.py`` carries
   exactly these messages over wire bytes (round 2 encrypted to the
   recipient's transport key). This module does no networking.
+- Complaint round (only when a recipient claims a bad or missing
+  share, ``ComplaintSession`` below): the complaint is a public
+  broadcast naming dealer and complainant and carrying no secret.
+  The dealer must answer by publicly revealing the share
+  f_dealer(complainant) it sent. Anyone can Feldman-check the
+  reveal against the dealer's round 1 commitments: a valid reveal
+  makes the complaint provably not upheld (the complainant is
+  recorded as the faulty party, and the recipient uses the revealed
+  share in place of whatever it privately received), while an
+  invalid reveal, or no reveal before the round closes, proves the
+  dealer faulty and aborts the DKG naming it. Reveals are capped
+  (see ``ComplaintSession``): a revealed share is a public point on
+  the dealer's degree-(t-1) polynomial, so the session aborts
+  fail-closed before a reveal count that could reconstruct that
+  polynomial or a recipient's final share.
 - Finalize: each participant verifies every received share against
   the sender's commitments (Feldman check, ``frost.verify_share``),
   sums the shares into its final share s_k = sum_i f_i(k), and
@@ -50,16 +65,32 @@ misaddressed, or Feldman-invalid share message aborts finalization
 with ``DkgAbortError`` naming the responsible participant id. The
 DKG never silently proceeds with a subset of contributions, because
 dropping a contributor after round 1 would change the group key the
-others derived and break threshold semantics. What this prototype
-does not implement: complaint/disqualification rounds (a recipient
-that falsely claims a bad share cannot be adjudicated here -- the
-abort assumes the reporting participant is honest, which the
-in-process simulation guarantees and a real deployment must not)
-or dropout recovery; ``dkg_transport.py`` adds the wire/session
-layer over an abstract authenticated transport, with the same
-unadjudicated-complaint limit. A failed DKG restarts from scratch
-with fresh polynomials; shares and proof nonces from an aborted
-run must never be reused.
+others derived and break threshold semantics -- which is also why a
+dealer proven faulty by complaint adjudication aborts the whole run
+instead of being disqualified and excluded, unlike ``reshare.py``
+where a disqualified dealer's delta can simply be dropped. The
+complaint round above removes the old unadjudicated-complaint
+limit in this core module: a false bad-share claim is exposed by
+the dealer's valid reveal, and a dealer that sent a bad share and
+cannot or will not reveal a valid one is named. Two honest limits
+remain. First, a valid reveal proves the dealer can produce the
+share its commitments promise and makes the recipient whole; it
+does not by itself prove what the dealer originally sent over the
+private round 2 channel, so a dealer that first withheld or
+corrupted a share and then reveals the correct one is
+indistinguishable here from a false complainant (the protocol
+records the complaint as not upheld either way; transferable
+evidence of the private delivery would need signed round 2
+messages, which this core does not have). Second, the complaint
+round is not yet wired over the wire/session layer:
+``dkg_transport.py`` and the authenticated adapters still abort on
+a bad-share report without adjudication, and carrying complaint
+and reveal broadcasts over those channels (with transcript-digest
+agreement on the verdicts, as ``reshare_transport.py`` does for
+resharing) is the named next slice. Dropout recovery is likewise
+not implemented. A failed DKG restarts from scratch with fresh
+polynomials; shares, reveals, and proof nonces from an aborted run
+must never be reused.
 
 Randomness: coefficients and proof nonces come from ``secrets`` by
 default. An explicit ``seed`` parameter derives them deterministically
@@ -87,6 +118,9 @@ __all__ = [
     "ProofOfKnowledge",
     "CommitmentMessage",
     "ShareMessage",
+    "ComplaintMessage",
+    "RevealMessage",
+    "ComplaintSession",
     "DkgParticipant",
     "verify_commitment_message",
     "DkgResult",
@@ -174,6 +208,39 @@ class ShareMessage:
 
     sender_id: int
     recipient_id: int
+    value: int
+
+
+@dataclass(frozen=True)
+class ComplaintMessage:
+    """Complaint-round broadcast: a bad/missing-share claim.
+
+    Public data carrying no secret: ``complainant_id`` claims the
+    round 2 share from ``dealer_id`` was missing or Feldman-invalid.
+    The claim alone proves nothing -- adjudication is the dealer's
+    public reveal (``RevealMessage``) checked against the dealer's
+    round 1 commitments, judged by ``ComplaintSession``. Sender
+    attribution is the transport's job in a deployment, exactly as
+    for the round messages above; this core trusts the caller to
+    attribute each broadcast to its authenticated sender.
+    """
+
+    dealer_id: int
+    complainant_id: int
+
+
+@dataclass(frozen=True)
+class RevealMessage:
+    """Complaint-round broadcast: the dealer's revealed share.
+
+    ``value`` is f_dealer(complainant_id), published by the dealer
+    in answer to a complaint. Unlike ``ShareMessage`` this value is
+    public once broadcast -- that publicity is the evidence, and
+    also the leak the reveal caps in ``ComplaintSession`` bound.
+    """
+
+    dealer_id: int
+    complainant_id: int
     value: int
 
 
@@ -284,6 +351,55 @@ def verify_commitment_message(message: CommitmentMessage, threshold: int) -> Non
         )
 
 
+def _check_participant_set(threshold, participant_ids) -> tuple:
+    """Validate (threshold, participant ids); return ids as a tuple."""
+    participant_ids = tuple(participant_ids)
+    if (
+        not frost._is_int(threshold)
+        or not participant_ids
+        or not 1 <= threshold <= len(participant_ids)
+    ):
+        raise FrostError("threshold must be in [1, number of participants]")
+    if (
+        tuple(sorted(participant_ids)) != participant_ids
+        or len(set(participant_ids)) != len(participant_ids)
+        or any(not frost._is_int(i) or not 1 <= i < _N for i in participant_ids)
+    ):
+        raise FrostError(
+            "participant ids must be distinct sorted integers in [1, n-1]"
+        )
+    return participant_ids
+
+
+def _validate_commitment_messages(threshold, participant_ids, commitment_messages) -> dict:
+    """Check the round 1 transcript; return it keyed by sender id.
+
+    Every participant must contribute exactly one well-formed
+    message with a valid proof of knowledge. Any deviation aborts
+    naming the responsible participant: proceeding without a
+    contribution would silently change the group key. Shared by
+    ``DkgParticipant.finalize`` and ``ComplaintSession`` so the
+    transcript a complaint is judged against is validated by exactly
+    the code finalization uses.
+    """
+    by_sender = {}
+    for message in commitment_messages:
+        if not isinstance(message, CommitmentMessage):
+            raise FrostError("commitment messages must be CommitmentMessage values")
+        sender_id = message.sender_id
+        if sender_id not in participant_ids:
+            raise DkgAbortError(sender_id, "commitment from unknown participant")
+        if sender_id in by_sender:
+            raise DkgAbortError(sender_id, "duplicate commitment message")
+        by_sender[sender_id] = message
+    for participant_id in participant_ids:
+        if participant_id not in by_sender:
+            raise DkgAbortError(participant_id, "missing commitment message")
+    for sender_id in participant_ids:
+        verify_commitment_message(by_sender[sender_id], threshold)
+    return by_sender
+
+
 class DkgParticipant:
     """One participant's local state for a single DKG run.
 
@@ -302,21 +418,7 @@ class DkgParticipant:
         seed: bytes = None,
         coefficients=None,
     ) -> None:
-        participant_ids = tuple(participant_ids)
-        if (
-            not frost._is_int(threshold)
-            or not participant_ids
-            or not 1 <= threshold <= len(participant_ids)
-        ):
-            raise FrostError("threshold must be in [1, number of participants]")
-        if (
-            tuple(sorted(participant_ids)) != participant_ids
-            or len(set(participant_ids)) != len(participant_ids)
-            or any(not frost._is_int(i) or not 1 <= i < _N for i in participant_ids)
-        ):
-            raise FrostError(
-                "participant ids must be distinct sorted integers in [1, n-1]"
-            )
+        participant_ids = _check_participant_set(threshold, participant_ids)
         if participant_id not in participant_ids:
             raise FrostError(f"participant id {participant_id!r} not in participant set")
         if seed is not None and coefficients is not None:
@@ -401,6 +503,12 @@ class DkgParticipant:
         """
         if recipient_id not in self._participant_ids:
             raise FrostError(f"unknown recipient id {recipient_id!r}")
+        if self._coefficients is None:
+            raise FrostError(
+                "participant already finalized; its polynomial is "
+                "burned and no share can be produced -- start a "
+                "fresh DKG run"
+            )
         value = 0
         for a in reversed(self._coefficients):
             value = (value * recipient_id + a) % _N
@@ -422,30 +530,35 @@ class DkgParticipant:
             for recipient_id in self._participant_ids
         )
 
-    def _validate_commitment_messages(self, commitment_messages) -> dict:
-        """Check the round 1 transcript; return it keyed by sender id.
+    def reveal_message_for(self, complainant_id: int) -> RevealMessage:
+        """Complaint round: publicly reveal this dealer's share.
 
-        Every participant must contribute exactly one well-formed
-        message with a valid proof of knowledge. Any deviation aborts
-        naming the responsible participant: proceeding without a
-        contribution would silently change the group key.
+        Answers a ``ComplaintMessage`` naming this participant as
+        dealer: the broadcast value is exactly the round 2 share for
+        ``complainant_id``, so a dealer that sent a valid share
+        proves the complaint not upheld by revealing it. Refused
+        after ``finalize`` -- finalization burns the polynomial, so
+        a complaint arriving after finalization cannot be answered
+        and the run must restart fresh instead of revealing from
+        retained secret material.
         """
-        by_sender = {}
-        for message in commitment_messages:
-            if not isinstance(message, CommitmentMessage):
-                raise FrostError("commitment messages must be CommitmentMessage values")
-            sender_id = message.sender_id
-            if sender_id not in self._participant_ids:
-                raise DkgAbortError(sender_id, "commitment from unknown participant")
-            if sender_id in by_sender:
-                raise DkgAbortError(sender_id, "duplicate commitment message")
-            by_sender[sender_id] = message
-        for participant_id in self._participant_ids:
-            if participant_id not in by_sender:
-                raise DkgAbortError(participant_id, "missing commitment message")
-        for sender_id in self._participant_ids:
-            verify_commitment_message(by_sender[sender_id], self._threshold)
-        return by_sender
+        if self._finalized or self._coefficients is None:
+            raise FrostError(
+                "participant already finalized; its polynomial is "
+                "burned and no reveal is possible -- start a fresh "
+                "DKG run"
+            )
+        share = self.share_message_for(complainant_id)
+        return RevealMessage(
+            dealer_id=self._participant_id,
+            complainant_id=complainant_id,
+            value=share.value,
+        )
+
+    def _validate_commitment_messages(self, commitment_messages) -> dict:
+        return _validate_commitment_messages(
+            self._threshold, self._participant_ids, commitment_messages
+        )
 
     def finalize(self, commitment_messages, share_messages):
         """Verify the transcript and derive (own Share, GroupPublic).
@@ -579,6 +692,294 @@ class DkgParticipant:
             # rather than hand out an inconsistent share.
             raise FrostError("final share fails Feldman verification")
         return share, public
+
+
+class ComplaintSession:
+    """Adjudicate bad/missing-share complaints from public evidence.
+
+    One session judges every complaint of one DKG run against its
+    round 1 transcript (validated here by the same code
+    ``finalize`` uses, so a complaint can never be judged against
+    commitments finalization would refuse). The flow mirrors
+    ``reshare.ReshareSession.complain`` discipline -- evidence
+    checked against Feldman commitments, false complaints recorded,
+    reveals capped fail-closed -- adapted to DKG semantics, where
+    the evidence is the dealer's reveal rather than the
+    complainant's: a complainant revealing the value it received
+    could fabricate a bad value and frame an honest dealer, while
+    the dealer revealing f_dealer(complainant) is checkable against
+    its own commitments and either makes the recipient whole or
+    proves the dealer faulty. And where resharing disqualifies a
+    bad dealer and continues, a DKG dealer proven faulty aborts the
+    whole run naming it: its constant term is already inside the
+    group key every participant derived, so excluding it would
+    silently change that key.
+
+    Reveal caps. A revealed share is a public point
+    (complainant_id, f_dealer(complainant_id)) on the dealer's
+    degree-(t-1) polynomial, whose constant term is the dealer's
+    secret contribution to the group secret. t points reconstruct
+    that polynomial and contribution, and every participant already
+    privately holds one point of it (its own round 2 share), so
+    t-1 public reveals plus any one participant's own share would
+    reconstruct it: reveals per dealer are capped at t-2, the same
+    bound ``reshare.py`` applies (there t-1 reveals plus the known
+    zero constant term reconstruct the delta). For t <= 2 the cap
+    is zero -- at t=2 one reveal plus a participant's own share
+    determines the linear polynomial, and at t=1 the share is the
+    contribution itself -- so any complaint aborts the run
+    fail-closed instead of leaking. Reveals naming one recipient
+    are likewise capped at n-2: each is one public term of that
+    recipient's final share s_r = sum_i f_i(r), and without a cap a
+    complainant could force every dealer to reveal and publish its
+    whole final share, silently reducing the threshold by one for
+    any observer. Leaving at least two terms unrevealed keeps s_r
+    masked from the public transcript even if one further term is
+    later learned. A complaint reserves its reveal slot against
+    both caps when filed, so parallel pending complaints cannot
+    jointly overshoot a cap before any reveal lands; a complaint
+    that would exceed either cap aborts the session (plain
+    ``FrostError``: no single participant is proven faulty by the
+    cap itself, the run simply cannot be adjudicated without
+    leaking too much, and recovery is a fresh run -- with the
+    complaining pattern visible to operators when choosing who
+    participates in it).
+
+    Verdicts: a valid reveal records the pair in
+    ``false_complaints`` and returns the revealed ``ShareMessage``
+    for the recipient to substitute into its ``finalize`` inputs
+    (finalize Feldman-checks it against the transcript again, so a
+    session judged against a different transcript cannot smuggle a
+    bad share into finalization). An invalid or malformed reveal,
+    an equivocating second reveal, an unsolicited reveal with no
+    pending complaint, or a complaint still unanswered at
+    ``close()`` aborts naming the dealer. Malformed, duplicate,
+    replayed, self-, or unknown-participant complaints, and
+    complaints or reveals after ``close()``, are refused with
+    ``FrostError`` without disturbing the session -- unauthenticated
+    junk must not abort an adjudicable run, and one reveal never
+    counts twice against a cap. After an abort every operation
+    re-raises the stored abort naming the faulty party.
+    """
+
+    def __init__(self, threshold: int, participant_ids, commitment_messages) -> None:
+        self._participant_ids = _check_participant_set(
+            threshold, participant_ids
+        )
+        self._threshold = threshold
+        self._by_sender = _validate_commitment_messages(
+            threshold, self._participant_ids, commitment_messages
+        )
+        self._pending = set()  # (dealer_id, complainant_id)
+        self._revealed = {}  # (dealer_id, complainant_id) -> value
+        self._false_complaints = set()
+        self._closed = False
+        self._abort = None  # stored exception, re-raised thereafter
+
+    @property
+    def dealer_reveal_cap(self) -> int:
+        """Max public reveals of one dealer's shares (t-2)."""
+        return self._threshold - 2
+
+    @property
+    def recipient_reveal_cap(self) -> int:
+        """Max public reveals naming one recipient (n-2)."""
+        return len(self._participant_ids) - 2
+
+    @property
+    def false_complaints(self) -> tuple:
+        return tuple(sorted(self._false_complaints))
+
+    @property
+    def pending_complaints(self) -> tuple:
+        return tuple(sorted(self._pending))
+
+    @property
+    def is_closed(self) -> bool:
+        return self._closed
+
+    @property
+    def is_aborted(self) -> bool:
+        return self._abort is not None
+
+    def revealed_share(self, dealer_id: int, complainant_id: int) -> ShareMessage:
+        """The publicly revealed share for a resolved complaint."""
+        pair = (dealer_id, complainant_id)
+        if pair not in self._revealed:
+            raise FrostError(
+                f"no revealed share from dealer {dealer_id!r} for "
+                f"complainant {complainant_id!r}"
+            )
+        return ShareMessage(
+            sender_id=dealer_id,
+            recipient_id=complainant_id,
+            value=self._revealed[pair],
+        )
+
+    def _require_live(self) -> None:
+        if self._abort is not None:
+            raise self._abort
+        if self._closed:
+            raise FrostError(
+                "complaint round already closed; complaints and "
+                "reveals after finalization cannot be adjudicated -- "
+                "start a fresh DKG run"
+            )
+
+    def _fail(self, error):
+        """Abort the session with ``error`` and raise it."""
+        self._abort = error
+        raise error
+
+    def complain(self, message: ComplaintMessage) -> None:
+        """File a public bad/missing-share complaint for adjudication.
+
+        The dealer named must answer with ``reveal`` before
+        ``close()``. Filing reserves one reveal slot against both
+        caps; a complaint that would exceed either cap aborts the
+        session fail-closed (see class docstring).
+        """
+        self._require_live()
+        if not isinstance(message, ComplaintMessage):
+            raise FrostError("complaint must be a ComplaintMessage value")
+        dealer_id, complainant_id = message.dealer_id, message.complainant_id
+        for role, participant_id in (
+            ("dealer", dealer_id),
+            ("complainant", complainant_id),
+        ):
+            if not frost._is_int(participant_id) or \
+                    participant_id not in self._participant_ids:
+                raise FrostError(
+                    f"complaint {role} {participant_id!r} is not a participant"
+                )
+        if dealer_id == complainant_id:
+            raise FrostError(
+                "self-complaint refused: a dealer holds its own "
+                "polynomial and cannot claim its own share was bad"
+            )
+        pair = (dealer_id, complainant_id)
+        if pair in self._pending or pair in self._revealed:
+            raise FrostError(
+                f"duplicate complaint from participant {complainant_id} "
+                f"against dealer {dealer_id}; one reveal is never "
+                f"counted twice"
+            )
+        dealer_reserved = sum(
+            1 for d, _ in self._pending | self._revealed.keys()
+            if d == dealer_id
+        )
+        if dealer_reserved + 1 > self.dealer_reveal_cap:
+            self._fail(FrostError(
+                f"complaint against dealer {dealer_id} would require "
+                f"reveal {dealer_reserved + 1} of its shares; cap is "
+                f"threshold-2 = {self.dealer_reveal_cap}, beyond which "
+                f"public reveals plus one participant's own share "
+                f"reconstruct the dealer's polynomial -- DKG aborted "
+                f"fail-closed, restart with fresh polynomials"
+            ))
+        recipient_reserved = sum(
+            1 for _, r in self._pending | self._revealed.keys()
+            if r == complainant_id
+        )
+        if recipient_reserved + 1 > self.recipient_reveal_cap:
+            self._fail(FrostError(
+                f"complaint by participant {complainant_id} would "
+                f"require reveal {recipient_reserved + 1} naming it; "
+                f"cap is n-2 = {self.recipient_reveal_cap}, beyond "
+                f"which public reveals could sum to its final share "
+                f"-- DKG aborted fail-closed, restart with fresh "
+                f"polynomials"
+            ))
+        self._pending.add(pair)
+
+    def reveal(self, message: RevealMessage) -> ShareMessage:
+        """Judge a dealer's public reveal answering a complaint.
+
+        A Feldman-valid reveal proves the complaint not upheld: the
+        pair is recorded in ``false_complaints`` and the revealed
+        share is returned for the recipient to finalize with. An
+        invalid, malformed, equivocating, or unsolicited reveal
+        aborts the DKG naming the dealer.
+        """
+        self._require_live()
+        if not isinstance(message, RevealMessage):
+            raise FrostError("reveal must be a RevealMessage value")
+        dealer_id, complainant_id = message.dealer_id, message.complainant_id
+        for role, participant_id in (
+            ("dealer", dealer_id),
+            ("complainant", complainant_id),
+        ):
+            if not frost._is_int(participant_id) or \
+                    participant_id not in self._participant_ids:
+                raise FrostError(
+                    f"reveal {role} {participant_id!r} is not a participant"
+                )
+        pair = (dealer_id, complainant_id)
+        if pair in self._revealed:
+            if message.value == self._revealed[pair]:
+                raise FrostError(
+                    f"duplicate reveal from dealer {dealer_id} for "
+                    f"participant {complainant_id}; one reveal is "
+                    f"never counted twice"
+                )
+            self._fail(DkgAbortError(
+                dealer_id,
+                f"equivocating reveal for participant {complainant_id}: "
+                f"second, different revealed share in the same run",
+            ))
+        if pair not in self._pending:
+            self._fail(DkgAbortError(
+                dealer_id,
+                f"unsolicited reveal for participant {complainant_id} "
+                f"with no pending complaint; a share is never "
+                f"published outside adjudication",
+            ))
+        value = message.value
+        if not frost._is_int(value) or not 1 <= value <= _N - 1:
+            self._fail(DkgAbortError(
+                dealer_id,
+                f"malformed reveal for participant {complainant_id}: "
+                f"share value out of range",
+            ))
+        if not _share_matches_commitments(
+            complainant_id, value, self._by_sender[dealer_id].commitments
+        ):
+            self._fail(DkgAbortError(
+                dealer_id,
+                f"revealed share for participant {complainant_id} "
+                f"fails Feldman verification against the dealer's "
+                f"own commitments; complaint upheld",
+            ))
+        self._pending.discard(pair)
+        self._revealed[pair] = value
+        self._false_complaints.add(pair)
+        return ShareMessage(
+            sender_id=dealer_id, recipient_id=complainant_id, value=value
+        )
+
+    def close(self) -> None:
+        """Close the complaint round before finalization.
+
+        A complaint still unanswered at close is an absent reveal:
+        the dealer is proven faulty and the DKG aborts naming it
+        (the first such dealer, deterministically). With no pending
+        complaints the round closes cleanly and no further complaint
+        or reveal is accepted.
+        """
+        if self._abort is not None:
+            raise self._abort
+        if self._closed:
+            return
+        if self._pending:
+            dealer_id, complainant_id = sorted(self._pending)[0]
+            self._fail(DkgAbortError(
+                dealer_id,
+                f"no reveal answering the complaint from participant "
+                f"{complainant_id} before the complaint round closed; "
+                f"absent reveal proves the dealer faulty, complaint "
+                f"upheld",
+            ))
+        self._closed = True
 
 
 @dataclass(frozen=True)

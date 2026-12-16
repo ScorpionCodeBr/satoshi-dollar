@@ -6,6 +6,58 @@ contract exists, and no real funds have ever been involved. Dates
 are commit dates; details live in the linked documents and in git
 history.
 
+## 2026-12-16 — Post-v1.0 hardening: DKG complaint adjudication in the core
+
+- The DKG core (`prototype/frost/dkg.py`) carried a named limit
+  since its first round: no complaint/disqualification round, so
+  a recipient falsely claiming a bad share could not be
+  adjudicated and identifiable abort assumed the reporting
+  participant honest. This round closes that gap in the core,
+  following the evidence-carrying complaint discipline
+  `reshare.py` already uses, adapted to DKG semantics. A
+  complaint is a public broadcast naming dealer and complainant
+  and carrying no secret; the dealer must answer by publicly
+  revealing the share it sent, which anyone Feldman-checks
+  against the dealer's round 1 commitments (the complainant
+  revealing the value it received was rejected as evidence: it
+  could fabricate a bad value and frame an honest dealer). A
+  valid reveal proves the complaint not upheld — the false
+  complainant is recorded and the recipient finalizes on the
+  revealed share, byte-identical public parameters and signing
+  included — while an invalid, malformed, equivocating, or
+  unsolicited reveal, or no reveal before the complaint round
+  closes, aborts the DKG naming the dealer; unlike resharing,
+  a faulty DKG dealer cannot be disqualified and excluded,
+  because its constant term is already inside the group key.
+  Reveals are capped fail-closed, with slots reserved when a
+  complaint is filed so pending complaints cannot jointly
+  overshoot: at most threshold−2 reveals per dealer (each reveal
+  is a public point on the dealer's degree-(t−1) polynomial, and
+  t−1 reveals plus any one participant's own share would
+  reconstruct its secret contribution; at t≤2 the cap is zero
+  and any complaint aborts) and at most n−2 reveals naming one
+  recipient (public reveals can never sum to a final share).
+  Malformed, duplicate, replayed, self-, and
+  unknown-participant complaints and complaints after the round
+  closes are refused without disturbing the session, one reveal
+  never counts twice, and after an abort every operation
+  re-raises naming the faulty party; the complaint session
+  validates the round 1 transcript with the same code
+  finalization uses, and a participant's reveal/share production
+  after finalization refuses cleanly instead of touching the
+  burned polynomial. Honest limits, recorded not claimed:
+  adjudication is not wired over `dkg_transport.py` or the
+  authenticated adapters yet — over the wire a bad-share report
+  still aborts on the reporter's word, and carrying
+  complaint/reveal broadcasts with transcript-digest agreement
+  on verdicts (as `reshare_transport.py` does) is the named
+  next slice; and a valid reveal proves the dealer can produce
+  the promised share and makes the recipient whole, not what it
+  originally sent privately, so a dealer that first withheld a
+  share and then reveals it is indistinguishable from a false
+  complainant without signed round 2 evidence. 14 new DKG tests
+  (frost suite 380).
+
 ## 2026-12-16 — Post-v1.0 hardening: filesystem resistance for the oracle attest stores
 
 - The CLI ledger entry below recorded that the oracle attest
