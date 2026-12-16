@@ -6,6 +6,68 @@ contract exists, and no real funds have ever been involved. Dates
 are commit dates; details live in the linked documents and in git
 history.
 
+## 2026-12-16 — Post-v1.0 hardening: filesystem resistance for the engine store
+
+- The frost durable stores (roster state/anchor, outcome burn
+  store) carry directory-chain, hard-link, and
+  foreign-ownership resistance, but the Phase 2 engine store
+  (`prototype/engine/engine_store.py`) -- the durable
+  ledger + signed-intent nonce envelope -- had none of it:
+  only symlink/non-regular refusal and a parent existence
+  check. A hard-linked alias of the state file carries a
+  different `<alias>.lock`, so a second opener could run
+  concurrently over the same ledger and fork it silently at
+  the first atomic-replace write (resurrecting spent balances
+  and nonces on one fork); a squatted foreign-owned lock name
+  in a sticky directory would be its owner's to unlink/replace
+  at will; and a group/other-writable non-sticky parent or
+  ancestor, or one owned by another user, let the whole state
+  tree be replaced despite the mode-0600 files. The store now
+  carries the same resistance, reimplemented locally (the
+  engine component stays standalone; it does not import the
+  frost package) with refusals as `StoreError`, the type
+  store callers have always caught: before the lock file is
+  created or opened, the parent/ancestor directory chain
+  (group/other-writable non-sticky, or owned by neither the
+  effective user nor root, refuses; sticky 1777 stays allowed)
+  and any existing state file (hard-linked or foreign-owned
+  refuses) are checked; the lock file is classified and
+  ownership-checked via `lstat` before opening and
+  hard-link/ownership-checked via `fstat` before any
+  `fchmod`/`flock`; load re-checks the state file (`lstat`
+  before opening, `fstat` plus inode comparison on the opened
+  descriptor); and every save re-verifies the directory
+  chain, the held lock inode (single link, this user, still
+  the inode the lock path names -- an unlinked, hard-linked,
+  chowned, or replaced lock refuses), and the state file
+  before the temp write and again before the atomic rename,
+  so aliasing appearing mid-lifetime refuses the write
+  byte-identically and rolls memory back. 10 new tests with
+  real filesystem operations (engine suite 160; the
+  foreign-ownership tests skip where chown to another uid is
+  not permitted): hard-linked state refused under both names
+  with no alias lock created, hard link added mid-lifetime
+  refusing the save, hard-linked lock refused with nothing
+  created and again mid-lifetime, lock replaced or unlinked
+  mid-lifetime refusing the save, writable non-sticky
+  parent/ancestor refused on create with nothing created, a
+  parent made writable after creation refusing the save,
+  sticky parent allowed, foreign-owned lock squat and
+  foreign-owned state/lock refused byte-identical. Honest
+  limits: `flock` stays advisory (cooperating processes only;
+  same-user direct edit/replacement and NFS/multi-host
+  sharing are not excluded); check-then-use races between
+  checks remain; sticky-directory name confidentiality and
+  squatting denial of service on not-yet-created names remain
+  (a squatted name that exists refuses, never adopted, but
+  only the operator can clear it); a stale hard link/copy
+  left behind by an atomic-replace write is still an older
+  valid ledger under another name -- rollback detection still
+  needs a remembered generation, signed state, or an external
+  anchor; and the CLI ledger and oracle attest stores do not
+  yet carry this resistance (recorded for a later round, not
+  claimed here).
+
 ## 2026-12-16 — Post-v1.0 hardening: filesystem resistance for the outcome burn store
 
 - The last four hardening rounds gave durable roster

@@ -237,7 +237,26 @@ the previous generation on disk, and raises. The store holds an
 exclusive non-blocking `flock` on `<path>.lock` for its lifetime (a
 second opener fails immediately; `close()` releases it; the empty
 lock file remains by design) and refuses a symlink at the state
-path before loading and before saving.
+path before loading and before saving. It also refuses filesystem
+aliasing/replacement, at the same floor as the frost durable
+stores (§6.6): a hard-linked state or lock file (an alias name
+carries a different lock and could open the same ledger
+concurrently, then fork it at the first atomic-replace write), a
+state or lock file owned by a uid other than the operator's
+effective user (a squatted lock inode is its owner's to
+unlink/replace at will), and a parent or ancestor directory
+writable by group/others without the sticky bit or owned by
+neither the effective user nor root (the state tree could be
+replaced despite the 0600 files). A sticky 1777 directory is
+allowed; mode 0700 for the state directory is recommended. The
+directory chain, the held lock inode, and the state file are
+re-verified on every save, so an alias, foreign owner, unsafe
+directory, or replaced/unlinked lock appearing mid-lifetime
+refuses the write byte-identically. If an open or save refuses
+on one of these checks, fix the filesystem posture the error
+names (remove the extra hard link, clear or chown the
+foreign-owned file, tighten the directory) — never work around
+it by opening an alias name.
 
 Load path is fail-closed: exact shape and types, duplicate-key and
 float rejection, checksum verification, restore through
@@ -317,8 +336,12 @@ store backups accordingly.
    incident, and treat every intent spent after the backup
    generation as potentially resubmittable.
 4. Place the verified backup at the state path as a regular file
-   (never a symlink — the store refuses one), mode 0600, then open
-   it and confirm generation and `audit()` before resuming writes.
+   (never a symlink — the store refuses one), mode 0600, owned by
+   the operator's effective user, under exactly one name (copy
+   it, do not hard-link it: a hard-linked state file is refused,
+   as is one under a group/other-writable non-sticky directory),
+   then open it and confirm generation and `audit()` before
+   resuming writes.
 5. Reconcile against the Phase 1 ledger before operating:
    `vault_bridge.reconcile(record)` is read-only and reports every
    divergence as a string. A clean restore reconciles clean; a

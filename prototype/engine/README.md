@@ -137,7 +137,23 @@ in-memory snapshot, leaves the previous generation on disk, and
 raises instead of acknowledging. The store holds an exclusive
 non-blocking `flock` on `<path>.lock` for its lifetime (a second
 opener fails immediately; `close()` releases it) and refuses a
-symlink at the state path before loading and before saving.
+symlink at the state path before loading and before saving. It
+also carries the filesystem aliasing/replacement resistance of
+the frost package's durable roster/burn stores, reimplemented
+locally so this component stays standalone: a hard-linked state
+or lock file refuses (an alias name carries a different lock and
+could open the same ledger concurrently, then fork it at the
+first atomic-replace write), as does a state or lock file owned
+by a uid other than the process's effective user (a squatted
+lock inode would be its owner's to unlink/replace at will), and
+so does a parent or ancestor directory writable by group/others
+without the sticky bit or owned by neither the effective user
+nor root (another local user could replace the state tree
+despite the 0600 files); a sticky 1777 directory stays allowed.
+The chain, the held lock inode, and the state file are
+re-verified on every save, so an alias, foreign owner, unsafe
+directory, or replaced lock appearing mid-lifetime refuses the
+write byte-identically instead of persisting unexcluded.
 Mutations that bypass the bridge registry -- for example activating
 a vault directly on `bridge.ledger` -- are rejected at the transact
 boundary, because they could never be reloaded.
@@ -249,4 +265,11 @@ python3 -m unittest discover -s prototype/engine/tests -v
 - Persistence is single-host, single-writer emulation: not Citrea or
   rollup persistence, no data availability, no L1 anchoring. The
   forced-exit window runs on attested timestamps, not L1 time (see
-  above).
+  above). `flock` is advisory (cooperating processes only;
+  same-user direct edit/replacement and NFS/multi-host sharing are
+  not excluded), check-then-use races between the filesystem
+  checks remain, a sticky shared directory still exposes file
+  names and lets others squat on not-yet-created names (denial of
+  service, never silent adoption), and a stale hard link/copy left
+  behind by an atomic-replace write is still just an older valid
+  ledger under another name (the rollback limit above).

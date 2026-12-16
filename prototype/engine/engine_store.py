@@ -93,6 +93,42 @@ lock file itself remains, empty -- unlinking it would break flock
 semantics). A symlink at the state path is refused before loading
 and before saving: the store never follows one.
 
+Filesystem aliasing and replacement are refused with the same
+resistance the frost package's durable roster/burn stores carry
+(``prototype/frost/owner_lock.py``; reimplemented locally here so
+this component stays standalone). The lock is keyed by path, so a
+hard-linked alias of the state file would take a different
+``<alias>.lock`` and open the same ledger concurrently, then fork
+it silently at the first atomic-replace write: an existing state
+or lock file whose ``st_nlink`` is not exactly 1 refuses, checked
+before the lock file is created and again on load and on every
+save, so an alias added mid-lifetime refuses the next write
+byte-identically instead of forking the ledger. A state or lock
+file owned by a uid other than this process's effective user
+refuses too (``lstat`` before opening an existing name, ``fstat``
+on the opened descriptor before any ``fchmod``/``flock``):
+root-owned files are not exempt, because a lock inode owned by
+another user can be unlinked/replaced by that user at will (the
+sticky bit does not bind the file owner), defeating the
+single-writer exclusion, and a foreign-owned state file was not
+written by this user. Likewise the parent *and every ancestor*
+directory must not be writable by group or others without the
+sticky bit, and must be owned by the effective user or root --
+mode bits do not bind a directory owner, who can chmod it and
+rename entries in it -- or another local user could replace the
+mode-0600 state and lock files, or rename the whole state tree
+aside and substitute their own, despite their permissions. The
+chain is checked before the lock file is created and again on
+every save; a sticky writable directory (mode 1777, like
+``/tmp``) stays allowed at any level, because only an entry's
+owner (or the directory owner) may unlink/rename it there. Mode
+0700 for the state directory remains the recommendation; the
+checks are the floor, not the goal. Every save also re-verifies
+the held lock inode (single link, this user, still the inode the
+lock path names), so a lock file unlinked, hard-linked, chowned,
+or replaced mid-lifetime refuses the write instead of persisting
+under a lock another opener no longer contends on.
+
 Honest limits:
 
 - The checksum is integrity protection against corruption and
@@ -123,6 +159,23 @@ Honest limits:
   exit, no L1 anchoring. Signed intents and emulated forced exit are
   authenticated and persisted, but their timestamps are still
   attested values, not L1 time.
+- ``flock`` is advisory: it binds cooperating processes that open
+  the store through this module. A process that reads or writes
+  the files directly, deletes or replaces them as their owner
+  (including any same-user process), or shares them over NFS or a
+  similar network filesystem is not excluded. The aliasing checks
+  close the live hard-link case, not every stale copy: a hard link
+  or plain copy left behind when an atomic-replace write moves the
+  state path to a new inode is a stale-but-valid older ledger
+  under another name (the rollback limit above). Check-then-use
+  races remain between the checks (caught at the next open/save,
+  not retroactively), a sticky shared directory still exposes
+  file names and lets others squat on not-yet-created state/lock
+  names (denial of service, not silent substitution: a squatted
+  name that exists is refused, never adopted, but only the
+  operator can clear it), and a process running with a different
+  effective user than the state owner refuses until the tree is
+  chowned.
 """
 
 from __future__ import annotations
@@ -164,6 +217,224 @@ class _PersistError(StoreError):
     def __init__(self, message, *, after_replace=False):
         super().__init__(message)
         self.after_replace = after_replace
+
+
+def _refuse_hard_linked(info, path, description):
+    """Refuse a durable file with ``st_nlink != 1``.
+
+    ``info`` is an ``fstat``/``lstat`` result for ``path``; callers
+    pass ``fstat`` of the opened descriptor wherever they hold
+    one, so the inode checked is the inode used. A hard-linked
+    state file is reachable under a second name whose lock is a
+    different file, so two openers could hold "different" locks
+    over one ledger and fork it at the first atomic-replace
+    write; a hard-linked (or unlinked, ``st_nlink`` 0) lock file
+    can be replaced through its alias, or no longer be the inode
+    a newcomer locks. Either way the operator must restore
+    exactly one name -- the store never unlinks anything on the
+    operator's behalf.
+    """
+    if info.st_nlink != 1:
+        raise StoreError(
+            f"{description} file {path!r} has {info.st_nlink} "
+            "hard links; refusing -- a hard-linked alias reaches "
+            "the same file under a name with a different lock, "
+            "bypassing single-writer exclusion. Remove the extra "
+            "hard link(s) (keep exactly one name for the file), "
+            "then retry")
+
+
+def _refuse_foreign_owned(info, path, description):
+    """Refuse a durable file not owned by the effective user.
+
+    ``info`` is an ``fstat``/``lstat`` result for ``path``; callers
+    pass ``fstat`` of the opened descriptor wherever they hold
+    one, so the inode checked is the inode used, and additionally
+    ``lstat`` an existing state/lock name before opening it, so a
+    foreign-owned file that cannot even be opened (mode 0600
+    under another uid, or ``fs.protected_regular`` in a sticky
+    directory) still refuses explicitly as foreign-owned. The
+    match is exact: root-owned files are not exempt, unlike
+    directories in :func:`_check_directory_chain`, because the
+    lock semantics require owning the lock inode -- its owner
+    can unlink/replace it at will (the sticky bit does not bind
+    the file owner), defeating single-writer exclusion, and a
+    non-owner cannot ``fchmod`` it to 0600. A foreign-owned state
+    file likewise was not written by this user. A root process
+    has effective uid 0 and matches root-owned files. Where
+    there is no effective uid (non-POSIX, where ``fcntl`` is
+    unavailable anyway) the comparison has nothing to compare
+    against and is skipped.
+    """
+    if not hasattr(os, "geteuid"):
+        return
+    effective_uid = os.geteuid()
+    if info.st_uid != effective_uid:
+        raise StoreError(
+            f"{description} file {path!r} is owned by uid "
+            f"{info.st_uid}, not this process's effective user "
+            f"(uid {effective_uid}); refusing -- a lock inode "
+            "owned by another user can be unlinked or replaced "
+            "by that user at will (the sticky bit does not bind "
+            "the file owner), defeating single-writer exclusion, "
+            "and a foreign-owned state file was not written by "
+            "this user. Remove the foreign-owned file (for "
+            "example a squatted lock name in a shared "
+            "directory), chown it to this user, or run as the "
+            "owning user, then retry")
+
+
+def _check_directory_chain(state_path):
+    """Refuse an unsafe directory chain for the durable store.
+
+    The parent directory must exist, and neither it nor any
+    ancestor directory up to the filesystem root may be writable
+    by group or others unless it has the sticky bit: in a
+    writable non-sticky parent another local user can unlink and
+    replace the mode-0600 state and lock files despite their
+    permissions, and in a writable non-sticky ancestor they can
+    rename the whole state directory aside and substitute their
+    own tree, defeating the same exclusion one level up. Sticky
+    writable directories (1777, like ``/tmp``) are allowed at
+    any level because only an entry's owner (or the directory
+    owner) may unlink/rename it there. Every directory in the
+    chain must additionally be owned by this process's effective
+    user or by root: a directory's owner can change its mode and
+    rename entries in it regardless of the mode bits (the sticky
+    bit does not bind the directory owner), so another user's
+    directory anywhere in the chain could substitute the state
+    tree even with every mode safe. The chain is walked on the
+    resolved (symlink-free) parent path, each directory checked
+    via ``fstat`` on an opened descriptor so the directory
+    checked is the one the path resolves into.
+    """
+    parent = os.path.dirname(state_path) or "."
+    resolved_parent = os.path.realpath(parent)
+    chain = []
+    current = resolved_parent
+    while True:
+        chain.append(current)
+        ancestor = os.path.dirname(current)
+        if ancestor == current:
+            break
+        current = ancestor
+    flags = os.O_RDONLY | getattr(os, "O_DIRECTORY", 0)
+    effective_uid = os.geteuid() if hasattr(os, "geteuid") else None
+    for index, directory in enumerate(chain):
+        try:
+            fd = os.open(directory, flags)
+        except OSError as exc:
+            if index == 0:
+                raise StoreError(
+                    f"engine store directory {parent!r} does not "
+                    "exist or cannot be opened; create it (mode "
+                    "0700 recommended) before opening a store -- "
+                    f"the store does not create directories "
+                    f"implicitly ({exc})") from exc
+            raise StoreError(
+                f"engine store ancestor directory {directory!r} "
+                "cannot be opened to verify it is safe for "
+                f"durable state ({exc}); refusing") from exc
+        try:
+            info = os.fstat(fd)
+        finally:
+            os.close(fd)
+        if not stat.S_ISDIR(info.st_mode):
+            raise StoreError(
+                f"engine store directory {directory!r} is not a "
+                "directory; refusing")
+        if effective_uid is not None and info.st_uid not in (
+                0, effective_uid):
+            where = ("directory" if index == 0
+                     else "ancestor directory")
+            raise StoreError(
+                f"engine store {where} {directory!r} is owned "
+                f"by uid {info.st_uid}, neither this process's "
+                f"effective user (uid {effective_uid}) nor root; "
+                "refusing -- that user could rename the state "
+                "tree aside and substitute their own despite the "
+                "mode-0600 state and lock files. Keep durable "
+                "state under directories owned by this user "
+                "(mode 0700 recommended for the state directory "
+                "itself) or by root")
+        if info.st_mode & 0o022 and not info.st_mode & stat.S_ISVTX:
+            if index == 0:
+                raise StoreError(
+                    f"engine store directory {parent!r} is "
+                    "writable by group or others (mode "
+                    f"{stat.S_IMODE(info.st_mode):04o}) without "
+                    "the sticky bit; refusing -- another local "
+                    "user could unlink and replace the state and "
+                    "lock files despite their mode 0600. Use a "
+                    "directory only this user can write (mode "
+                    "0700 recommended), or a sticky shared "
+                    "directory (mode 1777)")
+            raise StoreError(
+                f"engine store ancestor directory {directory!r} "
+                "is writable by group or others (mode "
+                f"{stat.S_IMODE(info.st_mode):04o}) without the "
+                "sticky bit; refusing -- another local user "
+                "could rename the state directory aside and "
+                "substitute their own tree despite the mode-0600 "
+                "state and lock files. Keep durable state under "
+                "ancestors only this user can write (mode 0700 "
+                "recommended for the state directory itself), or "
+                "under a sticky shared directory (mode 1777)")
+
+
+def _check_existing_file(path, description):
+    """Refuse an aliased/foreign durable file before any lock.
+
+    Returns True when a regular file exists at ``path``, False
+    when nothing does (creation takes the name later). A symlink
+    or non-regular file refuses. Ownership is checked on the
+    ``lstat`` first, so a foreign-owned file this process cannot
+    even open (mode 0600 under another uid) refuses explicitly
+    as foreign-owned rather than as a bare open failure, and
+    again with ``fstat`` on the opened descriptor; the inode is
+    compared with the ``lstat`` that classified the path, so a
+    file swapped in between refuses instead of being checked in
+    place of the file that will be used. Nothing is read beyond
+    metadata.
+    """
+    try:
+        before = os.lstat(path)
+    except FileNotFoundError:
+        return False
+    except OSError as exc:
+        raise StoreError(
+            f"cannot stat {description} file {path!r}: {exc}; "
+            "refusing") from exc
+    if stat.S_ISLNK(before.st_mode):
+        raise StoreError(
+            f"{description} path {path!r} is a symlink; refusing")
+    if not stat.S_ISREG(before.st_mode):
+        raise StoreError(
+            f"{description} path {path!r} is not a regular file; "
+            "refusing")
+    _refuse_foreign_owned(before, path, description)
+    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0)
+    try:
+        fd = os.open(path, flags)
+    except OSError as exc:
+        raise StoreError(
+            f"cannot open {description} file {path!r} to verify "
+            f"its ownership and hard links: {exc}; refusing"
+        ) from exc
+    try:
+        info = os.fstat(fd)
+    finally:
+        os.close(fd)
+    if not stat.S_ISREG(info.st_mode) or (
+            (info.st_dev, info.st_ino)
+            != (before.st_dev, before.st_ino)):
+        raise StoreError(
+            f"{description} file {path!r} changed while it was "
+            "being checked; refusing -- retry once the directory "
+            "is quiet")
+    _refuse_foreign_owned(info, path, description)
+    _refuse_hard_linked(info, path, description)
+    return True
 
 
 def _is_int(value):
@@ -361,14 +632,40 @@ class EngineStore:
     # -- locking --------------------------------------------------------
 
     def _acquire_lock(self):
-        parent = os.path.dirname(self._path)
-        if not os.path.isdir(parent):
-            raise StoreError(
-                f"parent directory {parent!r} does not exist; "
-                "the store does not create directories implicitly")
+        # Aliasing/replacement resistance first, before the lock
+        # file is created or opened: an unsafe directory chain or
+        # a hard-linked/foreign-owned state file refuses with
+        # nothing created, so an alias name carrying a different
+        # lock cannot open the same ledger concurrently.
+        _check_directory_chain(self._path)
+        _check_existing_file(self._path, "engine store state")
         if os.path.islink(self._lock_path):
             raise StoreError(
                 f"lock path {self._lock_path!r} is a symlink; refusing")
+        # An existing lock name is classified and
+        # ownership-checked before it is opened: a non-regular
+        # squat (fifo, directory, device) refuses instead of
+        # being flocked, and a foreign-owned squat may not even
+        # open (fs.protected_regular in a sticky directory, or
+        # mode 0600) and must refuse explicitly as
+        # foreign-owned, never be adopted. The fstat checks
+        # after opening are the authoritative ones for the inode
+        # actually used.
+        try:
+            existing = os.lstat(self._lock_path)
+        except FileNotFoundError:
+            existing = None
+        except OSError as exc:
+            raise StoreError(
+                f"cannot stat engine store lock file "
+                f"{self._lock_path!r}: {exc}; refusing") from exc
+        if existing is not None:
+            if not stat.S_ISREG(existing.st_mode):
+                raise StoreError(
+                    f"lock path {self._lock_path!r} is not a "
+                    "regular file; refusing")
+            _refuse_foreign_owned(
+                existing, self._lock_path, "engine store lock")
         flags = os.O_CREAT | os.O_RDWR
         if hasattr(os, "O_NOFOLLOW"):
             flags |= os.O_NOFOLLOW
@@ -379,8 +676,25 @@ class EngineStore:
                 f"cannot open lock file {self._lock_path!r}: {exc}"
             ) from exc
         try:
+            info = os.fstat(fd)
+            if not stat.S_ISREG(info.st_mode):
+                raise StoreError(
+                    f"lock path {self._lock_path!r} is not a "
+                    "regular file; refusing")
+            # Foreign-owned/hard-linked before fchmod: a squatted
+            # world-writable lock name opens fine but fchmod
+            # would fail, and the squatter could unlink/replace
+            # the inode at will; a hard-linked lock can be
+            # replaced through its alias.
+            _refuse_foreign_owned(
+                info, self._lock_path, "engine store lock")
+            _refuse_hard_linked(
+                info, self._lock_path, "engine store lock")
             os.fchmod(fd, 0o600)
             fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except StoreError:
+            os.close(fd)
+            raise
         except OSError as exc:
             os.close(fd)
             if exc.errno in (errno.EWOULDBLOCK, errno.EACCES):
@@ -391,6 +705,44 @@ class EngineStore:
             raise StoreError(
                 f"cannot lock {self._lock_path!r}: {exc}") from exc
         self._lock_fd = fd
+
+    def _check_held_lock(self):
+        """Refuse a save under a lock inode that was tampered with.
+
+        The held descriptor must still name a regular file with
+        exactly one hard link, owned by this user, and the lock
+        path must still name that same inode: a lock file
+        unlinked (``st_nlink`` 0), hard-linked, chowned, or
+        replaced mid-lifetime means a newcomer would lock a
+        different inode and open the store concurrently, so the
+        write refuses instead of persisting unexcluded.
+        """
+        info = os.fstat(self._lock_fd)
+        if not stat.S_ISREG(info.st_mode):
+            raise StoreError(
+                f"lock path {self._lock_path!r} is not a regular "
+                "file; refusing to save")
+        _refuse_foreign_owned(
+            info, self._lock_path, "engine store lock")
+        _refuse_hard_linked(
+            info, self._lock_path, "engine store lock")
+        try:
+            named = os.lstat(self._lock_path)
+        except OSError as exc:
+            raise StoreError(
+                f"cannot stat engine store lock file "
+                f"{self._lock_path!r}: {exc}; refusing to save "
+                "under a lock whose name is gone") from exc
+        if not stat.S_ISREG(named.st_mode) or (
+                (named.st_dev, named.st_ino)
+                != (info.st_dev, info.st_ino)):
+            raise StoreError(
+                f"lock path {self._lock_path!r} no longer names "
+                "the lock inode this store holds; refusing to "
+                "save -- the lock file was replaced mid-lifetime, "
+                "so another opener could hold the replacement "
+                "concurrently. Close and reopen the store once "
+                "the directory is quiet")
 
     def _release_lock(self):
         if self._lock_fd is not None:
@@ -430,7 +782,14 @@ class EngineStore:
     # -- loading --------------------------------------------------------
 
     def _check_state_path(self, action):
-        """Refuse a symlink or non-regular file at the state path."""
+        """Refuse an unsafe file at the state path.
+
+        A symlink, a non-regular file, a foreign-owned file, or
+        a hard-linked file (an alias name with a different lock
+        could open the same ledger concurrently) refuses.
+        Returns the ``lstat`` result, or ``None`` when no file
+        exists yet.
+        """
         if os.path.islink(self._path):
             raise StoreError(
                 f"state path {self._path!r} is a symlink; refusing "
@@ -438,7 +797,7 @@ class EngineStore:
         try:
             info = os.lstat(self._path)
         except FileNotFoundError:
-            return False
+            return None
         except OSError as exc:
             raise StoreError(
                 f"cannot stat state path {self._path!r}: {exc}") from exc
@@ -446,10 +805,13 @@ class EngineStore:
             raise StoreError(
                 f"state path {self._path!r} is not a regular file; "
                 f"refusing to {action}")
-        return True
+        _refuse_foreign_owned(info, self._path, "engine store state")
+        _refuse_hard_linked(info, self._path, "engine store state")
+        return info
 
     def _load(self):
-        if not self._check_state_path("load"):
+        checked = self._check_state_path("load")
+        if checked is None:
             bridge = VaultBridge()
             return bridge, _StoreIntents(bridge.ledger, self), 0
         flags = os.O_RDONLY
@@ -468,9 +830,21 @@ class EngineStore:
             raise StoreError(
                 f"cannot open state file {self._path!r}: {exc}") from exc
         try:
-            if not stat.S_ISREG(os.fstat(fd).st_mode):
+            info = os.fstat(fd)
+            if not stat.S_ISREG(info.st_mode) or (
+                    (info.st_dev, info.st_ino)
+                    != (checked.st_dev, checked.st_ino)):
                 raise StoreError(
-                    f"state path {self._path!r} is not a regular file")
+                    f"state file {self._path!r} changed while it "
+                    "was being checked; refusing to load -- retry "
+                    "once the directory is quiet")
+            # The descriptor actually read is ownership- and
+            # hard-link-checked, not only the name that was
+            # lstat-ed before opening.
+            _refuse_foreign_owned(
+                info, self._path, "engine store state")
+            _refuse_hard_linked(
+                info, self._path, "engine store state")
             chunks = []
             while True:
                 chunk = os.read(fd, 65536)
@@ -589,6 +963,16 @@ class EngineStore:
         tmp_path = None
         replaced = False
         try:
+            # Re-verify the whole filesystem posture on every
+            # save: the directory chain, the held lock inode,
+            # and the state file itself. A directory made
+            # writable, a lock unlinked/replaced, or a hard link
+            # or foreign owner appearing mid-lifetime refuses
+            # the write byte-identically (transact rolls memory
+            # back) instead of persisting unexcluded or forking
+            # the ledger through an alias name.
+            _check_directory_chain(self._path)
+            self._check_held_lock()
             self._check_state_path("save")
             fd, tmp_path = tempfile.mkstemp(
                 dir=parent,
@@ -598,9 +982,10 @@ class EngineStore:
                 tmp.write(data)
                 tmp.flush()
                 os.fsync(tmp.fileno())
-            # Re-check immediately before the rename: a symlink
-            # swapped in after open must still be refused, and its
-            # target left untouched.
+            # Re-check immediately before the rename: a symlink,
+            # hard link, or foreign owner swapped in after open
+            # must still be refused, and its target left
+            # untouched.
             self._check_state_path("save")
             os.replace(tmp_path, self._path)
             tmp_path = None

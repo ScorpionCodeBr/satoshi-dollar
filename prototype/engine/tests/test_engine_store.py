@@ -423,5 +423,256 @@ class LockingAndSymlinkTest(StoreTestCase):
         self.assertEqual(store.generation, 1)
 
 
+class FilesystemResistanceTest(StoreTestCase):
+    """Aliasing/replacement resistance, parity with frost stores.
+
+    Real filesystem operations only: hard links, directory
+    modes, and chown to another uid (skipping where chown is
+    not permitted rather than faking the filesystem, the same
+    pattern as the frost durable-store tests).
+    """
+
+    def make_dir(self, name, mode):
+        path = os.path.join(self.dir, name)
+        os.mkdir(path)
+        os.chmod(path, mode)
+        self.addCleanup(os.chmod, path, 0o700)
+        return path
+
+    def chown_to_other(self, path):
+        other_uid = 65534 if os.geteuid() != 65534 else 65533
+        try:
+            os.chown(path, other_uid, -1)
+        except (PermissionError, OSError) as exc:
+            self.skipTest(
+                f"cannot chown to another uid here: {exc}")
+        self.assertEqual(os.stat(path).st_uid, other_uid)
+        return other_uid
+
+    def toggle_breaker(self, store, on):
+        return store.transact(
+            lambda bridge: bridge.ledger.record_breaker(
+                on, "att-fs"))
+
+    def test_hard_linked_state_refused_under_both_names(self):
+        store = self.open_store()
+        self.activate(store)
+        store.close()
+        before = self.read_bytes()
+        alias = os.path.join(self.dir, "alias.json")
+        os.link(self.path, alias)
+        # An alias name carries a different .lock, so opening
+        # through it could run a second writer over one ledger
+        # and fork it at the first atomic-replace write; both
+        # names refuse, byte-identical, and no alias lock is
+        # created by the refused attempt.
+        for path in (self.path, alias):
+            with self.assertRaisesRegex(StoreError, "hard links"):
+                EngineStore.open(path)
+        self.assertFalse(os.path.exists(alias + ".lock"))
+        self.assertEqual(self.read_bytes(), before)
+        self.assertEqual(self.read_bytes(alias), before)
+        # Removing the alias restores the legitimate flow.
+        os.unlink(alias)
+        reopened = self.open_store()
+        self.assertEqual(reopened.generation, 1)
+
+    def test_hard_link_added_mid_lifetime_refuses_save(self):
+        store = self.open_store()
+        self.activate(store)
+        before = self.read_bytes()
+        alias = os.path.join(self.dir, "alias.json")
+        os.link(self.path, alias)
+        with self.assertRaisesRegex(StoreError, "hard links"):
+            self.toggle_breaker(store, True)
+        # Rolled back: generation, memory, and both names'
+        # bytes unchanged.
+        self.assertEqual(store.generation, 1)
+        self.assertEqual(self.read_bytes(), before)
+        self.assertEqual(self.read_bytes(alias), before)
+        self.assert_no_temp_litter()
+        os.unlink(alias)
+        self.toggle_breaker(store, True)
+        self.assertEqual(store.generation, 2)
+
+    def test_hard_linked_lock_refused_and_mid_lifetime(self):
+        planted = self.path + ".lock"
+        with open(planted, "wb"):
+            pass
+        alias = os.path.join(self.dir, "lock-alias")
+        os.link(planted, alias)
+        with self.assertRaisesRegex(StoreError, "hard links"):
+            EngineStore.open(self.path)
+        # Nothing was created by the refused open.
+        self.assertFalse(os.path.exists(self.path))
+        os.unlink(alias)
+        store = self.open_store()
+        self.activate(store)
+        before = self.read_bytes()
+        # A hard link added to the held lock refuses the next
+        # save instead of persisting under an aliased lock.
+        os.link(planted, alias)
+        with self.assertRaisesRegex(StoreError, "hard links"):
+            self.toggle_breaker(store, True)
+        self.assertEqual(store.generation, 1)
+        self.assertEqual(self.read_bytes(), before)
+        os.unlink(alias)
+        self.toggle_breaker(store, True)
+        self.assertEqual(store.generation, 2)
+
+    def test_lock_replaced_or_unlinked_mid_lifetime_refuses_save(self):
+        store = self.open_store()
+        self.activate(store)
+        before = self.read_bytes()
+        lock = self.path + ".lock"
+        moved = lock + ".moved"
+        os.rename(lock, moved)
+        with open(lock, "wb"):
+            pass
+        # The lock path now names a different inode than the
+        # one held: a newcomer could lock the replacement and
+        # open concurrently, so the save refuses.
+        with self.assertRaisesRegex(StoreError, "no longer names"):
+            self.toggle_breaker(store, True)
+        self.assertEqual(store.generation, 1)
+        self.assertEqual(self.read_bytes(), before)
+        os.unlink(lock)
+        os.rename(moved, lock)
+        self.toggle_breaker(store, True)
+        self.assertEqual(store.generation, 2)
+        # Unlinking the held lock outright (st_nlink 0) refuses
+        # the same way.
+        before = self.read_bytes()
+        os.unlink(lock)
+        with self.assertRaisesRegex(StoreError, "hard links"):
+            self.toggle_breaker(store, False)
+        self.assertEqual(store.generation, 2)
+        self.assertEqual(self.read_bytes(), before)
+
+    def test_writable_non_sticky_parent_refuses_create(self):
+        for mode in (0o770, 0o777):
+            directory = self.make_dir(f"open-{mode:o}", mode)
+            path = os.path.join(directory, "state.json")
+            with self.assertRaisesRegex(StoreError, "sticky"):
+                EngineStore.open(path)
+            # Nothing created inside the unsafe directory.
+            self.assertEqual(os.listdir(directory), [])
+
+    def test_writable_non_sticky_ancestor_refuses_create(self):
+        ancestor = self.make_dir("ancestor-open", 0o777)
+        inner = os.path.join(ancestor, "private")
+        os.mkdir(inner)
+        os.chmod(inner, 0o700)
+        path = os.path.join(inner, "state.json")
+        with self.assertRaisesRegex(
+                StoreError, "ancestor directory"):
+            EngineStore.open(path)
+        self.assertEqual(os.listdir(inner), [])
+        # Fixing the ancestor mode restores the flow.
+        os.chmod(ancestor, 0o700)
+        with EngineStore.open(path) as store:
+            self.activate(store)
+            self.assertEqual(store.generation, 1)
+
+    def test_parent_made_writable_after_create_refuses_save(self):
+        store = self.open_store()
+        self.activate(store)
+        before = self.read_bytes()
+        os.chmod(self.dir, 0o777)
+        try:
+            with self.assertRaisesRegex(StoreError, "sticky"):
+                self.toggle_breaker(store, True)
+        finally:
+            os.chmod(self.dir, 0o700)
+        self.assertEqual(store.generation, 1)
+        self.assertEqual(self.read_bytes(), before)
+        self.toggle_breaker(store, True)
+        self.assertEqual(store.generation, 2)
+
+    def test_sticky_writable_parent_allowed(self):
+        # A sticky directory (1777, like /tmp) only lets an
+        # entry's owner unlink/rename it, so a store may live
+        # there (the squatted-name case is refused separately
+        # by the foreign-ownership check).
+        directory = self.make_dir("sticky", 0o1777)
+        path = os.path.join(directory, "state.json")
+        with EngineStore.open(path) as store:
+            self.activate(store)
+            self.assertEqual(store.generation, 1)
+        with EngineStore.open(path) as store:
+            self.assertEqual(store.generation, 1)
+            self.assertEqual(
+                store.bridge.ledger.satd_supply(), MINT)
+
+    def test_foreign_owned_lock_squat_refused(self):
+        # In a sticky shared directory another local user can
+        # squat the lock name world-writable: the lock inode
+        # would be theirs to unlink/replace at will (the sticky
+        # bit does not bind the file owner), defeating
+        # single-writer exclusion. Open must refuse with
+        # StoreError and create/change nothing.
+        directory = self.make_dir("sticky-squat", 0o1777)
+        path = os.path.join(directory, "state.json")
+        squat = path + ".lock"
+        with open(squat, "wb") as handle:
+            handle.write(b"squatted")
+        os.chmod(squat, 0o666)
+        other_uid = self.chown_to_other(squat)
+        with self.assertRaisesRegex(StoreError, "owned by uid"):
+            EngineStore.open(path)
+        self.assertFalse(os.path.exists(path))
+        self.assertEqual(os.listdir(directory), ["state.json.lock"])
+        self.assertEqual(self.read_bytes(squat), b"squatted")
+        self.assertEqual(stat.S_IMODE(os.stat(squat).st_mode), 0o666)
+        self.assertEqual(os.stat(squat).st_uid, other_uid)
+        # Clearing the squatted name restores the flow.
+        os.unlink(squat)
+        with EngineStore.open(path) as store:
+            self.activate(store)
+            self.assertEqual(store.generation, 1)
+
+    def test_foreign_owned_state_and_lock_refused(self):
+        # A state/lock file owned by another uid was not
+        # written by this user; open and save refuse explicitly
+        # as foreign-owned (not only via mode/open failure),
+        # byte-identical, and restoring ownership restores the
+        # legitimate flow.
+        store = self.open_store()
+        self.activate(store)
+        before = self.read_bytes()
+        self.chown_to_other(self.path)
+        try:
+            with self.assertRaisesRegex(
+                    StoreError, "owned by uid"):
+                self.toggle_breaker(store, True)
+            self.assertEqual(store.generation, 1)
+            self.assertEqual(self.read_bytes(), before)
+        finally:
+            os.chown(self.path, os.geteuid(), -1)
+        self.toggle_breaker(store, True)
+        self.assertEqual(store.generation, 2)
+        store.close()
+        before = self.read_bytes()
+        self.chown_to_other(self.path)
+        try:
+            with self.assertRaisesRegex(
+                    StoreError, "owned by uid"):
+                EngineStore.open(self.path)
+        finally:
+            os.chown(self.path, os.geteuid(), -1)
+        self.assertEqual(self.read_bytes(), before)
+        lock = self.path + ".lock"
+        self.chown_to_other(lock)
+        try:
+            with self.assertRaisesRegex(
+                    StoreError, "owned by uid"):
+                EngineStore.open(self.path)
+        finally:
+            os.chown(lock, os.geteuid(), -1)
+        self.assertEqual(self.read_bytes(), before)
+        reopened = self.open_store()
+        self.assertEqual(reopened.generation, 2)
+
+
 if __name__ == "__main__":
     unittest.main()
