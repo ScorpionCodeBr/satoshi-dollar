@@ -883,8 +883,10 @@ forge a partial for a signer who did not send it — proven
 byte-identical to the in-process signer for the same fields and
 nonce pairs, through an adversarial emulated relay and over
 loopback TCP sockets (loopback-proven framing only, not a real
-network deployment -- no TLS/Noise, retransmission, or
-reconnection; custom unaudited
+network deployment -- no TLS/Noise or
+reconnection, retransmission only as a manual last-frame
+primitive (`resend_last_frame()`; no ACK/NACK protocol, no
+automatic retransmission, no multi-frame buffer); custom unaudited
 composition; identity provisioning/revocation and agreement on
 the current rotation chain are deployment work, rotation
 certificates being adopted by endpoints only between sessions
@@ -991,8 +993,10 @@ in-process signer's for the same announcement, evidence, and nonce
 pairs. Honest limits: the in-process signer over collected shares
 remains the local path; the transport is proven over an
 adversarial emulated relay and loopback TCP sockets (loopback
-only -- no TLS/Noise, retransmission, or reconnection, custom
-unaudited composition, identity
+only -- no TLS/Noise or reconnection, retransmission only as a
+manual last-frame primitive (`resend_last_frame()`; no ACK/NACK
+protocol, no automatic retransmission, no multi-frame buffer),
+custom unaudited composition, identity
 provisioning/revocation and agreement on the current rotation
 chain are deployment work, rotation certificates being adopted
 by endpoints only between sessions and persisted durably with

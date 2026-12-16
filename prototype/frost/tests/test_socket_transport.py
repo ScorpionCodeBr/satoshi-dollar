@@ -7,7 +7,9 @@ proves the same flights and frames over real loopback TCP sockets
 (127.0.0.1, ephemeral ports): length-prefixed framing, exact reads
 over partial/coalesced segments, deadlines, fail-closed teardown,
 impersonation/wrong-roster refusal, tamper/replay rejection through
-a byte-flipping proxy, the opt-in consecutive-rejected-frame
+a byte-flipping proxy, the manual last-frame retransmission
+primitive (``resend_last_frame``), the opt-in
+consecutive-rejected-frame
 (junk-frame) budget and sliding time-window junk-frame rate
 limit, a full normal 5-of-7 signing session, a
 full normal 5-of-7 DKG session (complaint/reveal broadcasts and
@@ -2018,6 +2020,142 @@ class JunkFrameRateLimitTests(SocketFixture):
         with self.assertRaises(SocketTransportError):
             server.record_frame_rejected()
 
+
+class LastFrameRetransmissionTests(SocketFixture):
+    """Manual last-frame retransmission (``resend_last_frame``).
+
+    The primitive is deliberately narrow: last frame only, manual
+    only, no ACK/NACK protocol and no multi-frame buffer. These
+    tests prove the recovery it exists for -- a ``send_message``
+    frame tampered in transit, rejected by the peer, then resent
+    byte for byte by the sender without hand-holding the frame
+    bytes -- plus its refusal/retention semantics.
+    """
+
+    def test_tampered_send_message_recovered_by_resend_last_frame(self):
+        listener = self.make_listener()
+        # Client->server units: 1 hello, 2 confirm, 3 first
+        # message (tampered in transit), 4 its retransmission,
+        # 5 replay of the accepted frame, 6 second message.
+        proxy = FramedProxy(listener.address, tamper_client_frame=3)
+        self._cleanup.append(proxy.close)
+        server_ephemeral = self.ephemeral_secret()
+
+        def serve():
+            server = listener.accept(
+                self.endpoint(0), timeout=HANDSHAKE_TIMEOUT,
+                ephemeral_secret=server_ephemeral, aux_rand=AUX_ZERO,
+            )
+            try:
+                assert server.peer_id == 1
+                # The tampered first frame: MAC verification fails
+                # and neither connection nor sequence state moves.
+                expected = server.channel.next_receive_sequence
+                try:
+                    server.receive_message()
+                except FrameRejected:
+                    pass
+                else:
+                    raise AssertionError("tampered frame was accepted")
+                assert not server.closed
+                assert server.channel.next_receive_sequence == expected
+                # The exact-byte retransmission is accepted and
+                # delivers the original plaintext.
+                assert server.receive_message() == b"first message"
+                server.send_message(b"ack-first")
+                # A further resend of the now-accepted frame is a
+                # replay: rejected undisturbed (sequence check).
+                try:
+                    server.receive_message()
+                except FrameRejected:
+                    pass
+                else:
+                    raise AssertionError("replayed frame was accepted")
+                assert not server.closed
+                # The next honest message is still accepted.
+                assert server.receive_message() == b"second"
+                server.send_message(b"ack-second")
+                return server.peer_id
+            finally:
+                server.close()
+
+        thread, box = in_thread(serve)
+        client = connect(
+            proxy.address, self.endpoint(1), 0, timeout=HANDSHAKE_TIMEOUT,
+            context_id=self.context_id(),
+            ephemeral_secret=self.ephemeral_secret(), aux_rand=AUX_ZERO,
+        )
+        self._cleanup.append(client.close)
+        self.assertFalse(client.has_last_frame)
+        self.assertEqual(client.last_frame_retransmissions, 0)
+
+        # send_message alone: the frame bytes are retained by the
+        # connection, not hand-held by the caller.
+        client.send_message(b"first message")
+        self.assertTrue(client.has_last_frame)
+        sequence = client.channel.next_send_sequence
+        client.resend_last_frame()
+        self.assertEqual(client.last_frame_retransmissions, 1)
+        self.assertTrue(client.has_last_frame)
+        # No re-encryption, no channel sequence advance.
+        self.assertEqual(client.channel.next_send_sequence, sequence)
+        self.assertEqual(client.receive_message(), b"ack-first")
+
+        # Retention is unchanged by a resend, so it can be resent
+        # again -- now a replay, which the peer rejects undisturbed
+        # before accepting the next honest message.
+        client.resend_last_frame()
+        self.assertEqual(client.last_frame_retransmissions, 2)
+        self.assertEqual(client.channel.next_send_sequence, sequence)
+        client.send_message(b"second")
+        self.assertEqual(client.receive_message(), b"ack-second")
+        client.close()
+        self.assertFalse(client.has_last_frame)
+        self.join_thread(thread, box)
+        self.assertNotIn("error", box, repr(box.get("error")))
+        self.assertEqual(box["result"], 1)
+
+    def test_resend_semantics_without_proxy(self):
+        client, server = self.establish_pair()
+
+        # Nothing sent yet: resend is refused and the connection
+        # stays open and usable in both directions.
+        self.assertFalse(client.has_last_frame)
+        self.assertEqual(client.last_frame_retransmissions, 0)
+        with self.assertRaises(SocketTransportError):
+            client.resend_last_frame()
+        self.assertFalse(client.closed)
+        self.assertEqual(client.last_frame_retransmissions, 0)
+        server.send_message(b"still usable")
+        self.assertEqual(client.receive_message(), b"still usable")
+
+        client.send_message(b"accepted once")
+        self.assertTrue(client.has_last_frame)
+        self.assertEqual(server.receive_message(), b"accepted once")
+
+        # A locally invalid frame leaves the retention untouched:
+        # the resend still replays the accepted frame, which the
+        # peer rejects undisturbed, and the next message works.
+        with self.assertRaises(SocketTransportError):
+            client.send_frame(b"")
+        self.assertFalse(client.closed)
+        self.assertTrue(client.has_last_frame)
+        client.resend_last_frame()
+        self.assertEqual(client.last_frame_retransmissions, 1)
+        with self.assertRaises(FrameRejected):
+            server.receive_message()
+        self.assertFalse(server.closed)
+        client.send_message(b"next honest")
+        self.assertEqual(server.receive_message(), b"next honest")
+
+        # close() drops the retained bytes; resend then raises as
+        # use of a closed connection. The counter may persist.
+        client.close()
+        self.assertTrue(client.closed)
+        self.assertFalse(client.has_last_frame)
+        self.assertEqual(client.last_frame_retransmissions, 1)
+        with self.assertRaises(SocketTransportError):
+            client.resend_last_frame()
 
 
 if __name__ == "__main__":

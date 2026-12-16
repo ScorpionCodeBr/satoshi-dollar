@@ -42,7 +42,10 @@ connection teardown -- is exercised instead of emulated:
   exactly as the in-memory channel does and leaves the connection
   and sequence state undisturbed -- the length prefix was consumed
   exactly, so the stream stays framed and an honest retransmission
-  of the expected frame can still succeed. A deployment that
+  of the expected frame can still succeed -- the sender retains
+  its last frame for exactly that (``resend_last_frame()``; see
+  the honest limits below for how narrow that primitive is). A
+  deployment that
   prefers to drop a connection on bad frames can opt in to a
   junk-frame budget: ``max_consecutive_rejected_frames`` (on
   ``connect``, ``listen``/``SocketListener.accept``, or a directly
@@ -82,8 +85,10 @@ handshake on the next connection; ``connect(address, endpoint,
 peer_id)`` runs the initiator side. Both return a
 ``SocketConnection`` wrapping the established channel, with
 ``send_message`` / ``receive_message`` for plaintext (encrypted and
-authenticated by the channel) and ``send_frame`` / ``receive_frame``
-for callers that already hold authenticated frames -- the
+authenticated by the channel), ``send_frame`` / ``receive_frame``
+for callers that already hold authenticated frames, and
+``resend_last_frame`` for manual retransmission of the exact bytes
+of the last frame sent -- the
 ``auth_transport`` adapters (signing, DKG, evidence, outcome) drive
 their own handshakes and produce/consume channel frames, so they
 compose by wrapping their established channel:
@@ -99,8 +104,26 @@ There is no TLS or Noise and no certificate or identity
 provisioning (a durable, rotated ``AuthEndpoint`` -- roster-state
 store, monotonic anchor, adopted rotation certificates -- composes
 directly, since this layer takes the endpoint object; provisioning
-and revocation remain deployment work), no retransmission,
-reconnection, keepalive, or connection pooling. Junk-frame
+and revocation remain deployment work), no reconnection,
+keepalive, or connection pooling. Retransmission is a manual,
+last-frame-only primitive: ``SocketConnection`` retains an
+immutable copy of the last frame successfully handed to the
+socket (via ``send_frame``, so ``send_message`` is covered) and
+``resend_last_frame()`` writes those exact bytes again -- no
+re-encryption, no channel sequence advance -- so a frame
+tampered in transit and rejected by the peer can be resent byte
+for byte instead of the next ``send_message`` advancing the
+sequence past the peer's expected sequence. There is no
+ACK/NACK protocol (the sender learns of a rejection only via an
+application-level signal or a missing acknowledgement), no
+automatic retransmission, and no multi-frame buffer: the resend
+must happen before the next message is sent, and resending the
+last frame cannot fill an earlier sequence gap. If the peer
+already accepted the frame, a resend is a replay and the peer
+rejects it undisturbed (sequence check). The retained bytes are
+never exposed publicly (only ``has_last_frame`` and the
+``last_frame_retransmissions`` counter), and ``close()`` drops
+them. Junk-frame
 limiting is the two opt-in limits above only (the
 consecutive-rejected-frame budget and the sliding time-window
 rate limit): both default to unlimited, and on the adapter
@@ -437,6 +460,12 @@ class SocketConnection:
         # clock so window expiry needs no sleeping.
         self._clock = _clock
         self._last_clock_reading = None
+        # Immutable copy of the last frame successfully handed to
+        # the socket, retained for manual retransmission via
+        # resend_last_frame(); never exposed publicly, dropped by
+        # close(). The counter counts successful resends only.
+        self._last_frame = None
+        self._last_frame_retransmissions = 0
         self._closed = False
 
     @property
@@ -494,6 +523,27 @@ class SocketConnection:
         return len(self._rejected_frame_timestamps)
 
     @property
+    def has_last_frame(self):
+        """Whether a last sent frame is retained for retransmission.
+
+        ``True`` after the first successful ``send_frame`` /
+        ``send_message`` and until ``close()`` drops the retained
+        bytes. The retained frame bytes themselves are never
+        exposed publicly.
+        """
+        return self._last_frame is not None
+
+    @property
+    def last_frame_retransmissions(self):
+        """Successful ``resend_last_frame()`` calls on this connection.
+
+        Counts only resends whose bytes were handed to the socket;
+        the count may persist after ``close()`` (the retained frame
+        bytes do not).
+        """
+        return self._last_frame_retransmissions
+
+    @property
     def timeout(self):
         """Deadline in seconds for each framed read/write."""
         return self._timeout
@@ -510,7 +560,13 @@ class SocketConnection:
         return False
 
     def close(self):
-        """Close the socket and the channel; idempotent."""
+        """Close the socket and the channel; idempotent.
+
+        Drops the retained last-frame bytes (``has_last_frame`` is
+        ``False`` afterwards); the retransmission counter may
+        persist.
+        """
+        self._last_frame = None
         if self._closed:
             return
         self._closed = True
@@ -529,16 +585,63 @@ class SocketConnection:
         and their siblings. The receiving side accepts only frames
         that verify on its channel, so this is not a plaintext path.
         A locally invalid frame (empty, oversized, not bytes) raises
-        before anything is sent and leaves the connection untouched;
-        a socket/framing failure closes the connection.
+        before anything is sent and leaves the connection -- and
+        the retained last frame -- untouched; a socket/framing
+        failure closes the connection. On success an immutable
+        copy of ``frame`` replaces the retained last frame, so
+        ``resend_last_frame()`` can retransmit these exact bytes;
+        only the most recent frame is retained (no multi-frame
+        buffer).
         """
         self._require_open()
         encode_frame(frame)  # local validation only; bytes discarded
+        payload = bytes(frame)
         try:
-            write_framed(self._sock, frame, timeout=self._timeout)
+            write_framed(self._sock, payload, timeout=self._timeout)
         except SocketTransportError:
             self.close()
             raise
+        self._last_frame = payload
+
+    def resend_last_frame(self):
+        """Retransmit the exact bytes of the last frame sent.
+
+        Manual, last-frame-only retransmission: writes the frame
+        retained by the most recent successful ``send_frame`` /
+        ``send_message`` again, byte for byte -- no re-encryption
+        and no channel sequence advance -- and leaves the
+        retention unchanged, so it can be resent again. This is
+        the recovery path when a frame was tampered in transit
+        and rejected by the peer: the peer's expected sequence
+        never advanced, so the exact bytes are still acceptable,
+        whereas the next ``send_message`` would advance past it.
+        Honest limits: there is no ACK/NACK protocol (the sender
+        learns of a rejection only via an application-level signal
+        or a missing acknowledgement), no automatic
+        retransmission, and no multi-frame buffer -- resend before
+        sending the next message; resending the last frame cannot
+        fill an earlier sequence gap. If the peer already accepted
+        the frame, the resend is a replay and the peer rejects it
+        undisturbed (sequence check). Raises
+        ``SocketTransportError`` if the connection is closed, or
+        if no frame has been sent yet (that refusal leaves the
+        connection open and undisturbed); a socket/framing failure
+        closes the connection, as in ``send_frame``. On success
+        ``last_frame_retransmissions`` increments by one.
+        """
+        self._require_open()
+        if self._last_frame is None:
+            raise SocketTransportError(
+                "no frame retained for retransmission: nothing has "
+                "been sent on this connection yet"
+            )
+        try:
+            write_framed(self._sock, self._last_frame,
+                         timeout=self._timeout)
+        except SocketTransportError:
+            self.close()
+            raise
+        self._last_frame_retransmissions += 1
 
     def receive_frame(self):
         """Receive one channel frame, still encrypted+MACed.
@@ -561,7 +664,9 @@ class SocketConnection:
         A locally invalid plaintext (not bytes, or over the channel
         maximum) raises ``AuthTransportError`` before anything is
         sent and leaves the connection and sequence state untouched.
-        A socket/framing failure closes the connection.
+        A socket/framing failure closes the connection. On success
+        the encrypted frame becomes the retained last frame for
+        ``resend_last_frame()``.
         """
         self._require_open()
         frame = self._channel.send(plaintext)
@@ -681,7 +786,8 @@ class SocketConnection:
 
         A tampered/replayed/reordered frame raises ``FrameRejected``
         and leaves the connection and sequence state undisturbed, so
-        an honest retransmission of the expected frame can still
+        an honest retransmission of the expected frame (sender
+        side: ``resend_last_frame()``) can still
         succeed -- unless a ``max_consecutive_rejected_frames``
         budget or a ``rejected_frame_rate_limit`` sliding window
         was opted into and this rejection exhausts either, in

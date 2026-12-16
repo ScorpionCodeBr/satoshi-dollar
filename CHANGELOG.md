@@ -6,6 +6,38 @@ contract exists, and no real funds have ever been involved. Dates
 are commit dates; details live in the linked documents and in git
 history.
 
+## 2026-12-16 — Post-v1.0 hardening: manual last-frame retransmission
+
+- The socket transport recorded "no retransmission" as an honest
+  limit: `send_message()` discarded the frame bytes, so a frame
+  tampered in transit and rejected by the peer could not be
+  resent byte for byte by its sender (tests hand-sent via
+  `channel.send` + `send_frame` to work around this), and the
+  next `send_message` advanced the sequence past the peer's
+  expected sequence. `SocketConnection` now retains an immutable
+  copy of the last frame successfully handed to the socket via
+  `send_frame` (so `send_message` is covered; a locally invalid
+  frame leaves the retention untouched, and a socket write
+  failure closes the connection as before), and the new
+  `resend_last_frame()` writes those exact bytes again -- no
+  re-encryption, no channel sequence advance, retention unchanged
+  so it can be resent again -- incrementing the read-only
+  `last_frame_retransmissions` counter on success; `has_last_frame`
+  reports whether a frame is retained, the retained bytes are
+  never exposed publicly, and `close()` drops them. Resending
+  before anything was sent raises `SocketTransportError` and
+  leaves the connection open and undisturbed. Honest limits,
+  recorded not claimed: manual, last-frame-only primitive -- no
+  ACK/NACK protocol (the sender learns of a rejection only via
+  an application-level signal or a missing acknowledgement), no
+  automatic retransmission, and no multi-frame buffer (resend
+  before sending the next message; resending the last frame
+  cannot fill an earlier sequence gap); if the peer already
+  accepted the frame, a resend is a replay and the peer rejects
+  it undisturbed (sequence check); still loopback-only, no
+  TLS/Noise, reconnection, or keepalive -- not production
+  transport. 2 new tests (frost suite 407).
+
 ## 2026-12-16 — Post-v1.0 hardening: opt-in junk-frame rate limit
 
 - The opt-in junk-frame budget recorded "no time-window rate

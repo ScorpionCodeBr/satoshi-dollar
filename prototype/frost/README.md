@@ -302,8 +302,23 @@ attestation: `s*G == R + e*P == T(m)` (spec §4.2/§5.3, tested).
   evidence, and outcome sessions below are driven over sockets.
   Loopback-proven prototype framing
   around a custom unaudited composition — not production
-  transport: no TLS/Noise, no retransmission/reconnection/
-  keepalive, junk-frame limiting only as two opt-in limits --
+  transport: no TLS/Noise, no reconnection/keepalive,
+  retransmission only as a manual last-frame primitive
+  (`SocketConnection` retains an immutable copy of the last
+  frame successfully handed to the socket, `send_message`
+  included, and `resend_last_frame()` rewrites those exact
+  bytes -- no re-encryption, no sequence advance -- so a frame
+  tampered in transit and rejected by the peer can be resent
+  byte for byte; no ACK/NACK protocol, so the sender learns of
+  a rejection only via an application-level signal or a missing
+  acknowledgement, no automatic retransmission, and no
+  multi-frame buffer -- resend before sending the next message,
+  since resending the last frame cannot fill an earlier
+  sequence gap, and resending an already-accepted frame is a
+  replay the peer rejects undisturbed; retained bytes are never
+  exposed publicly, only `has_last_frame` /
+  `last_frame_retransmissions`, and `close()` drops them),
+  junk-frame limiting only as two opt-in limits --
   a consecutive-rejected-frame budget
   (`max_consecutive_rejected_frames`) and a sliding time-window
   rate limit (`rejected_frame_rate_limit=(max_rejected_frames,
@@ -900,8 +915,16 @@ tests; the defaults are secure randomness.
   rejected fail-closed and recovered by honest retransmission)
   and a byte-flipping/replaying proxy. But this is still not
   production transport:
-  no TLS or Noise, no retransmission, reconnection, keepalive, or
-  connection management beyond deadlines and close, junk-frame
+  no TLS or Noise, no reconnection, keepalive, or
+  connection management beyond deadlines and close,
+  retransmission only as a manual last-frame primitive
+  (`resend_last_frame()` rewrites the exact bytes of the last
+  frame sent, retained immutably by `SocketConnection` and
+  dropped on `close()`; no ACK/NACK protocol, no automatic
+  retransmission, no multi-frame buffer -- resend before the
+  next message, it cannot fill an earlier sequence gap, and
+  resending an accepted frame is a replay the peer rejects
+  undisturbed), junk-frame
   limiting only as two opt-in limits -- a
   consecutive-rejected-frame budget
   (`max_consecutive_rejected_frames`) and a sliding time-window

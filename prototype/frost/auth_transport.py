@@ -225,8 +225,11 @@ module's own pipe is an emulated in-memory relay;
 ``socket_transport.py`` adds loopback-proven TCP framing, deadlines,
 and fail-closed teardown around the same bytes (the signing, DKG,
 evidence, and outcome adapters are all driven over loopback
-sockets in tests), but retransmission,
-reconnection, and production connection management remain deployment
+sockets in tests), but retransmission beyond a manual
+last-frame primitive (`SocketConnection.resend_last_frame()` --
+no ACK/NACK protocol, no automatic retransmission, no
+multi-frame buffer), reconnection, and production connection
+management remain deployment
 work, as do identity-key provisioning and revocation (the roster
 is pinned in code here; who pins it, and how a compromised
 identity key is replaced, is an operational decision this module
