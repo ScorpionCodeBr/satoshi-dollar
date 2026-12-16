@@ -381,11 +381,48 @@ store backups accordingly.
   is a manual operator decision, because vaults pin the key and
   announcements are made under it. The per-vault event state is
   the burn record (§6.6); back it up with the key, as a secret.
+  The key file, the event state, and its per-event lock carry
+  the same filesystem aliasing/replacement resistance as the
+  engine store (§4.1): a hard-linked, symlinked, non-regular,
+  or foreign-owned key/event/lock file refuses before the lock
+  is created or opened (an alias name would carry a different
+  lock and could sign two outcomes under one nonce — leaking
+  the oracle secret — or keep an un-burned copy of the
+  announced state alive past the burn's atomic replace), as
+  does a group/other-writable non-sticky parent or ancestor
+  directory or one owned by neither the effective user nor
+  root (sticky 1777 stays allowed; mode 0700 for the key/event
+  directories is the recommendation, and directories the tool
+  itself creates are made 0700 — a pre-existing directory with
+  unsafe posture refuses for the operator to tighten by hand,
+  it is not silently chmodded). Loads read only the checked
+  descriptor, and the announce/burn writes re-verify the
+  directory chain, the held lock inode, and the event inode
+  before they land, so tampering appearing mid-command refuses
+  byte-identically and releases no signature. Keep each file
+  under exactly one name, owned by the operator's effective
+  user, and copy (never hard-link) it for backups; if a command
+  refuses on one of these checks, fix the filesystem posture
+  the error names — never work around it through an alias.
 - **Samples and run evidence** (`prototype/satd-oracle/samples.jsonl`,
   `runs/`): the TWAP evidence attestations are derived from. Losing
   samples means re-bootstrapping the hour; losing a run evidence
   file is recoverable for outcomes (the burn record re-releases
   the identical signature) but the evidence trail should be kept.
+  `samples.jsonl` and its `<samples>.lock` carry the same
+  aliasing/replacement resistance (a symlinked samples name
+  now refuses `bootstrap` too, instead of the rename replacing
+  the link: remove the alias by hand, then re-bootstrap), with
+  the append/replace writes re-verifying chain, held lock, and
+  samples inode before they land. The public `runs/` evidence
+  files are written exclusively but are not store-checked —
+  they are copies; the burn record is the authority. Honest
+  limits for all of these stores: `flock` is advisory
+  (same-user direct edit and NFS/multi-host sharing are not
+  excluded), check-then-use races remain, sticky-directory
+  squatting can deny service on not-yet-created names, and
+  restoring a stale copy is indistinguishable from restoring
+  a backup.
 
 ## 5. Monitoring signals
 

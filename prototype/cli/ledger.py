@@ -251,8 +251,9 @@ class LedgerError(Exception):
 # rollback detection still needs a remembered digest/generation
 # or an external anchor; and a process running with a different
 # effective user than the ledger owner refuses until the tree
-# is chowned. The oracle attest store does not yet carry this
-# resistance (recorded in CHANGELOG.md, not claimed here).
+# is chowned. (The oracle attest stores in
+# prototype/satd-oracle/attest.py carry the same resistance
+# since the round recorded in CHANGELOG.md.)
 
 
 def _refuse_hard_linked(info, path, description):

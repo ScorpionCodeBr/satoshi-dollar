@@ -64,6 +64,24 @@ Usage (run from prototype/satd-oracle/):
       matching vault/key/nonce, nearest step, valid BIP340
       signature, and s*G == T(m).
 
+The durable stores (oracle key, per-vault event state and its
+lock, samples.jsonl and its lock) carry filesystem
+aliasing/replacement resistance at the same floor as the
+frost/engine/CLI durable stores: a hard-linked, symlinked,
+non-regular, or foreign-owned store or lock file refuses
+before the lock is created or opened (an alias name carries a
+different lock and could sign two outcomes under one nonce,
+or keep an un-burned copy alive past the burn), as does a
+group/other-writable non-sticky or foreign-owned parent or
+ancestor directory (sticky 1777 stays allowed); loads read
+only the checked descriptor, and writes re-verify the chain,
+the held lock inode, and the store inode before they land.
+Honest limits: flock is advisory (same-user direct edit and
+NFS/multi-host sharing are not excluded), check-then-use
+races remain, sticky-directory squatting can deny service on
+not-yet-created names, and restoring a stale copy is
+indistinguishable from restoring a backup.
+
 Signet only. No mainnet, no token, no real funds.
 """
 import argparse
@@ -93,6 +111,524 @@ SAMPLES_FILE = os.path.join(HERE, "samples.jsonl")
 RUNS_DIR = os.environ.get("SATD_ORACLE_RUNS_DIR", os.path.join(HERE, "runs"))
 KEY_FILE = os.path.expanduser("~/.config/satd-oracle/oracle_key.json")
 EVENTS_DIR = os.path.expanduser("~/.config/satd-oracle/events")
+
+
+# Filesystem aliasing/replacement resistance (2026-12-16, parity
+# with the frost durable stores, the engine store in
+# prototype/engine/engine_store.py, and the CLI ledger in
+# prototype/cli/ledger.py, reimplemented locally so this oracle
+# component stays standalone -- it imports neither). This
+# component's durable stores are the oracle key file, the
+# per-vault event state (the nonce burn record) with its
+# per-event lock, and samples.jsonl with its lock; the locks are
+# held only across one command's load-sign-burn or
+# check-and-write sequence, not for a process lifetime, so the
+# checks sit at the points this structure actually has: an
+# existing store file is classified and ownership/hard-link
+# checked before its lock file is created or opened (a
+# hard-linked or symlinked alias carries a different lock name,
+# so two writers could otherwise hold "different" locks over
+# one event state and sign two outcomes under one nonce --
+# leaking the oracle secret -- or fork the samples at the
+# bootstrap rename; and a hard link left on the announced state
+# would keep an un-burned copy of the nonce record alive past
+# the burn's atomic replace, ready to roll back); the
+# parent/ancestor directory chain is checked before the lock is
+# created or opened, again once the lock is held (the blocking
+# flock wait is a window too), and again before every write or
+# rename; the lock file is classified and ownership-checked via
+# lstat before opening and hard-link/ownership-checked via
+# fstat before fchmod/flock; loads read only the checked
+# descriptor (O_NOFOLLOW, fstat, inode compared with the
+# classifying lstat); and writes re-verify the chain, the held
+# lock inode, and the store inode (against the inode the load
+# checked, where there was a load) inside the lock and again
+# before the rename, so aliasing appearing mid-command refuses
+# byte-identically. Every refusal is the component's existing
+# contract -- sys.exit with a REFUSE line naming the fix; the
+# helpers raise _StoreRefusal (a ValueError) and each caller
+# wraps it in its own REFUSE prefix, so no new error type
+# reaches the operator. A refusal creates and modifies nothing
+# (in particular no lock file for a refused alias). Honest
+# limits: flock is advisory (cooperating processes only; a
+# same-user process can still edit/replace the files directly,
+# and NFS/multi-host sharing is not excluded); check-then-use
+# races between checks remain (caught at the next load/write,
+# not retroactively); a sticky shared directory still exposes
+# file names and lets others squat on not-yet-created store or
+# lock names (denial of service, not silent substitution: a
+# squatted name that exists is refused, never adopted, but only
+# the operator can clear it); a stale hard link/copy left
+# behind by an atomic-replace write is an older valid state
+# under another name, and restoring it is indistinguishable
+# from restoring a backup -- rollback detection still needs a
+# remembered digest/generation or an external anchor; the
+# public runs/ evidence files are written exclusively but are
+# not store-checked (they are copies; the burn record is the
+# authority); and a process running with a different effective
+# user than the store owner refuses until the tree is chowned.
+
+
+class _StoreRefusal(ValueError):
+    """A durable store/lock filesystem refusal; callers wrap it
+    in their REFUSE sys.exit line."""
+
+
+def _refuse_hard_linked(info, path, description):
+    """Refuse a durable file with ``st_nlink != 1``.
+
+    ``info`` is an fstat/lstat result for ``path``; callers pass
+    fstat of the opened descriptor wherever they hold one, so
+    the inode checked is the inode used. A hard-linked store
+    is reachable under a second name whose lock is a different
+    file, so two writers could hold "different" locks over one
+    event state or samples file and fork it at the first
+    atomic-replace write -- and the alias keeps the pre-burn
+    announced state alive after the burn replaces the name, an
+    un-burned nonce record ready to restore. A hard-linked (or
+    unlinked, ``st_nlink`` 0) lock file can be replaced through
+    its alias, or no longer be the inode a newcomer locks.
+    Either way the operator must restore exactly one name --
+    the oracle never unlinks anything on the operator's behalf.
+    """
+    if info.st_nlink != 1:
+        raise _StoreRefusal(
+            f"{description} file {path} has {info.st_nlink} "
+            "hard links; refusing -- a hard-linked alias reaches "
+            "the same file under a name with a different lock, "
+            "bypassing the store lock, and keeps a pre-write "
+            "copy alive past an atomic-replace write. Remove "
+            "the extra hard link(s) (keep exactly one name for "
+            "the file), then retry")
+
+
+def _refuse_foreign_owned(info, path, description):
+    """Refuse a durable file not owned by the effective user.
+
+    ``info`` is an fstat/lstat result for ``path``; callers pass
+    fstat of the opened descriptor wherever they hold one, so
+    the inode checked is the inode used, and additionally lstat
+    an existing store/lock name before opening it, so a
+    foreign-owned file that cannot even be opened (mode 0600
+    under another uid, or fs.protected_regular in a sticky
+    directory) still refuses explicitly as foreign-owned. The
+    match is exact: root-owned files are not exempt, unlike
+    directories in _check_directory_chain, because the lock
+    semantics require owning the lock inode -- its owner can
+    unlink/replace it at will (the sticky bit does not bind
+    the file owner), defeating the store lock, and a non-owner
+    cannot fchmod it to 0600. A foreign-owned store likewise
+    was not written by this user. A root process has effective
+    uid 0 and matches root-owned files. Where there is no
+    effective uid (non-POSIX, where fcntl is unavailable anyway
+    and signing refuses) the comparison has nothing to compare
+    against and is skipped.
+    """
+    if not hasattr(os, "geteuid"):
+        return
+    effective_uid = os.geteuid()
+    if info.st_uid != effective_uid:
+        raise _StoreRefusal(
+            f"{description} file {path} is owned by uid "
+            f"{info.st_uid}, not this process's effective user "
+            f"(uid {effective_uid}); refusing -- a lock inode "
+            "owned by another user can be unlinked or replaced "
+            "by that user at will (the sticky bit does not bind "
+            "the file owner), defeating the store lock, and a "
+            "foreign-owned store was not written by this user. "
+            "Remove the foreign-owned file (for example a "
+            "squatted lock name in a shared directory), chown "
+            "it to this user, or run as the owning user, then "
+            "retry")
+
+
+def _check_directory_chain(directory, description):
+    """Refuse an unsafe directory chain for a durable store.
+
+    ``directory`` (the store's parent) must exist, and neither
+    it nor any ancestor directory up to the filesystem root may
+    be writable by group or others unless it has the sticky
+    bit: in a writable non-sticky parent another local user can
+    unlink and replace the mode-0600 store and lock files
+    despite their permissions, and in a writable non-sticky
+    ancestor they can rename the whole store directory aside
+    and substitute their own tree, defeating the same lock one
+    level up. Sticky writable directories (1777, like /tmp) are
+    allowed at any level because only an entry's owner (or the
+    directory owner) may unlink/rename it there. Every
+    directory in the chain must additionally be owned by this
+    process's effective user or by root: a directory's owner
+    can change its mode and rename entries in it regardless of
+    the mode bits (the sticky bit does not bind the directory
+    owner), so another user's directory anywhere in the chain
+    could substitute the store tree even with every mode safe.
+    The chain is walked on the resolved (symlink-free) parent
+    path, each directory checked via fstat on an opened
+    descriptor so the directory checked is the one the path
+    resolves into. Mode 0700 for the store directory remains
+    the recommendation; the checks are the floor, not the goal.
+    """
+    resolved = os.path.realpath(directory)
+    chain = []
+    current = resolved
+    while True:
+        chain.append(current)
+        ancestor = os.path.dirname(current)
+        if ancestor == current:
+            break
+        current = ancestor
+    flags = os.O_RDONLY | getattr(os, "O_DIRECTORY", 0)
+    effective_uid = os.geteuid() if hasattr(os, "geteuid") else None
+    for index, entry in enumerate(chain):
+        try:
+            fd = os.open(entry, flags)
+        except OSError as exc:
+            if index == 0:
+                raise _StoreRefusal(
+                    f"{description} directory {directory} does "
+                    "not exist or cannot be opened; create it "
+                    "(mode 0700 recommended) first -- the store "
+                    f"does not create directories implicitly "
+                    f"({exc})") from None
+            raise _StoreRefusal(
+                f"{description} ancestor directory {entry} "
+                "cannot be opened to verify it is safe for "
+                f"the store ({exc}); refusing") from None
+        try:
+            info = os.fstat(fd)
+        finally:
+            os.close(fd)
+        if not stat.S_ISDIR(info.st_mode):
+            raise _StoreRefusal(
+                f"{description} directory {entry} is not a "
+                "directory; refusing")
+        if effective_uid is not None and info.st_uid not in (
+                0, effective_uid):
+            where = ("directory" if index == 0
+                     else "ancestor directory")
+            raise _StoreRefusal(
+                f"{description} {where} {entry} is owned by "
+                f"uid {info.st_uid}, neither this process's "
+                f"effective user (uid {effective_uid}) nor "
+                "root; refusing -- that user could rename the "
+                "store tree aside and substitute their own "
+                "despite the mode-0600 store and lock files. "
+                "Keep the store under directories owned by "
+                "this user (mode 0700 recommended for the "
+                "store directory itself) or by root")
+        if info.st_mode & 0o022 and not info.st_mode & stat.S_ISVTX:
+            if index == 0:
+                raise _StoreRefusal(
+                    f"{description} directory {directory} is "
+                    "writable by group or others (mode "
+                    f"{stat.S_IMODE(info.st_mode):04o}) without "
+                    "the sticky bit; refusing -- another local "
+                    "user could unlink and replace the store "
+                    "and lock files despite their mode 0600. "
+                    "Use a directory only this user can write "
+                    "(mode 0700 recommended), or a sticky "
+                    "shared directory (mode 1777)")
+            raise _StoreRefusal(
+                f"{description} ancestor directory {entry} is "
+                "writable by group or others (mode "
+                f"{stat.S_IMODE(info.st_mode):04o}) without the "
+                "sticky bit; refusing -- another local user "
+                "could rename the store directory aside and "
+                "substitute their own tree despite the "
+                "mode-0600 store and lock files. Keep the "
+                "store under ancestors only this user can "
+                "write (mode 0700 recommended for the store "
+                "directory itself), or under a sticky shared "
+                "directory (mode 1777)")
+
+
+def _ensure_store_directory(directory, description):
+    """Create a secret store directory if needed, safely.
+
+    The key/event directories are created on first use (the
+    samples directory is the component directory and is never
+    created or tightened here). Before creating anything, the
+    nearest existing ancestor's chain is checked, so a first
+    run under a writable non-sticky or foreign-owned tree
+    refuses without creating directories in it; after creation
+    the full chain is checked, and an existing directory this
+    user owns is tightened to mode 0700, as keygen/announce
+    have always done. A root-owned directory (allowed by the
+    chain check) is left as it is -- this process cannot chmod
+    it, and the mode-0600 files inside remain the boundary.
+    """
+    if not os.path.isdir(directory):
+        ancestor = os.path.dirname(os.path.abspath(directory))
+        missing = [os.path.abspath(directory)]
+        while not os.path.isdir(ancestor):
+            missing.append(ancestor)
+            parent = os.path.dirname(ancestor)
+            if parent == ancestor:
+                break
+            ancestor = parent
+        _check_directory_chain(ancestor, description)
+        try:
+            os.makedirs(directory, mode=0o700, exist_ok=True)
+            # Directories this call created are tightened to
+            # 0700 explicitly: makedirs' mode is filtered by
+            # the umask (and, on some systems, default ACLs),
+            # so an intermediate directory can otherwise be
+            # born group-writable and fail the chain check
+            # below through no operator action. Pre-existing
+            # ancestors are never chmodded here; an unsafe one
+            # refuses in the chain check for the operator to
+            # fix by hand.
+            for created in missing:
+                if os.path.isdir(created):
+                    os.chmod(created, 0o700)
+        except OSError as exc:
+            raise _StoreRefusal(
+                f"cannot create {description} directory "
+                f"{directory}: {exc}") from None
+    _check_directory_chain(directory, description)
+    resolved = os.path.realpath(directory)
+    info = os.stat(resolved)
+    if hasattr(os, "geteuid") and info.st_uid == os.geteuid() \
+            and stat.S_IMODE(info.st_mode) & 0o077:
+        try:
+            os.chmod(resolved, 0o700)
+        except OSError as exc:
+            raise _StoreRefusal(
+                f"cannot tighten {description} directory "
+                f"{directory} to mode 0700: {exc}") from None
+
+
+def _classify_store_file(path, description):
+    """lstat-classify a store path, refusing an unsafe name.
+
+    Returns the lstat result, or None when nothing exists at
+    ``path`` yet. A symlink (an alias name carrying a different
+    lock, exactly like a hard link -- a dangling symlink
+    included: it is a planted alias name, not "no store yet"),
+    a non-regular file, a foreign-owned file, or a hard-linked
+    file refuses. This is the name-level check; callers that
+    open the file re-check via fstat on the descriptor they
+    actually use, with the inode compared against this lstat.
+    """
+    try:
+        info = os.lstat(path)
+    except FileNotFoundError:
+        return None
+    except OSError as exc:
+        raise _StoreRefusal(
+            f"cannot stat {description} file {path}: {exc}; "
+            "refusing") from None
+    if stat.S_ISLNK(info.st_mode):
+        raise _StoreRefusal(
+            f"{description} path {path} is a symlink; "
+            "refusing -- a symlinked alias reaches the same "
+            "store under a name with a different lock, "
+            "bypassing the store lock. Use the store's real "
+            "path (exactly one name), then retry")
+    if not stat.S_ISREG(info.st_mode):
+        raise _StoreRefusal(
+            f"{description} path {path} is not a regular "
+            "file; refusing")
+    _refuse_foreign_owned(info, path, description)
+    _refuse_hard_linked(info, path, description)
+    return info
+
+
+def _check_existing_store_file(path, description):
+    """Refuse an aliased/foreign store before any lock is made.
+
+    Returns the lstat result when a regular store file exists
+    at ``path``, None when nothing does (creation takes the
+    name later). Ownership is checked on the lstat first, so a
+    foreign-owned file this process cannot even open (mode
+    0600 under another uid) refuses explicitly as
+    foreign-owned rather than as a bare open failure, and again
+    with fstat on the opened descriptor; the inode is compared
+    with the lstat that classified the path, so a file swapped
+    in between refuses instead of being checked in place of the
+    file that will be used. Nothing is read beyond metadata,
+    and nothing is created or modified on refusal -- in
+    particular no lock file, so a refused alias name leaves no
+    lock behind.
+    """
+    before = _classify_store_file(path, description)
+    if before is None:
+        return None
+    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0)
+    try:
+        fd = os.open(path, flags)
+    except OSError as exc:
+        raise _StoreRefusal(
+            f"cannot open {description} file {path} to verify "
+            f"its ownership and hard links: {exc}; refusing") \
+            from None
+    try:
+        info = os.fstat(fd)
+    finally:
+        os.close(fd)
+    if not stat.S_ISREG(info.st_mode) or (
+            (info.st_dev, info.st_ino)
+            != (before.st_dev, before.st_ino)):
+        raise _StoreRefusal(
+            f"{description} file {path} changed while it was "
+            "being checked; refusing -- retry once the "
+            "directory is quiet")
+    _refuse_foreign_owned(info, path, description)
+    _refuse_hard_linked(info, path, description)
+    return before
+
+
+def _check_held_lock(fd, lock_path, description,
+                     lock_description=None):
+    """Refuse to write under a lock inode that was tampered with.
+
+    The held descriptor must still name a regular file with
+    exactly one hard link, owned by this user, and the lock
+    path must still name that same inode: a lock file unlinked
+    (``st_nlink`` 0), hard-linked, chowned, or replaced
+    mid-command means a newcomer would lock a different inode
+    and write concurrently, so the write refuses instead of
+    persisting unexcluded.
+    """
+    if lock_description is None:
+        lock_description = f"{description} lock"
+    info = os.fstat(fd)
+    if not stat.S_ISREG(info.st_mode):
+        raise _StoreRefusal(
+            f"{lock_description} {lock_path} is not a regular "
+            "file")
+    _refuse_foreign_owned(info, lock_path, lock_description)
+    _refuse_hard_linked(info, lock_path, lock_description)
+    try:
+        named = os.lstat(lock_path)
+    except OSError as exc:
+        raise _StoreRefusal(
+            f"cannot stat {lock_description} file {lock_path}: "
+            f"{exc}; refusing to write under a lock whose name "
+            "is gone") from None
+    if not stat.S_ISREG(named.st_mode) or (
+            (named.st_dev, named.st_ino)
+            != (info.st_dev, info.st_ino)):
+        raise _StoreRefusal(
+            f"{lock_description} {lock_path} no longer names "
+            "the lock inode this command holds; refusing to "
+            "write -- the lock file was replaced mid-command, "
+            "so another writer could hold the replacement "
+            "concurrently. Retry once the directory is quiet")
+
+
+def _verify_store_unchanged(path, description, expected):
+    """Re-classify a store path and compare with ``expected``.
+
+    ``expected`` is the lstat result the load (or the start of
+    the write) checked, or None when no store file existed
+    then. A store that appeared, vanished, or was replaced by
+    a different inode since refuses: the write must land on
+    the state that was loaded and judged, never silently over
+    a substitute. Returns the current lstat result or None.
+    """
+    current = _classify_store_file(path, description)
+    if (current is None) != (expected is None) or (
+            current is not None
+            and (current.st_dev, current.st_ino)
+            != (expected.st_dev, expected.st_ino)):
+        raise _StoreRefusal(
+            f"{description} file {path} was replaced while "
+            "this command was running; refusing to write over "
+            "it -- retry once the directory is quiet")
+    return current
+
+
+@contextlib.contextmanager
+def _store_lock(store_path, lock_path, description,
+                lock_description=None):
+    """Exclusive advisory lock beside a durable store file.
+
+    Created 0600, never followed through a symlink, never
+    unlinked (unlinking would let a waiter and a newcomer hold
+    locks on different inodes); an empty lock file beside the
+    store is expected. Before the lock file is created or
+    opened, the parent/ancestor directory chain and any
+    existing store file (hard-linked, symlinked, non-regular,
+    or foreign-owned refuses, with no lock created) are
+    checked, so an alias name carrying a different lock cannot
+    write over the same store concurrently. An existing lock
+    name is classified and ownership-checked via lstat before
+    it is opened: a symlink or non-regular squat (fifo,
+    directory, device) refuses instead of being flocked, and a
+    foreign-owned squat may not even open
+    (fs.protected_regular in a sticky directory, or mode 0600)
+    and must refuse explicitly as foreign-owned, never be
+    adopted -- its owner could unlink/replace the inode at
+    will (the sticky bit does not bind the file owner),
+    defeating the lock. After opening, the descriptor actually
+    locked is hard-link/ownership-checked via fstat before any
+    fchmod/flock: a squatted world-writable lock name opens
+    fine but fchmod would fail, and a hard-linked lock can be
+    replaced through its alias. Once the flock is held -- the
+    blocking wait is a window too -- the chain, the held lock
+    inode, and the store file are re-verified before the
+    caller proceeds. Yields the held lock descriptor so writes
+    can re-verify the held inode before they land. Raises
+    _StoreRefusal; callers wrap it in their REFUSE line.
+    """
+    if lock_description is None:
+        lock_description = f"{description} lock"
+    directory = os.path.dirname(os.path.abspath(store_path))
+    _check_directory_chain(directory, description)
+    _check_existing_store_file(store_path, description)
+    try:
+        existing = os.lstat(lock_path)
+    except FileNotFoundError:
+        existing = None
+    except OSError as exc:
+        raise _StoreRefusal(
+            f"cannot stat {lock_description} file {lock_path}: "
+            f"{exc}; refusing") from None
+    if existing is not None:
+        if stat.S_ISLNK(existing.st_mode):
+            raise _StoreRefusal(
+                f"{lock_description} {lock_path} is a symlink; "
+                "refusing")
+        if not stat.S_ISREG(existing.st_mode):
+            raise _StoreRefusal(
+                f"{lock_description} {lock_path} is not a "
+                "regular file")
+        _refuse_foreign_owned(
+            existing, lock_path, lock_description)
+    try:
+        fd = os.open(lock_path,
+                     os.O_RDWR | os.O_CREAT
+                     | getattr(os, "O_NOFOLLOW", 0),
+                     0o600)
+    except OSError as exc:
+        raise _StoreRefusal(
+            f"cannot open {lock_description} {lock_path}: "
+            f"{exc}") from None
+    try:
+        info = os.fstat(fd)
+        if not stat.S_ISREG(info.st_mode):
+            raise _StoreRefusal(
+                f"{lock_description} {lock_path} is not a "
+                "regular file")
+        _refuse_foreign_owned(
+            info, lock_path, lock_description)
+        _refuse_hard_linked(
+            info, lock_path, lock_description)
+        try:
+            os.fchmod(fd, 0o600)
+            fcntl.flock(fd, fcntl.LOCK_EX)
+        except OSError as exc:
+            raise _StoreRefusal(
+                f"cannot lock {lock_description} {lock_path}: "
+                f"{exc}") from None
+        _check_directory_chain(directory, description)
+        _check_held_lock(fd, lock_path, description,
+                         lock_description)
+        _check_existing_store_file(store_path, description)
+        yield fd
+    finally:
+        os.close(fd)  # closing releases the flock
 
 
 def _canonical_int(text):
@@ -195,11 +731,14 @@ def _load_key():
     and signed (reproduced), silently swapping the oracle
     identity vaults pinned. The key is now read boundedly,
     never through a symlink, and refused while group/other
-    can read it (see `_read_json_bounded`)."""
+    can read it (see `_read_json_bounded`); a hard-linked or
+    foreign-owned key file, or an unsafe directory chain
+    above it, likewise refuses (2026-12-16)."""
     if not os.path.lexists(KEY_FILE):
         sys.exit("no oracle key: run `python3 attest.py keygen` first")
     try:
-        data = _read_json_bounded(KEY_FILE, secret=True)
+        data = _read_json_bounded(
+            KEY_FILE, secret=True, description="oracle key")
     except (OSError, ValueError) as exc:
         sys.exit(f"REFUSE TO SIGN: cannot read oracle key file "
                  f"{KEY_FILE}: {exc}")
@@ -262,39 +801,69 @@ _MAX_SAMPLE_LINE_BYTES = 65_536
 _MAX_SAMPLES_BYTES = 64_000_000
 
 
-def _read_json_bounded(path, secret=False):
+def _read_json_bounded(path, secret=False, description="secret"):
+    """One JSON file, read strictly and boundedly (see
+    `_read_json_bounded_checked`); returns only the data."""
+    data, _info = _read_json_bounded_checked(
+        path, secret=secret, description=description)
+    return data
+
+
+def _read_json_bounded_checked(path, secret=False,
+                               description="secret"):
     """One JSON file, read strictly and boundedly.
 
     Premise check 2026-12-14: every oracle loader used plain
     `json.load` on the open file, so a deeply nested document
     crashed with RecursionError (not a ValueError, so it
-    escaped the refusal handlers as a traceback — reproduced
+    escaped the refusal handlers as a traceback -- reproduced
     on `verify`), an arbitrarily large file was read whole
     into memory before any check ran, and the secret files
     (oracle key, event nonce state) were followed through
     symlinks and accepted world-readable. With `secret=True`
-    the file must be a regular file reached without a
-    symlink (`O_NOFOLLOW`) with no group/other permission
-    bits — exactly how `keygen`/`announce` write it; anything
-    else refuses before a byte of secret is parsed. Raises
-    OSError/ValueError with an operator-readable reason;
-    callers turn it into their REFUSE/INVALID line."""
+    the file is a durable store: its parent/ancestor directory
+    chain must be safe, and the name is classified via lstat
+    before opening (symlink, non-regular, foreign-owned, or
+    hard-linked refuses), then read only from the checked
+    descriptor (`O_NOFOLLOW`, fstat ownership/hard-link/mode
+    re-checked, inode compared with the classifying lstat, no
+    group/other permission bits) -- exactly how
+    `keygen`/`announce` write it; anything else refuses before
+    a byte of secret is parsed. Returns (data, lstat result)
+    for a secret store, (data, None) for a public file, so a
+    later write can verify it still lands on the inode that
+    was loaded. Raises OSError/ValueError with an
+    operator-readable reason; callers turn it into their
+    REFUSE/INVALID line."""
     flags = os.O_RDONLY
+    checked = None
     if secret:
-        if os.path.islink(path):
-            raise ValueError(
-                "secret file is a symlink; refusing to follow it")
+        _check_directory_chain(
+            os.path.dirname(os.path.abspath(path)), description)
+        checked = _classify_store_file(path, description)
+        if checked is None:
+            raise FileNotFoundError(
+                f"no such {description} file: {path}")
         flags |= getattr(os, "O_NOFOLLOW", 0)
     fd = os.open(path, flags)
     try:
         info = os.fstat(fd)
         if not stat.S_ISREG(info.st_mode):
             raise ValueError("not a regular file")
-        if secret and stat.S_IMODE(info.st_mode) & 0o077:
-            raise ValueError(
-                f"secret file mode "
-                f"{stat.S_IMODE(info.st_mode):04o} grants "
-                f"group/other access; chmod 600 it first")
+        if secret:
+            if (info.st_dev, info.st_ino) != (
+                    checked.st_dev, checked.st_ino):
+                raise _StoreRefusal(
+                    f"{description} file {path} changed while "
+                    "it was being checked; refusing -- retry "
+                    "once the directory is quiet")
+            _refuse_foreign_owned(info, path, description)
+            _refuse_hard_linked(info, path, description)
+            if stat.S_IMODE(info.st_mode) & 0o077:
+                raise ValueError(
+                    f"secret file mode "
+                    f"{stat.S_IMODE(info.st_mode):04o} grants "
+                    f"group/other access; chmod 600 it first")
         chunks = []
         remaining = _MAX_JSON_BYTES + 1
         while remaining > 0:
@@ -311,14 +880,14 @@ def _read_json_bounded(path, secret=False):
             f"file exceeds {_MAX_JSON_BYTES} bytes; "
             f"refusing to read it")
     try:
-        return json.loads(
+        data = json.loads(
             raw.decode("utf-8"),
             object_pairs_hook=_strict_json_object,
             parse_constant=_reject_json_constant,
             parse_float=_finite_json_float)
     except RecursionError:
         raise ValueError("JSON nesting too deep") from None
-
+    return data, checked
 
 def _load_json_file(path, what):
     """A public attestation/announcement file, strictly.
@@ -478,6 +1047,11 @@ def _load_samples():
 
 
 def _load_samples_with_sources():
+    rows, _info = _load_samples_checked()
+    return rows
+
+
+def _load_samples_checked():
     """Samples from samples.jsonl, exactly as written or refused.
 
     Premise check 2026-12-13: the loader coerced whatever it read
@@ -500,12 +1074,56 @@ def _load_samples_with_sources():
     RecursionError — both tracebacks, not refusals (both
     reproduced). Rows are now read as bounded binary lines
     (per-line and whole-file caps), decoded strictly, and
-    every parse failure refuses with its line number."""
+    every parse failure refuses with its line number.
+
+    The file is a durable store (2026-12-16): a dangling
+    symlink at the samples path is a planted alias name, not
+    "no samples yet", and a hard-linked, symlinked,
+    non-regular, or foreign-owned samples file, or an unsafe
+    parent/ancestor directory chain, refuses before a row is
+    read -- the rows are read only from the checked descriptor
+    (O_NOFOLLOW, fstat, inode compared with the classifying
+    lstat). Returns (rows, lstat result), the lstat being None
+    when no samples file exists yet, so the append that
+    follows a load can verify it lands on the inode that was
+    judged."""
     samples = []
     seen = set()
-    if os.path.exists(SAMPLES_FILE):
+    checked = None
+    if os.path.lexists(SAMPLES_FILE):
+        try:
+            _check_directory_chain(
+                os.path.dirname(os.path.abspath(SAMPLES_FILE)),
+                "samples")
+            checked = _classify_store_file(SAMPLES_FILE, "samples")
+        except _StoreRefusal as exc:
+            sys.exit(f"REFUSE TO SIGN: {exc}")
+        if checked is None:
+            # Vanished between lexists and lstat: no samples.
+            return [], None
+        try:
+            fd = os.open(SAMPLES_FILE, os.O_RDONLY
+                         | getattr(os, "O_NOFOLLOW", 0))
+        except OSError as exc:
+            sys.exit(f"REFUSE TO SIGN: cannot open "
+                     f"{SAMPLES_FILE}: {exc}")
+        info = os.fstat(fd)
+        try:
+            if not stat.S_ISREG(info.st_mode) or (
+                    (info.st_dev, info.st_ino)
+                    != (checked.st_dev, checked.st_ino)):
+                sys.exit(
+                    f"REFUSE TO SIGN: samples file "
+                    f"{SAMPLES_FILE} changed while it was being "
+                    "checked; refusing -- retry once the "
+                    "directory is quiet")
+            _refuse_foreign_owned(info, SAMPLES_FILE, "samples")
+            _refuse_hard_linked(info, SAMPLES_FILE, "samples")
+        except _StoreRefusal as exc:
+            os.close(fd)
+            sys.exit(f"REFUSE TO SIGN: {exc}")
         total = 0
-        with open(SAMPLES_FILE, "rb") as f:
+        with os.fdopen(fd, "rb") as f:
             lineno = 0
             while True:
                 raw_line = f.readline(_MAX_SAMPLE_LINE_BYTES + 2)
@@ -571,7 +1189,7 @@ def _load_samples_with_sources():
                 seen.add(ts)
                 samples.append(
                     (ts, float(price), _row_present_sources(row, lineno, price)))
-    return sorted(samples)
+    return sorted(samples), checked
 
 
 def cmd_keygen(_args):
@@ -600,8 +1218,21 @@ def cmd_keygen(_args):
         except ValueError:
             continue
     key_dir = os.path.dirname(KEY_FILE)
-    os.makedirs(key_dir, exist_ok=True)
-    os.chmod(key_dir, 0o700)
+    # The key directory chain is checked before anything is
+    # created in it (2026-12-16): generating a signing key
+    # under a group/other-writable non-sticky or foreign-owned
+    # tree would let another local user substitute the key
+    # file despite its mode 0600.
+    try:
+        _ensure_store_directory(key_dir, "oracle key")
+        if _classify_store_file(KEY_FILE, "oracle key") \
+                is not None:
+            sys.exit(
+                "REFUSE TO GENERATE: an oracle key already "
+                f"exists at {KEY_FILE} (created concurrently); "
+                "it was not overwritten.")
+    except _StoreRefusal as exc:
+        sys.exit(f"REFUSE TO GENERATE: {exc}")
     try:
         fd = os.open(KEY_FILE, os.O_WRONLY | os.O_CREAT | os.O_EXCL,
                      0o600)
@@ -610,6 +1241,16 @@ def cmd_keygen(_args):
             "REFUSE TO GENERATE: an oracle key already exists at "
             f"{KEY_FILE} (created concurrently); it was not "
             "overwritten.")
+    except OSError as exc:
+        sys.exit(f"REFUSE TO GENERATE: cannot create oracle "
+                 f"key file {KEY_FILE}: {exc}")
+    created = os.fstat(fd)
+    try:
+        _refuse_foreign_owned(created, KEY_FILE, "oracle key")
+        _refuse_hard_linked(created, KEY_FILE, "oracle key")
+    except _StoreRefusal as exc:
+        os.close(fd)
+        sys.exit(f"REFUSE TO GENERATE: {exc}")
     try:
         with os.fdopen(fd, "w") as f:
             json.dump({"secret_hex": secret.hex()}, f)
@@ -617,19 +1258,45 @@ def cmd_keygen(_args):
             os.fsync(f.fileno())
     except OSError as exc:
         # Never leave a partial key file behind to block keygen
-        # forever; the file we just created exclusively is ours.
+        # forever; the file we just created exclusively is ours
+        # -- but only unlink it while the name still names the
+        # inode we created.
         try:
-            os.unlink(KEY_FILE)
+            named = os.lstat(KEY_FILE)
+            if (named.st_dev, named.st_ino) == (
+                    created.st_dev, created.st_ino):
+                os.unlink(KEY_FILE)
         except OSError:
             pass
         sys.exit(f"cannot write oracle key file {KEY_FILE}: {exc}")
+    # The name must still name the inode just written, under
+    # exactly one name, before the public key is announced: a
+    # key file aliased or replaced during generation is not
+    # the identity vaults should pin.
+    try:
+        _check_directory_chain(key_dir, "oracle key")
+        named = _classify_store_file(KEY_FILE, "oracle key")
+        if named is None or (named.st_dev, named.st_ino) != (
+                created.st_dev, created.st_ino):
+            raise _StoreRefusal(
+                f"oracle key file {KEY_FILE} was replaced "
+                "while it was being generated; refusing to "
+                "announce a public key for it -- inspect the "
+                "file by hand before relying on it")
+    except _StoreRefusal as exc:
+        sys.exit(f"REFUSE TO GENERATE: {exc}")
+    dir_fd = os.open(key_dir, os.O_RDONLY)
+    try:
+        os.fsync(dir_fd)
+    finally:
+        os.close(dir_fd)
     print(f"oracle public key: {pub.hex()}")
     print(f"oracle_set_id:     {oracle.oracle_set_id(pub).hex()}")
     print(f"secret stored at {KEY_FILE} (mode 0600, outside the repo; test key only)")
 
 
 @contextlib.contextmanager
-def _samples_lock():
+def _samples_lock(action="SAMPLE"):
     """Exclusive lock over the samples file's check-and-write.
 
     Premise check 2026-12-14: the freshness gate in `cmd_sample`
@@ -651,32 +1318,30 @@ def _samples_lock():
     `samples.jsonl.lock` beside the samples is expected.
     Without `fcntl` (non-POSIX) writing refuses rather than
     running unlocked.
+
+    The store/lock aliasing resistance (2026-12-16, see the
+    helpers above) is applied by `_store_lock` before the lock
+    file is created or opened and again once it is held: a
+    hard-linked or symlinked samples file (an alias whose lock
+    name differs), a foreign-owned or hard-linked lock squat,
+    and a group/other-writable non-sticky or foreign-owned
+    parent/ancestor directory all refuse with nothing created.
+    Yields the held lock descriptor for write re-verification.
     """
     if fcntl is None:
-        sys.exit("REFUSE TO SAMPLE: no fcntl on this platform, so "
-                 "the samples lock cannot be held; run the "
-                 "oracle on a POSIX machine")
-    lock_path = SAMPLES_FILE + ".lock"
+        sys.exit(f"REFUSE TO {action}: no fcntl on this "
+                 "platform, so the samples lock cannot be "
+                 "held; run the oracle on a POSIX machine")
     try:
-        fd = os.open(lock_path,
-                     os.O_RDWR | os.O_CREAT
-                     | getattr(os, "O_NOFOLLOW", 0),
-                     0o600)
-    except OSError as exc:
-        sys.exit(f"REFUSE TO SAMPLE: cannot open samples lock "
-                 f"{lock_path}: {exc}")
-    try:
-        if not stat.S_ISREG(os.fstat(fd).st_mode):
-            sys.exit(f"REFUSE TO SAMPLE: samples lock "
-                     f"{lock_path} is not a regular file")
-        fcntl.flock(fd, fcntl.LOCK_EX)
-        yield
-    finally:
-        os.close(fd)  # closing releases the flock
+        with _store_lock(SAMPLES_FILE, SAMPLES_FILE + ".lock",
+                         "samples") as lock_fd:
+            yield lock_fd
+    except _StoreRefusal as exc:
+        sys.exit(f"REFUSE TO {action}: {exc}")
 
 
-def _append_sample(row):
-    """Append one sample row, never through a planted symlink.
+def _append_sample(row, lock_fd=None, expected=None):
+    """Append one sample row, never through a planted alias.
 
     Premise check 2026-12-14: `sample` appended with a plain
     open("a") and `bootstrap` rewrote with a plain open("w"), so a
@@ -690,8 +1355,32 @@ def _append_sample(row):
     through it, and the row is fsynced before the command reports
     success, so a crash cannot silently lose a sample the
     operator believes was recorded.
+
+    Aliasing resistance (2026-12-16): inside the samples lock
+    the directory chain, the held lock inode, and the samples
+    file are re-verified against the inode the load checked
+    (`expected`, None when no file existed at load) before the
+    append opens, the descriptor actually appended to is
+    ownership/hard-link-checked via fstat with its inode
+    compared, and chain/held-lock/name are re-verified again
+    before the write, so a hard link, symlink, foreign owner,
+    writable directory, or replaced lock appearing mid-command
+    refuses byte-identically instead of appending unexcluded
+    or through an alias.
     """
     line = (json.dumps(row, allow_nan=False) + "\n").encode()
+    directory = os.path.dirname(os.path.abspath(SAMPLES_FILE))
+    lock_path = SAMPLES_FILE + ".lock"
+    try:
+        _check_directory_chain(directory, "samples")
+        if lock_fd is not None:
+            _check_held_lock(lock_fd, lock_path, "samples")
+        before = _verify_store_unchanged(
+            SAMPLES_FILE, "samples", expected) \
+            if lock_fd is not None else \
+            _classify_store_file(SAMPLES_FILE, "samples")
+    except _StoreRefusal as exc:
+        sys.exit(f"REFUSE TO SAMPLE: {exc}")
     flags = os.O_WRONLY | os.O_CREAT | os.O_APPEND
     flags |= getattr(os, "O_NOFOLLOW", 0)
     try:
@@ -701,6 +1390,31 @@ def _append_sample(row):
                  f"{SAMPLES_FILE}: {exc} (a symlink there is "
                  f"refused, never followed)")
     try:
+        info = os.fstat(fd)
+        try:
+            if not stat.S_ISREG(info.st_mode) or (
+                    before is not None
+                    and (info.st_dev, info.st_ino)
+                    != (before.st_dev, before.st_ino)):
+                raise _StoreRefusal(
+                    f"samples file {SAMPLES_FILE} changed "
+                    "while it was being checked; refusing -- "
+                    "retry once the directory is quiet")
+            _refuse_foreign_owned(info, SAMPLES_FILE, "samples")
+            _refuse_hard_linked(info, SAMPLES_FILE, "samples")
+            _check_directory_chain(directory, "samples")
+            if lock_fd is not None:
+                _check_held_lock(lock_fd, lock_path, "samples")
+            named = _classify_store_file(SAMPLES_FILE, "samples")
+            if named is None or (named.st_dev, named.st_ino) != (
+                    info.st_dev, info.st_ino):
+                raise _StoreRefusal(
+                    f"samples file {SAMPLES_FILE} no longer "
+                    "names the inode being appended to; "
+                    "refusing -- retry once the directory is "
+                    "quiet")
+        except _StoreRefusal as exc:
+            sys.exit(f"REFUSE TO SAMPLE: {exc}")
         if os.write(fd, line) != len(line):
             sys.exit(f"REFUSE TO SAMPLE: short write to "
                      f"{SAMPLES_FILE}")
@@ -712,7 +1426,7 @@ def _append_sample(row):
         os.close(fd)
 
 
-def _replace_samples(rows):
+def _replace_samples(rows, lock_fd=None):
     """Replace the samples file atomically, never through a link.
 
     The bootstrap half of the premise check above: the old plain
@@ -723,18 +1437,33 @@ def _replace_samples(rows):
     refuses with the old file intact), written to an exclusive
     temp file in the same directory (existing mode preserved,
     0644 for a new file), fsynced, then renamed over the samples
-    path -- rename replaces a planted symlink itself, never its
-    target -- and the directory is fsynced after.
+    path, and the directory is fsynced after.
+
+    Aliasing resistance (2026-12-16): a symlinked, hard-linked,
+    non-regular, or foreign-owned samples name now refuses
+    outright instead of the rename replacing the link itself --
+    an alias name carries a different lock, so replacing it
+    would fork the samples evidence; the operator removes the
+    alias by hand. Inside the samples lock the directory
+    chain, the held lock inode, and the samples inode are
+    re-verified before the temp write and again before the
+    rename, so tampering appearing mid-bootstrap refuses
+    byte-identically with the temp file removed.
     """
     payload = "".join(json.dumps(row, allow_nan=False) + "\n"
                       for row in rows)
     directory = os.path.dirname(os.path.abspath(SAMPLES_FILE))
+    lock_path = SAMPLES_FILE + ".lock"
     try:
-        info = os.lstat(SAMPLES_FILE)
-        mode = stat.S_IMODE(info.st_mode) \
-            if stat.S_ISREG(info.st_mode) else 0o644
-    except OSError:
-        mode = 0o644
+        _check_directory_chain(directory, "samples")
+        if lock_fd is not None:
+            _check_held_lock(lock_fd, lock_path, "samples")
+        before = _check_existing_store_file(
+            SAMPLES_FILE, "samples")
+    except _StoreRefusal as exc:
+        sys.exit(f"REFUSE TO BOOTSTRAP: {exc}")
+    mode = stat.S_IMODE(before.st_mode) if before is not None \
+        else 0o644
     fd, tmp = tempfile.mkstemp(
         dir=directory,
         prefix=os.path.basename(SAMPLES_FILE) + ".",
@@ -745,6 +1474,20 @@ def _replace_samples(rows):
             f.write(payload)
             f.flush()
             os.fsync(f.fileno())
+        # Re-check immediately before the rename: a directory
+        # made writable, a lock unlinked or replaced, or a
+        # symlink/hard link/foreign owner swapped in after the
+        # checks above must still be refused byte-identically
+        # (the temp file is removed by the handler below),
+        # never renamed over.
+        try:
+            _check_directory_chain(directory, "samples")
+            if lock_fd is not None:
+                _check_held_lock(lock_fd, lock_path, "samples")
+            _verify_store_unchanged(
+                SAMPLES_FILE, "samples", before)
+        except _StoreRefusal as exc:
+            sys.exit(f"REFUSE TO BOOTSTRAP: {exc}")
         os.replace(tmp, SAMPLES_FILE)
     except BaseException:
         try:
@@ -777,10 +1520,10 @@ def cmd_sample(_args):
     # The check and the append are one locked sequence: unlocked,
     # two concurrent runs both passed the check before either
     # appended and poisoned the file anyway (reproduced).
-    with _samples_lock():
+    with _samples_lock() as lock_fd:
         now = int(time.time())
         try:
-            existing = _load_samples_with_sources()
+            existing, checked = _load_samples_checked()
         except SystemExit as exc:
             sys.exit(f"REFUSE TO SAMPLE: existing {SAMPLES_FILE} is "
                      f"not signable ({exc}); rebuild it with "
@@ -797,7 +1540,7 @@ def cmd_sample(_args):
             "discarded": discarded,
             "fallback": fallback,
         }
-        _append_sample(row)
+        _append_sample(row, lock_fd=lock_fd, expected=checked)
     print(f"sample ts={now} median=${price:,.2f} kept={kept} "
           f"discarded={discarded} fallback={fallback}")
 
@@ -824,7 +1567,7 @@ def cmd_bootstrap(args):
     # lock, so a concurrent `sample` cannot append onto the old
     # file between them and have its row silently replaced away
     # (or append a pre-replace timestamp after the new window).
-    with _samples_lock():
+    with _samples_lock(action="BOOTSTRAP") as lock_fd:
         now = int(time.time())
         if end > now or now - end > oracle.FRESHNESS_SECONDS:
             sys.exit(f"REFUSE TO BOOTSTRAP: latest fully covered "
@@ -847,7 +1590,7 @@ def cmd_bootstrap(args):
                          "sources": minute["sources"],
                          "discarded": minute["discarded"],
                          "fallback": minute["fallback"]})
-        _replace_samples(rows)
+        _replace_samples(rows, lock_fd=lock_fd)
     skipped = [e for e in evidence if e.get("skipped")]
     print(f"bootstrapped {len(window)} per-minute medians "
           f"({start}..{end}), {len(skipped)} minutes skipped in the fetch")
@@ -858,7 +1601,7 @@ def cmd_bootstrap(args):
 def cmd_attest(args):
     secret = _load_key()
     pub = pubkey_from_secret(secret)
-    with _samples_lock():
+    with _samples_lock(action="SIGN"):
         rows = _load_samples_with_sources()
     samples = [(ts, price) for ts, price, _present in rows]
     if not samples:
@@ -995,15 +1738,15 @@ def _event_path(vault_id_hex):
 
 
 @contextlib.contextmanager
-def _event_lock(vault_id_hex):
+def _event_lock(vault_id_hex, action="SIGN"):
     """Exclusive per-event lock across load-sign-burn.
 
     Premise check 2026-12-14: the burn refused a second outcome
     only sequentially. Two `attest-outcome` processes started
     together (a double-run, cron plus manual) both loaded the
-    announced state, both signed — at different prices, two
+    announced state, both signed -- at different prices, two
     signatures under one nonce, which leaks the oracle secret
-    — and both burned and released (reproduced 30/30 concurrent
+    -- and both burned and released (reproduced 30/30 concurrent
     pairs). The check-then-burn sequence is only sound under
     mutual exclusion, so announce and attest-outcome hold an
     advisory `flock` on `<vault-id>.lock` beside the event
@@ -1015,34 +1758,48 @@ def _event_lock(vault_id_hex):
     inodes); an empty `.lock` file beside each event is
     expected. Without `fcntl` (non-POSIX) signing refuses
     rather than running unlocked.
+
+    The store/lock aliasing resistance (2026-12-16, see the
+    helpers above) is applied before the lock file is created
+    or opened and again once it is held: the events directory
+    chain is checked before the directory is created or
+    tightened, and a hard-linked or symlinked event state (an
+    alias whose lock name differs -- the shape that would let
+    a second writer sign under the same nonce, or keep an
+    un-burned copy alive past the burn), a foreign-owned or
+    hard-linked lock squat, and a group/other-writable
+    non-sticky or foreign-owned parent/ancestor directory all
+    refuse with nothing created, in particular no lock file for
+    a refused alias. Yields the held lock descriptor for write
+    re-verification.
     """
     if fcntl is None:
-        sys.exit("REFUSE TO SIGN: no fcntl on this platform, so "
-                 "the per-event outcome lock cannot be held; "
-                 "run the oracle on a POSIX machine")
-    os.makedirs(EVENTS_DIR, exist_ok=True)
-    os.chmod(EVENTS_DIR, 0o700)
+        sys.exit(f"REFUSE TO {action}: no fcntl on this "
+                 "platform, so the per-event outcome lock "
+                 "cannot be held; run the oracle on a POSIX "
+                 "machine")
     lock_path = os.path.join(
         EVENTS_DIR, f"{vault_id_hex.lower()}.lock")
     try:
-        fd = os.open(lock_path,
-                     os.O_RDWR | os.O_CREAT
-                     | getattr(os, "O_NOFOLLOW", 0),
-                     0o600)
-    except OSError as exc:
-        sys.exit(f"REFUSE TO SIGN: cannot open event lock "
-                 f"{lock_path}: {exc}")
-    try:
-        if not stat.S_ISREG(os.fstat(fd).st_mode):
-            sys.exit(f"REFUSE TO SIGN: event lock {lock_path} "
-                     "is not a regular file")
-        fcntl.flock(fd, fcntl.LOCK_EX)
-        yield
-    finally:
-        os.close(fd)  # closing releases the flock
+        _ensure_store_directory(EVENTS_DIR, "event state")
+        with _store_lock(_event_path(vault_id_hex), lock_path,
+                         "event state",
+                         lock_description="event lock") as lock_fd:
+            yield lock_fd
+    except _StoreRefusal as exc:
+        sys.exit(f"REFUSE TO {action}: {exc}")
 
 
-def _write_event(path, state, exclusive=False):
+def _event_lock_path(path):
+    """The per-event lock beside an event state path:
+    `<vault-id>.json` -> `<vault-id>.lock`."""
+    if path.endswith(".json"):
+        return path[:-len(".json")] + ".lock"
+    return path + ".lock"
+
+
+def _write_event(path, state, exclusive=False, lock_fd=None,
+                 expected=None, action="ATTEST"):
     """Persist one event state durably, mode 0600 from creation.
 
     The burn record is the only thing standing between one
@@ -1053,18 +1810,54 @@ def _write_event(path, state, exclusive=False):
     before it takes the event's name, and the directory is
     fsynced after. With `exclusive=True` (announce) the state
     takes its name via `os.link`, which refuses if the name
-    already exists — a racing or repeated announce can never
+    already exists -- a racing or repeated announce can never
     overwrite a nonce secret CETs may already be signed under.
-    The burn write replaces, atomically, the announced state."""
-    os.makedirs(EVENTS_DIR, exist_ok=True)
-    os.chmod(EVENTS_DIR, 0o700)
-    fd, tmp = tempfile.mkstemp(dir=EVENTS_DIR, prefix=".event-",
+    The burn write replaces, atomically, the announced state.
+
+    Aliasing resistance (2026-12-16): inside the per-event lock
+    the directory chain, the held lock inode, and the event
+    state are re-verified against the inode the load checked
+    (`expected`; None for announce, where no state may exist)
+    before the temp write and again before the link/rename, so
+    a hard link, symlink, foreign owner, writable directory,
+    or replaced/unlinked lock appearing mid-command refuses
+    byte-identically with the temp file removed -- the burn
+    never lands unexcluded, and never over a substitute state
+    whose nonce was not the one signed under. After the
+    link/rename and directory fsync the landed file is
+    classified once more (exactly one name, this user); a
+    refusal there leaves the durable state in place -- the safe
+    direction, since re-running re-releases the recorded
+    outcome or announcement once the operator clears the alias.
+    """
+    payload = json.dumps(state, indent=2, sort_keys=True,
+                         allow_nan=False)
+    directory = os.path.dirname(os.path.abspath(path))
+    lock_path = _event_lock_path(path)
+
+    def verify():
+        try:
+            _check_directory_chain(directory, "event state")
+            if lock_fd is not None:
+                _check_held_lock(lock_fd, lock_path, "event state",
+                                 lock_description="event lock")
+            _verify_store_unchanged(path, "event state", expected)
+        except _StoreRefusal as exc:
+            sys.exit(f"REFUSE TO {action}: {exc}")
+
+    try:
+        _ensure_store_directory(directory, "event state")
+    except _StoreRefusal as exc:
+        sys.exit(f"REFUSE TO {action}: {exc}")
+    verify()
+    fd, tmp = tempfile.mkstemp(dir=directory, prefix=".event-",
                                suffix=".tmp")
     try:
         with os.fdopen(fd, "w") as f:
-            json.dump(state, f, indent=2, sort_keys=True)
+            f.write(payload)
             f.flush()
             os.fsync(f.fileno())
+        verify()
         if exclusive:
             try:
                 os.link(tmp, path)
@@ -1073,10 +1866,15 @@ def _write_event(path, state, exclusive=False):
                     "REFUSE TO ANNOUNCE: an event already exists for "
                     "this vault (created concurrently); it was not "
                     "overwritten.")
+            # The state now has two names (temp + event); drop
+            # the temp name before classifying the landed file,
+            # so exactly one name remains.
+            os.unlink(tmp)
+            tmp = None
         else:
             os.replace(tmp, path)
             tmp = None
-        dir_fd = os.open(EVENTS_DIR, os.O_RDONLY)
+        dir_fd = os.open(directory, os.O_RDONLY)
         try:
             os.fsync(dir_fd)
         finally:
@@ -1087,6 +1885,17 @@ def _write_event(path, state, exclusive=False):
                 os.unlink(tmp)
             except OSError:
                 pass
+    try:
+        _check_directory_chain(directory, "event state")
+        if lock_fd is not None:
+            _check_held_lock(lock_fd, lock_path, "event state",
+                             lock_description="event lock")
+        if _classify_store_file(path, "event state") is None:
+            raise _StoreRefusal(
+                f"event state file {path} vanished after it "
+                "was written; refusing")
+    except _StoreRefusal as exc:
+        sys.exit(f"REFUSE TO {action}: {exc}")
 
 
 def _outcome_from_state(state):
@@ -1118,6 +1927,13 @@ def _outcome_from_state(state):
 
 
 def _load_event(path, vault_id_hex, oracle_pub, action="ATTEST"):
+    state, _info = _load_event_checked(
+        path, vault_id_hex, oracle_pub, action=action)
+    return state
+
+
+def _load_event_checked(path, vault_id_hex, oracle_pub,
+                        action="ATTEST"):
     """The event state, exactly as `announce`/the burn wrote it.
 
     Premise check 2026-12-13: the loader was a plain `json.load`
@@ -1151,15 +1967,26 @@ def _load_event(path, vault_id_hex, oracle_pub, action="ATTEST"):
     re-release, so a hand-edited signature refuses instead of
     adapting a different CET. A pre-2026-12-14 burn record
     (step + price only) still loads as burned — it can never
-    sign again — but carries no signature to re-release."""
+    sign again — but carries no signature to re-release.
+
+    The state is a durable store (2026-12-16): the read is
+    from the checked descriptor only (safe directory chain;
+    symlink, non-regular, foreign-owned, or hard-linked state
+    refuses -- a hard link would keep this announced state
+    alive past the burn's atomic replace as an un-burned copy
+    ready to roll back). Returns (state, lstat result) so the
+    burn write can verify it lands on the inode that was
+    loaded and judged."""
     def refuse(why):
         sys.exit(f"REFUSE TO {action}: {why}")
 
     try:
-        # The state carries the nonce secret: bounded read,
-        # never through a symlink, never group/other-readable
-        # (premise check 2026-12-14, `_read_json_bounded`).
-        state = _read_json_bounded(path, secret=True)
+        # The state carries the nonce secret: bounded read
+        # from the checked descriptor, never through a
+        # symlink, never group/other-readable (premise checks
+        # 2026-12-14 and 2026-12-16, `_read_json_bounded`).
+        state, checked = _read_json_bounded_checked(
+            path, secret=True, description="event state")
     except (OSError, ValueError) as exc:
         refuse(f"cannot read event state "
                f"{path}: {exc}")
@@ -1255,7 +2082,7 @@ def _load_event(path, vault_id_hex, oracle_pub, action="ATTEST"):
             if failures:
                 refuse("recorded outcome does not verify: "
                        + "; ".join(failures))
-    return state
+    return state, checked
 
 
 def _write_runs_json(filename, obj, unique=False):
@@ -1310,11 +2137,11 @@ def _write_runs_json(filename, obj, unique=False):
 
 def cmd_announce(args):
     _event_path(args.vault_id)  # validate before locking
-    with _event_lock(args.vault_id):
-        _announce(args)
+    with _event_lock(args.vault_id, action="ANNOUNCE") as lock_fd:
+        _announce(args, lock_fd)
 
 
-def _announce(args):
+def _announce(args, lock_fd=None):
     secret = _load_key()
     path = _event_path(args.vault_id)
     vault_id = bytes.fromhex(args.vault_id)
@@ -1353,7 +2180,8 @@ def _announce(args):
         "announcement": announcement,
         "nonce_secret_hex": nonce_secret.hex(),
         "status": "announced",
-    }, exclusive=True)
+    }, exclusive=True, lock_fd=lock_fd, expected=None,
+        action="ANNOUNCE")
     print(json.dumps(announcement, indent=2, sort_keys=True))
     print(f"nonce secret stored at {path} (mode 0600, outside the repo)")
     out = _write_runs_json(
@@ -1406,17 +2234,18 @@ def _release_outcome(args, announcement, outcome, price_cents,
 
 def cmd_attest_outcome(args):
     _event_path(args.vault_id)  # validate before locking
-    with _event_lock(args.vault_id):
-        _attest_outcome(args)
+    with _event_lock(args.vault_id, action="ATTEST") as lock_fd:
+        _attest_outcome(args, lock_fd)
 
 
-def _attest_outcome(args):
+def _attest_outcome(args, lock_fd=None):
     secret = _load_key()
     path = _event_path(args.vault_id)
     vault_id = bytes.fromhex(args.vault_id)
     if not os.path.lexists(path):
         sys.exit("no announced event for this vault: run `announce` first")
-    state = _load_event(path, args.vault_id, pubkey_from_secret(secret))
+    state, checked = _load_event_checked(
+        path, args.vault_id, pubkey_from_secret(secret))
     if state["status"] != "announced":
         # Burned: never a second outcome (that leaks the oracle
         # secret), but the identical recorded outcome can be
@@ -1457,7 +2286,7 @@ def _attest_outcome(args):
         price_cents = args.price_cents
         price_source = "crafted-rehearsal (no TWAP evidence; WP5/WP6 drills only)"
     else:
-        with _samples_lock():
+        with _samples_lock(action="ATTEST"):
             rows = _load_samples_with_sources()
         samples = [(ts, price) for ts, price, _present in rows]
         if not samples:
@@ -1517,7 +2346,7 @@ def _attest_outcome(args):
     state["attested_price_usd_cents"] = price_cents
     state["attested_p0_usd_cents"] = args.p0_cents
     state["attested_signature"] = outcome["signature"]
-    _write_event(path, state)
+    _write_event(path, state, lock_fd=lock_fd, expected=checked)
     _release_outcome(args, announcement, outcome, price_cents,
                      price_attestation, price_source, "event burned")
 

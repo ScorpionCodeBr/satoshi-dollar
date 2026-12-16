@@ -6,6 +6,107 @@ contract exists, and no real funds have ever been involved. Dates
 are commit dates; details live in the linked documents and in git
 history.
 
+## 2026-12-16 — Post-v1.0 hardening: filesystem resistance for the oracle attest stores
+
+- The CLI ledger entry below recorded that the oracle attest
+  store still did not carry the frost durable stores'
+  directory-chain, hard-link, and foreign-ownership
+  resistance. This round closes that last named gap
+  (`prototype/satd-oracle/attest.py`), so every durable store
+  in the portfolio now carries the same floor. The oracle
+  component has three durable stores, and all three are
+  covered: the oracle key file, the per-vault event state
+  (the nonce burn record) with its per-event lock, and
+  `samples.jsonl` with its lock. Before this round a
+  hard-linked event state kept an un-burned copy of the
+  announced nonce record alive past the burn's atomic replace
+  (ready to roll back and sign a second outcome under one
+  nonce, leaking the oracle secret), a hard-linked or
+  symlinked alias carried a different lock name than the
+  store it aliased, a squatted foreign-owned lock name in a
+  sticky directory would be its owner's to unlink/replace at
+  will, and a group/other-writable non-sticky parent or
+  ancestor, or one owned by another user, let the whole tree
+  be replaced despite the mode-0600 files; `bootstrap` even
+  replaced a symlinked samples name instead of refusing it.
+  The resistance is reimplemented locally (the oracle
+  component stays standalone; it imports neither the engine,
+  the CLI, nor the frost package) with refusals in the
+  component's existing contract -- a `REFUSE ...` exit naming
+  the fix, no new error type -- adapted honestly to this
+  structure, where locks are held only across one command's
+  load-sign-burn or check-and-write sequence: an existing
+  store file is classified and ownership/hard-link-checked
+  (`lstat` before opening, `fstat` plus inode comparison on
+  the descriptor actually read; symlink and non-regular names
+  refuse too, a dangling symlink included) before its lock
+  file is created or opened, so a refused alias name leaves
+  no lock behind; the parent/ancestor directory chain
+  (group/other-writable non-sticky, or owned by neither the
+  effective user nor root, refuses; sticky 1777 stays
+  allowed) is checked before the lock is created or opened,
+  again once the lock is held (the blocking flock wait is a
+  window too), and again before every write or rename, and
+  keygen/announce check the chain before creating their
+  directories in it (directories the tool itself creates are
+  made 0700; a pre-existing directory with unsafe posture
+  refuses for the operator to tighten by hand instead of
+  being silently chmodded, as the event/key directories
+  previously were on every run); the lock file is classified
+  and ownership-checked via `lstat` before opening and
+  hard-link/ownership-checked via `fstat` before any
+  `fchmod`/`flock`; loads read only the checked descriptor;
+  and writes re-verify the chain, the held lock inode
+  (single link, this user, still the inode the lock path
+  names), and the store inode (against the inode the load
+  checked, where there was a load) inside the lock and again
+  before the append/link/rename, so aliasing, replacement, a
+  replaced/unlinked lock, or a loosened directory appearing
+  mid-command refuses byte-identically with no signature
+  released and no temp litter. Existing behavior is
+  otherwise preserved: keygen still refuses any existing key
+  name, announce still recovers the recorded announcement,
+  the burn still records and re-releases the identical
+  signature, samples mode is still preserved on bootstrap
+  rewrite, and evidence files are still written exclusively.
+  One deliberate behavior change: `bootstrap` now refuses a
+  symlinked `samples.jsonl` instead of replacing the link
+  itself -- the operator removes the alias by hand, then
+  re-bootstraps. 13 new tests with real filesystem
+  operations (oracle suite 80; the foreign-ownership tests
+  skip where chown to another uid is not permitted):
+  hard-linked event state refused before the lock is created
+  (announce recovery too), hard-linked event lock,
+  symlink/dangling-symlink/fifo/directory event names,
+  writable non-sticky parent and ancestor refused with the
+  store byte-identical and a sticky samples parent allowed,
+  foreign-owned event lock/state/key, foreign-owned events
+  directory, hard-linked samples and samples lock,
+  dangling-symlink/fifo samples names, foreign-owned samples
+  lock squat, hard-linked key, mid-burn tampering (hard link
+  added, lock replaced, parent loosened -- reached by
+  wrapping the temp-file creation the burn itself calls, no
+  production test hook) refusing before the rename, the
+  event file replaced by a byte-identical copy mid-command
+  refusing the burn, mid-bootstrap and mid-append aliasing
+  refusing byte-identically, and keygen refusing an unsafe
+  directory chain while creating nothing. Honest limits:
+  `flock` stays advisory (cooperating processes only;
+  same-user direct edit/replacement and NFS/multi-host
+  sharing are not excluded); check-then-use races between
+  checks remain (caught at the next load/write, not
+  retroactively); sticky-directory name confidentiality and
+  squatting denial of service on not-yet-created names remain
+  (a squatted name that exists refuses, never adopted, but
+  only the operator can clear it); a stale hard link/copy
+  left behind by an atomic-replace write is still an older
+  valid state under another name -- restoring it is
+  indistinguishable from restoring a backup, and rollback
+  detection still needs a remembered digest/generation or an
+  external anchor; and the public `runs/` evidence files are
+  written exclusively but are not store-checked (they are
+  copies; the burn record is the authority).
+
 ## 2026-12-16 — Post-v1.0 hardening: filesystem resistance for the CLI ledger
 
 - The engine store entry below recorded that the CLI ledger

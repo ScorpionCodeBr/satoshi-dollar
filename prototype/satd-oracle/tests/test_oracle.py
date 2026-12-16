@@ -1619,6 +1619,13 @@ class TestOutcomeAttestation(unittest.TestCase):
             # A dangling symlink is an existing event name:
             # announce refuses and leaves it untouched.
             os.makedirs(events)
+            # Operator posture for a pre-existing events
+            # directory (2026-12-16): a group/other-writable
+            # non-sticky store directory now refuses instead
+            # of being silently chmodded, so create it 0700
+            # (makedirs' default mode is umask/ACL-filtered
+            # and can be group-writable).
+            os.chmod(events, 0o700)
             os.symlink(os.path.join(tmp, "nowhere"), event_file)
             refused = run("announce", "--vault-id", vid)
             self.assertNotEqual(refused.returncode, 0)
@@ -1757,9 +1764,14 @@ class TestSamplesWriteGate(unittest.TestCase):
         # a symlink planted there was followed -- bootstrap
         # truncated the link's target and sample appended a JSON
         # row into it (both reproduced). Sample must refuse the
-        # link; bootstrap must replace the link itself atomically,
-        # leaving the target byte-identical; and a non-finite
-        # bootstrap row must refuse with the old samples intact.
+        # link, leaving the target byte-identical; and a
+        # non-finite bootstrap row must refuse with the old
+        # samples intact. Since the aliasing-resistance round
+        # (2026-12-16) bootstrap refuses the link too, instead
+        # of replacing the link itself: a symlinked samples name
+        # carries a different lock, so replacing it would fork
+        # the evidence -- the operator removes the alias by
+        # hand, then bootstrap writes the real file.
         import tempfile
         import types
 
@@ -1796,6 +1808,15 @@ class TestSamplesWriteGate(unittest.TestCase):
                     lambda minutes: (window, evidence)
                 oracle.latest_full_window = \
                     lambda s: (s[0][0], s[-1][0], s)
+                with self.assertRaises(SystemExit):
+                    attest.cmd_bootstrap(
+                        types.SimpleNamespace(minutes=60))
+                with open(victim) as f:
+                    self.assertEqual(f.read(), "IMPORTANT\n")
+                self.assertTrue(os.path.islink(samples))
+                # Alias removed by hand: bootstrap writes the
+                # real samples file.
+                os.unlink(samples)
                 attest.cmd_bootstrap(types.SimpleNamespace(minutes=60))
                 with open(victim) as f:
                     self.assertEqual(f.read(), "IMPORTANT\n")
@@ -2080,6 +2101,526 @@ class TestOracleBoundaryGate(unittest.TestCase):
                     self.assertIn("line 1", str(ctx.exception))
             finally:
                 attest.SAMPLES_FILE = original_file
+
+
+class TestStoreAliasingResistance(unittest.TestCase):
+    """Filesystem aliasing/replacement resistance for the oracle
+    durable stores (2026-12-16): oracle key, per-vault event
+    state + per-event lock, samples.jsonl + its lock, at parity
+    with the frost/engine/CLI durable stores. Real filesystem
+    operations in a temp tree (hard links, symlinks, fifos,
+    directory modes, chown to another uid -- skipping where
+    chown is not permitted rather than faking the filesystem):
+    every refusal is the component's REFUSE SystemExit, creates
+    nothing (in particular no lock for a refused alias), and
+    leaves the store byte-identical; removing the alias or
+    restoring the posture makes the honest flow work again.
+    """
+
+    def setUp(self):
+        import contextlib
+        import io
+        import tempfile
+        import types
+
+        import attest
+        self.attest = attest
+        self.types = types
+        self._contextlib = contextlib
+        self._io = io
+        self.tmp_obj = tempfile.TemporaryDirectory()
+        self.tmp = self.tmp_obj.name
+        self.config = os.path.join(self.tmp, "satd-oracle")
+        self.saved = (attest.KEY_FILE, attest.EVENTS_DIR,
+                      attest.SAMPLES_FILE, attest.RUNS_DIR)
+        attest.KEY_FILE = os.path.join(self.config,
+                                       "oracle_key.json")
+        attest.EVENTS_DIR = os.path.join(self.config, "events")
+        attest.SAMPLES_FILE = os.path.join(self.tmp,
+                                           "samples.jsonl")
+        attest.RUNS_DIR = os.path.join(self.tmp, "runs")
+        self.quiet(attest.cmd_keygen, None)
+
+    def tearDown(self):
+        (self.attest.KEY_FILE, self.attest.EVENTS_DIR,
+         self.attest.SAMPLES_FILE,
+         self.attest.RUNS_DIR) = self.saved
+        self.tmp_obj.cleanup()
+
+    def quiet(self, fn, *args):
+        out = self._io.StringIO()
+        with self._contextlib.redirect_stdout(out):
+            fn(*args)
+        return out.getvalue()
+
+    def refuses(self, fn, *args, needle=None):
+        out = self._io.StringIO()
+        with self._contextlib.redirect_stdout(out):
+            with self.assertRaises(SystemExit) as ctx:
+                fn(*args)
+        message = str(ctx.exception)
+        self.assertIn("REFUSE", message)
+        if needle is not None:
+            self.assertIn(needle, message)
+        return message, out.getvalue()
+
+    def vid(self, n):
+        return f"{n:064x}"
+
+    def event_path(self, n):
+        return os.path.join(self.attest.EVENTS_DIR,
+                            self.vid(n) + ".json")
+
+    def lock_path(self, n):
+        return os.path.join(self.attest.EVENTS_DIR,
+                            self.vid(n) + ".lock")
+
+    def announce(self, n):
+        return self.quiet(
+            self.attest.cmd_announce,
+            self.types.SimpleNamespace(vault_id=self.vid(n)))
+
+    def attest_outcome(self, n, price=9_900_000):
+        return self.quiet(
+            self.attest.cmd_attest_outcome,
+            self.types.SimpleNamespace(
+                vault_id=self.vid(n), p0_cents=9_000_000,
+                price_cents=price))
+
+    def attest_outcome_refuses(self, n, needle=None):
+        return self.refuses(
+            self.attest.cmd_attest_outcome,
+            self.types.SimpleNamespace(
+                vault_id=self.vid(n), p0_cents=9_000_000,
+                price_cents=9_900_000),
+            needle=needle)
+
+    def read_bytes(self, path):
+        with open(path, "rb") as f:
+            return f.read()
+
+    def chown_to_other(self, path):
+        other_uid = 65534 if os.geteuid() == 0 else 0
+        try:
+            os.chown(path, other_uid, -1)
+        except OSError as exc:
+            self.skipTest(
+                f"cannot chown to another uid here: {exc}")
+        return other_uid
+
+    def write_samples(self, path=None):
+        import time as _time
+        path = path or self.attest.SAMPLES_FILE
+        end = int(_time.time()) - 7200
+        rows = "".join(json.dumps({
+            "ts": end + i * 60, "median_usd": 90000.0,
+            "sources": {"coinbase": 90000.0, "kraken": 90000.0,
+                        "bitstamp": 90000.0},
+            "discarded": [], "fallback": False}) + "\n"
+            for i in range(61))
+        with open(path, "w") as f:
+            f.write(rows)
+        return rows.encode()
+
+    def mock_spot(self):
+        original = oracle.fetch_spot_all
+        oracle.fetch_spot_all = lambda: (
+            {"coinbase": 90000.0, "kraken": 90010.0,
+             "bitstamp": 89990.0}, {})
+        self.addCleanup(
+            setattr, oracle, "fetch_spot_all", original)
+
+    def test_hard_linked_event_state_refused_before_lock(self):
+        # A hard-linked announced state keeps an un-burned copy
+        # of the nonce record alive past the burn's atomic
+        # replace, and an alias name carries a different lock:
+        # refuse before the lock file is even created.
+        self.announce(1)
+        before = self.read_bytes(self.event_path(1))
+        os.unlink(self.lock_path(1))
+        alias = os.path.join(self.attest.EVENTS_DIR, "alias.json")
+        os.link(self.event_path(1), alias)
+        _msg, out = self.attest_outcome_refuses(1, "hard links")
+        self.assertNotIn("signature:", out)
+        self.assertFalse(os.path.exists(self.lock_path(1)))
+        self.assertEqual(self.read_bytes(self.event_path(1)),
+                         before)
+        # Announce recovery refuses the alias too.
+        self.refuses(
+            self.attest.cmd_announce,
+            self.types.SimpleNamespace(vault_id=self.vid(1)),
+            needle="hard links")
+        os.unlink(alias)
+        self.assertIn("signature:", self.attest_outcome(1))
+
+    def test_hard_linked_event_lock_refused(self):
+        self.announce(2)
+        before = self.read_bytes(self.event_path(2))
+        alias = os.path.join(self.attest.EVENTS_DIR, "lock-alias")
+        os.link(self.lock_path(2), alias)
+        self.attest_outcome_refuses(2, "hard links")
+        self.assertEqual(self.read_bytes(self.event_path(2)),
+                         before)
+        os.unlink(alias)
+        self.assertIn("signature:", self.attest_outcome(2))
+
+    def test_symlink_and_nonregular_event_state_refused(self):
+        self.announce(3)
+        saved = os.path.join(self.tmp, "saved-event.json")
+        os.rename(self.event_path(3), saved)
+        before = self.read_bytes(saved)
+        os.unlink(self.lock_path(3))
+        # Symlink to the real state, dangling symlink, fifo,
+        # and directory at the event path all refuse before
+        # the lock is created; the real state is untouched.
+        os.symlink(saved, self.event_path(3))
+        self.attest_outcome_refuses(3, "symlink")
+        self.assertFalse(os.path.exists(self.lock_path(3)))
+        os.unlink(self.event_path(3))
+        os.symlink(os.path.join(self.tmp, "nowhere"),
+                   self.event_path(3))
+        self.attest_outcome_refuses(3, "symlink")
+        self.assertFalse(os.path.exists(self.lock_path(3)))
+        os.unlink(self.event_path(3))
+        os.mkfifo(self.event_path(3))
+        self.attest_outcome_refuses(3, "not a regular file")
+        self.assertFalse(os.path.exists(self.lock_path(3)))
+        os.unlink(self.event_path(3))
+        os.mkdir(self.event_path(3))
+        self.attest_outcome_refuses(3, "not a regular file")
+        self.assertFalse(os.path.exists(self.lock_path(3)))
+        os.rmdir(self.event_path(3))
+        self.assertEqual(self.read_bytes(saved), before)
+        os.rename(saved, self.event_path(3))
+        self.assertIn("signature:", self.attest_outcome(3))
+
+    def test_writable_parent_ancestor_refused_sticky_allowed(self):
+        self.announce(4)
+        before = self.read_bytes(self.event_path(4))
+        # Group/other-writable non-sticky events directory.
+        os.chmod(self.attest.EVENTS_DIR, 0o777)
+        try:
+            self.attest_outcome_refuses(4, "sticky")
+        finally:
+            os.chmod(self.attest.EVENTS_DIR, 0o700)
+        # Group/other-writable non-sticky ancestor.
+        os.chmod(self.config, 0o777)
+        try:
+            self.attest_outcome_refuses(4, "ancestor")
+        finally:
+            os.chmod(self.config, 0o700)
+        self.assertEqual(self.read_bytes(self.event_path(4)),
+                         before)
+        self.assertIn("signature:", self.attest_outcome(4))
+
+        # Samples: writable non-sticky parent refuses with
+        # nothing created; a sticky parent (1777, like /tmp)
+        # is allowed.
+        self.mock_spot()
+        writable = os.path.join(self.tmp, "writable")
+        os.mkdir(writable)
+        os.chmod(writable, 0o777)
+        samples = os.path.join(writable, "samples.jsonl")
+        before = self.write_samples(samples)
+        self.attest.SAMPLES_FILE = samples
+        self.refuses(self.attest.cmd_sample, None,
+                     needle="sticky")
+        self.assertFalse(os.path.exists(samples + ".lock"))
+        self.assertEqual(self.read_bytes(samples), before)
+        sticky = os.path.join(self.tmp, "sticky")
+        os.mkdir(sticky)
+        os.chmod(sticky, 0o1777)
+        samples = os.path.join(sticky, "samples.jsonl")
+        self.write_samples(samples)
+        self.attest.SAMPLES_FILE = samples
+        self.quiet(self.attest.cmd_sample, None)
+        self.assertTrue(os.path.exists(samples + ".lock"))
+
+    def test_foreign_owned_event_lock_state_and_key_refused(self):
+        self.announce(5)
+        before = self.read_bytes(self.event_path(5))
+        # Squatted foreign-owned lock: its owner could
+        # unlink/replace the inode at will.
+        self.chown_to_other(self.lock_path(5))
+        try:
+            self.attest_outcome_refuses(5, "owned by uid")
+        finally:
+            os.chown(self.lock_path(5), os.geteuid(), -1)
+        # Foreign-owned event state.
+        self.chown_to_other(self.event_path(5))
+        try:
+            self.attest_outcome_refuses(5, "owned by uid")
+        finally:
+            os.chown(self.event_path(5), os.geteuid(), -1)
+        self.assertEqual(self.read_bytes(self.event_path(5)),
+                         before)
+        # Foreign-owned oracle key.
+        self.chown_to_other(self.attest.KEY_FILE)
+        try:
+            self.attest_outcome_refuses(5, "owned by uid")
+        finally:
+            os.chown(self.attest.KEY_FILE, os.geteuid(), -1)
+        self.assertIn("signature:", self.attest_outcome(5))
+
+    def test_foreign_owned_directory_refused(self):
+        self.announce(6)
+        before = self.read_bytes(self.event_path(6))
+        self.chown_to_other(self.attest.EVENTS_DIR)
+        try:
+            self.attest_outcome_refuses(6, "owned by uid")
+        finally:
+            os.chown(self.attest.EVENTS_DIR, os.geteuid(), -1)
+        self.assertEqual(self.read_bytes(self.event_path(6)),
+                         before)
+        self.assertIn("signature:", self.attest_outcome(6))
+
+    def test_samples_alias_names_and_lock_refused(self):
+        self.mock_spot()
+        before = self.write_samples()
+        samples = self.attest.SAMPLES_FILE
+        # Hard-linked samples refuse before the lock is made.
+        alias = os.path.join(self.tmp, "samples-alias.jsonl")
+        os.link(samples, alias)
+        self.refuses(self.attest.cmd_sample, None,
+                     needle="hard links")
+        self.assertFalse(os.path.exists(samples + ".lock"))
+        self.assertEqual(self.read_bytes(samples), before)
+        os.unlink(alias)
+        # Hard-linked samples lock refuses, samples untouched.
+        with open(samples + ".lock", "w"):
+            pass
+        lock_alias = os.path.join(self.tmp, "lock-alias")
+        os.link(samples + ".lock", lock_alias)
+        self.refuses(self.attest.cmd_sample, None,
+                     needle="hard links")
+        self.assertEqual(self.read_bytes(samples), before)
+        os.unlink(lock_alias)
+        # Dangling symlink and fifo at the samples path refuse
+        # in the loader (never "no samples", never a blocking
+        # open).
+        os.rename(samples, alias)
+        os.symlink(os.path.join(self.tmp, "nowhere"), samples)
+        self.refuses(self.attest._load_samples_with_sources,
+                     needle="symlink")
+        os.unlink(samples)
+        os.mkfifo(samples)
+        self.refuses(self.attest._load_samples_with_sources,
+                     needle="not a regular file")
+        os.unlink(samples)
+        os.rename(alias, samples)
+        self.quiet(self.attest.cmd_sample, None)
+
+    def test_foreign_owned_samples_lock_squat_refused(self):
+        self.mock_spot()
+        before = self.write_samples()
+        samples = self.attest.SAMPLES_FILE
+        with open(samples + ".lock", "w"):
+            pass
+        os.chmod(samples + ".lock", 0o666)
+        self.chown_to_other(samples + ".lock")
+        try:
+            self.refuses(self.attest.cmd_sample, None,
+                         needle="owned by uid")
+        finally:
+            os.chown(samples + ".lock", os.geteuid(), -1)
+        self.assertEqual(self.read_bytes(samples), before)
+        self.quiet(self.attest.cmd_sample, None)
+
+    def test_hard_linked_key_refused(self):
+        alias = os.path.join(self.config, "key-alias.json")
+        os.link(self.attest.KEY_FILE, alias)
+        self.refuses(
+            self.attest.cmd_announce,
+            self.types.SimpleNamespace(vault_id=self.vid(7)),
+            needle="hard links")
+        self.assertFalse(os.path.exists(self.event_path(7)))
+        os.unlink(alias)
+        self.announce(7)
+        self.assertTrue(os.path.exists(self.event_path(7)))
+
+    def test_mid_burn_tampering_refuses_byte_identical(self):
+        # Tampering appearing after the load, while the burn
+        # temp file is being created (reached by wrapping the
+        # temp-file creation _write_event itself calls, no
+        # production test hook), refuses before the rename:
+        # the announced state stays byte-identical and no
+        # signature is released.
+        self.announce(8)
+        before = self.read_bytes(self.event_path(8))
+        alias = os.path.join(self.attest.EVENTS_DIR, "alias.json")
+        original_mkstemp = self.attest.tempfile.mkstemp
+
+        def tamper_with(fn):
+            def wrapped(*args, **kwargs):
+                result = original_mkstemp(*args, **kwargs)
+                fn()
+                return result
+            return wrapped
+
+        def add_alias():
+            os.link(self.event_path(8), alias)
+
+        def replace_lock():
+            os.unlink(self.lock_path(8))
+            with open(self.lock_path(8), "w"):
+                pass
+            os.chmod(self.lock_path(8), 0o600)
+
+        def loosen_parent():
+            os.chmod(self.attest.EVENTS_DIR, 0o777)
+
+        cases = [
+            (add_alias, lambda: os.unlink(alias), "hard links"),
+            (replace_lock,
+             lambda: os.unlink(self.lock_path(8)), "hard links"),
+            (loosen_parent,
+             lambda: os.chmod(self.attest.EVENTS_DIR, 0o700),
+             "sticky"),
+        ]
+        for tamper, restore, needle in cases:
+            self.attest.tempfile.mkstemp = tamper_with(tamper)
+            try:
+                _msg, out = self.attest_outcome_refuses(8, needle)
+            finally:
+                self.attest.tempfile.mkstemp = original_mkstemp
+                restore()
+            self.assertNotIn("signature:", out)
+            self.assertEqual(
+                self.read_bytes(self.event_path(8)), before)
+            # No temp litter left behind.
+            self.assertEqual(
+                [name for name in os.listdir(
+                    self.attest.EVENTS_DIR)
+                 if name.endswith(".tmp")], [])
+        self.assertIn("signature:", self.attest_outcome(8))
+
+    def test_event_replaced_mid_command_refused(self):
+        # The event file swapped for a byte-identical copy
+        # (different inode) between load and burn: the burn
+        # must land on the inode that was loaded and judged,
+        # so it refuses and releases nothing; a retry loads
+        # the copy and attests normally.
+        self.announce(9)
+        before = self.read_bytes(self.event_path(9))
+        original = oracle.attest_outcome
+
+        def replacing(**kwargs):
+            copy_path = os.path.join(self.attest.EVENTS_DIR,
+                                     ".copy.tmp")
+            with open(copy_path, "wb") as f:
+                f.write(before)
+            os.chmod(copy_path, 0o600)
+            os.replace(copy_path, self.event_path(9))
+            return original(**kwargs)
+
+        oracle.attest_outcome = replacing
+        try:
+            _msg, out = self.attest_outcome_refuses(
+                9, "was replaced")
+        finally:
+            oracle.attest_outcome = original
+        self.assertNotIn("signature:", out)
+        self.assertEqual(self.read_bytes(self.event_path(9)),
+                         before)
+        self.assertIn("signature:", self.attest_outcome(9))
+
+    def test_mid_bootstrap_and_append_tampering_refused(self):
+        import time as _time
+        samples = self.attest.SAMPLES_FILE
+        before = self.write_samples()
+        base = int(_time.time()) - 120
+        window = [(base + i, 90000.0) for i in range(61)]
+        evidence = [{
+            "ts": ts,
+            "sources": ["coinbase", "kraken", "bitstamp"],
+            "discarded": [], "fallback": False,
+        } for ts, _price in window]
+        saved = (oracle.fetch_minute_medians,
+                 oracle.latest_full_window)
+        oracle.fetch_minute_medians = \
+            lambda minutes: (window, evidence)
+        oracle.latest_full_window = \
+            lambda s: (s[0][0], s[-1][0], s)
+        self.addCleanup(
+            lambda: setattr(oracle, "fetch_minute_medians",
+                            saved[0]))
+        self.addCleanup(
+            lambda: setattr(oracle, "latest_full_window",
+                            saved[1]))
+        # Hard link added while the bootstrap temp file is
+        # being created: refuse before the rename.
+        alias = os.path.join(self.tmp, "samples-alias.jsonl")
+        original_mkstemp = self.attest.tempfile.mkstemp
+
+        def tampering_mkstemp(*args, **kwargs):
+            result = original_mkstemp(*args, **kwargs)
+            os.link(samples, alias)
+            return result
+
+        self.attest.tempfile.mkstemp = tampering_mkstemp
+        try:
+            self.refuses(
+                self.attest.cmd_bootstrap,
+                self.types.SimpleNamespace(minutes=60),
+                needle="hard links")
+        finally:
+            self.attest.tempfile.mkstemp = original_mkstemp
+            os.unlink(alias)
+        self.assertEqual(self.read_bytes(samples), before)
+        self.assertEqual(
+            [name for name in os.listdir(self.tmp)
+             if name.endswith(".tmp")], [])
+        self.quiet(self.attest.cmd_bootstrap,
+                   self.types.SimpleNamespace(minutes=60))
+
+        # Alias added between the sample load and the append:
+        # the append re-verifies and refuses byte-identically.
+        self.mock_spot()
+        before = self.read_bytes(samples)
+        original_load = self.attest._load_samples_checked
+
+        def aliasing_load():
+            result = original_load()
+            os.link(samples, alias)
+            return result
+
+        self.attest._load_samples_checked = aliasing_load
+        try:
+            self.refuses(self.attest.cmd_sample, None,
+                         needle="hard links")
+        finally:
+            self.attest._load_samples_checked = original_load
+            os.unlink(alias)
+        self.assertEqual(self.read_bytes(samples), before)
+
+    def test_keygen_refuses_unsafe_directory_chain(self):
+        writable = os.path.join(self.tmp, "writable")
+        os.mkdir(writable)
+        os.chmod(writable, 0o777)
+        # Key directory itself writable non-sticky.
+        self.attest.KEY_FILE = os.path.join(writable,
+                                            "oracle_key.json")
+        self.refuses(self.attest.cmd_keygen, None,
+                     needle="sticky")
+        self.assertFalse(os.path.exists(self.attest.KEY_FILE))
+        # Writable ancestor: nothing is created inside it.
+        sub = os.path.join(writable, "sub")
+        self.attest.KEY_FILE = os.path.join(sub,
+                                            "oracle_key.json")
+        self.refuses(self.attest.cmd_keygen, None,
+                     needle="sticky")
+        self.assertFalse(os.path.exists(sub))
+        # Under a sticky ancestor, keygen creates its
+        # directory 0700 and works.
+        sticky = os.path.join(self.tmp, "sticky")
+        os.mkdir(sticky)
+        os.chmod(sticky, 0o1777)
+        self.attest.KEY_FILE = os.path.join(
+            sticky, "keys", "oracle_key.json")
+        self.quiet(self.attest.cmd_keygen, None)
+        self.assertTrue(os.path.exists(self.attest.KEY_FILE))
+        mode = os.stat(os.path.join(sticky, "keys")).st_mode
+        self.assertEqual(mode & 0o777, 0o700)
 
 
 class TestCanonicalIntegerGate(unittest.TestCase):

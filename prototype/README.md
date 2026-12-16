@@ -31,7 +31,7 @@ prototype/
     bip340.py                # pure-Python BIP340 Schnorr sign/verify
     oracle.py                # fetchers, median/discard, TWAP, price + outcome attestation, breaker
     attest.py                # CLI: keygen, sample, bootstrap, attest, verify, announce, attest-outcome, verify-outcome
-    tests/test_oracle.py     # 67 tests
+    tests/test_oracle.py     # 80 tests
     RUNBOOK.md               # WP3 runbook (breaker reading, keys, live run)
   RUNBOOK.md                 # WP7 operator runbook (repeat WP5/WP6; WP5 txid table filled from the 2026-12-15 Signet run)
   RUST_DLC_EVALUATION.md     # rust-dlc 0.8 evaluation (WP2, plan section 7 risk 1)

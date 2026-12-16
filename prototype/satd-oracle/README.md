@@ -8,7 +8,7 @@ real funds.
 ## Quick start
 
 ```sh
-python3 -m unittest discover -s tests   # 60 tests
+python3 -m unittest discover -s tests   # 80 tests
 python3 attest.py keygen                 # once only (re-runs refused, never
                                          # an overwrite); test key, outside repo
 python3 attest.py bootstrap --minutes 60 # rebuild the last hour from candles
@@ -67,6 +67,31 @@ python3 attest.py verify-outcome --file runs/<outcome>.json \
   earlier attestation or following a planted symlink.
   Cross-checked byte for byte against the Rust `satd-vault`
   oracle module.
+- The durable stores (oracle key, per-vault event state and
+  its lock, `samples.jsonl` and its lock) carry filesystem
+  aliasing/replacement resistance at the same floor as the
+  frost/engine/CLI durable stores: a hard-linked, symlinked,
+  non-regular, or foreign-owned store or lock file refuses
+  before the lock is created or opened (an alias name carries
+  a different lock and could sign two outcomes under one
+  nonce, or keep an un-burned copy alive past the burn), as
+  does a group/other-writable non-sticky or foreign-owned
+  parent or ancestor directory (sticky 1777 stays allowed;
+  mode 0700 for the key/event directories is the
+  recommendation, and directories the tool itself creates are
+  made 0700). Loads read only the checked descriptor, and
+  writes re-verify the directory chain, the held lock inode,
+  and the store inode before they land, so tampering
+  appearing mid-command refuses byte-identically. Keep each
+  store under exactly one name, owned by the operator's
+  effective user, and copy (never hard-link) it for backups.
+  Honest limits: `flock` is advisory (same-user direct edit
+  and NFS/multi-host sharing are not excluded),
+  check-then-use races remain, sticky-directory squatting can
+  deny service on not-yet-created names, restoring a stale
+  copy is indistinguishable from restoring a backup, and the
+  public `runs/` evidence files are written exclusively but
+  are not store-checked (the burn record is the authority).
 
 ## Live status (2026-12-11)
 
