@@ -4,9 +4,10 @@ Step-by-step procedure to repeat the Phase 1 acceptance work: one DLC
 vault, one oracle, manual roll, no real value. Written so a builder who
 did not write the code can repeat it from this file alone.
 
-**Status 2026-12-15:** everything except the on-chain leg (WP5) is
-repeatable today and was re-run while writing this runbook (see §2 and
-§4). WP5 started 2026-12-14/15: both wallets hold 20,000 confirmed
+**Status 2026-12-15:** WP1–WP7 are done at the smaller notional the
+faucet balances allow; the Phase 1 exit checklist is §9 (criterion 1
+partially met — canonical-notional chain regtest-only). WP5 ran
+2026-12-14/15: both wallets hold 20,000 confirmed
 Signet sats each (distribution tx
 `ae84d4d20491b1736d1bd938610ab491ffc6730b59edce96a423ae98e384fccf`,
 block 335210) and the WP1 test payment confirmed. The vault leg
@@ -594,6 +595,121 @@ Once coins exist, in order:
 | Roll: new funding + HP top-up/withdrawal | M / P1 per side; HP diff per §4 | user `80e242f01f40453d4e6713a04a8b296096d26acdef868205ba91861512026da0`, HP `b56f5fa17c56c7cc515e56796ed4f2a5c2f36f50097fb70ef2aea79229729a95` | successor vault `9f247260d5d95e625b5fc48dd3bcc712f818ea8b422fe6e845616a2c28bdf3ce`, P0_new $44,755.53, mint 500 cents, created_at 1797311215 (agreed at attestation, for `--successor-created-at`), C = 11,171 sats/side; oracle announced before successor funding; exit set pre-signed and gate-verified before broadcast (joint refund `d0548216f676c373f6317f0b636e68e8963cd62fa7519b57cb0c87913af22637`, locktime 337255, 11,065/side; partials `fb82e102…2a920` / `8980b77a…5715`, 11,060 each); each funding tx spends the confirmed CET payout plus the wallet change (user 11,197+7,271, change back 6,897; HP 10,649+8,571, change back 7,649; 400-sat fee, 210 vB each), broadcast 2026-12-15, both confirmed in block 335239 (block_time 1797311243; 5 confirmations at tip 335243, gated `signet-tx` read); ledger `roll --manual --successor-created-at 1797311215` booked 2026-12-15 inside the successor's 24 h proposal window — old vault SETTLED (trigger `manual`, clock `confirmed-cet`), successor ACTIVE, 500 cents minted, HP top-up 522 sats (11,171 − 10,649) recorded, status re-derivation clean (no mismatch vaults) |
 | Roll-chain second leg | HP net P&L ≈ −$188.19 at 1 sat/vB (quantized; exact-price −$153.85) — canonical $10,000 chain, regtest only | `741abf6e5fdcfab5a32f80cb5bdf0470104faf7bcf78be0e64831f13adad1cf8` | smaller-notional live second leg, labelled manual settle of the successor: fresh samples bootstrap (61 medians, coinbase/kraken/bitstamp), `settlement` TWAP $44,494.81 vs successor P0 $44,755.53 (−0.58%), outcome attestation for CET step 99 (grid $44,531.75, 9,950 bps) under the pre-funding successor announcement; CET built with the external-oracle gate, 212 vB, 212-sat fee from the HP share, user 11,228 sats / HP 10,902 sats paid (gross HP share 11,114; total 22,342 = 2C); broadcast 2026-12-15 inside the 10-minute freshness bound, confirmed in block 335245 (block_time 1797315697, gated `signet-tx` read); ledger `settle --manual` booked against the confirmed CET (trigger `manual`, clock `confirmed-cet`, 2 confirmations at booking) — successor SETTLED, both vaults SETTLED, status re-derivation clean. WP5 live leg complete at smaller notional; canonical chain stays regtest-only |
 
+### 5.1 WP5 acceptance record (2026-12-14/15, smaller notional)
+
+The live leg that actually ran, in sequence. Amounts are Signet test
+satoshis; dollar figures are notional accounting. Txids and splits are
+in the table above; this is the order they happened in and what each
+step proved.
+
+1. **Distribution, block 335210.** Both wallets received 20,000
+   confirmed sats each. This sized everything after it: the canonical
+   vault needs 11,111,111 sats per side, so the live run used a $5
+   mint (500 cents) instead, clearly labelled smaller-notional.
+2. **WP1 test payment, block 335217.** 1,000 sats user → HP, 18,700
+   change, 300-sat fee. Balances after: user 18,700, HP 21,000.
+3. **Propose + announce + pre-sign exits (before any funding
+   broadcast).** Vault `4e07cb6b…8cde09` at P0 $45,333.70 (1-hour
+   TWAP, Coinbase + Kraken + Bitstamp; Binance region-blocked),
+   C = 11,029 sats/side. The oracle announced its event
+   (`satd-oracle/runs/announcement-4e07cb6b….json`) and the whole
+   exit set — all 301 CETs, the joint timeout refund (locktime
+   height 337243), one partial refund per side — was co-signed and
+   gate-verified against the two funding outpoints before funding
+   was broadcast (§5 step 2 order).
+4. **Funding, block 335229.** Both funding transactions confirmed
+   (11,029 sats each to the vault output, 400-sat fee each). The
+   ledger booked them (`fund --mode signet`, outputs verified
+   unspent) and `activate` minted 500 cents (mint fee rounds to
+   0 cents at this notional). Vault ACTIVE.
+5. **Manual roll, block 335239 (sequential variant, §5 step 5a).**
+   Fresh `roll_check` attestation, TWAP $44,755.53 (−1.28% from P0,
+   below the ±30% trigger, labelled manual with `--manual`).
+   Outcome attestation for CET step 97 (grid $44,653.69); CET paid
+   user 11,197 / HP 10,649 sats (212-sat fee from the HP share;
+   total 22,058 = 2C) and confirmed. Successor terms agreed at the
+   attestation moment (`9f247260…df3ce`, P0_new $44,755.53,
+   C = 11,171 sats/side, created_at 1797311215), successor oracle
+   announcement recorded and its exit set pre-signed before
+   successor funding was broadcast; each successor funding
+   transaction spent the confirmed CET payout plus wallet change
+   and confirmed in the same block 335239. `roll --manual
+   --successor-created-at 1797311215` booked it: old vault SETTLED
+   (trigger `manual`, verification clock `confirmed-cet`),
+   successor ACTIVE with 500 cents minted, HP top-up 522 sats
+   (11,171 − 10,649) recorded. The unhedged gap between CET
+   confirmation and successor funding confirmation is part of the
+   record; this was not an atomic roll.
+6. **Second leg, block 335245 (labelled manual settle).** Fresh
+   `settlement` attestation, TWAP $44,494.81 (−0.58% from successor
+   P0); outcome attestation for CET step 99 (grid $44,531.75); CET
+   paid user 11,228 / HP 10,902 sats (gross HP share 11,114,
+   212-sat fee; total 22,342 = 2C) and confirmed. `settle --manual`
+   booked it against the confirmed CET. Both vaults SETTLED, ledger
+   status re-derivation clean.
+
+What this record does **not** show: the canonical $10,000 chain
+(11,111,111 sats per side, the §8 rows and the two-leg roll chain
+with quantized HP net P&L ≈ −$188.19) has run only on regtest
+(`prototype/regtest/rehearse_wp5.py`) and offline. No ±30% trigger
+roll, maturity settle, redeem, refund, or gap default has executed
+on Signet; those paths are unit-tested and regtest-rehearsed only.
+
+#### Verifying each step from repo artifacts
+
+Every claim above is checkable without trusting this file. Chain
+reads go through the gated CLI commands (pinned public Signet API on
+this machine; `--signet-source node` on a synced node), never a
+manual curl:
+
+```bash
+# Wallet readiness / current balances (confirmed unspent sats only)
+python3 prototype/cli/satd.py --signet-source public-api \
+  signet-balance tb1q67kkpw78au6636408pckl7zyw03326t4z9xyx7 \
+                 tb1qenu33gghr3pmh604kdmq9xgmqhczpvmal5d9jr
+
+# WP1 test payment: confirmation AND plain user -> HP payment shape
+python3 prototype/cli/satd.py --signet-source public-api \
+  signet-tx --require-confirmations 1 \
+  --expect-payment tb1q67kkpw78au6636408pckl7zyw03326t4z9xyx7:tb1qenu33gghr3pmh604kdmq9xgmqhczpvmal5d9jr:1000 \
+  6a84bdc18b88b28e4413b23c501fa074c7b2227ba8620bb8bacc80814ee856fe
+
+# Funding pair, roll CET + successor funding, second-leg CET:
+# one gated read per group, txids from the §5 table
+python3 prototype/cli/satd.py --signet-source public-api \
+  signet-tx --require-confirmations 1 <txid> [<txid> ...]
+# each read prints known/confirmed/confirmations, block height/hash/
+# time cross-checked against that block, fee and vsize
+
+# Oracle artifacts committed with the run (announcements,
+# attestations, outcome attestations under prototype/satd-oracle/runs/)
+cd prototype/satd-oracle
+python3 attest.py verify-outcome \
+  --file runs/outcome-4e07cb6b1b3c4390-2026-12-15T050618Z.json \
+  --announcement runs/announcement-4e07cb6b1b3c4390a53258f41e27254e077803f7aca1c6cef8151817a18cde09.json \
+  --p0-cents 4533370
+python3 attest.py verify-outcome \
+  --file runs/outcome-9f247260d5d95e62-2026-12-15T060608Z.json \
+  --announcement runs/announcement-9f247260d5d95e625b5fc48dd3bcc712f818ea8b422fe6e845616a2c28bdf3ce.json \
+  --p0-cents 4475553
+# price attestations: attest.py verify --file runs/<attestation>.json
+#   --oracle-pubkey <pinned key from the announcement> --p0-cents <cents>
+
+# Reference math and the canonical chain (offline / regtest)
+python3 simulate.py
+python3 prototype/regtest/rehearse_wp5.py   # canonical $10,000 chain
+```
+
+The ledger side is verified by re-derivation, not by reading the
+JSON: `python3 prototype/cli/satd.py --ledger <ledger file> status`
+re-derives terms, funding, settlement, and fee records and flags any
+mismatch vault; the run booked clean (no mismatch vaults). The
+vault terms themselves cross-check between the two implementations:
+ledger `propose` and `regtest_cet address signet <p0> <p1>
+--mint-cents <mint> --created-at <created>` must print the identical
+`vault_id`, funding address, and `collateral_sats_per_side` (§5,
+smaller-notional sizing).
+
 ## 6. Known limitations (Phase 1, by design)
 
 - **Single oracle**, not the 5-of-7 FROST threshold set. One signer can
@@ -623,14 +739,16 @@ Once coins exist, in order:
 
 What changes, and exactly which files it touches:
 
-- **Rollup (decision pending — the project owner's: Alpen Strata vs Citrea vs
-  custom BitVM2).** The spec §9 engine replaces the CLI/ledger:
+- **Rollup (decided 2026-12-15, `../DECISIONS.md`: Citrea is the
+  Phase 2 target; reversible by the project owner before
+  deployment).** The spec §9 engine replaces the CLI/ledger:
   `prototype/cli/satd.py` and `prototype/cli/ledger.py` are the files
   Phase 2 retires. The vault code (`prototype/satd-vault/`) and the
   oracle message format do not change.
-- **BULL2 tradable vs internal accounting (decision pending —
-  the project owner's).** Phase 1 treats the HP position as an accounting entry;
-  nothing in this runbook presumes the answer.
+- **BULL2 (decided 2026-12-15, `../DECISIONS.md`: tradable token
+  from the Phase 2 deployment; reversible before deployment).**
+  Phase 1 treats the HP position as an accounting entry and no
+  BULL2 exists yet.
 - **FROST 5-of-7 oracle.** The §5.3 attestation format is already
   threshold-ready; only the signer changes
   (`prototype/satd-oracle/attest.py` key handling and the signing call
@@ -647,8 +765,9 @@ What changes, and exactly which files it touches:
   below about −34% drift/yr). Phase 2 must widen the band, recruit
   reserve-backed HPs, or accept mint pauses in bear years. The Signet
   run cannot test this: its single HP is the team.
-- Phase 2 starts only after the Phase 1 exit criteria
-  (PHASE1_PLAN.md §8) all hold **and** the rollup decision is made.
+- The rollup/BULL2 decisions are recorded (`../DECISIONS.md`); the
+  remaining Phase 1 exit question is criterion 1 at canonical
+  notional (§9 below, PHASE1_PLAN.md §8).
 
 ## 8. Incident notes
 
@@ -666,3 +785,165 @@ What changes, and exactly which files it touches:
   (3-of-4 minimum). Below 3 sources, do not attest.
 - Test keys that ever touch a shared machine are burned for any other
   purpose. They must never hold real value.
+
+### 8.1 Faucet empty or rate-limited
+
+Symptom: `signet-balance --require-sats <collateral + funding fee>`
+refuses, or a faucet request returns nothing / a daily-limit message.
+
+- This is a schedule blocker, not a code failure. Record the
+  faucet's own message and the date; do not silently substitute
+  another network, mainnet coins, or real funds — ever.
+- Size the run to the confirmed balance, never the other way round
+  (§5, smaller-notional sizing): a smaller mint at the live P0 with
+  vectors recomputed is the honest fallback, labelled as such. The
+  2026-12-15 live leg is exactly this case ($5 mint on 20,000
+  sats/wallet).
+- Keep a reserve: do not spend the last sats on test payments before
+  the vault leg is funded; check the arithmetic (collateral +
+  funding fee per side, plus successor collateral if rolling
+  sequentially) before attesting anything.
+- Known faucet constraints from WP1 (WP1_ENVIRONMENT.md §7): web
+  form + captcha, no CLI API, per-request amounts (1,000–10,000
+  sats) orders of magnitude below the canonical 11,111,111
+  sats/side. Accumulating canonical-notional coins is faucet-scale
+  and outside this project's control; say so instead of promising a
+  date.
+
+### 8.2 Transaction stuck or unknown
+
+First distinguish the three states with the gated read — they need
+different responses, and retrying a booking command until it stops
+refusing cannot tell them apart:
+
+```bash
+python3 prototype/cli/satd.py --signet-source public-api \
+  signet-tx --require-confirmations 1 <txid> [<txid> ...]
+```
+
+- **Unknown txid** (refused as unknown): never broadcast, dropped,
+  or the wrong txid. Do not wait. Re-check the txid against the
+  `broadcast --expect-txid` value, then rebroadcast the same raw
+  hex through the gated `broadcast` command if it was never
+  accepted; it reports an already-known tx instead of
+  rebroadcasting.
+- **Known, 0 confirmations**: a mempool wait. The read prints fee
+  and vsize, so check the fee rate against the 1 sat/vB relay floor
+  (§5 step 2); Signet blocks can also simply be slow (the
+  2026-12-15 funding pair sat ~15 minutes at tip 335228). Funding
+  transactions are no-RBF by design — a stuck funding tx cannot be
+  fee-bumped by replacement, and rebuilding it would change the
+  txid and strand the pre-signed exit set. Wait, or abandon the
+  proposal before either side confirms and re-propose at a fresh
+  P0 (the 24 h proposal window judges the funding block's
+  timestamp; a late-confirmed lock exits through the refund path,
+  §5 step 3).
+- **One side confirmed, the other unknown/dropped**: diagnose, do
+  not book. The confirmed side's exit is its pre-signed
+  partial-funding refund (same locktime as the joint refund);
+  booking `fund` against one side only is refused by the ledger
+  and must stay refused.
+- **Reorg** (a confirmed tx loses its confirmation): log both
+  txids and depths here as an incident; do not silently rebroadcast
+  or re-book. Re-verify with `signet-tx` once the chain settles;
+  the ledger's evidence gates re-read the chain, so a booking
+  against a reorged-out CET refuses instead of booking a phantom
+  settlement.
+
+### 8.3 Oracle attestation mismatch
+
+Symptom: `attest.py verify` / `verify-outcome` refuses, the CET
+builder refuses the attestation, or the ledger refuses
+settle/roll/redeem against it.
+
+- Read which check failed; each has a different fix and none is
+  "edit the JSON":
+  - **Stale TWAP window** (ends more than 10 minutes before
+    signing/broadcast): re-sample and re-attest before broadcast.
+    After a CET has confirmed, do **not** re-attest — the confirmed
+    CET books against the attestation it was broadcast under,
+    labelled `confirmed-cet` (§5 step 4). A fresh attestation at a
+    moved price mismatching the confirmed split is the failure this
+    rule exists to prevent.
+  - **Price outside [0.5x, 2.0x] of P0**: no CET exists there; the
+    vault does not settle by CET. Below the floor this is the
+    gap-crash path (WP6 `default` attestation + insurance-fund
+    draw, §4), not a settlement.
+  - **Wrong vault / step / oracle key / nonce**: the outcome
+    attestation is bound to the announcement recorded before
+    funding and to the oracle key pinned at `propose`. An
+    attestation under any other key or nonce is refused at every
+    gate by design — never co-sign or book against an announcement
+    a counterparty hands over unchecked (§5 step 2).
+  - **Below 3 distinct sources, duplicated sources, non-spec TWAP
+    window, sparse samples**: the service refuses to sign and the
+    verifier refuses to accept. Fix the sampling (`attest.py
+    bootstrap` / `sample`), never lower the bar; a missing source
+    (e.g. Binance region-blocked) is logged, not fabricated.
+  - **Second outcome under one announcement**: refused always —
+    the event is burned before the signature is released, because a
+    second outcome under one nonce would leak the oracle secret.
+    If the first outcome was released, that step is the settlement;
+    there is no re-attestation to a different step for that vault.
+- If no valid attestation can be produced at all (oracle down),
+  the vault's exit is the co-signed joint refund at maturity +
+  7 days, booked with `cancel --refund-txid <txid>` (§4). That is
+  slow by design; it is not a reason to accept a mismatched
+  attestation.
+
+### 8.4 CET not spendable
+
+Symptom: the completed CET is refused by the builder gate, by
+`broadcast`, or by the network, or a neighbouring step's CET will
+not adapt.
+
+- **Neighbouring step / wrong attestation**: expected behaviour,
+  not a bug. Only the attested step's outcome point adapts its CET;
+  a neighbouring step's attestation and the oracle's long-term
+  secret adapt nothing (regtest negative control:
+  `testmempoolaccept` rejects with an invalid Schnorr signature).
+  Rebuild with `regtest_cet cet … --oracle-xonly …
+  --oracle-nonce-xonly … --attestation …` for the attested step
+  (§5 step 4); the builder verifies the attestation over this
+  vault/step outcome message before signing.
+- **Zero fee or dust output**: the completion gate refuses a CET
+  that would not relay as built. Agree a fee at or above the
+  1 sat/vB floor for the signed size (212 sats for the two-input
+  CET) and rebuild; the fee waterfall (HP share first, dust HP
+  remainder folded into the fee, remainder from the user share at
+  the floor) is spec §4.2 — do not hand-adjust outputs, the ledger
+  evidence check requires the implied fee to reproduce the
+  observed outputs exactly.
+- **Inputs already spent** (funding outpoints consumed by a refund
+  or a conflicting spend): the CET can never confirm. Do not book
+  settlement; the ledger refuses CET evidence that does not spend
+  exactly the two funding outpoints. Diagnose what spent them
+  (`signet-tx` on the funding txids, then the spender) and record
+  it as an incident.
+- **CET confirmed but booking refuses**: check the attestation
+  type against the trigger (a manual roll takes `roll_check` or
+  `settlement`; maturity settle needs a `maturity` attestation),
+  the `--successor-created-at` epoch on a roll, and the 24 h
+  proposal window judged by block timestamps (§5 steps 3–5). The
+  2026-12-15 manual-roll booking exposed exactly this class of
+  gate bug; the fix was in the gate, pinned by a test — never a
+  hand-edit of the ledger.
+
+## 9. Phase 1 exit-criteria checklist
+
+Criteria are PHASE1_PLAN.md §8 (from spec §10). Verdicts are as of
+2026-12-15, after the WP5 live leg; each names its evidence. A
+criterion is marked met only where the evidence is in the repo.
+
+| # | Criterion | Verdict | Evidence |
+|---|---|---|---|
+| 1 | Full mint → settle → roll cycle on Signet, CLI-driven, §8 test vectors reproduced on-chain within 1 satoshi | **Partially met** | Mint → manual roll → settle executed on Signet (blocks 335229/335239/335245, both vaults SETTLED, §5.1) with on-chain splits matching the CET grid exactly — but at a $5 mint with manual labels. The canonical $10,000 §8 rows are reproduced within 1 satoshi offline (`simulate.py`, §2 table) and on regtest (`prototype/regtest/rehearse_wp5.py`), not on Signet. Literal closure needs 11,111,111 sats/side of Signet coins (faucet-scale, §8.1), or the project owner's acceptance that the smaller-notional leg satisfies the criterion's intent — recorded as his call in PHASE1_PLAN.md WP7/§8, not decided here |
+| 2 | Insurance-fund draw demonstrated on a simulated gap crash, fund payment and haircut recorded | **Met** | WP6 (§4): $42,750 → fund pays 1,166,667 sats, remainder 3,136 sats, `haircut_bps` 2, vault `DEFAULTED`; $40,000 / $30,000 rows 645 / 2,984 bps; guards tested (settlement attestation cannot default, tampered attestation rejected, state unchanged on rejection) |
+| 3 | RUNBOOK.md lets an independent builder repeat the acceptance run | **Met** | This file: prerequisites and environment check (§1), suite commands with expected results (§2), oracle procedure (§3), deterministic offline walkthrough (§4), Signet procedure with the actual txids/splits and verification commands (§5–§5.1), failure/recovery (§8), limitations and handover (§6–§7) |
+| 4 | No real BTC moved; no mainnet transaction; no token created | **Met** | Signet test coins only at every step (§5.1 record); local ledger accounting only, holds no BTC (§6); BULL2 exists only as a Phase 2 decision (`../DECISIONS.md`) |
+| 5 | All code and docs in the repo, tests pass, batch ready for review; Phase 2 only after criteria met and rollup decision made | **Met, with criterion 1's caveat** | Test suites and counts in §2 (re-verify before relying on them); rollup/BULL2 decisions recorded in `../DECISIONS.md` (Citrea target, BULL2 tradable from Phase 2 deployment). Phase 2 prototyping has begun locally (threshold oracle, PHASE1_PLAN.md §8 update) — nothing deployed, no token, no real funds; the canonical-notional Signet leg remains the open Phase 1 item |
+
+Remaining Phase 1 gap, stated plainly: criterion 1 at canonical
+notional. Everything else in WP1–WP7 is done and evidenced above;
+closing the gap needs faucet-scale Signet coins or the project
+owner's recorded acceptance of the smaller-notional leg.

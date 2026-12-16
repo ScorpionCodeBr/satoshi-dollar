@@ -1,5 +1,14 @@
 # Signet — Levantamento do Ambiente (SATD / SFD / Satoshi Mirror)
 
+> **Update 2026-12-15 (American English; the survey below is the
+> dated 2026-12-09/10 field log, kept as history):** the faucet
+> blocker is resolved — 20,000 confirmed Signet sats per wallet
+> (block 335210), WP1 test payment confirmed (block 335217), and
+> the WP5 live leg completed at smaller notional (blocks
+> 335229/335239/335245, both vaults SETTLED). Current record:
+> `RUNBOOK.md` §5–§5.1, `WP1_ENVIRONMENT.md` update note, and
+> `../PHASE1_PLAN.md` §8.
+
 **Data:** 2026-12-09/10 (UTC-3, noite de 09/12 → madrugada de 10/12)
 **Escopo:** WP1 do `PHASE1_PLAN.md` (SATD) — ambiente Signet compartilhado pelos
 protótipos SATD, SFD e Satoshi Mirror. Trabalho só local. Nada foi subido ao

@@ -1,40 +1,45 @@
 # Phase 1 Implementation Plan — DLC Prototype on Signet (SATD)
 
-**Status:** Plan v0.1 — WP1 environment green (tools installed, node running
-at block 0, all six wallets loaded; faucet coins still the blocker), WP2
-steps 1–4 done (vault terms, CET grid, MuSig2 aggregation, adaptor-signature
-prototype, and the hand-rolled CET builder with the real BIP-341 sighash —
-31 Rust tests, clippy clean; outcome-bound adaptor points corrected
-2026-12-13, 42 Rust tests — see WP2), WP3 done 2026-12-11 (single-oracle attestation
-service, Python stdlib only, 25 tests: live 1-hour TWAP $46,620.23 attested
-and verified, §8 staleness vectors reproduce exactly — crash-hour TWAP
-$76,500, implied payout $8,235.29; Binance region-blocked, attestation
-stands on Coinbase + Kraken + Bitstamp), WP4 done 2026-12-11 (CLI +
-local ledger, Python stdlib only, 15 tests: the spec §2 state machine
-with no other transitions, nearest-CET settlement reproducing the five
-§8 rows exactly, roll top-up/withdrawal in satoshis with the fail-closed
-path, mint/redeem/stability fee accounting with the insurance-fund
-shares, and no roll fee charged — open question 11.7 stays undecided).
-The lifecycle is exercised in a clearly labelled offline-fixture mode;
-the funding transaction from real Signet UTXOs still needs faucet coins,
-so WP5 (the on-chain acceptance run) is next once coins arrive. WP6
-(gap-crash demo on the ledger) is done 2026-12-11 — see WP6 below; WP7
-(runbook) is drafted 2026-12-11 (`prototype/RUNBOOK.md`) for everything
-except the WP5 txids. WP5 started 2026-12-14/15: both wallets hold
-20,000 confirmed Signet sats each (distribution block 335210) and
-the WP1 test payment confirmed in block 335217; the vault leg
-runs at a smaller notional sized to those balances ($5 mint at
-P0 $45,333.70, C = 11,029 sats/side), both funding transactions
-confirmed in block 335229, the ledger booked them and activated
-the vault (500 cents minted, mint fee rounds to 0 at this
-notional), with the CET to be built under the real oracle's
-announcement/attestation (`regtest_cet cet
---oracle-xonly/--oracle-nonce-xonly/--attestation`, 2026-12-15);
-the manual roll (CET confirmed block 335239, successor ACTIVE)
-and the second-leg manual settle of the successor (CET
-confirmed block 335245, both vaults SETTLED) followed the same
-day, completing the WP5 live leg at smaller notional. Signet
-test coins only; no token, no real funds.
+**Status (2026-12-15): WP1–WP7 done at smaller notional; exit
+criterion 1 partially met (see §8).** WP1 environment green (tools
+installed; local node at block 0, 0 peers — structural egress block,
+chain reads/broadcast through the pinned public Signet API) and its
+acceptance met on Signet: distribution of 20,000 confirmed sats per
+wallet in block 335210, WP1 test payment confirmed in block 335217.
+WP2 done (vault terms, 301-CET grid, MuSig2 aggregation,
+outcome-bound adaptor signatures, hand-rolled two-input CET builder
+with the real BIP-341 sighash, refund/partial-refund exits,
+whole-grid pre-signing gates — see WP2). WP3 done 2026-12-11
+(single-oracle attestation service, Python stdlib only: live 1-hour
+TWAP $46,620.23 attested and verified, §8 staleness vectors
+reproduce exactly — crash-hour TWAP $76,500, implied payout
+$8,235.29; Binance region-blocked, attestations stand on Coinbase +
+Kraken + Bitstamp), later joined to the outcome-announcement flow
+(2026-12-13). WP4 done 2026-12-11 (CLI + local ledger, Python
+stdlib only: the spec §2 state machine with no other transitions,
+nearest-CET settlement reproducing the five §8 rows exactly, roll
+top-up/withdrawal in satoshis with the fail-closed path,
+mint/redeem/stability fee accounting with the insurance-fund
+shares, and no roll fee charged — open question 11.7 stays
+undecided). WP5 live leg complete 2026-12-15 at a smaller notional
+sized to the faucet balances ($5 mint at P0 $45,333.70,
+C = 11,029 sats/side): both funding transactions confirmed in
+block 335229, ledger booked them and activated the vault (500 cents
+minted, mint fee rounds to 0 at this notional), manual roll
+confirmed in block 335239 (successor ACTIVE), second-leg manual
+settle confirmed in block 335245 — both vaults SETTLED, ledger
+status re-derivation clean (acceptance record: `prototype/RUNBOOK.md`
+§5–§5.1). WP6 (gap-crash demo on the ledger) done 2026-12-11. WP7
+(runbook) complete at the smaller notional, including failure/
+recovery procedures and the exit-criteria checklist
+(`prototype/RUNBOOK.md` §8–§9). What remains open is exit
+criterion 1 at canonical notional: the $10,000 §8 chain
+(11,111,111 sats/side) is regtest-rehearsed only, and closing it
+literally needs faucet-scale Signet coins or the project owner's
+acceptance of the smaller-notional leg (§8). Rollup/BULL2 decisions
+are recorded in DECISIONS.md (Citrea target; BULL2 tradable from
+the Phase 2 deployment). Signet test coins only; no token, no real
+funds.
 **Companion docs:** [WHITEPAPER.md](WHITEPAPER.md) (design), [DLC_ORACLE_SPEC.md](DLC_ORACLE_SPEC.md) (interfaces, Phase 1 subset in §10), [simulate.py](simulate.py) (verified math).
 **Language:** American English.
 
@@ -2274,8 +2279,9 @@ Signet run that needs faucet-scale test coins.
 **Phase 2 update 2026-12-15.** The rollup/BULL2 decisions are
 recorded in DECISIONS.md (Citrea target, BULL2 tradable from the
 Phase 2 deployment; both reversible by the owner before deployment).
-The threshold-oracle slice is prototyped locally (emulated
-in-memory channels only, no real network deployment):
+The threshold-oracle slice is prototyped locally (authenticated
+channels, now also carried over loopback-proven TCP framing; no
+production network deployment):
 tier policy (`prototype/keeper/threshold_policy.py`, normal 5-of-7 /
 stress 6-of-7 / fallback 4-of-7, each tier its own FROST group key),
 FROST signing and per-tier DKG (`prototype/frost/frost.py`,
@@ -2344,7 +2350,17 @@ burn store), partials are verified on receipt with identifiable
 abort, identical re-release and conflicting-outcome refusal hold
 per participant, and the outcome is byte-identical to the
 in-process signer's for the same announcement, evidence, and
-nonce pairs).
+nonce pairs), and a real TCP socket transport for those channels
+(`prototype/frost/socket_transport.py`: 4-byte length-prefixed
+framing with a strict maximum frame size refused from the prefix
+alone, exact reads/writes over partial/coalesced segments,
+whole-frame deadlines, fail-closed teardown on EOF/truncation/
+oversized length/timeout, no plaintext fallback, sender identity
+still handshake-derived; loopback-proven including a full normal
+5-of-7 signing session over sockets and a byte-flipping/replaying
+proxy, with the DKG/evidence/outcome adapters composing through
+the same connection wrapping but not yet driven over sockets in
+tests).
 Spec: DLC_ORACLE_SPEC.md §5.1/§5.3. Honest limits
 recorded there and in `prototype/frost/README.md`: designated-set
 outcome liveness (only the announced `t` signers can sign a tier's
@@ -2353,9 +2369,11 @@ outcome), durable outcome burns only via the opt-in burn store
 in-memory otherwise) and in-memory session state, outcome policy
 inputs carried by the signing request (a deployment participant
 must check them against its own authoritative state), authenticated transport
-only over an emulated in-memory relay — no real network deployment
-(no sockets/TLS/Noise), identity-key provisioning/rotation/revocation
-is deployment work (the coordinators are single
+over loopback-proven TCP framing but no production network
+deployment (no TLS/Noise, retransmission, reconnection, or
+junk-frame rate limiting beyond the frame-size cap and deadlines;
+custom unaudited composition), identity-key
+provisioning/rotation/revocation is deployment work (the coordinators are single
 points for liveness, not safety — they cannot forge, substitute
 a partial/outcome, or decrypt, but can stall or censor a session;
 a false bad-share claim in the

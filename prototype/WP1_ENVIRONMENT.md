@@ -1,5 +1,14 @@
 # WP1 Environment — Signet preparation (PHASE1_PLAN.md WP1)
 
+> **Update 2026-12-15:** the faucet blocker below is resolved.
+> Distribution of 20,000 confirmed Signet sats per wallet confirmed
+> in block 335210 and the WP1 test payment confirmed in block
+> 335217, so WP1 acceptance is met; the WP5 live leg then ran to
+> completion at smaller notional (blocks 335229/335239/335245, both
+> vaults SETTLED). Current record: `RUNBOOK.md` §5–§5.1 and
+> `../PHASE1_PLAN.md` §8. The rest of this file is the dated
+> 2026-12-10 environment record and is kept as history.
+
 **Status:** Tools installed, check GREEN. Node running but **not syncing**
 (block 0, 0 peers — structural egress block, §5). Wallets created.
 Faucet coins **not yet obtained** — needs a browser (captcha); see §7.
