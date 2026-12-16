@@ -3,10 +3,10 @@
 ``dkg.py`` runs the distributed key generation math with round
 messages as in-process data structures. This module adds the session
 layer between machines, without choosing a network protocol: a
-strict canonical wire format for the five DKG session messages
+strict canonical wire format for the six DKG session messages
 (round 1 commitment broadcast, the coordinator's round 1 transcript,
-the round 2 encrypted share, and the complaint-round complaint and
-dealer-reveal broadcasts), a ``DkgCoordinator`` state machine
+the round 2 encrypted share, the complaint-round complaint and
+dealer-reveal broadcasts, and the verdict-digest broadcast), a ``DkgCoordinator`` state machine
 that collects round 1 broadcasts and routes round 2 share
 ciphertexts for one tier DKG (normal 5-of-7, stress 6-of-7, fallback
 4-of-7; spec ``DLC_ORACLE_SPEC.md`` section 5.1), and a
@@ -77,7 +77,9 @@ Abort versus reject policy (deliberate; see also the tests):
   at the recipient endpoint, and a malformed, duplicate, self-,
   unknown-participant, misbound (wrong commitments digest), or
   late (complaint round already closed, endpoint finalized)
-  complaint. Unauthenticated or misbound junk must
+  complaint, and a malformed, misbound, unknown-participant,
+  self-, or late (before the transcript, after finalization)
+  verdict digest. Unauthenticated or misbound junk must
   never be able to abort (denial-of-service) an honest session, and
   none of these prove misbehavior by a participant *in this
   session*.
@@ -95,7 +97,9 @@ Abort versus reject policy (deliberate; see also the tests):
   complaint round closes (judged by ``dkg.ComplaintSession``
   against the dealer's own round 1 commitments, at the coordinator
   and independently at every endpoint that receives the
-  broadcasts). These are attributable misbehavior, and continuing
+  broadcasts), and a participant equivocating on its verdict
+  digest (a second, different digest in the same session). These
+  are attributable misbehavior, and continuing
   could only produce a group key some participants never agreed to,
   or none. One abort names nobody: a complaint that would exceed a
   reveal cap (threshold-2 per dealer, n-2 per recipient, slots
@@ -105,7 +109,8 @@ Abort versus reject policy (deliberate; see also the tests):
   final share; griefing complaints up to the cap therefore force a
   restart, which is the honest price of evidence-carrying reveals.
 - Exact duplicates of an accepted round 1 commitment, share,
-  complaint, or reveal are idempotent (transport retransmission),
+  complaint, reveal, or verdict digest are idempotent (transport
+  retransmission),
   including after completion, where they return the already-issued
   transcript or delivery. A conflicting duplicate after completion
   is rejected without changing the completed state: routed shares
@@ -130,9 +135,33 @@ sender-to-every-participant (in ``auth_transport.py``, over the
 peer channels, with a copy to the coordinator): a coordinator
 relaying them could forge the claimed complainant/dealer, so it is
 never the attribution authority. Finalization refuses while a
-complaint is pending and closes a clean complaint round itself;
-``close_complaint_round`` (or the coordinator deadline) is how an
-absent reveal becomes an identifiable abort naming the dealer.
+complaint is pending; ``close_complaint_round`` (or the
+coordinator deadline) is how an absent reveal becomes an
+identifiable abort naming the dealer.
+
+Verdict-digest agreement before finalization: once an endpoint
+holds every share (a valid reveal filling its slot), no share it
+holds is Feldman-invalid, and no complaint is pending in its
+view, it closes its complaint round and broadcasts a verdict
+digest binding the session identity, the commitments digest over
+the round 1 set, and its core adjudication digest
+(``dkg.ComplaintSession.verdict_digest``: complaints filed,
+reveals, verdicts, cap/abort outcome). The digest travels
+sender-to-every-participant with a coordinator copy, never
+relayed, exactly like the complaint broadcasts. Finalization
+refuses -- without burning the endpoint -- until the endpoint's
+own digest is produced and a digest from every other participant
+has arrived, and aborts fail-closed naming nobody (the
+disagreeing participants are listed, not blamed: selective
+delivery can make an honest participant the disagreeing one)
+when any received digest differs from its own. A complaint or
+reveal delivered to only some participants therefore blocks
+everyone instead of splitting verdicts: the participants who saw
+it digest a different transcript, and a participant who never
+saw it cannot finalize over their disagreement. An equivocating
+second digest aborts naming its sender. No verdict is trusted
+from the coordinator: its digest copies are the session record,
+and each endpoint compares peer digests against its own.
 
 The coordinator is a single point for liveness, not for safety: it
 holds only public round 1 data and share hashes, so it cannot
@@ -164,18 +193,20 @@ originally sent privately: a dealer that first withheld or
 corrupted a share and then reveals the correct one is
 indistinguishable from a false complainant without signed round 2
 evidence, and the complaint is recorded as not upheld either way.
-Broadcast delivery is still the transport's job: a complainant or
-dealer that broadcasts to only some participants (or a relay that
-selectively drops broadcasts) can split views -- participants who
-never saw a complaint can finalize while the complainant cannot,
-and a dealer never shown the complaint against it is named by
-endpoints that close the round without its reveal. All-participant
-verdict-digest agreement before finalization, as
-``reshare_transport.py`` does for resharing, is the named next
-slice; until then the coordinator copy of each broadcast is the
-operator-visible record that a complaint exists. There is likewise
-no dropout recovery: a participant that goes offline mid-session
-stalls the DKG to its deadline, and recovery is a fresh session.
+Broadcast delivery is still the transport's job, but selective
+delivery can no longer split the outcome: verdict-digest
+agreement (above) means a complaint or reveal seen by only some
+participants makes digests disagree (or a digest never arrive)
+and nobody finalizes. Agreement proves every participant judged
+the same adjudication transcript, not what any dealer sent
+privately, and it is all-participant: a participant withholding
+its verdict digest -- or going offline before producing one --
+blocks finalization for everyone, so griefing or dropout forces
+an abort/restart with fresh polynomials; that is the price of
+transcript agreement without a bulletin board, exactly as in
+``reshare_transport.py``. There is likewise no dropout recovery:
+a participant that goes offline mid-session stalls the DKG to
+its deadline, and recovery is a fresh session.
 The share
 encryption is a custom unaudited composition (above), the
 pure-Python affine arithmetic is neither constant-time nor fast,
@@ -221,6 +252,8 @@ __all__ = [
     "encode_round2_share",
     "encode_complaint",
     "encode_reveal",
+    "encode_verdict_digest",
+    "verdict_digest",
     "commitments_digest",
     "participant_set_digest",
     "transcript_digest",
@@ -250,12 +283,14 @@ _TYPE_TRANSCRIPT = "round1_transcript"
 _TYPE_SHARE = "round2_share"
 _TYPE_COMPLAINT = "complaint"
 _TYPE_REVEAL = "reveal"
+_TYPE_VERDICT = "verdict_digest"
 
 _PARTICIPANT_IDS = tuple(range(1, frost.ORACLE_COUNT + 1))
 
 _SET_DIGEST_TAG = b"SATD-FROST-DKG/participant-set-v1"
 _TRANSCRIPT_TAG = b"SATD-FROST-DKG/transcript-v1"
 _COMMITMENTS_TAG = b"SATD-FROST-DKG/commitments-v1"
+_VERDICT_TAG = b"SATD-FROST-DKG/verdict-digest-v1"
 _SHARE_KDF_TAG = b"SATD-FROST-DKG/share-encryption-v1"
 _SHARE_KEYSTREAM_TAG = b"SATD-FROST-DKG/share-keystream-v1"
 _SHARE_MAC_TAG = b"SATD-FROST-DKG/share-mac-v1"
@@ -450,6 +485,7 @@ _FIELDS_BY_TYPE = {
     _TYPE_TRANSCRIPT: _COMMON_FIELDS,
     _TYPE_COMPLAINT: _COMMON_FIELDS | {"sender_id"},
     _TYPE_REVEAL: _COMMON_FIELDS | {"sender_id"},
+    _TYPE_VERDICT: _COMMON_FIELDS | {"sender_id"},
 }
 
 _PAYLOAD_FIELDS_BY_TYPE = {
@@ -458,6 +494,7 @@ _PAYLOAD_FIELDS_BY_TYPE = {
     _TYPE_TRANSCRIPT: {"entries", "transcript_digest"},
     _TYPE_COMPLAINT: {"dealer_id", "commitments_digest"},
     _TYPE_REVEAL: {"complainant_id", "revealed_share", "commitments_digest"},
+    _TYPE_VERDICT: {"commitments_digest", "verdict_digest"},
 }
 
 
@@ -592,6 +629,9 @@ def _validate_message(message):
         _check_participant_id(payload["complainant_id"], "complainant_id")
         _check_hex(payload["revealed_share"], 32, "revealed_share")
         _check_hex(payload["commitments_digest"], 32, "commitments_digest")
+    elif message_type == _TYPE_VERDICT:
+        _check_hex(payload["commitments_digest"], 32, "commitments_digest")
+        _check_hex(payload["verdict_digest"], 32, "verdict_digest")
     return message
 
 
@@ -930,6 +970,68 @@ def encode_reveal(
     return encode_message(message)
 
 
+def verdict_digest(
+    session_id, tier, set_digest, commitments_digest_value,
+    adjudication_digest,
+):
+    """Domain-separated SHA-256 binding a verdict to this session.
+
+    ``adjudication_digest`` is the core
+    ``dkg.ComplaintSession.verdict_digest`` over the round 1
+    commitments and the adjudication transcript (complaints
+    filed, reveals, verdicts, cap/abort outcome). Wrapping it
+    with the session id, tier, threshold, participant count,
+    participant-set digest, and commitments digest means a
+    verdict digest from one session -- or judged against a
+    different round 1 set -- can never be presented as agreement
+    in another. Two participants with the same verdict digest
+    judged the same broadcasts against the same commitments in
+    the same session; agreement proves that shared transcript
+    view, not what any dealer sent privately.
+    """
+    _base_message(_TYPE_VERDICT, session_id, tier, set_digest)
+    _check_digest_arg(commitments_digest_value, "commitments_digest")
+    _check_digest_arg(adjudication_digest, "adjudication_digest")
+    hasher = hashlib.sha256()
+    hasher.update(_VERDICT_TAG)
+    hasher.update(b"\x00")
+    hasher.update(session_id)
+    hasher.update(tier.encode("ascii"))
+    hasher.update(b"\x00")
+    hasher.update(frost.TIER_THRESHOLDS[tier].to_bytes(4, "big"))
+    hasher.update(frost.ORACLE_COUNT.to_bytes(4, "big"))
+    hasher.update(set_digest)
+    hasher.update(commitments_digest_value)
+    hasher.update(adjudication_digest)
+    return hasher.digest()
+
+
+def encode_verdict_digest(
+    session_id, tier, set_digest, commitments_digest_value,
+    verdict_digest_value, sender_id,
+):
+    """Wire bytes for one verdict-digest broadcast (sender = owner).
+
+    Low-level codec entry point: an honest endpoint produces its
+    digest through ``DkgParticipantEndpoint.verdict_digest_wire``,
+    which refuses until every share is in, none is
+    Feldman-invalid, and no complaint is pending in its view.
+    The payload binds the commitments digest and carries the
+    verdict digest; it contains no secret -- the revealed shares
+    inside the adjudication transcript were already public
+    evidence, and only their hash travels here.
+    """
+    _check_digest_arg(commitments_digest_value, "commitments_digest")
+    _check_digest_arg(verdict_digest_value, "verdict_digest")
+    message = _base_message(_TYPE_VERDICT, session_id, tier, set_digest)
+    message["sender_id"] = sender_id
+    message["payload"] = {
+        "commitments_digest": commitments_digest_value.hex(),
+        "verdict_digest": verdict_digest_value.hex(),
+    }
+    return encode_message(message)
+
+
 # ---------------------------------------------------------------------------
 # Round 2 share encryption (prototype custom composition, unaudited).
 #
@@ -1168,7 +1270,12 @@ class DkgCoordinator:
     True for a newly recorded broadcast, False for an exact
     retransmission; the broadcast itself travels participant to
     participant (the coordinator copy is the session record, never
-    the attribution authority). Rejections raise
+    the attribution authority). ``receive_verdict_digest`` records
+    each participant's verdict-digest copy the same way (True
+    newly recorded, False exact retransmission, equivocation
+    aborting naming the sender); the coordinator never judges
+    agreement -- endpoints compare digests against their own, and
+    no verdict is trusted from the coordinator. Rejections raise
     ``MessageRejected`` (or ``WireError``) with the session
     undisturbed; attributable misbehavior raises ``SessionAborted``
     naming the participant and moves the session to ``aborted``.
@@ -1201,6 +1308,8 @@ class DkgCoordinator:
         self._complaint_session = None
         self._complaint_wires = {}  # (dealer_id, complainant_id) -> wire
         self._reveal_wires = {}  # (dealer_id, complainant_id) -> wire
+        self._verdict_wires = {}  # participant_id -> wire
+        self._verdict_digests = {}  # participant_id -> digest bytes
         self._culprit_participant_id = None
         self._failure_reason = None
         self._missing_at_expiry = ()
@@ -1274,6 +1383,24 @@ class DkgCoordinator:
         return (
             self._complaint_session is not None
             and self._complaint_session.is_closed
+        )
+
+    @property
+    def verdict_digests(self):
+        """Copy of {participant_id: verdict digest} copies recorded.
+
+        The session record only: agreement is judged by each
+        endpoint against its own digest, never trusted from here.
+        """
+        return dict(self._verdict_digests)
+
+    @property
+    def missing_verdict_digests(self):
+        """Participants whose verdict-digest copy is not recorded."""
+        return tuple(
+            participant_id
+            for participant_id in _PARTICIPANT_IDS
+            if participant_id not in self._verdict_digests
         )
 
     @property
@@ -1452,6 +1579,10 @@ class DkgCoordinator:
             return self.receive_complaint(authenticated_sender_id, wire)
         if message["type"] == _TYPE_REVEAL:
             return self.receive_reveal(authenticated_sender_id, wire)
+        if message["type"] == _TYPE_VERDICT:
+            return self.receive_verdict_digest(
+                authenticated_sender_id, wire
+            )
         raise MessageRejected(
             f"coordinator does not accept {message['type']} messages"
         )
@@ -1743,6 +1874,62 @@ class DkgCoordinator:
         except DkgAbortError as exc:
             self._abort_naming(exc.participant_id, _abort_detail(exc))
 
+    def receive_verdict_digest(self, authenticated_sender_id, wire):
+        """Record one participant's verdict-digest broadcast copy.
+
+        The sender is the authenticated participant; the payload
+        binds the commitments digest and carries its verdict
+        digest over the adjudication transcript it judged.
+        Returns True when newly recorded, False for an exact
+        retransmission. Malformed, misbound, unknown-sender, and
+        late (before the transcript, after the deadline) copies
+        are rejected with the session undisturbed; a second,
+        different digest from the same authenticated participant
+        is equivocation and aborts the session naming it. Whether
+        the recorded digests agree is not judged here -- each
+        endpoint compares them against its own digest before
+        finalizing, and no verdict is trusted from the
+        coordinator, whose own view selective delivery could
+        equally have split.
+        """
+        message = decode_message(wire)
+        if message["type"] != _TYPE_VERDICT:
+            raise MessageRejected("expected a verdict_digest message")
+        self._check_live()
+        self._check_binding(message)
+        if self._complaint_session is None:
+            raise MessageRejected(
+                "verdict digests open with the round 1 transcript; "
+                f"session is {self._state}"
+            )
+        if message["payload"]["commitments_digest"] != (
+            self._commitments_digest.hex()
+        ):
+            raise MessageRejected(
+                "verdict digest binds a different commitments digest "
+                "(judged against a different round 1 transcript)"
+            )
+        if self._clock() >= self._deadline:
+            raise MessageRejected(
+                "session deadline passed; late verdict digest refused"
+            )
+        self._check_sender(authenticated_sender_id, message)
+        sender_id = message["sender_id"]
+        existing = self._verdict_wires.get(sender_id)
+        if existing is not None:
+            if existing == bytes(wire):
+                return False
+            self._abort_naming(
+                sender_id,
+                "equivocated: second, different verdict digest in "
+                "the same session",
+            )
+        self._verdict_wires[sender_id] = bytes(wire)
+        self._verdict_digests[sender_id] = bytes.fromhex(
+            message["payload"]["verdict_digest"]
+        )
+        return True
+
 
 # ---------------------------------------------------------------------------
 # Participant endpoint.
@@ -1776,7 +1963,11 @@ class DkgParticipantEndpoint:
     ``receive_reveal`` adjudication through this endpoint's own
     ``dkg.ComplaintSession`` over the accepted transcript) resolves
     a bad or missing share from public evidence before
-    finalization; ``finalize`` runs the ``dkg`` finalize path
+    finalization; ``verdict_digest_wire`` then broadcasts this
+    endpoint's digest of the adjudication transcript it judged
+    and ``receive_verdict_digest`` records every peer's, so
+    ``finalize`` proceeds only on all-participant agreement;
+    ``finalize`` runs the ``dkg`` finalize path
     (Feldman verification of every share against the transcript)
     and returns ``(Share, GroupPublic)``. One endpoint is one
     session: after finalize or abort it is burned, and recovery is
@@ -1838,6 +2029,10 @@ class DkgParticipantEndpoint:
         self._complaint_wires = {}  # (dealer_id, complainant_id) -> wire
         self._reveal_wires = {}  # (dealer_id, complainant_id) -> wire
         self._revealed_senders = set()  # dealers whose reveal filled my slot
+        self._own_verdict_digest = None
+        self._verdict_digest_wire = None
+        self._verdict_wires = {}  # participant_id -> wire
+        self._verdict_digests = {}  # participant_id -> digest bytes
         self._finalized = False
         self._aborted_reason = None
         self._culprit_participant_id = None
@@ -1959,6 +2154,26 @@ class DkgParticipantEndpoint:
         return (
             self._complaint_session is not None
             and self._complaint_session.is_closed
+        )
+
+    @property
+    def verdict_digest(self):
+        """This endpoint's own verdict digest, once produced."""
+        return self._own_verdict_digest
+
+    @property
+    def received_verdict_digests(self):
+        """Copy of {participant_id: verdict digest} from peers."""
+        return dict(self._verdict_digests)
+
+    @property
+    def missing_verdict_digest_senders(self):
+        """Peers whose verdict digest has not arrived yet."""
+        return tuple(
+            participant_id
+            for participant_id in _PARTICIPANT_IDS
+            if participant_id != self._participant_id
+            and participant_id not in self._verdict_digests
         )
 
     # -- internal guards ----------------------------------------------------
@@ -2524,23 +2739,163 @@ class DkgParticipantEndpoint:
         except DkgAbortError as exc:
             self._abort_naming(exc.participant_id, _abort_detail(exc))
 
+    # -- verdict-digest agreement ---------------------------------------------
+
+    def verdict_digest_wire(self):
+        """Verdict-digest broadcast wire bytes for this endpoint (cached).
+
+        Produced only when this endpoint is ready to finalize but
+        for agreement: transcript accepted, one share per sender
+        (a valid dealer reveal filling its slot), no received
+        share Feldman-invalid -- a bad share is complained about
+        first, never digested over -- and no complaint pending in
+        this endpoint's view. Producing the digest closes this
+        endpoint's complaint round, so its adjudication transcript
+        is frozen exactly as digested; a complaint or reveal
+        arriving afterwards is late and refused, and if peers saw
+        it their digests disagree and nobody finalizes.
+        Retransmission returns the identical bytes.
+        """
+        if self._verdict_digest_wire is not None:
+            return self._verdict_digest_wire
+        self._check_not_aborted()
+        if self._finalized:
+            raise MessageRejected(
+                "endpoint already finalized; start a fresh DKG session"
+            )
+        if self._complaint_session is None:
+            raise MessageRejected(
+                "accept the round 1 transcript before producing a "
+                "verdict digest"
+            )
+        pending = self._complaint_session.pending_complaints
+        if pending:
+            raise MessageRejected(
+                f"complaints still awaiting a dealer reveal: "
+                f"{list(pending)}; a verdict digest is produced only "
+                "over a resolved adjudication transcript"
+            )
+        missing = self.missing_share_senders
+        if missing:
+            raise MessageRejected(
+                f"missing shares from participants {list(missing)}; "
+                "a verdict digest over a partial round could agree "
+                "with a subgroup the missing share would split"
+            )
+        invalid = self.invalid_share_senders
+        if invalid:
+            raise MessageRejected(
+                f"Feldman-invalid shares from participants "
+                f"{list(invalid)}; complain against the dealer "
+                "before producing a verdict digest"
+            )
+        self._complaint_session.close()
+        self._own_verdict_digest = verdict_digest(
+            self._session_id, self._tier, self._set_digest,
+            self._commitments_digest,
+            self._complaint_session.verdict_digest(),
+        )
+        self._verdict_digest_wire = encode_verdict_digest(
+            self._session_id, self._tier, self._set_digest,
+            self._commitments_digest, self._own_verdict_digest,
+            self._participant_id,
+        )
+        return self._verdict_digest_wire
+
+    def receive_verdict_digest(self, authenticated_sender_id, wire):
+        """Record one peer's verdict-digest broadcast.
+
+        Returns True when newly recorded, False for an exact
+        retransmission. Malformed, misbound, unknown-sender,
+        self-, and late (before the transcript, after
+        finalization) digests are rejected with the endpoint
+        undisturbed; a second, different digest from the same
+        authenticated participant is equivocation and aborts the
+        endpoint naming it. A digest that merely disagrees with
+        this endpoint's own is stored, not judged here: the
+        disagreement may still resolve while this endpoint's own
+        transcript is open, and ``finalize`` aborts fail-closed
+        on it once both views are frozen.
+        """
+        message = decode_message(wire)
+        if message["type"] != _TYPE_VERDICT:
+            raise MessageRejected("expected a verdict_digest message")
+        self._check_not_aborted()
+        if self._finalized:
+            raise MessageRejected(
+                "endpoint already finalized; late verdict digest "
+                "refused"
+            )
+        self._check_binding(message)
+        if self._complaint_session is None:
+            raise MessageRejected(
+                "accept the round 1 transcript before verdict digests"
+            )
+        if message["payload"]["commitments_digest"] != (
+            self._commitments_digest.hex()
+        ):
+            raise MessageRejected(
+                "verdict digest binds a different commitments digest "
+                "(judged against a different round 1 transcript)"
+            )
+        if authenticated_sender_id != message["sender_id"]:
+            raise MessageRejected(
+                f"transport-authenticated sender "
+                f"{authenticated_sender_id!r} does not match claimed "
+                f"sender_id {message['sender_id']}"
+            )
+        sender_id = message["sender_id"]
+        if sender_id not in _PARTICIPANT_IDS:
+            raise MessageRejected(
+                f"sender {sender_id} is not in the participant set"
+            )
+        if sender_id == self._participant_id:
+            raise MessageRejected(
+                "self verdict digest refused: this endpoint's own "
+                "digest is produced locally, never received"
+            )
+        existing = self._verdict_wires.get(sender_id)
+        if existing is not None:
+            if existing == bytes(wire):
+                return False
+            self._abort_naming(
+                sender_id,
+                "equivocated: second, different verdict digest in "
+                "the same session",
+            )
+        self._verdict_wires[sender_id] = bytes(wire)
+        self._verdict_digests[sender_id] = bytes.fromhex(
+            message["payload"]["verdict_digest"]
+        )
+        return True
+
     # -- finalize ---------------------------------------------------------------
 
     def finalize(self):
         """Verify the full transcript and derive (own Share, GroupPublic).
 
-        Requires the accepted transcript, no pending complaint, and
-        one received share per sender (a valid dealer reveal fills
-        its slot); pending complaints and missing shares are named
-        in a ``MessageRejected`` without burning the endpoint, so
-        the reveal or share can still arrive. A clean complaint
-        round is closed by finalization itself. Otherwise the
-        ``dkg`` finalize path Feldman-verifies every share against
-        the transcript -- revealed shares included, rechecked like
-        any other -- and derives the public parameters: an invalid
-        contribution aborts naming its sender (``dkg.DkgAbortError``)
-        and burns the endpoint, because recovery is a fresh DKG
-        with fresh polynomials.
+        Requires the accepted transcript, no pending complaint, one
+        received share per sender (a valid dealer reveal fills its
+        slot), and all-participant verdict-digest agreement: this
+        endpoint's own digest produced (``verdict_digest_wire``,
+        which closes its complaint round) and an equal digest
+        received from every other participant. Pending complaints,
+        missing shares, an unproduced own digest, and missing peer
+        digests are named in a ``MessageRejected`` without burning
+        the endpoint, so the reveal, share, or digest can still
+        arrive -- a participant withholding its digest blocks
+        finalization, which is the griefing bound. A received
+        digest that differs from this endpoint's own aborts the
+        endpoint fail-closed naming nobody (the disagreeing
+        participants are listed, not blamed: selective broadcast
+        delivery can split honest views, and the two frozen
+        transcripts can never agree, so recovery is a fresh DKG
+        with fresh polynomials). Otherwise the ``dkg`` finalize
+        path Feldman-verifies every share against the transcript
+        -- revealed shares included, rechecked like any other --
+        and derives the public parameters: an invalid contribution
+        aborts naming its sender (``dkg.DkgAbortError``) and burns
+        the endpoint.
         """
         self._check_not_aborted()
         if self._finalized:
@@ -2562,6 +2917,32 @@ class DkgParticipantEndpoint:
         if missing:
             raise MessageRejected(
                 f"missing shares from participants {list(missing)}"
+            )
+        if self._own_verdict_digest is None:
+            raise MessageRejected(
+                "produce and broadcast verdict_digest_wire() before "
+                "finalizing; finalization requires all-participant "
+                "verdict-digest agreement"
+            )
+        disagreeing = [
+            participant_id
+            for participant_id, digest in self._verdict_digests.items()
+            if not hmac.compare_digest(digest, self._own_verdict_digest)
+        ]
+        if disagreeing:
+            self._abort_unnamed(
+                f"verdict digest disagrees with participants "
+                f"{sorted(disagreeing)} (selective complaint/reveal "
+                "delivery or divergent adjudication transcripts); "
+                "finalization aborted fail-closed, restart with "
+                "fresh polynomials"
+            )
+        missing_digests = self.missing_verdict_digest_senders
+        if missing_digests:
+            raise MessageRejected(
+                f"missing verdict digests from participants "
+                f"{list(missing_digests)}; finalization requires "
+                "agreement from every participant"
             )
         self._complaint_session.close()
         self._finalized = True

@@ -88,7 +88,14 @@ instead of assumed:
   ``dkg.ComplaintSession`` -- with a copy on the coordinator channel
   as the session record; the coordinator never relays broadcasts,
   because a relayed broadcast's claimed complainant/dealer would be
-  the coordinator's word, not the sender's. Only DKG
+  the coordinator's word, not the sender's. Verdict-digest
+  broadcasts travel the same way before finalization: each
+  participant frames its digest of the adjudication transcript it
+  judged to every peer (coordinator copy as record), and an
+  endpoint finalizes only when every participant's digest equals
+  its own, so selective broadcast delivery blocks everyone
+  fail-closed instead of splitting verdicts; no verdict is
+  trusted from the coordinator. Only DKG
   participants (1..7) get registered channels: a fully
   authenticated roster peer outside
   the participant set is refused a channel it could inject DKG
@@ -265,11 +272,14 @@ censor a session.
 Complaint adjudication is wired over these channels
 (``dkg.ComplaintSession`` at the coordinator and independently at
 every endpoint, complaint/reveal broadcasts on the sender's peer
-channels with a coordinator copy), but a valid reveal proves the
-dealer can produce the promised share, not what it sent privately,
-and a broadcast delivered to only some participants can split
-views until all-participant verdict-digest agreement lands (the
-named next slice in ``dkg_transport.py``).
+channels with a coordinator copy), and verdict-digest agreement
+gates finalization on every participant having judged the same
+adjudication transcript, but a valid reveal proves the dealer
+can produce the promised share, not what it sent privately,
+agreement proves the same transcript view rather than private
+delivery, and a participant withholding its verdict digest
+blocks finalization for everyone (abort/restart is the griefing
+bound; there is no dropout recovery).
 Injected identity secrets, ephemeral secrets, context ids, and
 signature aux randomness are deterministic test fixtures only --
 anyone holding an identity secret *is* that participant.
@@ -2846,12 +2856,13 @@ class AuthenticatedDkgCoordinator(_EndpointClaimedAdapter):
     check with the session undisturbed. Returns are exactly
     ``DkgCoordinator.receive``'s: the round 1 transcript wire bytes
     once every broadcast is in, a ``ShareDelivery`` routing record
-    for an accepted share submission, True/False for a complaint or
-    reveal broadcast copy newly recorded / exactly retransmitted,
-    else ``None``. The coordinator adjudicates its copy as the
-    session record and never relays broadcasts to participants --
-    they travel sender-to-peer, so attribution stays the sender's
-    handshake identity. The transcript leaves through
+    for an accepted share submission, True/False for a complaint,
+    reveal, or verdict-digest broadcast copy newly recorded /
+    exactly retransmitted, else ``None``. The coordinator
+    adjudicates its copy as the session record and never relays
+    broadcasts to participants -- they travel sender-to-peer, so
+    attribution stays the sender's handshake identity, and no
+    verdict is trusted from the coordinator. The transcript leaves through
     ``frame_for(participant_id, wire)``, encrypted on
     that participant's channel; the participant id there selects a
     destination connection, it asserts nothing about a sender.
@@ -2968,8 +2979,8 @@ class AuthenticatedDkgCoordinator(_EndpointClaimedAdapter):
         """Decrypt one frame and feed the DKG coordinator.
 
         Returns the transcript wire bytes, a ``ShareDelivery``,
-        True/False for a complaint/reveal copy, or ``None``,
-        exactly as ``DkgCoordinator.receive`` does. The
+        True/False for a complaint/reveal/verdict-digest copy, or
+        ``None``, exactly as ``DkgCoordinator.receive`` does. The
         authenticated sender id is the channel's handshake-derived
         peer id.
         """
@@ -3009,8 +3020,9 @@ class AuthenticatedDkgParticipant(_EndpointClaimedAdapter):
       transcript arrives on it and is validated by the endpoint
       (binding, digest, proofs, its own published commitment)
       before any share is produced.
-    - Peer channels: share bytes and complaint-round broadcasts
-      travel sender-to-recipient over a channel between the two
+    - Peer channels: share bytes, complaint-round broadcasts, and
+      verdict-digest broadcasts travel sender-to-recipient over a
+      channel between the two
       participants, so the authenticated sender id handed to the
       endpoint's receive methods is that channel's
       handshake-derived ``peer_id`` -- never the sender id claimed
@@ -3427,17 +3439,36 @@ class AuthenticatedDkgParticipant(_EndpointClaimedAdapter):
             self._participant.reveal_wire(complainant_id)
         )
 
-    def receive_broadcast_frame(self, channel, frame):
-        """Decrypt one complaint/reveal frame from a fellow participant.
+    def verdict_digest_frames(self):
+        """Verdict digest as broadcast frames, before finalization.
 
-        Returns True if newly adjudicated, False for an exact
-        retransmission, exactly as the endpoint does. The
-        authenticated sender id is the channel's handshake-derived
-        peer id; a broadcast claiming a different complainant/dealer
-        is rejected by the endpoint with the endpoint undisturbed,
+        Returns ``{recipient_id: frame}`` covering every peer plus
+        the coordinator copy. The endpoint produces its digest
+        first (``DkgParticipantEndpoint.verdict_digest_wire``:
+        every share in, none Feldman-invalid, no complaint
+        pending, complaint round closed over the digested
+        transcript); each receiving endpoint records it under this
+        participant's handshake identity and finalizes only when
+        every participant's digest equals its own.
+        """
+        return self._broadcast_frames(
+            self._participant.verdict_digest_wire()
+        )
+
+    def receive_broadcast_frame(self, channel, frame):
+        """Decrypt one broadcast frame from a fellow participant.
+
+        Complaint, reveal, and verdict-digest broadcasts all
+        arrive this way. Returns True if newly
+        adjudicated/recorded, False for an exact retransmission,
+        exactly as the endpoint does. The authenticated sender id
+        is the channel's handshake-derived peer id; a broadcast
+        claiming a different complainant/dealer/digest owner is
+        rejected by the endpoint with the endpoint undisturbed,
         and a frame on a channel this participant did not establish
         as a peer channel is attributed to nobody. An invalid or
-        unsolicited reveal aborts the endpoint naming the dealer.
+        unsolicited reveal, or an equivocating verdict digest,
+        aborts the endpoint naming the dealer/sender.
         """
         if self._peer_channels.get(
             getattr(channel, "peer_id", None)
@@ -3455,9 +3486,13 @@ class AuthenticatedDkgParticipant(_EndpointClaimedAdapter):
             )
         if message["type"] == "reveal":
             return self._participant.receive_reveal(channel.peer_id, wire)
+        if message["type"] == "verdict_digest":
+            return self._participant.receive_verdict_digest(
+                channel.peer_id, wire
+            )
         raise dkg_transport.MessageRejected(
-            f"expected a complaint/reveal broadcast, got "
-            f"{message['type']}"
+            f"expected a complaint/reveal/verdict-digest broadcast, "
+            f"got {message['type']}"
         )
 
 

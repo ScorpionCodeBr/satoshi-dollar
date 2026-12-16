@@ -524,11 +524,19 @@ witnesses; that the oracle attested the CET's step remains the
   complainants recorded, faulty dealers named) is wired over
   this transport -- broadcasts judged at the coordinator and
   independently at every endpoint, carried sender-to-peer over
-  the authenticated channels with a coordinator copy -- but a
-  broadcast delivered to only some participants can split views
-  until all-participant verdict-digest agreement lands, a valid
+  the authenticated channels with a coordinator copy, and
+  all-participant verdict-digest agreement before finalization
+  (each participant broadcasts a digest binding the session, the
+  round 1 commitments set, and the adjudication transcript it
+  judged; an endpoint finalizes only when every digest equals
+  its own, so selective broadcast delivery blocks everyone
+  fail-closed instead of splitting verdicts) -- but agreement
+  proves the same transcript view, not private delivery: a valid
   reveal proves the dealer can produce the promised share rather
-  than what it sent privately, session state is in-memory, and
+  than what it sent privately, a participant withholding its
+  verdict digest blocks finalization for everyone
+  (abort/restart is the griefing bound; no dropout recovery),
+  session state is in-memory, and
   production requires an audited FROST
   implementation (RFC 9591 ciphersuite) with its DKG and real
   transport.
@@ -633,9 +641,9 @@ witnesses; that the oracle attested the CET's step remains the
   and agreement on the current rotation chain are deployment
   work); both coordinators remain
   single points
-  for liveness, not safety, and DKG complaint broadcasts can
-  still split views under selective delivery until
-  all-participant verdict-digest agreement lands.
+  for liveness, not safety, and DKG verdict-digest agreement is
+  all-participant, so a withheld digest blocks finalization
+  (abort/restart; no dropout recovery).
 - **Key rotation:** a new oracle set means a new `oracle_set_id` (new
   tier keys included) and new vaults only. Existing vaults keep the set
   they were created with. Rotation is a material change and requires a

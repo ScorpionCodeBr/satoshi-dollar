@@ -822,11 +822,17 @@ tests; the defaults are secure randomness.
   are judged at the coordinator and independently at every
   endpoint, so a recipient falsely claiming a bad share is
   exposed by the dealer's valid reveal and a dealer that cannot
-  or will not reveal a valid share is named. What remains: a
-  broadcast delivered to only some participants can split views
-  (participants who never saw a complaint can finalize while the
-  complainant cannot), and all-participant verdict-digest
-  agreement before finalization is the named next slice; griefing
+  or will not reveal a valid share is named, and
+  all-participant verdict-digest agreement gates finalization:
+  each participant broadcasts a digest binding the session, the
+  round 1 commitments set, and the adjudication transcript it
+  judged (complaints filed, reveals, verdicts, cap/abort
+  outcome), and an endpoint finalizes only when every digest
+  equals its own, so a broadcast delivered to only some
+  participants blocks everyone fail-closed instead of splitting
+  verdicts. What remains: agreement proves the same transcript
+  view, not private delivery; a participant withholding its
+  verdict digest blocks finalization for everyone, and griefing
   complaints up to the reveal cap force a restart; and there is
   no dropout recovery. Even in the core, a valid reveal proves the dealer can
   produce the promised share and makes the recipient whole; it
@@ -920,9 +926,9 @@ tests; the defaults are secure randomness.
   from a stalled/aborted/expired session is a fresh session with
   fresh nonce pairs or fresh DKG polynomials, never reuse of a
   published commitment. Coordinator and participant state is
-  in-memory only, and DKG complaint broadcasts, though adjudicated
-  over the channels, can still split views under selective
-  delivery until all-participant verdict-digest agreement lands.
+  in-memory only, and DKG verdict-digest agreement is
+  all-participant, so a withheld digest blocks finalization
+  (abort/restart; no dropout recovery).
 - **Attestation v2 is price evidence; distributed signing is over
   authenticated channels.** `sign_attestation_v2` in
   `attestation_v2.py` remains the in-process path over a collected

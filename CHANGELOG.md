@@ -6,6 +6,48 @@ contract exists, and no real funds have ever been involved. Dates
 are commit dates; details live in the linked documents and in git
 history.
 
+## 2026-12-16 — Post-v1.0 hardening: DKG verdict-digest agreement
+
+- The complaint-adjudication round below named its next slice:
+  broadcast delivery could split views, so participants who never
+  saw a complaint could finalize while the complainant could
+  not. This round closes that with all-participant verdict-digest
+  agreement before finalization, mirroring `reshare_transport.py`.
+  The core `dkg.ComplaintSession` now digests the adjudication
+  transcript it judged — round 1 commitments, complaints filed,
+  pending, and proven not upheld, revealed share values, round
+  closed/open, and any cap/abort outcome — canonically, so
+  arrival order never matters. A sixth wire message joins the
+  strict canonical codec: a verdict-digest broadcast binding the
+  session identity, the commitments digest over the round 1 set,
+  and that adjudication digest. An honest endpoint produces its
+  digest only when every share is in (a valid reveal filling its
+  slot), no received share is Feldman-invalid — a bad share is
+  complained about, never digested over — and no complaint is
+  pending in its view; producing it closes its complaint round
+  over exactly the digested transcript. Digests travel
+  sender-to-every-peer over the authenticated channels with a
+  coordinator copy, never relayed, so attribution stays the
+  sender's handshake identity and no verdict is trusted from the
+  coordinator (which still cannot decrypt round 2 shares).
+  Finalization refuses without burning the endpoint until its own
+  digest is produced and a digest from every participant has
+  arrived, and aborts fail-closed naming nobody — the disagreeing
+  participants listed, not blamed, since selective delivery can
+  split honest views — when any received digest differs; an
+  equivocating second digest aborts naming its sender.
+  Malformed, misbound, unknown-participant, self-, and late
+  digests are refused with the session undisturbed, and exact
+  retransmissions are idempotent. Honest limits, recorded not
+  claimed: agreement proves every participant judged the same
+  adjudication transcript, not what any dealer sent privately
+  (a valid reveal still proves only that the dealer can produce
+  the promised share); a participant withholding its verdict
+  digest blocks finalization for everyone, so griefing or
+  dropout forces an abort/restart with fresh polynomials; and
+  there is still no dropout recovery. 8 new tests (1 core,
+  6 transport, 1 authenticated-channel; frost suite 397).
+
 ## 2026-12-16 — Post-v1.0 hardening: DKG complaint adjudication over the transport
 
 - The core complaint round below named its next slice: over the

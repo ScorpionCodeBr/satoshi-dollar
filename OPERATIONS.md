@@ -990,12 +990,18 @@ redeem staying open is the invariant.
   (`dkg.ComplaintSession`: dealer-reveal evidence, reveal caps,
   false complaints recorded, faulty dealers named) is wired over
   the transport -- complaint/reveal broadcasts judged at the
-  coordinator and independently at every endpoint -- but a
-  broadcast delivered to only some participants can still split
-  views until all-participant verdict-digest agreement lands, and
-  a valid reveal proves the dealer can produce the promised
-  share, not what it sent privately. Coordinators are single
-  points for liveness, not safety.
+  coordinator and independently at every endpoint, and
+  all-participant verdict-digest agreement gating finalization
+  on every participant having judged the same adjudication
+  transcript, so selective broadcast delivery blocks everyone
+  fail-closed instead of splitting verdicts -- but agreement
+  proves the same transcript view, not private delivery: a
+  valid reveal proves the dealer can produce the promised
+  share, not what it sent privately, and a participant
+  withholding its verdict digest blocks finalization for
+  everyone (abort/restart is the griefing bound; no dropout
+  recovery). Coordinators are single points for liveness, not
+  safety.
 - Open design readings stay open in operation: roll fee
   (spec §11.7 — rolls charge zero and record it explicitly),
   mint/redeem fee-sink recipient (undistributed protocol balance,

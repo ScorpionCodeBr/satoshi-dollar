@@ -39,10 +39,12 @@ from dkg_transport import (  # noqa: E402
     encode_complaint,
     encode_message,
     encode_reveal,
+    encode_verdict_digest,
     encode_round1_transcript,
     generate_transport_keypair,
     participant_set_digest,
     transcript_digest,
+    verdict_digest,
     transport_pubkey_from_secret,
 )
 from frost import threshold_sign  # noqa: E402
@@ -171,6 +173,26 @@ def drive_dkg(tier, coefficients, label):
             share_returns[(sender_id, recipient_id)] = endpoints[
                 delivery.recipient_id
             ].receive_share(sender_id, delivery.wire)
+    # Verdict-digest agreement: every participant broadcasts its
+    # digest to every peer, with a coordinator copy, and only
+    # then finalizes.
+    verdict_wires = {
+        participant_id: endpoints[participant_id].verdict_digest_wire()
+        for participant_id in PARTICIPANT_IDS
+    }
+    verdict_returns = {}
+    for sender_id in PARTICIPANT_IDS:
+        verdict_returns[("coordinator", sender_id)] = (
+            coordinator.receive_verdict_digest(
+                sender_id, verdict_wires[sender_id]
+            )
+        )
+        for recipient_id in PARTICIPANT_IDS:
+            if recipient_id == sender_id:
+                continue
+            verdict_returns[(sender_id, recipient_id)] = endpoints[
+                recipient_id
+            ].receive_verdict_digest(sender_id, verdict_wires[sender_id])
     finalized = {
         participant_id: endpoints[participant_id].finalize()
         for participant_id in PARTICIPANT_IDS
@@ -187,6 +209,8 @@ def drive_dkg(tier, coefficients, label):
         "share_wires": share_wires,
         "deliveries": deliveries,
         "share_returns": share_returns,
+        "verdict_wires": verdict_wires,
+        "verdict_returns": verdict_returns,
         "finalized": finalized,
     }
 
@@ -260,6 +284,25 @@ class DkgTransportFixture(unittest.TestCase):
             endpoint.receive_transcript(self.crafted_transcript_for(endpoint))
         )
         return endpoint
+
+    def agree_verdict_digests(self, endpoint, skip=()):
+        """Produce endpoint's digest; feed agreeing peer digests.
+
+        The crafted peer wires carry this endpoint's own digest
+        value, simulating peers who judged the same adjudication
+        transcript (the full all-to-all exchange is drive_dkg).
+        """
+        own_wire = endpoint.verdict_digest_wire()
+        for peer_id in PARTICIPANT_IDS:
+            if peer_id == endpoint.participant_id or peer_id in skip:
+                continue
+            wire = encode_verdict_digest(
+                self.session["session_id"], "normal", SET_DIGEST,
+                endpoint.commitments_digest, endpoint.verdict_digest,
+                peer_id,
+            )
+            self.assertTrue(endpoint.receive_verdict_digest(peer_id, wire))
+        return own_wire
 
 
 class HappyPathTests(DkgTransportFixture):
@@ -835,6 +878,7 @@ class EndpointTests(DkgTransportFixture):
                 )
             )
         self.assertFalse(endpoint.receive_share(1, honest))
+        self.agree_verdict_digests(endpoint)
         share, public = endpoint.finalize()
         self.assertEqual(share, self.session["finalized"][2][0])
         self.assertEqual(public, self.session["finalized"][2][1])
@@ -852,6 +896,7 @@ class EndpointTests(DkgTransportFixture):
         self.assertIn("7", str(caught.exception))
         self.assertFalse(endpoint.is_finalized)
         endpoint.receive_share(7, self.session["share_wires"][7][4])
+        self.agree_verdict_digests(endpoint)
         share, public = endpoint.finalize()
         self.assertEqual(share, self.session["finalized"][4][0])
         self.assertEqual(public, self.session["finalized"][4][1])
@@ -879,7 +924,7 @@ class EndpointTests(DkgTransportFixture):
         with self.assertRaises(MessageRejected):
             endpoint.produce_share_wires(ephemeral_secrets(5))
 
-    def test_bad_feldman_share_aborts_finalize_naming_sender(self):
+    def test_bad_feldman_share_blocks_verdict_digest_until_complaint(self):
         endpoint = self.endpoint_with_transcript(6)
         bad_share = dkg_transport._encrypt_share_value(
             999_979,
@@ -898,9 +943,18 @@ class EndpointTests(DkgTransportFixture):
                 else self.session["share_wires"][sender_id][6]
             )
             self.assertTrue(endpoint.receive_share(sender_id, wire))
-        with self.assertRaises(DkgAbortError) as caught:
+        self.assertEqual(endpoint.invalid_share_senders, (2,))
+        # A bad share is complained about, never digested over:
+        # verdict-digest production and finalization both refuse
+        # without burning or aborting the endpoint, so the
+        # complaint round can still adjudicate dealer 2.
+        with self.assertRaises(MessageRejected) as caught:
+            endpoint.verdict_digest_wire()
+        self.assertIn("2", str(caught.exception))
+        with self.assertRaises(MessageRejected):
             endpoint.finalize()
-        self.assertEqual(caught.exception.participant_id, 2)
+        self.assertFalse(endpoint.is_finalized)
+        self.assertFalse(endpoint.is_aborted)
 
     def test_share_production_gating_and_caching(self):
         endpoint = self.fresh_endpoint(7)
@@ -1105,6 +1159,7 @@ class ComplaintRoundTransportTests(DkgTransportFixture):
         for judge in (coordinator, complainant, dealer, observer):
             self.assertEqual(judge.pending_complaints, ())
             self.assertEqual(judge.false_complaints, ((2, 6),))
+        self.agree_verdict_digests(complainant)
         share, public = complainant.finalize()
         self.assertEqual(share, self.session["finalized"][6][0])
         self.assertEqual(public, self.session["finalized"][6][1])
@@ -1140,6 +1195,7 @@ class ComplaintRoundTransportTests(DkgTransportFixture):
                 2, self.session["share_wires"][2][6]
             )
         )
+        self.agree_verdict_digests(complainant)
         share, public = complainant.finalize()
         self.assertEqual(share, self.session["finalized"][6][0])
         self.assertEqual(public, self.session["finalized"][6][1])
@@ -1341,6 +1397,291 @@ class ComplaintRoundTransportTests(DkgTransportFixture):
                 ).encode()
             )
 
+
+
+class VerdictDigestTransportTests(DkgTransportFixture):
+    """All-participant verdict-digest agreement before finalize.
+
+    Every participant broadcasts a digest binding the session,
+    the round 1 commitments set, and the adjudication transcript
+    it judged; finalization requires every digest equal to its
+    own, so selective complaint/reveal delivery blocks everyone
+    fail-closed instead of splitting verdicts. Missing digests
+    refuse without burning, equivocating digests abort naming
+    the sender, and malformed/unknown/self/late digests are
+    refused with the session undisturbed.
+    """
+
+    def coordinator_in_round2(self):
+        coordinator = self.fresh_coordinator()
+        self.drive_coordinator_to_round2(coordinator)
+        return coordinator
+
+    def deliver_shares(self, endpoint):
+        for sender_id in PARTICIPANT_IDS:
+            self.assertTrue(
+                endpoint.receive_share(
+                    sender_id,
+                    self.session["share_wires"][sender_id][
+                        endpoint.participant_id
+                    ],
+                )
+            )
+
+    def crafted_digest(self, endpoint, sender_id, digest_value=None):
+        return encode_verdict_digest(
+            self.session["session_id"], "normal", SET_DIGEST,
+            endpoint.commitments_digest,
+            endpoint.verdict_digest
+            if digest_value is None else digest_value,
+            sender_id,
+        )
+
+    def test_honest_agreement_finalizes_byte_identical(self):
+        # drive_dkg exchanged every digest all-to-all, with
+        # coordinator copies, before finalizing.
+        run = self.session
+        coordinator = run["coordinator"]
+        digests = {
+            decode_message(wire)["payload"]["verdict_digest"]
+            for wire in run["verdict_wires"].values()
+        }
+        self.assertEqual(len(digests), 1)
+        self.assertTrue(all(run["verdict_returns"].values()))
+        self.assertEqual(coordinator.missing_verdict_digests, ())
+        self.assertEqual(
+            set(coordinator.verdict_digests.values()),
+            {bytes.fromhex(digests.pop())},
+        )
+        public = run["finalized"][1][1]
+        for participant_id in PARTICIPANT_IDS:
+            share, derived = run["finalized"][participant_id]
+            self.assertEqual(derived, public)
+            self.assertEqual(share, self.in_process.share(participant_id))
+            endpoint = run["endpoints"][participant_id]
+            self.assertEqual(
+                endpoint.missing_verdict_digest_senders, ()
+            )
+            self.assertEqual(
+                set(endpoint.received_verdict_digests.values()),
+                {endpoint.verdict_digest},
+            )
+
+    def test_selective_delivery_divergent_digest_aborts_finalize(self):
+        complainant = self.endpoint_with_transcript(6)
+        dealer = self.endpoint_with_transcript(2)
+        observer = self.endpoint_with_transcript(3)
+        for endpoint in (complainant, dealer, observer):
+            self.deliver_shares(endpoint)
+        # The complaint and reveal reach complainant and dealer
+        # only; the observer never sees either broadcast.
+        complaint = complainant.complaint_wire(2)
+        with self.assertRaises(MessageRejected):
+            complainant.verdict_digest_wire()  # complaint pending
+        self.assertTrue(dealer.receive_complaint(6, complaint))
+        reveal = dealer.reveal_wire(6)
+        self.assertTrue(complainant.receive_reveal(2, reveal))
+        self.assertEqual(observer.false_complaints, ())
+        observer_wire = observer.verdict_digest_wire()
+        complainant_wire = complainant.verdict_digest_wire()
+        self.assertNotEqual(
+            decode_message(observer_wire)["payload"]["verdict_digest"],
+            decode_message(complainant_wire)["payload"]["verdict_digest"],
+        )
+        # The observer cannot finalize over the complainant's
+        # divergent digest: abort fail-closed, naming nobody --
+        # selective delivery, not the complainant, split the views.
+        self.agree_verdict_digests(observer, skip=(6,))
+        self.assertTrue(
+            observer.receive_verdict_digest(6, complainant_wire)
+        )
+        with self.assertRaises(SessionAborted) as caught:
+            observer.finalize()
+        self.assertIsNone(caught.exception.participant_id)
+        self.assertTrue(observer.is_aborted)
+        self.assertIsNone(observer.culprit_participant_id)
+        self.assertIn("disagrees", observer.failure_reason)
+        self.assertIn("6", observer.failure_reason)
+        # Symmetrically the complainant cannot finalize over the
+        # observer's digest either: nobody derives a share from a
+        # split transcript.
+        self.agree_verdict_digests(complainant, skip=(3,))
+        self.assertTrue(
+            complainant.receive_verdict_digest(3, observer_wire)
+        )
+        with self.assertRaises(SessionAborted) as caught:
+            complainant.finalize()
+        self.assertIsNone(caught.exception.participant_id)
+        self.assertTrue(complainant.is_aborted)
+
+    def test_missing_digest_blocks_then_arrives(self):
+        endpoint = self.endpoint_with_transcript(4)
+        with self.assertRaises(MessageRejected):
+            endpoint.verdict_digest_wire()  # shares still missing
+        self.deliver_shares(endpoint)
+        # Own digest not yet produced: finalize refuses, unburned.
+        with self.assertRaises(MessageRejected):
+            endpoint.finalize()
+        self.assertFalse(endpoint.is_finalized)
+        self.agree_verdict_digests(endpoint, skip=(7,))
+        self.assertEqual(endpoint.missing_verdict_digest_senders, (7,))
+        with self.assertRaises(MessageRejected) as caught:
+            endpoint.finalize()
+        self.assertIn("7", str(caught.exception))
+        self.assertFalse(endpoint.is_finalized)
+        self.assertFalse(endpoint.is_aborted)
+        # The withheld digest arriving unblocks finalization,
+        # byte-identical to the fixture result.
+        self.assertTrue(
+            endpoint.receive_verdict_digest(
+                7, self.crafted_digest(endpoint, 7)
+            )
+        )
+        share, public = endpoint.finalize()
+        self.assertEqual(share, self.session["finalized"][4][0])
+        self.assertEqual(public, self.session["finalized"][4][1])
+
+    def test_equivocating_digest_aborts_naming_sender(self):
+        endpoint = self.endpoint_with_transcript(3)
+        self.deliver_shares(endpoint)
+        endpoint.verdict_digest_wire()
+        honest = self.crafted_digest(endpoint, 5)
+        self.assertTrue(endpoint.receive_verdict_digest(5, honest))
+        # Exact retransmission is idempotent.
+        self.assertFalse(endpoint.receive_verdict_digest(5, honest))
+        equivocating = self.crafted_digest(
+            endpoint, 5, hashlib.sha256(b"other transcript").digest()
+        )
+        with self.assertRaises(SessionAborted) as caught:
+            endpoint.receive_verdict_digest(5, equivocating)
+        self.assertEqual(caught.exception.participant_id, 5)
+        self.assertTrue(endpoint.is_aborted)
+        self.assertEqual(endpoint.culprit_participant_id, 5)
+        # The coordinator copy adjudicates equivocation the same
+        # way, as the session record.
+        coordinator = self.coordinator_in_round2()
+        copy_wire = encode_verdict_digest(
+            self.session["session_id"], "normal", SET_DIGEST,
+            coordinator.commitments_digest,
+            hashlib.sha256(b"verdict").digest(), 5,
+        )
+        self.assertTrue(coordinator.receive_verdict_digest(5, copy_wire))
+        self.assertFalse(coordinator.receive_verdict_digest(5, copy_wire))
+        other = encode_verdict_digest(
+            self.session["session_id"], "normal", SET_DIGEST,
+            coordinator.commitments_digest,
+            hashlib.sha256(b"other verdict").digest(), 5,
+        )
+        with self.assertRaises(SessionAborted) as caught:
+            coordinator.receive_verdict_digest(5, other)
+        self.assertEqual(caught.exception.participant_id, 5)
+        self.assertEqual(coordinator.state, "aborted")
+        self.assertEqual(coordinator.culprit_participant_id, 5)
+
+    def test_junk_digests_refused_without_disturbing_session(self):
+        endpoint = self.endpoint_with_transcript(4)
+        self.deliver_shares(endpoint)
+        own_wire = endpoint.verdict_digest_wire()
+        digest = endpoint.verdict_digest
+        cases = [
+            # Unknown sender outside the participant set.
+            (9, self.crafted_digest(endpoint, 9)),
+            # Self digest: own digest is produced, never received.
+            (4, own_wire),
+            # Authenticated sender does not match claimed sender.
+            (3, self.crafted_digest(endpoint, 5)),
+            # Bound to a different commitments digest.
+            (5, encode_verdict_digest(
+                self.session["session_id"], "normal", SET_DIGEST,
+                hashlib.sha256(b"other commitments").digest(),
+                digest, 5,
+            )),
+            # Bound to a different session.
+            (5, encode_verdict_digest(
+                session_id("other"), "normal", SET_DIGEST,
+                endpoint.commitments_digest, digest, 5,
+            )),
+        ]
+        for authenticated_id, wire in cases:
+            with self.assertRaises(MessageRejected):
+                endpoint.receive_verdict_digest(authenticated_id, wire)
+            self.assertEqual(endpoint.received_verdict_digests, {})
+            self.assertFalse(endpoint.is_aborted)
+        with self.assertRaises(WireError):
+            endpoint.receive_verdict_digest(5, b"digest please")
+        # Unsolicited/early: before the transcript is accepted.
+        early = self.fresh_endpoint(4)
+        with self.assertRaises(MessageRejected):
+            early.receive_verdict_digest(
+                5, self.crafted_digest(endpoint, 5)
+            )
+        # The honest digest still lands, agreement completes, and
+        # a late digest after finalization is refused.
+        self.agree_verdict_digests(endpoint)
+        share, _public = endpoint.finalize()
+        self.assertEqual(share, self.session["finalized"][4][0])
+        with self.assertRaises(MessageRejected):
+            endpoint.receive_verdict_digest(
+                5, self.crafted_digest(endpoint, 5)
+            )
+        # Coordinator junk copies are refused the same way, and a
+        # copy before the transcript exists is early.
+        coordinator = self.coordinator_in_round2()
+        with self.assertRaises(MessageRejected):
+            coordinator.receive_verdict_digest(
+                9,
+                encode_verdict_digest(
+                    self.session["session_id"], "normal", SET_DIGEST,
+                    coordinator.commitments_digest, digest, 9,
+                ),
+            )
+        self.assertEqual(coordinator.verdict_digests, {})
+        self.assertEqual(
+            coordinator.missing_verdict_digests, PARTICIPANT_IDS
+        )
+
+    def test_verdict_digest_codec_canonical_and_binding(self):
+        endpoint = self.endpoint_with_transcript(1)
+        self.deliver_shares(endpoint)
+        wire = endpoint.verdict_digest_wire()
+        self.assertEqual(endpoint.verdict_digest_wire(), wire)
+        decoded = decode_message(wire)
+        self.assertEqual(decoded["type"], "verdict_digest")
+        self.assertEqual(decoded["sender_id"], 1)
+        self.assertEqual(encode_message(decoded), wire)
+        spaced = json.dumps(decoded, sort_keys=True).encode()
+        with self.assertRaises(WireError):
+            decode_message(spaced)
+        extra = json.loads(json.dumps(decoded))
+        extra["payload"]["surprise"] = 1
+        with self.assertRaises(WireError):
+            decode_message(
+                json.dumps(
+                    extra, sort_keys=True, separators=(",", ":")
+                ).encode()
+            )
+        # The transport digest binds session, commitments set, and
+        # adjudication transcript: changing any one changes it.
+        base = verdict_digest(
+            self.session["session_id"], "normal", SET_DIGEST,
+            endpoint.commitments_digest,
+            hashlib.sha256(b"adjudication").digest(),
+        )
+        self.assertNotEqual(base, verdict_digest(
+            session_id("other"), "normal", SET_DIGEST,
+            endpoint.commitments_digest,
+            hashlib.sha256(b"adjudication").digest(),
+        ))
+        self.assertNotEqual(base, verdict_digest(
+            self.session["session_id"], "normal", SET_DIGEST,
+            hashlib.sha256(b"other commitments").digest(),
+            hashlib.sha256(b"adjudication").digest(),
+        ))
+        self.assertNotEqual(base, verdict_digest(
+            self.session["session_id"], "normal", SET_DIGEST,
+            endpoint.commitments_digest,
+            hashlib.sha256(b"other adjudication").digest(),
+        ))
 
 if __name__ == "__main__":
     unittest.main()

@@ -41,6 +41,14 @@ the shape of the FROST DKG in RFC 9591):
   the dealer's degree-(t-1) polynomial, so the session aborts
   fail-closed before a reveal count that could reconstruct that
   polynomial or a recipient's final share.
+- Verdict agreement (over the wire/session layer,
+  ``dkg_transport.py``): before finalizing, every participant
+  broadcasts a verdict digest over the session identity, the
+  round 1 commitments set, and its adjudication transcript
+  (``ComplaintSession.verdict_digest``), and finalizes only when
+  a digest from every participant equals its own -- selective
+  broadcast delivery therefore blocks finalization fail-closed
+  instead of splitting verdicts.
 - Finalize: each participant verifies every received share against
   the sender's commitments (Feldman check, ``frost.verify_share``),
   sums the shares into its final share s_k = sum_i f_i(k), and
@@ -81,17 +89,23 @@ corrupted a share and then reveals the correct one is
 indistinguishable here from a false complainant (the protocol
 records the complaint as not upheld either way; transferable
 evidence of the private delivery would need signed round 2
-messages, which this core does not have). Second, the complaint
-round is wired over the wire/session layer (``dkg_transport.py``
-complaint/reveal broadcasts judged by a ``ComplaintSession`` at
-the coordinator and independently at every endpoint, carried
-sender-to-peer over the authenticated adapters), but broadcast
-delivery can still split views: a complaint or reveal delivered
-to only some participants leaves the others to finalize or abort
-without it, and all-participant verdict-digest agreement before
-finalization, as ``reshare_transport.py`` does for resharing, is
-the named next slice. Dropout recovery is likewise
-not implemented. A failed DKG restarts from scratch with fresh
+messages, which this core does not have). Second, broadcast
+delivery can still split views in principle -- a complaint or
+reveal delivered to only some participants leaves the others
+judging a different transcript -- so finalization over the
+wire/session layer (``dkg_transport.py``) now requires
+all-participant verdict-digest agreement first, as
+``reshare_transport.py`` does for resharing: every participant
+broadcasts a digest of its adjudication transcript
+(``ComplaintSession.verdict_digest`` here: the round 1
+commitments, complaints filed, reveals, verdicts, and any
+cap/abort outcome) bound to the session, and an endpoint
+finalizes only when every participant's digest equals its own.
+Agreement proves every participant judged the same transcript;
+it does not prove what any dealer sent privately (first limit),
+and a participant withholding its digest blocks finalization
+for everyone -- abort/restart is the griefing bound. Dropout
+recovery is likewise not implemented. A failed DKG restarts from scratch with fresh
 polynomials; shares, reveals, and proof nonces from an aborted run
 must never be reused.
 
@@ -763,6 +777,20 @@ class ComplaintSession:
     junk must not abort an adjudicable run, and one reveal never
     counts twice against a cap. After an abort every operation
     re-raises the stored abort naming the faulty party.
+
+    ``verdict_digest`` hashes the whole adjudication transcript
+    this session judged -- threshold, participant set, every
+    round 1 commitment, complaints filed, complaints pending,
+    complaints proven not upheld, revealed share values, whether
+    the round closed, and any cap/abort outcome -- canonically
+    (sorted, arrival-order independent), so two sessions that
+    judged the same broadcasts digest identically and any
+    selective-delivery split (a complaint, reveal, or abort seen
+    by only some participants) digests differently. The
+    transport layer binds this digest to the session identity
+    and requires every participant's digest to agree before
+    finalization; agreement proves the same transcript view, not
+    what any dealer sent privately.
     """
 
     def __init__(self, threshold: int, participant_ids, commitment_messages) -> None:
@@ -774,10 +802,14 @@ class ComplaintSession:
             threshold, self._participant_ids, commitment_messages
         )
         self._pending = set()  # (dealer_id, complainant_id)
+        self._filed = set()  # every accepted complaint pair
         self._revealed = {}  # (dealer_id, complainant_id) -> value
         self._false_complaints = set()
         self._closed = False
         self._abort = None  # stored exception, re-raised thereafter
+        # (kind, dealer_id, complainant_id, value-or-None) for the
+        # cap/abort outcome verdict_digest binds, if aborted.
+        self._abort_outcome = None
 
     @property
     def dealer_reveal_cap(self) -> int:
@@ -805,6 +837,88 @@ class ComplaintSession:
     def is_aborted(self) -> bool:
         return self._abort is not None
 
+    @property
+    def filed_complaints(self) -> tuple:
+        """Every accepted (dealer_id, complainant_id) complaint pair."""
+        return tuple(sorted(self._filed))
+
+    @property
+    def abort_outcome(self):
+        """Cap/abort outcome bound by ``verdict_digest``, if aborted.
+
+        ``(kind, dealer_id, complainant_id, value)`` with kind one
+        of ``dealer_reveal_cap``, ``recipient_reveal_cap``,
+        ``equivocating_reveal``, ``unsolicited_reveal``,
+        ``malformed_reveal``, ``invalid_reveal``, or
+        ``absent_reveal``; ``value`` is the offending revealed
+        share for reveal aborts, else None.
+        """
+        return self._abort_outcome
+
+    def verdict_digest(self) -> bytes:
+        """Canonical digest of the adjudication transcript judged.
+
+        Domain-separated SHA-256 over the threshold, participant
+        set, every participant's round 1 commitments, and the
+        adjudication state as sorted sets -- complaints filed,
+        pending, and proven not upheld, revealed share values,
+        round closed or open, and any cap/abort outcome -- so
+        arrival order never matters and any difference in the
+        broadcasts judged (selective delivery included) changes
+        the digest. This core digest binds no session identity;
+        the transport layer wraps it with the session binding
+        before participants compare digests.
+        """
+        hasher = hashlib.sha256()
+        hasher.update(b"SATD-FROST-DKG/adjudication-verdict-v1")
+        hasher.update(b"\x00")
+        hasher.update(self._threshold.to_bytes(8, "big"))
+        hasher.update(len(self._participant_ids).to_bytes(8, "big"))
+        for participant_id in self._participant_ids:
+            hasher.update(participant_id.to_bytes(32, "big"))
+            commitments = self._by_sender[participant_id].commitments
+            hasher.update(len(commitments).to_bytes(8, "big"))
+            for encoded in commitments:
+                hasher.update(encoded)
+
+        def pairs(label, values):
+            hasher.update(label)
+            hasher.update(len(values).to_bytes(8, "big"))
+            for dealer_id, complainant_id in sorted(values):
+                hasher.update(dealer_id.to_bytes(32, "big"))
+                hasher.update(complainant_id.to_bytes(32, "big"))
+
+        pairs(b"filed", self._filed)
+        pairs(b"pending", self._pending)
+        pairs(b"false", self._false_complaints)
+        hasher.update(b"revealed")
+        hasher.update(len(self._revealed).to_bytes(8, "big"))
+        for pair in sorted(self._revealed):
+            hasher.update(pair[0].to_bytes(32, "big"))
+            hasher.update(pair[1].to_bytes(32, "big"))
+            hasher.update(self._revealed[pair].to_bytes(32, "big"))
+        hasher.update(b"closed" if self._closed else b"open")
+        if self._abort_outcome is None:
+            hasher.update(b"no-abort")
+        else:
+            kind, dealer_id, complainant_id, value = self._abort_outcome
+            hasher.update(b"abort")
+            hasher.update(kind.encode("ascii"))
+            hasher.update(b"\x00")
+            hasher.update(dealer_id.to_bytes(32, "big"))
+            hasher.update(complainant_id.to_bytes(32, "big"))
+            if value is None:
+                hasher.update(b"no-value")
+            elif frost._is_int(value):
+                # Decimal text: exact for out-of-range integers a
+                # malformed reveal may carry, unlike fixed width.
+                encoded = str(value).encode("ascii")
+                hasher.update(len(encoded).to_bytes(8, "big"))
+                hasher.update(encoded)
+            else:
+                hasher.update(type(value).__name__.encode("ascii"))
+        return hasher.digest()
+
     def revealed_share(self, dealer_id: int, complainant_id: int) -> ShareMessage:
         """The publicly revealed share for a resolved complaint."""
         pair = (dealer_id, complainant_id)
@@ -829,9 +943,15 @@ class ComplaintSession:
                 "start a fresh DKG run"
             )
 
-    def _fail(self, error):
-        """Abort the session with ``error`` and raise it."""
+    def _fail(self, error, outcome):
+        """Abort the session with ``error`` and raise it.
+
+        ``outcome`` is the cap/abort descriptor ``verdict_digest``
+        binds, so a participant who never saw the broadcast that
+        aborted this session digests a different transcript.
+        """
         self._abort = error
+        self._abort_outcome = outcome
         raise error
 
     def complain(self, message: ComplaintMessage) -> None:
@@ -879,7 +999,7 @@ class ComplaintSession:
                 f"public reveals plus one participant's own share "
                 f"reconstruct the dealer's polynomial -- DKG aborted "
                 f"fail-closed, restart with fresh polynomials"
-            ))
+            ), ("dealer_reveal_cap", dealer_id, complainant_id, None))
         recipient_reserved = sum(
             1 for _, r in self._pending | self._revealed.keys()
             if r == complainant_id
@@ -892,8 +1012,9 @@ class ComplaintSession:
                 f"which public reveals could sum to its final share "
                 f"-- DKG aborted fail-closed, restart with fresh "
                 f"polynomials"
-            ))
+            ), ("recipient_reveal_cap", dealer_id, complainant_id, None))
         self._pending.add(pair)
+        self._filed.add(pair)
 
     def reveal(self, message: RevealMessage) -> ShareMessage:
         """Judge a dealer's public reveal answering a complaint.
@@ -929,21 +1050,23 @@ class ComplaintSession:
                 dealer_id,
                 f"equivocating reveal for participant {complainant_id}: "
                 f"second, different revealed share in the same run",
-            ))
+            ), ("equivocating_reveal", dealer_id, complainant_id,
+                message.value))
         if pair not in self._pending:
             self._fail(DkgAbortError(
                 dealer_id,
                 f"unsolicited reveal for participant {complainant_id} "
                 f"with no pending complaint; a share is never "
                 f"published outside adjudication",
-            ))
+            ), ("unsolicited_reveal", dealer_id, complainant_id,
+                message.value))
         value = message.value
         if not frost._is_int(value) or not 1 <= value <= _N - 1:
             self._fail(DkgAbortError(
                 dealer_id,
                 f"malformed reveal for participant {complainant_id}: "
                 f"share value out of range",
-            ))
+            ), ("malformed_reveal", dealer_id, complainant_id, value))
         if not _share_matches_commitments(
             complainant_id, value, self._by_sender[dealer_id].commitments
         ):
@@ -952,7 +1075,7 @@ class ComplaintSession:
                 f"revealed share for participant {complainant_id} "
                 f"fails Feldman verification against the dealer's "
                 f"own commitments; complaint upheld",
-            ))
+            ), ("invalid_reveal", dealer_id, complainant_id, value))
         self._pending.discard(pair)
         self._revealed[pair] = value
         self._false_complaints.add(pair)
@@ -981,7 +1104,7 @@ class ComplaintSession:
                 f"{complainant_id} before the complaint round closed; "
                 f"absent reveal proves the dealer faulty, complaint "
                 f"upheld",
-            ))
+            ), ("absent_reveal", dealer_id, complainant_id, None))
         self._closed = True
 
 

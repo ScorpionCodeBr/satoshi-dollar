@@ -778,5 +778,63 @@ class TestComplaintAdjudication(ComplaintFixture):
         del participants
 
 
+    def test_verdict_digest_binds_adjudication_transcript(self):
+        participants, commitments, session = self.build()
+        # Same broadcasts judged in different arrival order digest
+        # identically; a session that never saw the complaints
+        # digests differently, as does one still pending and one
+        # aborted by a reveal cap.
+        def adjudicated(order):
+            judged = ComplaintSession(
+                self.threshold, self.participant_ids, commitments
+            )
+            for dealer_id in order:
+                judged.complain(
+                    ComplaintMessage(
+                        dealer_id=dealer_id, complainant_id=2
+                    )
+                )
+                judged.reveal(
+                    participants[dealer_id - 1].reveal_message_for(2)
+                )
+            judged.close()
+            return judged
+
+        forward = adjudicated((1, 3))
+        reverse = adjudicated((3, 1))
+        self.assertEqual(forward.filed_complaints, ((1, 2), (3, 2)))
+        self.assertEqual(forward.verdict_digest(), reverse.verdict_digest())
+        session.close()
+        self.assertNotEqual(
+            forward.verdict_digest(), session.verdict_digest()
+        )
+        pending = ComplaintSession(
+            self.threshold, self.participant_ids, commitments
+        )
+        pending.complain(ComplaintMessage(dealer_id=1, complainant_id=2))
+        self.assertNotEqual(
+            pending.verdict_digest(), session.verdict_digest()
+        )
+        capped = ComplaintSession(
+            self.threshold, self.participant_ids, commitments
+        )
+        capped.complain(ComplaintMessage(dealer_id=1, complainant_id=2))
+        with self.assertRaises(FrostError):
+            # Dealer cap is threshold-2 = 1: the second complaint
+            # against dealer 1 aborts fail-closed.
+            capped.complain(
+                ComplaintMessage(dealer_id=1, complainant_id=3)
+            )
+        self.assertTrue(capped.is_aborted)
+        self.assertEqual(
+            capped.abort_outcome, ("dealer_reveal_cap", 1, 3, None)
+        )
+        self.assertNotEqual(
+            capped.verdict_digest(), pending.verdict_digest()
+        )
+        self.assertNotEqual(
+            capped.verdict_digest(), forward.verdict_digest()
+        )
+
 if __name__ == "__main__":
     unittest.main()

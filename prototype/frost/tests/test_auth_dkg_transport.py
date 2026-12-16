@@ -13,8 +13,12 @@ BIP340-verifiably. Sender identity for every DKG message comes from
 the handshake-derived channel peer id -- round 1 broadcasts and
 share submissions on the participant-to-coordinator channel, share
 bytes sender-to-recipient on peer channels, the transcript on the
-coordinator channel, and a participant's own share by local
-loopback -- never from a caller-supplied or wire-claimed field.
+coordinator channel, complaint/reveal and verdict-digest
+broadcasts sender-to-every-peer with a coordinator copy, and a
+participant's own share by local loopback -- never from a
+caller-supplied or wire-claimed field. Finalization requires
+all-participant verdict-digest agreement over the adjudication
+transcript each endpoint judged.
 Deterministic identity/coefficient/transport/ephemeral material is
 a test fixture only.
 """
@@ -48,6 +52,7 @@ from dkg_transport import (  # noqa: E402
     MessageRejected,
     SessionAborted,
     encode_complaint,
+    encode_verdict_digest,
     transport_pubkey_from_secret,
 )
 from frost import threshold_sign  # noqa: E402
@@ -304,7 +309,45 @@ class AuthDkgFixture(unittest.TestCase):
                 )
             )
 
-    def assert_finalized_matches_in_process(self, participants):
+    def exchange_verdict_digests(
+        self, coordinator_side, participants, channels, relay
+    ):
+        """Every verdict digest to every peer + coordinator copy."""
+        for sender_id in PARTICIPANT_IDS:
+            frames = participants[sender_id].verdict_digest_frames()
+            self.assertEqual(
+                sorted(frames),
+                [0] + [p for p in PARTICIPANT_IDS if p != sender_id],
+            )
+            (frame,) = relay.transmit(
+                f"participant{sender_id}->coordinator", frames[0]
+            )
+            self.assertTrue(
+                coordinator_side.receive_frame(channels[sender_id], frame)
+            )
+            for peer_id in PARTICIPANT_IDS:
+                if peer_id == sender_id:
+                    continue
+                (frame,) = relay.transmit(
+                    f"participant{sender_id}->participant{peer_id}",
+                    frames[peer_id],
+                )
+                self.assertTrue(
+                    participants[peer_id].receive_broadcast_frame(
+                        participants[peer_id].peer_channel_for(sender_id),
+                        frame,
+                    )
+                )
+        coordinator = coordinator_side.coordinator
+        self.assertEqual(coordinator.missing_verdict_digests, ())
+        self.assertEqual(len(set(coordinator.verdict_digests.values())), 1)
+
+    def assert_finalized_matches_in_process(
+        self, participants, coordinator_side, channels, relay
+    ):
+        self.exchange_verdict_digests(
+            coordinator_side, participants, channels, relay
+        )
         finalized = {
             participant_id: participants[participant_id].participant.finalize()
             for participant_id in PARTICIPANT_IDS
@@ -357,7 +400,9 @@ class HappyPathTests(AuthDkgFixture):
         for sender_id in PARTICIPANT_IDS:
             self.deliver_shares(participants, sender_id, relay)
 
-        finalized = self.assert_finalized_matches_in_process(participants)
+        finalized = self.assert_finalized_matches_in_process(
+            participants, coordinator_side, channels, relay
+        )
         # The resulting shares sign through the FROST path and the
         # aggregate is an ordinary BIP340 signature.
         setup = DkgResult(
@@ -743,7 +788,9 @@ class AttackedSessionTests(AuthDkgFixture):
                     )
                 )
 
-        self.assert_finalized_matches_in_process(participants)
+        self.assert_finalized_matches_in_process(
+            participants, coordinator_side, channels, relay
+        )
 
 
 class EquivocationAndValidationTests(AuthDkgFixture):
@@ -908,8 +955,141 @@ class ComplaintBroadcastTests(AuthDkgFixture):
             endpoint = participants[participant_id].participant
             self.assertEqual(endpoint.pending_complaints, ())
             self.assertEqual(endpoint.false_complaints, ((2, 6),))
-        self.assert_finalized_matches_in_process(participants)
+        self.assert_finalized_matches_in_process(
+            participants, coordinator_side, channels, relay
+        )
 
+
+
+class VerdictDigestBroadcastTests(AuthDkgFixture):
+    def test_forged_digest_rejected_and_selective_delivery_blocks(self):
+        _session, coordinator_side, participants = self.make_session(
+            "verdict-digest"
+        )
+        relay = EmulatedRelay()
+        channels = self.connect_all(coordinator_side, participants, relay)
+        transcript_wire = self.drive_round1(
+            coordinator_side, participants, channels, relay
+        )
+        self.broadcast_transcript(
+            coordinator_side, participants, transcript_wire, relay
+        )
+        for sender_id in PARTICIPANT_IDS:
+            self.submit_shares(
+                coordinator_side,
+                participants[sender_id],
+                channels[sender_id],
+                relay,
+            )
+            self.deliver_shares(participants, sender_id, relay)
+        coordinator = coordinator_side.coordinator
+        self.assertEqual(coordinator.state, "complete")
+        # Participant 3 cannot frame a verdict digest claiming to
+        # be participant 6: attribution is the handshake identity,
+        # and the receiving endpoint is undisturbed.
+        forged = encode_verdict_digest(
+            participants[3].participant.session_id,
+            "normal",
+            participants[3].participant.participant_set_digest,
+            participants[3].participant.commitments_digest,
+            hashlib.sha256(b"forged verdict").digest(),
+            6,
+        )
+        frame = participants[3].peer_channel_for(4).send(forged)
+        (frame,) = relay.transmit("participant3->participant4", frame)
+        with self.assertRaises(MessageRejected):
+            participants[4].receive_broadcast_frame(
+                participants[4].peer_channel_for(3), frame
+            )
+        self.assertEqual(
+            participants[4].participant.received_verdict_digests, {}
+        )
+        # Participant 6 falsely complains about dealer 2, but the
+        # complaint and reveal broadcasts are selectively withheld
+        # from observer 3: framed only to the selected peers, so
+        # no sequence gap opens on the observer's channels (a
+        # dropped frame would block that channel until exact
+        # retransmission -- channel discipline, not adjudication).
+        complaint_wire = participants[6].participant.complaint_wire(2)
+        (frame,) = relay.transmit(
+            "participant6->coordinator",
+            participants[6].channel.send(complaint_wire),
+        )
+        self.assertTrue(
+            coordinator_side.receive_frame(channels[6], frame)
+        )
+        for peer_id in PARTICIPANT_IDS:
+            if peer_id in (3, 6):
+                continue
+            (frame,) = relay.transmit(
+                f"participant6->participant{peer_id}",
+                participants[6].peer_channel_for(peer_id).send(
+                    complaint_wire
+                ),
+            )
+            self.assertTrue(
+                participants[peer_id].receive_broadcast_frame(
+                    participants[peer_id].peer_channel_for(6), frame
+                )
+            )
+        reveal_wire = participants[2].participant.reveal_wire(6)
+        (frame,) = relay.transmit(
+            "participant2->coordinator",
+            participants[2].channel.send(reveal_wire),
+        )
+        self.assertTrue(
+            coordinator_side.receive_frame(channels[2], frame)
+        )
+        for peer_id in PARTICIPANT_IDS:
+            if peer_id in (2, 3):
+                continue
+            (frame,) = relay.transmit(
+                f"participant2->participant{peer_id}",
+                participants[2].peer_channel_for(peer_id).send(
+                    reveal_wire
+                ),
+            )
+            self.assertTrue(
+                participants[peer_id].receive_broadcast_frame(
+                    participants[peer_id].peer_channel_for(2), frame
+                )
+            )
+        self.assertEqual(
+            participants[3].participant.false_complaints, ()
+        )
+        # Verdict digests are exchanged honestly all-to-all; the
+        # observer's digest differs because it judged a different
+        # transcript, and nobody finalizes over the split.
+        for sender_id in PARTICIPANT_IDS:
+            frames = participants[sender_id].verdict_digest_frames()
+            (frame,) = relay.transmit(
+                f"participant{sender_id}->coordinator", frames[0]
+            )
+            self.assertTrue(
+                coordinator_side.receive_frame(channels[sender_id], frame)
+            )
+            for peer_id in PARTICIPANT_IDS:
+                if peer_id == sender_id:
+                    continue
+                (frame,) = relay.transmit(
+                    f"participant{sender_id}->participant{peer_id}",
+                    frames[peer_id],
+                )
+                self.assertTrue(
+                    participants[peer_id].receive_broadcast_frame(
+                        participants[peer_id].peer_channel_for(sender_id),
+                        frame,
+                    )
+                )
+        self.assertEqual(coordinator.missing_verdict_digests, ())
+        self.assertEqual(len(set(coordinator.verdict_digests.values())), 2)
+        for participant_id in (3, 6):
+            endpoint = participants[participant_id].participant
+            with self.assertRaises(SessionAborted) as caught:
+                endpoint.finalize()
+            self.assertIsNone(caught.exception.participant_id)
+            self.assertTrue(endpoint.is_aborted)
+            self.assertIn("disagrees", endpoint.failure_reason)
 
 if __name__ == "__main__":
     unittest.main()
