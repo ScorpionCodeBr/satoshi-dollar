@@ -236,7 +236,16 @@ deterministic capped exponential delay schedule: fresh
 handshake to the same pinned peer on every attempt -- an
 impersonator just fails it each time -- nothing resent
 automatically; no background thread, no automatic
-reconnection on send/receive failure, no pooling, no session
+reconnection on send/receive failure,
+pooling only as the opt-in caller-driven ``SocketConnectionPool``
+(bounded idle connections per pinned peer, optional idle expiry,
+exclusive checkout; closed/buffered-message/expired connections
+discarded, never pooled; no background thread, no health-check ping on
+checkout so liveness is unproven and a stale connection may fail
+fail-closed on first use for the caller to discard and retry, no automatic
+reconnection or replacement; borrowers share one authenticated session
+-- sequences, session keys, retained last frame, and counters carry
+over -- so pool only within one trust/application context), no session
 resumption/replay), and production connection management remain
 deployment
 work, as do identity-key provisioning and revocation (the roster

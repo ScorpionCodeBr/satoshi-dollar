@@ -183,6 +183,32 @@ connection teardown -- is exercised instead of emulated:
   mid-adapter-round: the ``receive_frame()`` / ``send_frame()``
   adapter path is unfiltered, so an adapter would see the
   heartbeat plaintext and reject it as malformed protocol.
+- **Opt-in bounded connection pool.** ``SocketConnectionPool``
+  parks idle client ``SocketConnection`` objects keyed by their
+  pinned ``peer_id`` (bounded per peer, with an optional idle
+  expiry) so a caller can ``acquire(peer_id, factory)`` an
+  already-established connection instead of paying a fresh
+  handshake per use, and ``release(connection)`` it back for the
+  next borrower. Checkout is exclusive -- one connection is never
+  handed to two borrowers at once -- and the pool bookkeeping is
+  thread-safe (the connections themselves remain not
+  thread-safe). A connection that is closed, carries buffered
+  heartbeat-era application messages, or has sat idle past the
+  optional expiry is discarded (closed), never pooled or handed
+  out, so buffered messages cannot leak to the next borrower;
+  a ``factory`` result that is not an open ``SocketConnection``
+  to the requested peer, or that carries buffered messages, is
+  closed and refused. This is a caller-driven primitive only:
+  no background thread, no health-check ping on checkout (the
+  peer must be servicing ``receive_message()`` / ``ping()`` to
+  pong, so checkout cannot prove liveness -- a stale idle
+  connection may fail fail-closed on first use, and the caller
+  releases/discards it and retries), no automatic reconnection
+  or replacement, and no session resumption or replay. Borrowers
+  of one pooled connection share one authenticated session:
+  sequences, session keys, the retained last frame, and the
+  counters carry over between borrowers, so pool only within
+  one trust/application context.
 
 API shape: ``listen(address)`` returns a ``SocketListener`` whose
 ``accept(endpoint)`` runs the responder side of the full mutual
@@ -192,8 +218,10 @@ peer_id)`` runs the initiator side. Both return a
 ``send_message`` / ``receive_message`` for plaintext (encrypted and
 authenticated by the channel), ``ping`` for the manual heartbeat
 above, ``reconnect`` / ``reconnect_with_backoff`` for the manual
-reconnection above once closed, ``send_frame`` / ``receive_frame``
-for callers that already hold authenticated frames, and
+reconnection above once closed, ``SocketConnectionPool`` for the
+opt-in bounded pooling of idle client connections above,
+``send_frame`` / ``receive_frame`` for callers that already hold
+authenticated frames, and
 ``resend_last_frame`` for manual retransmission of the exact bytes
 of the last frame sent -- the
 ``auth_transport`` adapters (signing, DKG, evidence, outcome) drive
@@ -211,8 +239,21 @@ There is no TLS or Noise and no certificate or identity
 provisioning (a durable, rotated ``AuthEndpoint`` -- roster-state
 store, monotonic anchor, adopted rotation certificates -- composes
 directly, since this layer takes the endpoint object; provisioning
-and revocation remain deployment work), and no
-connection pooling. Reconnection is the manual primitives above
+and revocation remain deployment work). Pooling is
+the opt-in caller-driven ``SocketConnectionPool`` above only:
+bounded idle connections per pinned ``peer_id`` with optional
+idle expiry, exclusive checkout, and closed / buffered-message /
+expired connections discarded rather than pooled -- no
+background thread, no health-check ping on checkout (the peer
+must service ``receive_message()`` / ``ping()`` for a ping, so
+checkout cannot prove liveness and a stale idle connection may
+fail fail-closed on first use for the caller to discard and
+retry), no automatic reconnection or replacement, and no
+session resumption or replay; borrowers of one pooled
+connection share that one authenticated session (sequences,
+session keys, retained last frame, and counters carry over), so
+pool only within one trust/application context. Reconnection
+is the manual primitives above
 only: ``connect``-created connections only (accepted and
 directly constructed connections cannot reconnect), caller-driven
 -- ``reconnect()`` for a single attempt, or the opt-in bounded
@@ -282,6 +323,7 @@ from __future__ import annotations
 
 import math
 import socket
+import threading
 import time
 from collections import deque
 
@@ -296,6 +338,7 @@ from auth_transport import (
 __all__ = [
     "SocketTransportError",
     "SocketConnection",
+    "SocketConnectionPool",
     "SocketListener",
     "listen",
     "connect",
@@ -307,6 +350,7 @@ __all__ = [
     "MAX_WIRE_FRAME_BYTES",
     "DEFAULT_TIMEOUT_SECONDS",
     "MAX_RECONNECT_ATTEMPTS",
+    "MAX_POOL_IDLE_PER_PEER",
 ]
 
 #: Bytes in the big-endian length prefix preceding every payload.
@@ -327,6 +371,11 @@ DEFAULT_TIMEOUT_SECONDS = 10.0
 #: keep retrying past this calls it again, so no single call can
 #: block its thread on an effectively unbounded retry loop.
 MAX_RECONNECT_ATTEMPTS = 100
+
+#: Largest ``max_idle_per_peer`` ``SocketConnectionPool`` accepts.
+#: The pool is deliberately bounded: no single pool can park an
+#: effectively unbounded number of idle connections per peer.
+MAX_POOL_IDLE_PER_PEER = 64
 
 _RECV_CHUNK_BYTES = 65_536
 
@@ -597,6 +646,57 @@ def _check_reconnect_backoff(max_attempts, initial_delay_seconds,
         backoff_multiplier,
     )
 
+
+
+def _check_pool_max_idle_per_peer(value):
+    """Validate a pool ``max_idle_per_peer``, or raise.
+
+    A positive integer no larger than ``MAX_POOL_IDLE_PER_PEER``
+    (the pool is bounded by design); bools are refused.
+    """
+    if isinstance(value, bool) or not isinstance(value, int) \
+            or not 1 <= value <= MAX_POOL_IDLE_PER_PEER:
+        raise SocketTransportError(
+            "max_idle_per_peer must be a positive integer no "
+            f"larger than {MAX_POOL_IDLE_PER_PEER}"
+        )
+    return value
+
+
+def _check_pool_max_idle_seconds(value):
+    """Normalize a pool ``max_idle_seconds``, or raise.
+
+    ``None`` (the default) stays ``None``: idle connections do
+    not expire. Otherwise a positive finite number of seconds,
+    normalized to ``float``; bools are refused.
+    """
+    if value is None:
+        return None
+    value = _check_finite_number(
+        value, "max_idle_seconds",
+        "None (no expiry) or a positive finite number of seconds",
+    )
+    if value <= 0:
+        raise SocketTransportError(
+            "max_idle_seconds must be None (no expiry) or a "
+            "positive finite number of seconds"
+        )
+    return value
+
+
+def _check_pool_peer_id(peer_id):
+    """Validate a pool ``peer_id``, or raise.
+
+    The same identity space as the handshake: an integer in
+    ``[0, 2^32 - 1]`` (bools refused), matching
+    ``SocketConnection.peer_id``.
+    """
+    if isinstance(peer_id, bool) or not isinstance(peer_id, int) \
+            or not 0 <= peer_id <= 0xFFFFFFFF:
+        raise SocketTransportError(
+            "peer_id must be an integer in [0, 2^32 - 1]"
+        )
+    return peer_id
 
 def _check_address(address):
     if (
@@ -1022,6 +1122,20 @@ class SocketConnection:
         return self._heartbeat_pongs_received
 
     @property
+    def buffered_message_count(self):
+        """Application messages buffered while ``ping()`` waited.
+
+        Authenticated application messages that arrived during a
+        ``ping()`` are buffered FIFO for the next
+        ``receive_message()`` calls; this counts them without
+        consuming any. ``close()`` drops the buffer, so a closed
+        connection reports 0. ``SocketConnectionPool`` uses this
+        to refuse pooling a connection whose buffered messages
+        would otherwise leak to the next borrower.
+        """
+        return len(self._buffered_messages)
+
+    @property
     def timeout(self):
         """Deadline in seconds for each framed read/write."""
         return self._timeout
@@ -1101,8 +1215,10 @@ class SocketConnection:
         whether a message sent just before the failure was
         delivered is ambiguous, so at-most-once vs at-least-once
         delivery is the application's problem. There is no
-        automatic or background reconnection and no connection
-        pooling -- this is a manual primitive only; for bounded
+        automatic or background reconnection, and pooling only
+        as the separate opt-in caller-driven
+        ``SocketConnectionPool`` -- this is a manual primitive
+        only; for bounded
         caller-driven retries of this same attempt with backoff
         between them, see ``reconnect_with_backoff()``.
 
@@ -1189,7 +1305,8 @@ class SocketConnection:
         the calling thread (sleeps included), spawns no
         background thread, and never reconnects automatically
         on a send/receive failure; there is no session
-        resumption or replay and no connection pooling.
+        resumption or replay, and pooling exists only as the
+        separate opt-in caller-driven ``SocketConnectionPool``.
 
         ``_sleep`` is a private test seam (like ``_clock``):
         production callers leave the ``time.sleep`` default;
@@ -1666,6 +1783,354 @@ class SocketConnection:
                 self._send_heartbeat(b"pong", sequence, deadline)
             # A pong here is unsolicited/stale: consume silently
             # and keep waiting under the same overall deadline.
+
+
+
+class SocketConnectionPool:
+    """Bounded pool of idle client connections, keyed by peer.
+
+    Opt-in, caller-driven pooling for ``SocketConnection``
+    objects: ``acquire(peer_id, factory)`` hands out an idle
+    pooled connection to that pinned peer when one is usable,
+    and otherwise calls ``factory()`` (which typically runs
+    ``connect(...)``) for a fresh one; ``release(connection)``
+    parks a checked-out connection idle for the next borrower,
+    up to ``max_idle_per_peer`` idle connections per peer.
+    Checkout is exclusive: a connection is never handed to two
+    borrowers at once, and only a connection this pool currently
+    has checked out may be released (a double release or a
+    foreign connection is refused and disturbs nothing). The
+    pool bookkeeping is thread-safe; the connections themselves
+    remain not thread-safe, so one borrower thread per
+    checked-out connection (or external locking), exactly as
+    without a pool. ``factory`` is called without the pool lock
+    held, so a slow handshake blocks only its own acquirer.
+
+    A connection is pooled only while it is clean: on
+    ``release`` -- and again on ``acquire``, for connections
+    that went bad while parked -- a connection that is closed,
+    carries buffered heartbeat-era application messages
+    (``buffered_message_count``), has sat idle past
+    ``max_idle_seconds`` (when set), or would exceed the idle
+    cap for its peer is closed and discarded instead of pooled
+    or handed out, so buffered messages never leak to the next
+    borrower. A ``factory`` result that is not an open
+    ``SocketConnection``, is pinned to a different ``peer_id``
+    than requested, carries buffered messages, or is already
+    tracked by this pool is closed (when it is a
+    ``SocketConnection``) and refused with
+    ``SocketTransportError``; an exception from ``factory``
+    itself propagates as-is. The factory must return a fresh
+    connection not pooled or checked out anywhere else -- the
+    pool can only detect its own tracking.
+
+    Honest limits: caller-driven primitive only -- no
+    background thread, no health-check ping on checkout (the
+    peer must be servicing ``receive_message()`` / ``ping()``
+    to pong, so checkout cannot prove liveness; a stale idle
+    connection may fail fail-closed on first use, and the
+    caller releases/discards it and retries), no automatic
+    reconnection or replacement, and no session resumption or
+    replay. Borrowers of one pooled connection share that one
+    authenticated session: session keys, sequences, the
+    retained last frame, and the counters carry over between
+    borrowers, so pool only within one trust/application
+    context. Still loopback-proven prototype framing, no
+    TLS/Noise -- not production transport.
+    """
+
+    def __init__(self, max_idle_per_peer=4, max_idle_seconds=None,
+                 _clock=time.monotonic):
+        self._max_idle_per_peer = _check_pool_max_idle_per_peer(
+            max_idle_per_peer
+        )
+        self._max_idle_seconds = _check_pool_max_idle_seconds(
+            max_idle_seconds
+        )
+        # Test seam: monotonic clock for idle expiry, like
+        # SocketConnection's _clock. Production callers leave
+        # the default; tests inject a fake clock so expiry
+        # needs no sleeping. Only read when max_idle_seconds
+        # is set.
+        self._clock = _check_clock(_clock)
+        self._last_clock_reading = None
+        self._lock = threading.Lock()
+        # peer_id -> [(parked_at, connection), ...], most
+        # recently released last; acquire pops LIFO.
+        self._idle = {}
+        # id(connection) -> connection currently checked out.
+        self._checked_out = {}
+        self._closed = False
+        self._created_count = 0
+        self._reused_count = 0
+        self._discarded_count = 0
+
+    @property
+    def max_idle_per_peer(self):
+        """Idle cap per peer (positive, bounded)."""
+        return self._max_idle_per_peer
+
+    @property
+    def max_idle_seconds(self):
+        """Idle expiry in seconds; ``None`` means no expiry."""
+        return self._max_idle_seconds
+
+    @property
+    def closed(self):
+        with self._lock:
+            return self._closed
+
+    @property
+    def idle_count(self):
+        """Connections currently parked idle, across all peers."""
+        with self._lock:
+            return sum(len(idle) for idle in self._idle.values())
+
+    def idle_count_for(self, peer_id):
+        """Connections currently parked idle for ``peer_id``."""
+        peer_id = _check_pool_peer_id(peer_id)
+        with self._lock:
+            return len(self._idle.get(peer_id, ()))
+
+    @property
+    def checked_out_count(self):
+        """Connections currently checked out to borrowers."""
+        with self._lock:
+            return len(self._checked_out)
+
+    @property
+    def created_count(self):
+        """Factory-made connections handed out by ``acquire``."""
+        with self._lock:
+            return self._created_count
+
+    @property
+    def reused_count(self):
+        """Idle pooled connections handed out by ``acquire``."""
+        with self._lock:
+            return self._reused_count
+
+    @property
+    def discarded_count(self):
+        """Connections closed and discarded instead of pooled.
+
+        Counts every discard: closed, buffered-message,
+        expired, or over-cap connections on release/acquire,
+        idle connections closed by ``close()``, a checked-out
+        connection released after ``close()``, and a refused
+        ``factory`` result. A connection already closed when
+        discarded counts too -- it was still refused pooling.
+        """
+        with self._lock:
+            return self._discarded_count
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *exc_info):
+        self.close()
+        return False
+
+    def _now(self):
+        """Current clock reading, clamped to never go backwards.
+
+        Same guard as ``SocketConnection._now``: a backwards
+        step of an injected clock holds the highest reading
+        seen, so it cannot resurrect an expired idle entry.
+        Call only with the pool lock held.
+        """
+        try:
+            reading = float(self._clock())
+        except (TypeError, ValueError, OverflowError):
+            raise SocketTransportError(
+                "_clock must return a finite number"
+            ) from None
+        if not math.isfinite(reading):
+            raise SocketTransportError(
+                "_clock must return a finite number"
+            )
+        if self._last_clock_reading is None \
+                or reading > self._last_clock_reading:
+            self._last_clock_reading = reading
+        return self._last_clock_reading
+
+    @staticmethod
+    def _close_discards(discards):
+        """Close discarded connections, outside the pool lock.
+
+        They are already removed from the pool's bookkeeping;
+        a close failure must not strand the caller, so each
+        close is best-effort (``SocketConnection.close`` is
+        idempotent and quiet by construction).
+        """
+        for connection in discards:
+            try:
+                connection.close()
+            except Exception:
+                pass
+
+    def acquire(self, peer_id, factory):
+        """Check out a connection to ``peer_id``; return it.
+
+        ``peer_id`` (an integer in ``[0, 2^32 - 1]``, the
+        handshake identity space) and ``factory`` (callable)
+        are validated before anything is touched. The most
+        recently released idle connection for that peer is
+        handed out first (LIFO); idle entries that are closed,
+        carry buffered application messages, or have expired
+        past ``max_idle_seconds`` are closed and discarded
+        while looking. When no idle connection is usable,
+        ``factory()`` is called -- without the pool lock held
+        -- and must return a fresh open ``SocketConnection``
+        pinned to ``peer_id`` with no buffered messages; any
+        other result is closed (when it is a
+        ``SocketConnection``) and refused with
+        ``SocketTransportError``, and an exception from
+        ``factory`` propagates as-is. The returned connection
+        is exclusively the borrower's until ``release``; no
+        health check runs on checkout (see the class limits),
+        so a stale connection may fail fail-closed on first
+        use -- release it and acquire again. Raises
+        ``SocketTransportError`` if the pool is closed,
+        including when ``close()`` raced the ``factory`` call
+        (the fresh connection is then closed, never leaked or
+        pooled into a closed pool).
+        """
+        peer_id = _check_pool_peer_id(peer_id)
+        if not callable(factory):
+            raise SocketTransportError("factory must be callable")
+        discards = []
+        chosen = None
+        with self._lock:
+            if self._closed:
+                raise SocketTransportError("connection pool is closed")
+            idle = self._idle.get(peer_id)
+            if idle:
+                now = self._now() \
+                    if self._max_idle_seconds is not None else None
+                while idle:
+                    parked_at, connection = idle.pop()
+                    if connection.closed \
+                            or connection.buffered_message_count \
+                            or (now is not None
+                                and now - parked_at
+                                >= self._max_idle_seconds):
+                        discards.append(connection)
+                        self._discarded_count += 1
+                        continue
+                    chosen = connection
+                    break
+                if not idle:
+                    del self._idle[peer_id]
+            if chosen is not None:
+                self._checked_out[id(chosen)] = chosen
+                self._reused_count += 1
+        self._close_discards(discards)
+        if chosen is not None:
+            return chosen
+        connection = factory()
+        problem = None
+        if not isinstance(connection, SocketConnection):
+            problem = "factory must return a SocketConnection"
+        elif connection.closed:
+            problem = "factory returned a closed connection"
+        elif connection.peer_id != peer_id:
+            problem = (
+                f"factory returned a connection to peer "
+                f"{connection.peer_id}, not the requested peer "
+                f"{peer_id}"
+            )
+        elif connection.buffered_message_count:
+            problem = (
+                "factory returned a connection with buffered "
+                "application messages"
+            )
+        if problem is None:
+            with self._lock:
+                if self._closed:
+                    problem = "connection pool is closed"
+                elif id(connection) in self._checked_out or any(
+                    connection is parked
+                    for idle in self._idle.values()
+                    for _parked_at, parked in idle
+                ):
+                    problem = (
+                        "factory returned a connection this pool "
+                        "already tracks"
+                    )
+                else:
+                    self._checked_out[id(connection)] = connection
+                    self._created_count += 1
+                    return connection
+        with self._lock:
+            self._discarded_count += 1
+        if isinstance(connection, SocketConnection):
+            self._close_discards([connection])
+        raise SocketTransportError(problem)
+
+    def release(self, connection):
+        """Return a checked-out connection to the pool.
+
+        Only a connection this pool currently has checked out
+        may be released; a double release, a foreign
+        connection, or a non-``SocketConnection`` raises
+        ``SocketTransportError`` and disturbs nothing. A clean
+        connection (open, no buffered application messages) is
+        parked idle for its peer, most-recent-first for the
+        next ``acquire``. Otherwise -- the connection is
+        closed, carries buffered messages, the pool is already
+        closed, or the idle cap for its peer is reached -- it
+        is closed (if open) and discarded instead of pooled,
+        so buffered messages never reach the next borrower.
+        """
+        with self._lock:
+            if not isinstance(connection, SocketConnection) \
+                    or self._checked_out.get(id(connection)) \
+                    is not connection:
+                raise SocketTransportError(
+                    "cannot release: connection is not checked "
+                    "out from this pool"
+                )
+            # Read the clock before mutating anything, so a
+            # broken injected clock refuses undisturbed.
+            parked_at = self._now() \
+                if self._max_idle_seconds is not None else None
+            del self._checked_out[id(connection)]
+            idle = self._idle.setdefault(connection.peer_id, [])
+            if self._closed or connection.closed \
+                    or connection.buffered_message_count \
+                    or len(idle) >= self._max_idle_per_peer:
+                if not idle:
+                    del self._idle[connection.peer_id]
+                self._discarded_count += 1
+                discard = connection
+            else:
+                idle.append((parked_at, connection))
+                discard = None
+        if discard is not None:
+            self._close_discards([discard])
+
+    def close(self):
+        """Close the pool and every idle connection; idempotent.
+
+        Further ``acquire`` calls refuse, and a checked-out
+        connection released after ``close()`` is closed and
+        discarded instead of pooled. Checked-out connections
+        are not forcibly closed: their borrowers keep using
+        them and release (or close) them as usual.
+        """
+        with self._lock:
+            if self._closed:
+                return
+            self._closed = True
+            discards = [
+                connection
+                for idle in self._idle.values()
+                for _parked_at, connection in idle
+            ]
+            self._idle.clear()
+            self._discarded_count += len(discards)
+        self._close_discards(discards)
 
 
 def connect_socket(address, timeout=DEFAULT_TIMEOUT_SECONDS):

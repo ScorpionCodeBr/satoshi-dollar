@@ -11,7 +11,9 @@ a byte-flipping proxy, the manual last-frame retransmission
 primitive (``resend_last_frame``), manual reconnection of a
 closed ``connect``-created connection (``reconnect``) and its
 opt-in bounded retry-with-backoff helper
-(``reconnect_with_backoff``), the manual
+(``reconnect_with_backoff``), the opt-in bounded
+caller-driven connection pool (``SocketConnectionPool``), the
+manual
 application-level heartbeat ping/pong primitive (``ping``), the
 opt-in
 consecutive-rejected-frame
@@ -72,9 +74,11 @@ from dkg_transport import (  # noqa: E402
 )
 from frost import dealer_setup, threshold_sign  # noqa: E402
 from socket_transport import (  # noqa: E402
+    MAX_POOL_IDLE_PER_PEER,
     MAX_RECONNECT_ATTEMPTS,
     MAX_WIRE_FRAME_BYTES,
     SocketConnection,
+    SocketConnectionPool,
     SocketTransportError,
     connect,
     connect_socket,
@@ -3008,6 +3012,263 @@ class HeartbeatTests(SocketFixture):
         self.assertIn("malformed heartbeat", str(caught.exception))
         self.assertTrue(client.closed)
         server.close()
+
+
+class ConnectionPoolTests(SocketFixture):
+    """Opt-in bounded SocketConnectionPool keyed by pinned peer."""
+
+    def make_factory(self, listener, peer_id=0, client_id=1):
+        """Factory dialing ``peer_id``; tracks calls and both ends."""
+        state = {"calls": 0, "clients": [], "servers": []}
+
+        def factory():
+            state["calls"] += 1
+            server_ephemeral = self.ephemeral_secret()
+            thread, box = in_thread(lambda: listener.accept(
+                self.endpoint(peer_id), timeout=HANDSHAKE_TIMEOUT,
+                ephemeral_secret=server_ephemeral, aux_rand=AUX_ZERO,
+            ))
+            client = connect(
+                listener.address, self.endpoint(client_id), peer_id,
+                timeout=HANDSHAKE_TIMEOUT,
+                context_id=self.context_id(),
+                ephemeral_secret=self.ephemeral_secret(),
+            )
+            self.join_thread(thread, box)
+            self.assertNotIn("error", box, repr(box.get("error")))
+            server = box["result"]
+            self._cleanup.append(client.close)
+            self._cleanup.append(server.close)
+            state["clients"].append(client)
+            state["servers"].append(server)
+            return client
+
+        return factory, state
+
+    def test_pool_reuse_same_connection_messages_still_flow(self):
+        listener = self.make_listener()
+        factory, state = self.make_factory(listener)
+        with SocketConnectionPool(max_idle_per_peer=2) as pool:
+            first = pool.acquire(0, factory)
+            self.assertEqual(state["calls"], 1)
+            self.assertEqual(pool.created_count, 1)
+            self.assertEqual(pool.reused_count, 0)
+            self.assertEqual(pool.checked_out_count, 1)
+            self.assertEqual(first.buffered_message_count, 0)
+            first.send_message(b"first borrower")
+            self.assertEqual(
+                state["servers"][0].receive_message(), b"first borrower"
+            )
+            pool.release(first)
+            self.assertEqual(pool.idle_count, 1)
+            self.assertEqual(pool.idle_count_for(0), 1)
+            self.assertEqual(pool.checked_out_count, 0)
+            self.assertFalse(first.closed)
+
+            # Same object, same session: the factory is not
+            # called again and traffic flows to the same server.
+            second = pool.acquire(0, factory)
+            self.assertIs(second, first)
+            self.assertEqual(state["calls"], 1)
+            self.assertEqual(pool.reused_count, 1)
+            second.send_message(b"second borrower")
+            self.assertEqual(
+                state["servers"][0].receive_message(),
+                b"second borrower",
+            )
+            pool.release(second)
+        # Context-manager exit closed the pool and its idle
+        # connection.
+        self.assertTrue(pool.closed)
+        self.assertTrue(first.closed)
+        self.assertEqual(pool.idle_count, 0)
+
+    def test_pool_different_peer_distinct_and_wrong_peer_refused(self):
+        listener = self.make_listener()
+        factory0, state0 = self.make_factory(listener, peer_id=0)
+        factory2, state2 = self.make_factory(listener, peer_id=2)
+        pool = SocketConnectionPool()
+        self._cleanup.append(pool.close)
+
+        # A factory returning a connection to another peer is
+        # closed and refused; nothing is pooled or checked out.
+        with self.assertRaises(SocketTransportError):
+            pool.acquire(0, factory2)
+        self.assertEqual(state2["calls"], 1)
+        self.assertTrue(state2["clients"][0].closed)
+        self.assertEqual(pool.idle_count, 0)
+        self.assertEqual(pool.checked_out_count, 0)
+        self.assertEqual(pool.created_count, 0)
+        self.assertEqual(pool.discarded_count, 1)
+
+        to_zero = pool.acquire(0, factory0)
+        pool.release(to_zero)
+        # A different peer never reuses peer 0's idle connection.
+        to_two = pool.acquire(2, factory2)
+        self.assertIsNot(to_two, to_zero)
+        self.assertEqual(to_two.peer_id, 2)
+        self.assertEqual(state2["calls"], 2)
+        to_two.send_message(b"for peer two")
+        self.assertEqual(
+            state2["servers"][1].receive_message(), b"for peer two"
+        )
+        pool.release(to_two)
+        self.assertEqual(pool.idle_count, 2)
+        self.assertEqual(pool.idle_count_for(0), 1)
+        self.assertEqual(pool.idle_count_for(2), 1)
+
+    def test_pool_idle_cap_enforced_excess_discarded(self):
+        listener = self.make_listener()
+        factory, state = self.make_factory(listener)
+        pool = SocketConnectionPool(max_idle_per_peer=1)
+        self._cleanup.append(pool.close)
+
+        first = pool.acquire(0, factory)
+        second = pool.acquire(0, factory)
+        self.assertIsNot(first, second)
+        self.assertEqual(state["calls"], 2)
+        pool.release(first)
+        self.assertEqual(pool.idle_count_for(0), 1)
+        # Over the cap: closed and discarded, not pooled.
+        pool.release(second)
+        self.assertTrue(second.closed)
+        self.assertFalse(first.closed)
+        self.assertEqual(pool.idle_count_for(0), 1)
+        self.assertEqual(pool.discarded_count, 1)
+        again = pool.acquire(0, factory)
+        self.assertIs(again, first)
+        self.assertEqual(state["calls"], 2)
+        pool.release(again)
+
+    def test_pool_closed_or_buffered_release_discarded_not_pooled(self):
+        listener = self.make_listener()
+        factory, state = self.make_factory(listener)
+        pool = SocketConnectionPool()
+        self._cleanup.append(pool.close)
+
+        closed = pool.acquire(0, factory)
+        closed.close()
+        pool.release(closed)
+        self.assertEqual(pool.idle_count, 0)
+        self.assertEqual(pool.discarded_count, 1)
+
+        # Buffered heartbeat-era application messages must not
+        # leak to the next borrower: release discards instead.
+        buffered = pool.acquire(0, factory)
+        self.assertEqual(state["calls"], 2)
+        server = state["servers"][1]
+        server.send_message(b"buffered for nobody")
+        thread, box = in_thread(server.receive_message)
+        buffered.ping(timeout=HANDSHAKE_TIMEOUT)
+        self.assertEqual(buffered.buffered_message_count, 1)
+        buffered.send_message(b"bye")
+        self.join_thread(thread, box)
+        self.assertNotIn("error", box, repr(box.get("error")))
+        self.assertEqual(box["result"], b"bye")
+        pool.release(buffered)
+        self.assertTrue(buffered.closed)
+        self.assertEqual(buffered.buffered_message_count, 0)
+        self.assertEqual(pool.idle_count, 0)
+        self.assertEqual(pool.discarded_count, 2)
+
+        fresh = pool.acquire(0, factory)
+        self.assertEqual(state["calls"], 3)
+        self.assertIsNot(fresh, buffered)
+        self.assertEqual(fresh.buffered_message_count, 0)
+        pool.release(fresh)
+
+    def test_pool_double_foreign_release_and_close_semantics(self):
+        listener = self.make_listener()
+        factory, state = self.make_factory(listener)
+        pool = SocketConnectionPool()
+        self._cleanup.append(pool.close)
+
+        idle = pool.acquire(0, factory)
+        checked_out = pool.acquire(0, factory)
+        pool.release(idle)
+        # Double release is refused and disturbs nothing.
+        with self.assertRaises(SocketTransportError):
+            pool.release(idle)
+        self.assertEqual(pool.idle_count, 1)
+        self.assertFalse(idle.closed)
+        # A foreign connection is refused and left open/usable.
+        foreign, foreign_server = self.establish_pair()
+        with self.assertRaises(SocketTransportError):
+            pool.release(foreign)
+        with self.assertRaises(SocketTransportError):
+            pool.release("not a connection")
+        self.assertFalse(foreign.closed)
+        foreign.send_message(b"still mine")
+        self.assertEqual(
+            foreign_server.receive_message(), b"still mine"
+        )
+
+        pool.close()
+        pool.close()  # idempotent
+        self.assertTrue(pool.closed)
+        self.assertTrue(idle.closed)  # idle closed by close()
+        self.assertFalse(checked_out.closed)  # not forcibly closed
+        self.assertEqual(pool.idle_count, 0)
+        calls = state["calls"]
+        with self.assertRaises(SocketTransportError):
+            pool.acquire(0, factory)
+        self.assertEqual(state["calls"], calls)
+        # Release after close closes the returned connection.
+        pool.release(checked_out)
+        self.assertTrue(checked_out.closed)
+        self.assertEqual(pool.checked_out_count, 0)
+        with self.assertRaises(SocketTransportError):
+            pool.release(checked_out)
+
+    def test_pool_validation_and_idle_expiry(self):
+        for bad in (0, -1, True, 1.5, "2", MAX_POOL_IDLE_PER_PEER + 1):
+            with self.assertRaises(SocketTransportError):
+                SocketConnectionPool(max_idle_per_peer=bad)
+        for bad in (0, -1, True, "x", float("inf"), float("nan")):
+            with self.assertRaises(SocketTransportError):
+                SocketConnectionPool(max_idle_seconds=bad)
+        with self.assertRaises(SocketTransportError):
+            SocketConnectionPool(_clock="not callable")
+        self.assertEqual(
+            SocketConnectionPool(
+                max_idle_per_peer=MAX_POOL_IDLE_PER_PEER
+            ).max_idle_per_peer,
+            MAX_POOL_IDLE_PER_PEER,
+        )
+
+        listener = self.make_listener()
+        factory, state = self.make_factory(listener)
+        now = [100.0]
+        pool = SocketConnectionPool(
+            max_idle_seconds=10, _clock=lambda: now[0]
+        )
+        self._cleanup.append(pool.close)
+        self.assertEqual(pool.max_idle_seconds, 10.0)
+        # Bad acquire arguments refuse before touching anything.
+        for bad_peer in (True, -1, 2 ** 32, "0", 1.0, None):
+            with self.assertRaises(SocketTransportError):
+                pool.acquire(bad_peer, factory)
+        with self.assertRaises(SocketTransportError):
+            pool.acquire(0, "not callable")
+        with self.assertRaises(SocketTransportError):
+            pool.idle_count_for("0")
+        self.assertEqual(state["calls"], 0)
+        self.assertEqual(pool.idle_count, 0)
+
+        first = pool.acquire(0, factory)
+        pool.release(first)  # parked at t=100
+        now[0] = 109.0  # inside the idle window: reused
+        again = pool.acquire(0, factory)
+        self.assertIs(again, first)
+        self.assertEqual(state["calls"], 1)
+        pool.release(again)  # parked at t=109
+        now[0] = 119.0  # exactly max_idle_seconds later: expired
+        fresh = pool.acquire(0, factory)
+        self.assertIsNot(fresh, first)
+        self.assertTrue(first.closed)
+        self.assertEqual(state["calls"], 2)
+        self.assertEqual(pool.discarded_count, 1)
+        pool.release(fresh)
 
 
 if __name__ == "__main__":

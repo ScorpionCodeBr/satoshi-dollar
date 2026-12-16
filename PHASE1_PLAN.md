@@ -2390,8 +2390,18 @@ connection, plus the opt-in bounded caller-driven
 capped exponential delay schedule -- fresh handshake to the
 same pinned peer on every attempt (an impersonator just fails
 it each time), nothing resent automatically, no background
-thread, no automatic reconnection on send/receive failure, no
-pooling, no session resumption/replay; heartbeat only as a manual
+thread, no automatic reconnection on send/receive failure,
+pooling only as the opt-in caller-driven `SocketConnectionPool`
+(bounded idle connections per pinned peer, optional idle expiry,
+exclusive checkout; closed/buffered-message/expired connections
+discarded, never pooled; no background thread, no health-check ping on
+checkout so liveness is unproven and a stale connection may fail
+fail-closed on first use for the caller to discard and retry, no automatic
+reconnection or replacement; borrowers share one authenticated session
+-- sequences, session keys, retained last frame, and counters carry
+over -- so pool only within one trust/application context), no session
+resumption/replay;
+heartbeat only as a manual
 `ping()` primitive -- authenticated ping/pong, the peer must be
 servicing `receive_message()` / `ping()` to pong, no
 automatic/background heartbeat, no liveness guarantee -- or

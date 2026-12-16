@@ -314,8 +314,18 @@ attestation: `s*G == R + e*P == T(m)` (spec §4.2/§5.3, tested).
   full fresh pinned handshake an impersonator just fails;
   accepted/directly constructed connections cannot, and there
   is no background thread, no automatic reconnection on
-  send/receive failure, no pooling, and no session
-  resumption/replay), keepalive only as an
+  send/receive failure,
+  pooling only as the opt-in caller-driven `SocketConnectionPool`
+  (bounded idle connections per pinned peer, optional idle expiry,
+  exclusive checkout; closed/buffered-message/expired connections
+  discarded, never pooled; no background thread, no health-check ping
+  on checkout so liveness is unproven and a stale connection may fail
+  fail-closed on first use for the caller to discard and retry, no
+  automatic reconnection or replacement; borrowers share one
+  authenticated session -- sequences, session keys, retained last
+  frame, and counters carry over -- so pool only within one
+  trust/application context), and no session resumption/replay),
+  keepalive only as an
   opt-in (`keepalive=True` for `SO_KEEPALIVE` with OS-default
   tuning, or `keepalive=(idle_seconds, interval_seconds,
   probe_count)` for `TCP_KEEPIDLE`/`TCP_KEEPINTVL`/`TCP_KEEPCNT`
@@ -732,7 +742,15 @@ attestation: `s*G == R + e*P == T(m)` (spec §4.2/§5.3, tested).
   rejected with the coordinator undisturbed and the signer's step
   staying burned, then accepted on honest retransmission without
   re-signing -- announcement and outcome byte-identical to the
-  in-process path and accepted by the unchanged verifier).
+  in-process path and accepted by the unchanged verifier; and
+  the opt-in bounded caller-driven `SocketConnectionPool` --
+  reuse of the same connection object per pinned peer with
+  traffic still flowing, per-peer separation with a wrong-peer
+  factory result closed and refused, the idle cap discarding
+  excess releases, closed or buffered-message connections
+  discarded instead of pooled, double/foreign release refused
+  undisturbed, pool close semantics, strict validation, and
+  idle expiry under an injected clock).
 
 - `tests/test_reshare.py` — resharing suite (same group key with new
   shares signing, independent delta arithmetic, threshold-sized
@@ -961,8 +979,18 @@ tests; the defaults are secure randomness.
   deterministic capped exponential delay schedule, each
   attempt a full fresh pinned handshake an impersonator just
   fails; no background thread, no automatic reconnection on
-  send/receive failure, no pooling, no session
-  resumption/replay, and accepted/directly constructed
+  send/receive failure,
+  pooling only as the opt-in caller-driven `SocketConnectionPool`
+  (bounded idle connections per pinned peer, optional idle expiry,
+  exclusive checkout; closed/buffered-message/expired connections
+  discarded, never pooled; no background thread, no health-check ping
+  on checkout so liveness is unproven and a stale connection may fail
+  fail-closed on first use for the caller to discard and retry, no
+  automatic reconnection or replacement; borrowers share one
+  authenticated session -- sequences, session keys, retained last
+  frame, and counters carry over -- so pool only within one
+  trust/application context), no session resumption/replay,
+  and accepted/directly constructed
   connections cannot reconnect), and opt-in TCP
   keepalive (`keepalive=True` for OS-default tuning or a tuned
   `(idle_seconds, interval_seconds, probe_count)` tuple where

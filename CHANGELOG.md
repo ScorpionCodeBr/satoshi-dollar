@@ -6,6 +6,54 @@ contract exists, and no real funds have ever been involved. Dates
 are commit dates; details live in the linked documents and in git
 history.
 
+## 2026-12-16 — Post-v1.0 hardening: bounded connection pool
+
+- The socket transport recorded "no connection pooling" as an
+  honest limit: every use of a peer connection paid a fresh
+  handshake, or the caller hand-rolled idle-connection reuse.
+  `socket_transport.py` now also offers the opt-in, bounded,
+  caller-driven `SocketConnectionPool(max_idle_per_peer=4,
+  max_idle_seconds=None)`: idle client `SocketConnection`
+  objects are parked keyed by their pinned `peer_id` (at most
+  `max_idle_per_peer` per peer, itself bounded by the exported
+  `MAX_POOL_IDLE_PER_PEER` cap of 64, with optional idle
+  expiry), `acquire(peer_id, factory)` hands out the most
+  recently released usable idle connection for that peer or
+  calls `factory()` for a fresh one (without the pool lock
+  held), and `release(connection)` parks a checked-out
+  connection for the next borrower. Checkout is exclusive --
+  one connection is never handed to two borrowers, a double
+  release or a foreign connection is refused undisturbed, and
+  the pool bookkeeping is thread-safe (connections remain not
+  thread-safe). A connection that is closed, carries buffered
+  heartbeat-era application messages (new read-only
+  `SocketConnection.buffered_message_count`), has expired
+  idle, or would exceed the per-peer cap is closed and
+  discarded instead of pooled or handed out, so buffered
+  messages never leak to the next borrower; a `factory`
+  result that is not an open `SocketConnection` to the
+  requested peer, or carries buffered messages, is likewise
+  closed and refused. `close()` closes idle connections,
+  refuses further acquires, and closes checked-out
+  connections as they are released, without forcibly closing
+  them; read-only counters track idle/checked-out and
+  created/reused/discarded connections. Parameters and
+  `acquire` arguments are strictly validated before anything
+  is touched (bools refused). Honest limits, recorded not
+  claimed: caller-driven primitive only -- no background
+  thread, no health-check ping on checkout (the peer must be
+  servicing `receive_message()` / `ping()` to pong, so
+  checkout cannot prove liveness; a stale idle connection may
+  fail fail-closed on first use, and the caller
+  releases/discards it and retries), no automatic
+  reconnection or replacement, no session resumption or
+  replay; borrowers of one pooled connection share that one
+  authenticated session (session keys, sequences, retained
+  last frame, and counters carry over), so pool only within
+  one trust/application context; still loopback-only, no
+  TLS/Noise -- not production transport. 6 new tests (frost
+  suite 428).
+
 ## 2026-12-16 — Post-v1.0 hardening: bounded reconnect with backoff
 
 - The socket transport recorded "no automatic/background
