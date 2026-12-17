@@ -24,8 +24,8 @@ never holds funds and cannot move them.
 - Steady state: `python3 attest.py sample` once a minute appends the
   median of the four live spot sources to `samples.jsonl`.
 - Bootstrap (until the sampler has run an hour): `attest.py bootstrap`
-  rebuilds the last hour from public 1-minute candle closes (Kraken,
-  Coinbase, Bitstamp). It fetches 90 minutes and takes the **latest
+  rebuilds the last hour from public 1-minute candle closes (Source C,
+  Source B, Source D). It fetches 90 minutes and takes the **latest
   fully covered 60-minute window** (`latest_full_window`), because the
   feeds rarely line up at the edges — one source lags a few minutes.
   The bootstrap is labelled `source: candle-bootstrap` in the samples
@@ -94,13 +94,13 @@ nothing about settlement itself — the user still settles at the TWAP.
 
 ## 5. Live source status (2026-12-11)
 
-- **Binance: region-blocked.** The spot endpoint returns "Service
-  unavailable from a restricted location". The service logs Binance as
+- **Source A: region-blocked.** The spot endpoint returns "Service
+  unavailable from a restricted location". The service logs Source A as
   missing on every round; the spec's 3-of-4 rule means the attestation
-  still stands on Coinbase + Kraken + Bitstamp. Do not retry Binance
+  still stands on Source B + Source C + Source D. Do not retry Source A
   automatically — it is the same region block that stops the simulator's
   futures funding rate.
-- Coinbase, Kraken, Bitstamp spot + candle endpoints all answer.
+- Source B, Source C, Source D spot + candle endpoints all answer.
 - The first live attestation lists only the three reachable sources.
 
 ## 6. First live attestation (2026-12-11 ~03:14 -03)

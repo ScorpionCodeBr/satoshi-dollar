@@ -13,7 +13,7 @@ Portuguese version: [README.pt-BR.md](README.pt-BR.md) · Full design: [WHITEPAP
 
 ## What is SATD?
 
-SATD is a dollar stablecoin backed 1:1 in value by bitcoin. You lock BTC, you mint dollars. You burn dollars, you get BTC back. There is no fiat reserve, no bank account, and no issuer holding your funds.
+SATD is a design for a dollar stablecoin backed 1:1 in value by bitcoin only inside the DLC range [0.5x, 2.0x] the entry price, and only when the oracle attests in time and the roll or settlement actually lands. Outside that range, or when those steps fail, holders can take a haircut or be left without a peg settlement — the guarded-vault tails are proved in regtest but not yet wired into one system (see Status and Honest limits). In the design, you lock BTC, you mint dollars; you burn dollars, you get BTC back, with no fiat reserve, no bank account, and no issuer holding your funds — while the insurance fund's key custody is still an open piece, so "no custodian" is not true of the whole system today.
 
 Most BTC-backed dollars keep one trusted point: a bridge federation, a custodian, or a centralized exchange doing the hedge. SATD is designed to remove all three.
 
@@ -21,9 +21,9 @@ Most BTC-backed dollars keep one trusted point: a bridge federation, a custodian
 
 1. **DLC vault on Bitcoin L1.** You lock BTC in a Taproot 2-of-2 address (you + a hedge provider). No wrapped BTC, no bridge. A pre-signed settlement transaction (CET) needs an oracle attestation to release the correct split — but as originally specified the two parties together could also spend the collateral cooperatively through the Taproot key path, which is exactly the collusion hole the 2026-12-17 audit flagged. The v2 guarded vault closes it in regtest — unspendable NUMS key, one leaf requiring user + hedge provider + at least 5 of 7 guard keys, all settlements adaptor-pre-signed — and Bitcoin Core rejected the pair's theft; the live guard service, funding builder, and wiring to the engine do not exist yet ([prototype/remediation/GUARDED_VAULT.md](prototype/remediation/GUARDED_VAULT.md)).
 2. **A DLC hedge, not a perp on a centralized exchange.** The hedge provider locks the same amount of BTC. If BTC falls, it pays you. If BTC rises, you pay it. Both sides are fully collateralized — the provider is effectively a 2x long BTC position, issued as the **BULL2** token.
-3. **Issuance on a ZK rollup anchored to Bitcoin, with immutable contracts.** Mint, redeem, rollover, and peg arbitrage are permissionless code. No admin key, no upgrade proxy, no governance vote that can freeze redemptions. Forced exit to L1 under sequencer censorship is a design requirement, not a working feature: the remediation added a holder-accessible, block-clocked (1,008 blocks), FIFO forced-redemption queue in emulation, but L1 inclusion proof and a real rollup exit are undemonstrated; censorship resistance remains a plausible conjecture, not a property.
+3. **Issuance on a ZK rollup anchored to Bitcoin, with immutable contracts.** Mint, redeem, rollover, and peg arbitrage are designed as permissionless code, with no admin key, no upgrade proxy, and no governance vote that can freeze redemptions — specified properties of a system that is not deployed, not properties demonstrated today. Forced exit to L1 under sequencer censorship is a design requirement, not a working feature: the remediation added a holder-accessible, block-clocked (1,008 blocks), FIFO forced-redemption queue in emulation, but L1 inclusion proof and a real rollup exit are undemonstrated; censorship resistance remains a plausible conjecture, not a property.
 
-The oracle is the last trust point, and it is minimized, not hidden: **5-of-7 independent oracles** must sign the same price (FROST threshold Schnorr), using a 1-hour TWAP of Binance, Coinbase, Kraken, and Bitstamp spot prices.
+The oracle is the last trust point, and it is minimized, not hidden: **5-of-7 independent oracles** must sign the same price (FROST threshold Schnorr), using a 1-hour TWAP of spot prices from four large spot exchanges (sources A–D in these documents; the exact public endpoints are in the oracle prototype code, since code has to call something real).
 
 ## Worked example — verified by simulation
 
@@ -35,7 +35,7 @@ Mint **$10,000 SATD at BTC $90,000**:
 - BTC falls 50% to **$45,000**: you keep all 0.222222 BTC = $10,000. The provider gets $0.
 - BTC rises 100% to **$180,000**: you keep 0.055556 BTC = $10,000. The provider gets $30,000 (+200%).
 
-You stay at $10,000 inside the DLC range of [0.5x, 2.0x] the entry price. The vault rolls every 7 days, or early at ±30%, so it never waits until the edge. In a sideways market (BTC $90,000 → $99,000 → $81,000 → $90,000), you stay at $10,000 with no volatility decay.
+In the simulated payout, you stay at $10,000 inside the DLC range of [0.5x, 2.0x] the entry price. Rolls are scheduled every 7 days, or early at ±30%, to avoid the edge — a schedule, not a guarantee: a price gap, fee-market congestion, or an absent hedge provider can still carry a vault to or past the edge before a roll lands. In the simulated sideways market (BTC $90,000 → $99,000 → $81,000 → $90,000), you stay at $10,000 with no volatility decay.
 
 ## Fees
 

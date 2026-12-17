@@ -14,8 +14,8 @@ whole-grid pre-signing gates — see WP2). WP3 done 2026-12-11
 (single-oracle attestation service, Python stdlib only: live 1-hour
 TWAP $46,620.23 attested and verified, §8 staleness vectors
 reproduce exactly — crash-hour TWAP $76,500, implied payout
-$8,235.29; Binance region-blocked, attestations stand on Coinbase +
-Kraken + Bitstamp), later joined to the outcome-announcement flow
+$8,235.29; Source A region-blocked, attestations stand on Source B +
+Source C + Source D), later joined to the outcome-announcement flow
 (2026-12-13). WP4 done 2026-12-11 (CLI + local ledger, Python
 stdlib only: the spec §2 state machine with no other transitions,
 nearest-CET settlement reproducing the five §8 rows exactly, roll
@@ -122,7 +122,7 @@ is a recorded haircut — spec §7).
 | Test coins | Signet faucet | Vaults need real (valueless) test BTC. Faucet availability is a schedule risk (§7). |
 | DLC library | `rust-dlc` (candidate) | The maintained DLC implementation with adaptor-signature support. Library choice is an implementation decision (spec §11.3), not a design decision: if `rust-dlc` cannot produce the §8 vectors within 1 satoshi, evaluate an alternative before writing a custom DLC stack. |
 | Language | Rust for the vault/oracle code; Python (stdlib only) for the CLI driver and the local ledger | Rust matches the DLC library ecosystem; the CLI and ledger stay in Python so they reuse `simulate.py` directly as the reference implementation of the payout math. |
-| Oracle price source | Binance, Coinbase, Kraken, Bitstamp spot APIs (median, 1-hour TWAP, §5.2) | Same four sources as the production oracle set, so the Phase 1 price feed is already the Phase 2 feed with one signer instead of seven. |
+| Oracle price source | Source A, Source B, Source C, Source D spot APIs (median, 1-hour TWAP, §5.2) | Same four sources as the production oracle set, so the Phase 1 price feed is already the Phase 2 feed with one signer instead of seven. |
 | Keys | Fresh testnet keys, generated locally, never reused on mainnet | Phase 1 keys must never hold real value. |
 
 **Reference amounts for the prototype run.** The acceptance run uses the
@@ -285,7 +285,7 @@ faucet coins.
 
 Implement spec §5.2 and §5.3 with one signer.
 
-1. Fetch spot BTC/USD from Binance, Coinbase, Kraken, Bitstamp; median of
+1. Fetch spot BTC/USD from Source A, Source B, Source C, Source D; median of
    available sources; discard any source more than 1% from the median.
 2. Compute the 1-hour TWAP (60+ one-minute samples), rounded to the nearest
    cent.
@@ -1102,7 +1102,7 @@ repeated candle timestamp kept whichever close came last in
 `dict()` (all reproduced). Payloads now parse strictly (duplicate
 keys, non-finite constants/numbers, and oversize bodies refuse),
 each source must answer in its own BTC/USD shape (wrong-pair and
-Kraken error payloads refuse) with a finite positive price in the
+Source C error payloads refuse) with a finite positive price in the
 number-or-decimal-string shapes exchanges send, integer candle
 timestamps, and one close per timestamp; a malformed source is a
 missing source under the 3-of-4 rule. `attested_median` refuses
@@ -1222,7 +1222,7 @@ fee). 92 CLI tests (was 91). WP5 itself still needs faucet coins.
 `_NoRedirectHandler`, spec section 5.2): the payload parsing was
 strict, but the transport was not — `urlopen` followed redirects,
 so a 30x from a venue to another host serving a plausible BTC/USD
-shape attested as that venue (reproduced: a redirected Coinbase
+shape attested as that venue (reproduced: a redirected Source B
 fetch accepted $1.00), and a single `read()` under a per-recv
 socket timeout let a slow-drip body hold the oracle producer far
 past the nominal 15-second timeout. Venue fetches now refuse
@@ -1230,9 +1230,9 @@ redirects, require the final URL to be exactly the pinned venue
 URL (status 200, JSON content type, HTTPS only), and read in
 chunks under one total deadline and the 5 MB cap, with invalid
 UTF-8 refused; a redirecting or slow venue is a missing source
-under the 3-of-4 rule. Live-checked 2026-12-14: Coinbase, Kraken
-and Bitstamp spot and candle answers are 200 at the requested
-URL (at most ~57 KB, no redirects), Binance still region-blocked
+under the 3-of-4 rule. Live-checked 2026-12-14: Source B, Source C
+and Source D spot and candle answers are 200 at the requested
+URL (at most ~57 KB, no redirects), Source A still region-blocked
 (HTTP 451). 53 oracle tests (was 52). WP5 itself still needs
 faucet coins (environment check green 2026-12-14; `satd-user` /
 `satd-hp` re-checked via two public Signet APIs: 0 sats both
@@ -1979,7 +1979,7 @@ in both wallets (re-checked 0/0 this round).
 **WP5 vault funding broadcast on Signet 2026-12-15** (smaller
 notional, labelled as such): oracle samples refreshed by candle
 bootstrap (61 per-minute medians, coinbase/kraken/bitstamp;
-Binance region-blocked), 1-hour TWAP $45,333.70. Vault proposed
+Source A region-blocked), 1-hour TWAP $45,333.70. Vault proposed
 at P0 4,533,370 cents, mint 500 cents ($5), created_at
 1797305867, C = 11,029 sats/side, vault_id
 `4e07cb6b1b3c4390a53258f41e27254e077803f7aca1c6cef8151817a18cde09`,
@@ -2171,7 +2171,7 @@ files that Phase 2 will replace.
 Prerequisites and the green environment check, the full test-suite
 commands with observed counts (119 Python + 20 CLI + 26 oracle + 31
 Rust, `simulate.py` exit 0), oracle key/sample/attest/verify with the
-breaker reading and the Binance region block, a deterministic
+breaker reading and the Source A region block, a deterministic
 offline-fixture walkthrough (test keys 1/2/3, vault
 `5f1088fb…e75519`) whose propose/fund/activate/settle outputs were run
 while writing it — settlement at $99,000 pays user 10,101,010 / HP

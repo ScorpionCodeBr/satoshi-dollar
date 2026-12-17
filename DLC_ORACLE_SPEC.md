@@ -704,7 +704,7 @@ witnesses; that the oracle attested the CET's step remains the
 
 ### 5.2 Price computation (each oracle, independently)
 
-1. Fetch spot BTC/USD from **Binance, Coinbase, Kraken, Bitstamp**.
+1. Fetch spot BTC/USD from **four large spot exchanges, labelled sources A–D in these documents** (company names are kept out of the prose; the exact public endpoints and code identifiers are in the oracle prototype, since code has to call something real).
 2. Take the median of the available sources. Discard any source more than 1%
    from the median for that round.
 3. Compute the **1-hour TWAP**: time-weighted average of the median price,
@@ -738,7 +738,7 @@ witnesses; that the oracle attested the CET's step remains the
    The transport is bound the same way (premise check 2026-12-14:
    the fetcher followed redirects, so a 30x from a venue to another
    host serving a plausible BTC/USD shape attested as that venue —
-   reproduced with a redirected Coinbase fetch accepted at $1.00 —
+   reproduced with a redirected Source B fetch accepted at $1.00 —
    and one `read()` under a per-recv socket timeout let a
    slow-drip body hold the producer far past the nominal timeout).
    A venue fetch refuses redirects, requires the final URL to be

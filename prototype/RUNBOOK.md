@@ -151,9 +151,9 @@ Rules that must never be bent:
 - Circuit breaker is reading **(b) hour-over-hour** (this hour's TWAP
   vs the previous hour's; fires at |move| > 20%, at the second hourly
   check). Reading (a) within-window is logged alongside, never used.
-- Binance is region-blocked from this environment; live attestations
-  stand on Coinbase + Kraken + Bitstamp. Log the missing source; do
-  not retry Binance automatically and do not fabricate its price.
+- Source A is region-blocked from this environment; live attestations
+  stand on Source B + Source C + Source D. Log the missing source; do
+  not retry Source A automatically and do not fabricate its price.
 - Venue fetches never follow redirects: the answer must come from
   exactly the pinned venue URL (200, JSON content type) inside one
   total deadline and the byte cap. A redirecting or slow venue is
@@ -611,7 +611,7 @@ step proved.
    change, 300-sat fee. Balances after: user 18,700, HP 21,000.
 3. **Propose + announce + pre-sign exits (before any funding
    broadcast).** Vault `4e07cb6b…8cde09` at P0 $45,333.70 (1-hour
-   TWAP, Coinbase + Kraken + Bitstamp; Binance region-blocked),
+   TWAP, Source B + Source C + Source D; Source A region-blocked),
    C = 11,029 sats/side. The oracle announced its event
    (`satd-oracle/runs/announcement-4e07cb6b….json`) and the whole
    exit set — all 301 CETs, the joint timeout refund (locktime
@@ -880,7 +880,7 @@ settle/roll/redeem against it.
     window, sparse samples**: the service refuses to sign and the
     verifier refuses to accept. Fix the sampling (`attest.py
     bootstrap` / `sample`), never lower the bar; a missing source
-    (e.g. Binance region-blocked) is logged, not fabricated.
+    (e.g. Source A region-blocked) is logged, not fabricated.
   - **Second outcome under one announcement**: refused always —
     the event is burned before the signature is released, because a
     second outcome under one nonce would leak the oracle secret.

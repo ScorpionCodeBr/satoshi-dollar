@@ -205,8 +205,8 @@ on 2026-12-10 ~07:16 UTC; retries immediately after worked.)
    needs 0.111111 BTC per side (0.222222 BTC total) — far above one
    faucet request (typically 1,000–10,000 sats), so expect several
    requests/days or the alternative faucets
-   (`alt.signetfaucet.com`, `signetfaucet.bublina.eu.org`, Babylon
-   Discord faucet 0.00102 sBTC/address).
+   (`alt.signetfaucet.com`, `signetfaucet.bublina.eu.org`, a testnet-provider
+   chat faucet 0.00102 sBTC/address).
 
    **Attempted 2026-12-10 09:14–09:20 -03 via the live browser — FAILED,
    no coins obtained.** Mutinynet loads but requires GitHub sign-in

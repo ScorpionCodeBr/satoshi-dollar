@@ -23,7 +23,7 @@ python3 attest.py verify-outcome --file runs/<outcome>.json \
 
 ## What it does
 
-- Fetches spot BTC/USD from Binance, Coinbase, Kraken, Bitstamp; median
+- Fetches spot BTC/USD from Source A, Source B, Source C, Source D; median
   of available sources; discards any source more than 1% from the
   median; if the discard empties the set it falls back to the unfiltered
   median and flags the round (spec §5.2). Exchange payloads parse
@@ -95,8 +95,8 @@ python3 attest.py verify-outcome --file runs/<outcome>.json \
 
 ## Live status (2026-12-11)
 
-Binance is region-blocked from this environment, so live attestations
-stand on Coinbase + Kraken + Bitstamp. First live attestation:
+Source A is region-blocked from this environment, so live attestations
+stand on Source B + Source C + Source D. First live attestation:
 1-hour TWAP $46,620.23, 15-minute TWAP $46,543.61, all four §5.3 checks
 pass (`runs/attestation-2026-12-11T061400Z.json`). Section 8 staleness
 vectors reproduce exactly: crash-hour TWAP $76,500, implied payout

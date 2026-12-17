@@ -101,8 +101,8 @@ prototype/
   (`satd-oracle/runs/attestation-2026-12-11T061400Z.json`). §8
   staleness vectors reproduce exactly: crash-hour TWAP $76,500,
   15-minute TWAP $66,375, implied payout $8,235.29 at a true $63,000.
-  Binance is region-blocked, so live attestations stand on Coinbase +
-  Kraken + Bitstamp.
+  Source A is region-blocked, so live attestations stand on Source B +
+  Source C + Source D.
 - **WP4 CLI + ledger: done 2026-12-11** (`cli/`, Python stdlib only,
   15 tests). The spec section 2 state machine with no other
   transitions, nearest-CET settlement reproducing the five section 8
@@ -588,7 +588,7 @@ prototype/
   (`satd-oracle/oracle.py` `_http_get_json` / `_NoRedirectHandler`,
   53 oracle tests). Payload parsing was strict but the transport
   followed redirects — a 30x to another host serving a plausible
-  shape attested as the venue (reproduced: redirected Coinbase
+  shape attested as the venue (reproduced: redirected Source B
   accepted $1.00) — and one `read()` under a per-recv timeout let
   a slow-drip body hold the producer past the nominal timeout.
   Venue fetches now refuse redirects, require the final URL to be

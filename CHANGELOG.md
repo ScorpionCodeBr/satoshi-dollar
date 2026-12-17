@@ -6,6 +6,31 @@ contract exists, and no real funds have ever been involved. Dates
 are commit dates; details live in the linked documents and in git
 history.
 
+## 2026-12-17 — Honest-language pass after the audit remediation
+
+- The remediation had already qualified the status, the $1 target,
+  and the forced exit (a design requirement and plausible
+  conjecture, not a 7-day guarantee). This pass removes the
+  absolutes that survived below the status block: "backed 1:1" in
+  both READMEs now states its bounds in the same paragraph (DLC
+  range, timely attestation, a roll or settlement that lands;
+  haircut or no peg settlement outside it, guarded-vault tails
+  proved in regtest but not wired, fund custody open); the worked
+  example no longer says the vault "never waits until the edge" --
+  rolls are a schedule a gap, congestion, or an absent hedge
+  provider can defeat; "no admin key" is labelled a specified
+  property of an undeployed system in both READMEs and both
+  whitepapers; the whitepaper headers say "target", not
+  "1 SATD = US$ 1.00" bare; and the Portuguese whitepaper's
+  residual-trust sentence is aligned with the corrected English
+  one. Company names are out of the prose: the four spot price
+  sources are sources A-D in every markdown file (exact public
+  endpoints and code identifiers stay in the oracle prototype,
+  since code has to call something real), and a testnet faucet
+  provider is described generically. Protocol targets named in
+  DECISIONS.md stay named, since a decision record without its
+  target records nothing. No code, numbers, or claims changed.
+
 ## 2026-12-17 — Post-v1.0 hardening: no settlement outside the DLC range
 
 - `simulate.py::settle()` extrapolated the v0.1 payout formula

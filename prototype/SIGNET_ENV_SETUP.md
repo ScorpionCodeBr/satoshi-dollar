@@ -254,7 +254,7 @@ Ordem de desbloqueio (WP1 → WP2):
    (1.000–10.000 sats por pedido, limite diário por IP/endereço; formulário
    web + captcha Turnstile — não há API utilizável por linha de comando).
    Alternativas: https://alt.signetfaucet.com,
-   https://signetfaucet.bublina.eu.org, faucet da Babylon no Discord
+   https://signetfaucet.bublina.eu.org, faucet de um provedor de testnet em chat
    (0,00102 sBTC/endereço). **Quantia de referência do plano:** o vault
    canônico precisa de 0,111111 BTC por lado (0,222222 BTC no total) —
    muito acima de um pedido de faucet; será preciso acumular vários pedidos

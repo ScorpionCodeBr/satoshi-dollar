@@ -13,7 +13,7 @@ Versão em inglês: [README.md](README.md) · Design completo: [WHITEPAPER.pt-BR
 
 ## O que é SATD?
 
-SATD é uma stablecoin em dólar lastreada 1:1 em valor por bitcoin. Você trava BTC, emite dólares. Você queima dólares, recebe BTC de volta. Não há reserva em fiduciário, conta em banco nem emissor detendo seus fundos.
+SATD é o design de uma stablecoin em dólar lastreada 1:1 em valor por bitcoin só dentro do intervalo do DLC de [0,5x, 2,0x] o preço de entrada, e só quando o oráculo atesta a tempo e o roll ou a liquidação de fato acontece. Fora desse intervalo, ou quando esses passos falham, detentores podem sofrer haircut ou ficar sem liquidação no peg — as caudas do vault guardado estão provadas em regtest, mas ainda não ligadas em um sistema único (ver Status e Limites honestos). No design, você trava BTC, emite dólares; queima dólares, recebe BTC de volta, sem reserva em fiduciário, conta em banco nem emissor detendo seus fundos — enquanto a custódia das chaves do fundo de seguro continua peça aberta, então "sem custodiante" não vale hoje para o sistema inteiro.
 
 A maioria dos dólares lastreados em BTC mantém um ponto de confiança: uma federação de ponte, um custodiante ou uma corretora centralizada fazendo o hedge. SATD foi desenhado para remover os três.
 
@@ -21,9 +21,9 @@ A maioria dos dólares lastreados em BTC mantém um ponto de confiança: uma fed
 
 1. **Vault DLC na L1 do Bitcoin.** Você trava BTC em um endereço Taproot 2-de-2 (você + um provedor de hedge). Sem BTC embrulhado, sem ponte. Uma transação de liquidação pré-assinada (CET) precisa de uma atestação do oráculo para liberar a divisão correta — mas, como especificado originalmente, as duas partes juntas também poderiam gastar o colateral cooperativamente pelo caminho da chave Taproot, que é exatamente o buraco de conluio apontado pela auditoria de 17/12/2026. O vault guardado v2 fecha isso em regtest — chave NUMS não gastável, uma folha exigindo usuário + provedor de hedge + pelo menos 5 de 7 chaves de guardas, todas as liquidações pré-assinadas com adaptador — e o Bitcoin Core rejeitou o roubo do par; o serviço de guardas vivo, o construtor de financiamento e a fiação com o motor ainda não existem ([prototype/remediation/GUARDED_VAULT.md](prototype/remediation/GUARDED_VAULT.md), em inglês).
 2. **Um hedge via DLC, e não um perpétuo em corretora centralizada.** O provedor de hedge trava a mesma quantidade de BTC. Se o BTC cair, ele paga a você. Se o BTC subir, você paga a ele. Os dois lados são totalmente colateralizados — o provedor é, na prática, uma posição comprada 2x em BTC, emitida como o token **BULL2**.
-3. **Emissão em um ZK rollup ancorado no Bitcoin, com contratos imutáveis.** Mint, redeem, rollover e arbitragem de peg são código permissionless. Sem chave de administrador, sem proxy de upgrade, sem voto de governança que possa congelar resgates. Forced exit para a L1 sob censura do sequenciador é um requisito de design, não um recurso funcionando: a remediação acrescentou em emulação uma fila de resgate forçado acessível a qualquer detentor, com relógio em blocos (1.008 blocos) e FIFO, mas prova de inclusão na L1 e saída em rollup real não foram demonstradas; resistência à censura continua conjectura plausível, não propriedade.
+3. **Emissão em um ZK rollup ancorado no Bitcoin, com contratos imutáveis.** Mint, redeem, rollover e arbitragem de peg são desenhados como código permissionless, sem chave de administrador, sem proxy de upgrade e sem voto de governança que possa congelar resgates — propriedades especificadas de um sistema não implantado, não propriedades demonstradas hoje. Forced exit para a L1 sob censura do sequenciador é um requisito de design, não um recurso funcionando: a remediação acrescentou em emulação uma fila de resgate forçado acessível a qualquer detentor, com relógio em blocos (1.008 blocos) e FIFO, mas prova de inclusão na L1 e saída em rollup real não foram demonstradas; resistência à censura continua conjectura plausível, não propriedade.
 
-O oráculo é o último ponto de confiança, e ele é minimizado, não escondido: **5 de 7 oráculos independentes** precisam assinar o mesmo preço (Schnorr com limiar FROST), usando um TWAP de 1 hora dos preços à vista de Binance, Coinbase, Kraken e Bitstamp.
+O oráculo é o último ponto de confiança, e ele é minimizado, não escondido: **5 de 7 oráculos independentes** precisam assinar o mesmo preço (Schnorr com limiar FROST), usando um TWAP de 1 hora dos preços à vista de quatro grandes corretoras spot (fontes A–D nestes documentos; os endpoints públicos exatos estão no código do protótipo do oráculo, porque código precisa chamar algo real).
 
 ## Exemplo trabalhado — verificado por simulação
 
@@ -35,7 +35,7 @@ Emitir **US$ 10.000 em SATD com BTC a US$ 90.000**:
 - BTC cai 50% para **US$ 45.000**: você fica com todos os 0,222222 BTC = US$ 10.000. O provedor fica com US$ 0.
 - BTC sobe 100% para **US$ 180.000**: você fica com 0,055556 BTC = US$ 10.000. O provedor fica com US$ 30.000 (+200%).
 
-Você permanece em US$ 10.000 dentro do intervalo do DLC de [0,5x, 2,0x] o preço de entrada. O vault faz roll a cada 7 dias, ou antecipado a ±30%, então nunca espera até a borda. Em um mercado lateral (BTC US$ 90.000 → 99.000 → 81.000 → 90.000), você permanece em US$ 10.000 sem volatility decay.
+Na liquidação simulada, você permanece em US$ 10.000 dentro do intervalo do DLC de [0,5x, 2,0x] o preço de entrada. Os rolls são programados a cada 7 dias, ou antecipados a ±30%, para evitar a borda — um cronograma, não uma garantia: um gap de preço, congestionamento de taxas ou um provedor de hedge ausente ainda podem levar um vault até a borda ou além dela antes de o roll acontecer. No mercado lateral simulado (BTC US$ 90.000 → 99.000 → 81.000 → 90.000), você permanece em US$ 10.000 sem volatility decay.
 
 ## Taxas
 
