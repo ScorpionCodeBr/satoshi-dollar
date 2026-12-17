@@ -6,6 +6,36 @@ contract exists, and no real funds have ever been involved. Dates
 are commit dates; details live in the linked documents and in git
 history.
 
+## 2026-12-17 — The theft tribunal: the direct theft, punished by arithmetic
+
+- `BitcoinSPV`, `HeaderRelay` and `TheftTribunal` contracts: headers
+  with proof of work and the full retarget, txid and wtxid trees, the
+  coinbase witness commitment, raw-transaction parsing, sorted-tree
+  non-membership against the authorized set committed before funding
+  (603 CET outcomes, 602 distinct txids with the refund), witness-slot
+  attribution with a collective fallback, consent per vault, bounty,
+  pro-rata compensation, mutual reserve, two unbonding clocks, no
+  admin. Contract suite 36/36.
+- End to end (`prototype/regtest/rehearse_tribunal.py`, 26/26 PASS):
+  bonds locked and vaults registered and consented to before Core had
+  ever seen their funding transactions; one vault settled honestly,
+  the other stolen by user + provider + five guards, which Core
+  accepts; a stranger proved it in one call — signing judges slashed
+  in full, silent judges untouched to the wei, bounty and full
+  coverage paid, remainder reserved. Honest CET, tampered, below-depth
+  and repeated proofs and early withdrawal all refused.
+- Design record:
+  [prototype/remediation/THEFT_TRIBUNAL.md](prototype/remediation/THEFT_TRIBUNAL.md).
+  One bond, on the tribunal chain, so collectible coverage costs more
+  (EXAMPLE 24.725%/yr at a 30% adverse-move margin, against 17.308%
+  nobody could collect); measured gas, with the standing relay named
+  as a fixed cost only scale carries in a dear regime; 144
+  confirmations, 45-day unbonding, no challenge phase built and the
+  relay kept current as an operational premise. Still outside the
+  court: the escrow (no trustless authorized set), one false price,
+  silence, censorship. Local prototype only, nothing deployed, no
+  real funds.
+
 ## 2026-12-17 — Honest-language pass after the audit remediation
 
 - The remediation had already qualified the status, the $1 target,

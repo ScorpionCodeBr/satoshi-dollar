@@ -27,9 +27,16 @@ one false price signed once are not script-decidable (see
 Compensation in the rehearsal takes "a tribunal or fraud-proof
 construction adjudicated the theft and can take the stake" as an explicit
 input. If nobody can take the stake, coverage is a number, not
-compensation. Security as the product therefore has two halves, and only
-the first is built here: never issue beyond coverage, and build the
-adjudicator that makes coverage collectible.
+compensation. Security as the product therefore has two halves: never
+issue beyond coverage, and build the adjudicator that makes coverage
+collectible. The adjudicator now exists as a local prototype for the
+guarded vault ([THEFT_TRIBUNAL.md](THEFT_TRIBUNAL.md), rehearsed
+against Core: signing judges slashed, victims paid) — and it changes
+this document's price, because a seizable bond lives on the tribunal
+chain in an asset that is not bitcoin: the price-invariant 17.308%/yr
+becomes 24.725%/yr at an EXAMPLE 30% adverse-move margin. 17.3% was
+the price of coverage nobody could collect. The escrow remains outside
+the court, and the gate below is not wired to the tribunal.
 
 ## The epoch cap was a mirage — tested, refused
 
@@ -124,8 +131,10 @@ Not wired, named: the gate is not yet in the real mint/roll path (the
 wrapped simulation keeps its own custodian model deliberately; forcing a
 judge-set gate into it would blur two custody models), there is no Bitcoin
 verifier here (vault, escrow and price arrive as numbers the caller must
-verify), and the tribunal that slashes theft is still a plausible
-conjecture, not a construction.
+verify), and the tribunal that slashes vault theft
+([THEFT_TRIBUNAL.md](THEFT_TRIBUNAL.md)) is a construction now but is
+not wired to this gate: its consent checks a per-vault bond floor,
+never the summed coverage this document requires.
 
 ## Who pays for security — dated comparables, no promised market
 

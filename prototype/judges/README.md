@@ -14,10 +14,19 @@ chain prices carry their dates in `chain_costs.py`.
 - `security_profile.py` — the default profile: full-coverage issuance gate, patient-coalition test, design frontier.
 - `chain_costs.py` — measured gas units times observed prices, operations
   per user per year, reliability facts with dates.
-- `contracts/` — a small local contract with the same core rules and real
-  signature recovery, compiled and tested locally; its gas report is the
-  source of the gas units. It does **not** verify Bitcoin SPV proofs, so
-  its slash cost is a floor and it proves nothing about a real bridge.
+- `contracts/` — local contracts, compiled and tested locally: the
+  earlier core-rules contract with real signature recovery, and the
+  theft tribunal — `BitcoinSPV` (headers, proof of work, retarget,
+  txid and wtxid trees, coinbase witness commitment, raw-transaction
+  parsing), `HeaderRelay`, and `TheftTribunal`, which slashes the
+  signing judges of an out-of-set guarded-vault spend on a Bitcoin
+  SPV proof. See [../remediation/THEFT_TRIBUNAL.md](../remediation/THEFT_TRIBUNAL.md)
+  and the end-to-end `../regtest/rehearse_tribunal.py`. It proves
+  nothing about a real bridge, and the escrow's authorized set is
+  still missing.
+- `tribunal_costs.py` — the tribunal's bond capital (one bond, foreign
+  asset, adverse-move margin), measured rehearsal gas against dated
+  prices, and the deadline inequalities.
 
 Run: `python3 -m unittest discover -s prototype/judges/tests` and, for the
 contract, `forge test --gas-report` inside `prototype/judges/contracts/`.
@@ -155,13 +164,19 @@ as a supply cap in satoshis, disjoint shards, halt and full compensation
 on adjudicated theft. The epoch-cap saving was tested against a patient
 coalition and refused; see
 [../remediation/SECURITY_PROFILE.md](../remediation/SECURITY_PROFILE.md).
-A tribunal that can slash objective evidence is still missing, and "the
-price was false" still needs a price source somebody trusts.
+A tribunal that can slash objective evidence now exists as a local
+prototype for the guarded vault, rehearsed against Core
+([../remediation/THEFT_TRIBUNAL.md](../remediation/THEFT_TRIBUNAL.md));
+the escrow's authorized set, a challenge phase and the summed-coverage
+wiring do not, and "the price was false" still needs a price source
+somebody trusts.
 
 ## Limits
 
-Simulation and local contract only; no Bitcoin SPV/zero-knowledge proof
-verifier; custodied value and prices arrive as attested numbers (the
+Simulation and local contracts only; the Bitcoin SPV verifier judges
+guarded-vault spends in regtest, no zero-knowledge proof verifier and
+no escrow authorized set; custodied value and prices in the simulation
+arrive as attested numbers (the
 oracle problem is named, not solved); coverage enforced at mint and on
 revaluation, not continuously; one compensation incident at a time in the
 contract; custody release there is declared, not proven; chain liveness

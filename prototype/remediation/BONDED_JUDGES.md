@@ -30,9 +30,11 @@ and secondary summaries (read 2026-12-17; figures keep their dates,
 and networks are described by profile, not by brand). Every number
 below is either measured here, dated observation, or labelled
 EXAMPLE. The short answer: equivocation slashing on Bitcoin is real
-and proved; theft slashing needs a tribunal that does not exist yet;
-and full bonding at honest ratios costs more than any chain choice
-can save.
+and proved; theft slashing needs a tribunal — built later the same
+day for the guarded vault and rehearsed end to end in
+[THEFT_TRIBUNAL.md](THEFT_TRIBUNAL.md), while the escrow's authorized
+set, and with it the coalition's elegant road, remains open; and full
+bonding at honest ratios costs more than any chain choice can save.
 
 ## The Bitcoin-native construction — PROVEN in regtest
 
@@ -192,22 +194,26 @@ for users. The price is structural: a custodian set that really
 holds the bitcoin, continuous bridge proofs for mint and redemption,
 fungible tokens sharing one shard's loss, and the token's daily life
 under a sequencer and a council. Custodied value still arrives as an
-attested number in our simulation; no Bitcoin proof verifier exists
-in this repository.
+attested number in our simulation; the Bitcoin proof verifier that
+now exists here ([THEFT_TRIBUNAL.md](THEFT_TRIBUNAL.md)) judges vault
+spends, and does not turn a custodian's attestation into a proof.
 
 **Hybrid tribunal — backing stays on Bitcoin, the contract chain
 judges exceptions.** It keeps the regtest-proved vault, bonds the set
 already trusted instead of inventing a custodian, and puts the
-contract in the path of exceptions only. The design that would slash
-*theft* is: committed transaction sets anchored per epoch, then a
-Bitcoin SPV inclusion proof showing an escrow spend outside the
+contract in the path of exceptions only. The design that slashes
+*theft* is: the authorized transaction set committed before funding,
+then a Bitcoin SPV inclusion proof showing a spend outside the
 committed set, slashing the signers the witness names. That is
 objective evidence a contract can check without trusting a price —
-and it is a **PLAUSIBLE CONJECTURE** here: the SPV verifier is not
-built, its gas is not measured, and the local contract's slash figure
-(131,675 gas) is a floor with a signature check where the proof would
-go. "The price was false" remains unslashable everywhere without a
-trusted price source.
+and for the guarded vault it is now **IMPLEMENTED** and rehearsed
+against Core ([THEFT_TRIBUNAL.md](THEFT_TRIBUNAL.md): SPV verifier,
+header relay with retarget, measured gas, signing judges slashed and
+silent judges untouched). For the *escrow* it stays a **PLAUSIBLE
+CONJECTURE**, for a different reason than before: the verifier exists,
+but the escrow's authorized payout set depends on a holder snapshot
+nobody can yet commit trustlessly. "The price was false" remains
+unslashable everywhere without a trusted price source.
 
 **Gas, counted before it is feared.** Measured locally: transfer
 53,352 gas, mint 141,216, lock bond 91,676. Observed Ethereum L1:
@@ -254,8 +260,10 @@ money the tribunal was never going to spend.
 
 ## Recommendation
 
-**Backing on Bitcoin, bonded judges now, contract tribunal on L1 if
-and when the SPV verifier is built; a layer 2 only if the token's
+**Backing on Bitcoin, bonded judges now, contract tribunal on L1 —
+the SPV verifier is built and rehearsed as a local prototype
+([THEFT_TRIBUNAL.md](THEFT_TRIBUNAL.md)), which is not a deployment; a
+layer 2 only if the token's
 daily life moves there for users, with week-long windows, and not
 before.** The native bond is worth adopting for what it provably is —
 priced seats and permissionless punishment of conflicting statements
@@ -265,8 +273,10 @@ with posted stake as a supply cap and no partial default. The epoch-cap
 saving proposed here did not survive a patient-coalition test; the
 governing profile, the refused tricks and the honest price are in
 [SECURITY_PROFILE.md](SECURITY_PROFILE.md). The tribunal is the only road found
-to slashing theft itself, and it stays labelled conjecture until a
-Bitcoin inclusion proof is verified in a contract here. Custodial
+to slashing theft itself; a Bitcoin inclusion proof is now verified
+in a contract here and the vault theft punished in rehearsal, while
+the escrow, the challenge phase and the summed-coverage wiring stay
+labelled conjecture or gap in that document. Custodial
 wrapped bitcoin stays rejected at any gas price.
 
 ## Classification
@@ -277,7 +287,8 @@ wrapped bitcoin stays rejected at any gas price.
 | Eligibility gate, registry root in the script, challenge window, key separation | **PROVEN** in code and tests |
 | Stake sizing, capital per $1, price-fall coverage, chain-cost arithmetic | **FEASIBLE-IMPLEMENTED** (executable arithmetic; EXAMPLE parameters labelled) |
 | Bonded wrapped and tribunal core rules, pro-rata compensation | **FEASIBLE-IMPLEMENTED** (simulation + local contract; no Bitcoin proof inside) |
-| SPV tribunal slashing an out-of-set escrow spend | **PLAUSIBLE CONJECTURE** — verifier not built, gas unmeasured |
+| SPV tribunal slashing an out-of-set guarded-vault spend | **IMPLEMENTED** — [THEFT_TRIBUNAL.md](THEFT_TRIBUNAL.md), Core regtest + local chain, gas measured |
+| SPV tribunal slashing an out-of-set escrow spend | **PLAUSIBLE CONJECTURE** — verifier built; no trustless authorized payout set |
 | Epoch caps that truly bound a coalition (rotating keys, dead old keys, no early attestation) | **PLAUSIBLE CONJECTURE** |
 | Bitcoin script slashing theft, a false price, or silence by itself | **IMPOSSIBLE TODAY** — script cannot see other transactions or a price |
 | Full-supply bonding at a fee users would pay, without caps or yield | **IMPOSSIBLE TODAY** at the stated ratios — arithmetic, not engineering |
@@ -299,9 +310,12 @@ wrapped bitcoin stays rejected at any gas price.
    slashed bonds, under which keys, and how victims are paid
    pro-rata on Bitcoin is unspecified; the simulation does it only
    inside a contract.
-4. **No SPV verifier.** Without it the tribunal slashes signatures,
-   not Bitcoin facts, and theft stays detectable rather than
-   punishable.
+4. **The SPV verifier exists; the escrow's set does not.** The
+   tribunal now slashes Bitcoin facts for the guarded vault
+   ([THEFT_TRIBUNAL.md](THEFT_TRIBUNAL.md)); escrow theft stays
+   detectable rather than punishable until a holder snapshot can be
+   committed trustlessly, and the tribunal's bond is not wired to the
+   coverage gate or the duty layer.
 5. **Stake is not wired into mint.** No code path yet refuses a mint
    that would push supply past what posted bonds cover, in satoshis
    or otherwise; `check_eligible` takes the required amount from its
