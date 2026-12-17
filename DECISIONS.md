@@ -47,7 +47,11 @@ later:
   needed only as the rollup gas asset, acquired in bulk by
   operators, never per vault or per user.
 - Sequencer censorship: the design requires a forced exit to L1
-  within 7 days (whitepaper §2, spec §9 `force_exit`). Before any
+  within 7 days (whitepaper §2, spec §9 `force_exit`; audit note
+  2026-12-17: what is emulated is the vault user only, executable
+  *after* a 7-day attested-clock window, with no L1 release by
+  itself — the requirement stands, the wording "within" was ahead
+  of the evidence. See AUDIT_REMEDIATION_2026-12-17.md). Before any
   Phase 2 deployment with value, the forced-exit path on the
   target rollup must be demonstrated on testnet, not assumed from
   documentation. If it cannot be demonstrated, this decision
@@ -157,3 +161,42 @@ control, so under the only-us-and-code rule it is a recorded
 post-v1.0 limit, not a gate. If faucet coins ever arrive at
 that scale, running the canonical chain remains welcome
 evidence, not a debt.
+
+## 5. Audit remediation (2026-12-17)
+
+Two independent audit passes found that the design as written did
+not yet close as a fungible dollar (holder claim, token extinction
+at settlement, cooperative key-path collusion, oracle price
+consensus and designated signers, range tails, fee circuit, fund
+custody, among others). The owner delegated the value judgment and
+ordered implementing what is feasible, classifying every claim as
+proven, feasible and implemented in simulation/regtest, plausible
+conjecture, or impossible today. The record, including where a
+decision above needs a mechanism it did not yet have (tradable
+BULL2) or a literal gap closed (maturity attestations), is
+[AUDIT_REMEDIATION_2026-12-17.md](AUDIT_REMEDIATION_2026-12-17.md).
+Nothing there deploys anything or touches real funds.
+**Decisions here that revise sections above, explicitly:**
+
+- **BULL2 (revises §2 in shape, not in tradability).** Tradable only
+  as a single-cycle claim on a locked HP leg, distributed to holders
+  of record at settlement; no uncapped top-up obligation travels with
+  it, and the stability-fee entitlement stays with the hedge provider
+  of record. Implemented in emulation; the HP-leg escrow output on L1
+  is a named gap.
+- **Oracle lag (revises §3).** The 900-second stress window includes
+  maturity attestations, stress freshness is 180 seconds (the §3
+  10-minute bound no longer governs stress settlement), roll checks
+  run every 600 seconds, and the two 20% triggers are named
+  `delta_intra` and `delta_hoh`. A 300-second window was rejected:
+  measured lag reduction, unmeasured manipulation surface.
+- **Rolls are fee-free.** The question §6.5 of the whitepaper left
+  open is decided; charged readings are counterfactuals, and the
+  insurance fund's real build time at zero churn is 17.50 years, so
+  seeding is required.
+- **No 4-of-7 tier in v3, fail-closed price sources, guarded vault
+  for third-party backing.** The 2-of-2 remains the bilateral
+  prototype only; escrow proceeds are declared threshold custody.
+- §1 (rollup target) and §4 (smaller-notional acceptance) are
+  unchanged. Nothing here deploys anything; the gap list in the
+  remediation record governs what may be claimed.

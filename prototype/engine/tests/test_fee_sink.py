@@ -37,16 +37,16 @@ def make_vault(ledger, vault_id="vault-1", user="alice", hp="henry",
                mint_cents=M, **kwargs):
     return ledger.activate_vault(
         vault_id, user, hp, mint_cents,
-        lock_proof_id=f"lock-{vault_id}", **kwargs)
+        lock_proof_id=f"lock-{vault_id}",
+        **{"stability_cycle_days": 365, **kwargs})
 
 
 def assert_sink_conserved(test, ledger):
-    attributed = sum(
-        ledger.fee_sink_claimable_cents(vault_id)
-        + ledger.fee_sink_protocol_cents(vault_id)
-        for vault_id in ledger.vault_ids())
+    # SATD sink = keeper/oracle pools only; HP stability claims are
+    # pre-funded BTC and never SATD (AUD-01/14).
+    attributed = sum(ledger.fee_sink_protocol_cents(vault_id)
+                     for vault_id in ledger.vault_ids())
     test.assertEqual(ledger.fee_sink_balance(), attributed)
-    test.assertEqual(ledger.satd_balance(FEE_SINK_ACCOUNT), attributed)
 
 
 class AccrualAttributionTest(unittest.TestCase):
@@ -67,7 +67,7 @@ class AccrualAttributionTest(unittest.TestCase):
         self.assertEqual(ledger.fee_sink_claimable_for_account("henry"),
                          1_972)
         self.assertEqual(ledger.fee_sink_claimable_for_account("alice"), 0)
-        self.assertEqual(ledger.fee_sink_balance(), 500 + 1_972)
+        self.assertEqual(ledger.fee_sink_balance(), 500)
         assert_sink_conserved(self, ledger)
         self.assertTrue(ledger.audit())
 
@@ -102,13 +102,15 @@ class AccrualAttributionTest(unittest.TestCase):
         # Fee floor(2,000 * 300 / 10,000) = 60; the fund share
         # redirects to the sink, so all 60 is HP-payable.
         self.assertEqual(result["fee_cents"], 60)
-        self.assertEqual(result["fee_to_insurance_fund_cents"], 0)
-        self.assertEqual(result["fee_sink_hp_claimable_increment_cents"], 60)
-        self.assertEqual(ledger.fee_sink_claimable_cents("vault-2"), 60)
+        # Buffer fee always splits 20/80 BTC; SATD fund target is a
+        # different unit and does not redirect it.
+        self.assertEqual(result["fee_to_insurance_fund_cents"], 12)
+        self.assertEqual(result["fee_sink_hp_claimable_increment_cents"], 48)
+        self.assertEqual(ledger.fee_sink_claimable_cents("vault-2"), 48)
         self.assertEqual(ledger.fund_balance(), 501)
         claim = ledger.claim_fee_sink("vault-2", "dave")
-        self.assertEqual(claim["amount_cents"], 60)
-        self.assertEqual(ledger.satd_balance("dave"), 60)
+        self.assertEqual(claim["amount_cents"], 48)
+        self.assertEqual(ledger.satd_balance("dave"), 0)  # BTC claim
         assert_sink_conserved(self, ledger)
         self.assertTrue(ledger.audit())
 
@@ -123,7 +125,7 @@ class ClaimTest(unittest.TestCase):
         self.assertEqual(result["amount_cents"], 1_972)
         self.assertEqual(result["fee_sink_balance_cents"], 500)
         self.assertEqual(result["fee_sink_distributed_to_hp_cents"], 1_972)
-        self.assertEqual(ledger.satd_balance("henry"), 1_972)
+        self.assertEqual(ledger.satd_balance("henry"), 0)  # BTC claim, no SATD
         self.assertEqual(ledger.fee_sink_claimable_cents("vault-1"), 0)
         self.assertEqual(ledger.fee_sink_claimable_for_account("henry"), 0)
         record = ledger.vault_record("vault-1")
@@ -196,7 +198,7 @@ class ClaimAcrossLifecycleTest(unittest.TestCase):
         self.assertEqual(ledger.vault_record("vault-1")["state"], "CLOSED")
         result = ledger.claim_fee_sink("vault-1", "henry")
         self.assertEqual(result["amount_cents"], 1_972)
-        self.assertEqual(ledger.satd_balance("henry"), 1_972)
+        self.assertEqual(ledger.satd_balance("henry"), 0)  # BTC claim, no SATD
         # The 500 mint sink share stays protocol even after close.
         self.assertEqual(ledger.fee_sink_protocol_cents("vault-1"), 500)
         assert_sink_conserved(self, ledger)
@@ -242,7 +244,7 @@ class ClaimAcrossLifecycleTest(unittest.TestCase):
         ledger.record_breaker(True, "attestation-breaker-1")
         result = ledger.claim_fee_sink("vault-1", "henry")
         self.assertEqual(result["amount_cents"], 1_972)
-        self.assertEqual(ledger.satd_balance("henry"), 1_972)
+        self.assertEqual(ledger.satd_balance("henry"), 0)  # BTC claim, no SATD
         self.assertTrue(ledger.audit())
 
 
@@ -269,7 +271,7 @@ class PersistenceTest(unittest.TestCase):
                 lambda d: d["vaults"]["vault-1"].update(
                     fee_sink_protocol_cents=0),
                 lambda d: d["satd_balances"].update(
-                    {FEE_SINK_ACCOUNT: 0}),
+                    {"system:keeper-pool": 0}),
                 lambda d: d["events"].pop()):
             tampered = copy.deepcopy(state)
             mutate(tampered)
@@ -297,7 +299,7 @@ class SignedClaimTest(unittest.TestCase):
     def make_engine(self):
         ledger = TokenLedger()
         ledger.activate_vault("vault-1", ALICE, HENRY, M,
-                              lock_proof_id="lock-vault-1")
+                              lock_proof_id="lock-vault-1", stability_cycle_days=365)
         ledger.accrue_stability_fee("vault-1", 30)
         return AuthenticatedEngine(ledger)
 
@@ -308,11 +310,11 @@ class SignedClaimTest(unittest.TestCase):
         result = engine.submit(intent, sig)
         self.assertEqual(result["amount_cents"], 1_972)
         self.assertEqual(result["account"], HENRY)
-        self.assertEqual(engine.ledger.satd_balance(HENRY), 1_972)
+        self.assertEqual(engine.ledger.satd_balance(HENRY), 0)
         self.assertEqual(engine.next_nonce(HENRY), 1)
         with self.assertRaises(IntentError):  # replay
             engine.submit(intent, sig)
-        self.assertEqual(engine.ledger.satd_balance(HENRY), 1_972)
+        self.assertEqual(engine.ledger.satd_balance(HENRY), 0)
         self.assertTrue(engine.ledger.audit())
 
     def test_bull2_holder_signed_claim_rejected_nonce_kept(self):

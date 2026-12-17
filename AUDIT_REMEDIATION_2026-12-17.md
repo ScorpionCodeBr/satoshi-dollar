@@ -1,0 +1,238 @@
+# Audit remediation — 2026-12-17
+
+**Status: remediation implemented in simulation, regtest, and local
+emulation, with named wiring gaps (see "What is not closed"). Not
+deployed, no token exists, no real funds, no code externally
+audited.** The redesigns below are not one running system yet: the
+guarded L1 vault, the v3 oracle protocol, and the emulated engine
+are each proved at their own level, and the seams between them are
+listed exactly instead of being papered over. This record does not
+authorize any deployment; that remains a separate express decision
+by the owner.
+
+## Method
+
+Two independent audit passes examined the repository at the same
+commit: one multi-front pass (mathematics/economics, security and
+threat model, internal consistency, spec versus implementation and
+tests, legal/regulatory and promise language, extreme cases), with
+an adversarial verification round that tried to refute its own
+critical and high findings; and one independent document sweep
+(28 findings) that also proposed formal remediation constructions.
+The two were then reconciled finding by finding against the actual
+repository — code, not only prose — because an audit can be wrong,
+stale in places, or right about a finding and wrong about its
+severity. Where they disagreed, the repository decided.
+
+The owner's instruction for the remediation: value judgment
+delegated, implement what is feasible, verify everything before
+publishing, and classify every claim honestly. The classification
+used throughout this repository from here on:
+
+- **PROVEN** — demonstrated by code, tests, or a rehearsal whose
+  evidence is in the repository, within the bounds stated.
+- **FEASIBLE AND IMPLEMENTED** — a real construction, implemented
+  in simulation, regtest, or local emulation; not a live system.
+- **PLAUSIBLE CONJECTURE** — a named, implementable path that has
+  not been demonstrated here.
+- **IMPOSSIBLE TODAY** — cannot be fixed inside this project with
+  what exists now (for example, post-quantum signatures on
+  Bitcoin, or making a human judgment autonomous by wording).
+
+## Judgment, plainly
+
+The DLC payout arithmetic was correct; the stablecoin around it did
+not close. "v1.0" had meant the design documents and prototypes
+finished against their own stated scope — a Signet rehearsal and
+local emulation — and the audits showed how much of a fungible
+dollar that scope had quietly not included: a secondary holder's
+enforceable claim, extinction of the token at settlement, the two
+DLC parties spending collateral cooperatively after mint, oracle
+price consensus, exits outside the DLC range, a closed fee circuit,
+and custody of the insurance fund. Most of these need no attacker.
+None of this makes the earlier work worthless — the measured
+prototypes are what made the findings checkable — but the public
+language promised a finished system's properties, and that language
+has been corrected wherever it appeared, without killing the design
+goal and without declaring anything resolved ahead of evidence.
+
+Both passes agreed on the core economic and oracle findings. Each
+also saw things the other missed, and each overstated something:
+severity labels in particular were re-judged for an undeployed
+prototype (a non-constant-time Python prototype that holds no keys
+of value is a deployment blocker, not a live critical; a dated work
+log keeping the test counts it observed is history, not drift).
+
+Value judgments that shaped the fixes, so a reader can disagree with
+them knowingly: our own audit's collusion, tails, and unauthenticated
+entry-price findings were right and the external pass missed them;
+the external pass's fee-circuit, TWAP, subset, and roll-cost findings
+were right in direction and mostly in number, but three of its
+proposed constructions were rejected on evidence — a global
+per-epoch FROST nonce (insecure: one scalar across sessions leaks
+the secret), a USD-fixed stability buffer (half-funded at the floor:
+it needs 2·gamma·C, not gamma·C), and "multiple disjoint subsets"
+for 5-of-7 (no two disjoint 5-subsets of 7 exist; real tolerance of
+two failures needs every subset). Its ~275 vB cooperative roll and
+~$51,600 minimum vault were a conjecture presented as a measurement;
+measured numbers replaced them below. A 300-second TWAP was not
+adopted: it buys a measured lag reduction with an unmeasured
+manipulation surface.
+
+## The redesign in one paragraph
+
+A vault that backs a token third parties hold cannot be a 2-of-2.
+The v2 guarded vault ([prototype/remediation/GUARDED_VAULT.md](prototype/remediation/GUARDED_VAULT.md))
+has an unspendable NUMS internal key and one tapscript leaf —
+user + hedge provider + at least 5 of the 7 oracle operators'
+individual keys — with every settlement transaction adaptor-
+pre-signed by the guards before funding, tails included, the holder
+leg paying an escrow rather than the original user, and refunds by
+decrementing timelocks. The v3 oracle protocol adds Round 0 price
+consensus (signed proposals, evidence root inside the signed bytes),
+removes the 4-of-7 tier from the format itself, and authenticates
+the entry price. The engine closes the accounting the L1 cannot see:
+a pre-funded stability buffer, escrow obligations with pro-rata
+socialized loss, single-cycle BULL2, and a secondary-holder forced
+redemption queue. Each piece is proved at its own level; they are
+not yet wired into one system, and the gap list says where.
+
+### Trust model of the guarded vault, exactly
+
+| Coalition | Can it steal a vault? |
+|---|---|
+| User + hedge provider (or one person, two keys) | **No.** No guard signature exists over anything but committed, adaptor-locked CETs and the timelocked refund. Bitcoin Core rejected the theft in regtest. |
+| The pair + 4 guards | **No.** The leaf requires 5. Core rejected it. |
+| 5 guards alone | **No** for a vault (both party signatures missing). **Yes** for escrow settlement proceeds: declared threshold custody, because Bitcoin script cannot see rollup burns without covenants or a ZK bridge. A long CLTV fallback bounds dead-guard loss. |
+| 5 guards + user + hedge provider | **Yes**, arbitrarily. Declared. |
+| 5 oracle operators (the same people) | Could already attest the floor and direct a v1 vault to the user leg. Reusing the oracle set as guards adds timing and destination freedom to a coalition that already had the money, not a new coalition; a separate guard set would add one. |
+
+Named assumptions: somebody broadcasts the attested CET before the
+earliest refund unlocks (maturity + 7 days; a P2A anchor lets anyone
+pay the fee); guards verify terms and the signed entry price at
+setup instead of blind-signing; guards see every vault's terms, a
+privacy cost v1 did not have; the escrow is threshold custody until
+covenants or a ZK bridge exist. "No custodian" is therefore still
+not a true sentence about the whole system, and this repository no
+longer says it is.
+
+## Findings, classification, and state
+
+Suite counts live only in the README tables (enforced by
+`scripts/check_docs.py`); evidence below names code and rehearsals,
+not restated counts.
+
+| Finding | Class today | State and proof |
+|---|---|---|
+| Cooperative Taproot key path: user + hedge provider can spend collateral after mint | **PROVEN** (regtest) | Guarded vault v2: NUMS internal key, one leaf (user + HP + >=5 of 7 individual guard keys), guards adaptor-pre-sign all CETs before funding. Bitcoin Core v32.1 regtest, 8/8: pair-only and pair+4-guards theft rejected, wrong-outcome CET rejected, honest CET confirmed. `prototype/satd-vault/src/guarded.rs`, `prototype/regtest/rehearse_guarded.py`. Live guard policy is specified, not a running service. |
+| Settlement pays BTC without extinguishing the token | **FEASIBLE AND IMPLEMENTED** (emulation + escrow in regtest) | Holder leg pays escrow, never the original user; `record_l1_settlement_without_roll` books the escrow obligation, redemption burns SATD against it, shortfall enters a pro-rata socialized-loss pool (no first-come race, tested). The engine books attested L1 proof ids; it does not verify Bitcoin transactions. |
+| Secondary holder has no enforceable claim; partial redeem has no L1 counterpart | **FEASIBLE AND IMPLEMENTED** (regtest escrow payout; emulation queue) | Escrow paid a secondary holder who was never a party, confirmed by Core. Partial claims are accounting against escrow, not fractional L1 outputs — that is the honest shape, with threshold custody declared. |
+| Tails: below 0.5x nothing unlocks, above 2.0x no event type | **PROVEN** (code, tests, regtest) | 603 outcomes: tail-low + 301 core + 300 upper to 8.0x + tail-high; every positive attested price maps to exactly one pre-signed outcome; above 8.0x clamps to the 8.0x split (clamp, not peg). Integer waterfall in `simulate.py::cet_payout_sats`, conservation exact from 0.1x to 10x. |
+| Unauthenticated entry price and oracle set; bridge double-mint | Entry price **PROVEN** in code; bridge **PLAUSIBLE CONJECTURE** | Rust `verify_p0` (pinned set, exact P0, fresh window; inflated P0 and self-made set fail) and v3 `verify_entry_price` (pinned canonical set, exact by default). Whoever pins the canonical set is still a real decision. The L1-to-rollup bridge is not a protocol here; double-mint exclusion on a real rollup is not demonstrated. |
+| Stability-fee circuit does not close | **FEASIBLE AND IMPLEMENTED** (simulation + emulation; L1 wiring gap named) | Buffer pre-funded in BTC at cycle start, fixed in satoshis, per-cycle negotiated rate (3%/yr is a reference, 0 is legal), subordinated to the holder by waterfall; mint/redeem fees split 50% fund / 30% keeper pool / 20% oracle pool; rolls are free by decision. The buffer is **not yet inside the Rust guarded CETs** — see gap list. |
+| No price-consensus protocol; samples not committed | **FEASIBLE AND IMPLEMENTED** (protocol + tests; transport not wired) | Round 0 (`prototype/frost/price_consensus.py`): aligned 1-minute candles, identity-signed proposals, 10 bps coherence band (policy, not measured), lower median, evidence root and session id inside the v3 signed bytes, quorum certificate, equivocation proof. The authenticated transport still speaks v2. |
+| Designated signer sets: "5-of-7" tolerates zero offline designated signers | Combinatorics **PROVEN**; wiring **not done** | `subset_coverage.py`: real tolerance of two failures needs all 21 normal + 7 stress grids = 8,428 CETs per vault on the 301-step core grid (one-failure: 3,311). The external audit's global epoch nonce is insecure; a per-vault variant is a conjecture. Not wired, and not yet combined with the 603-outcome tailed grid (gap list). |
+| 4-of-7 fallback unconditional on L1; 50/50 refund; stress tier is booking policy | **FEASIBLE AND IMPLEMENTED** | v3 format has no 4-of-7 key at all; the real L1 threshold of the guarded leaf is 5-of-7; stress remains a booking rule and is labelled one. Refunds use decrementing timelocks at attested prices (crash refund pays escrow everything, proved in regtest). A refund that cryptographically knows it is the last price: **IMPOSSIBLE TODAY** without covenants. |
+| TWAP residual lag, maturity on the 1-hour window, two 20% triggers | Lag **PROVEN** arithmetic; mitigations implemented in policy code | Stress window extended to maturity, stress freshness 180 s, roll checks every 600 s, triggers named `delta_intra` / `delta_hoh`. Two labelled models, never mixed: keeper/audit reference (window ends at -30%, delay falls at 30% of hour-end spot/h) 900 s = 5.085%, +600 s = 9.831%, adopted +180 s = 6.508%; `simulate.py` model (total -30% at settlement, original absolute rate) 900 s + 600 s = 11.11%, adopted 900 s + 180 s = 6.98%, unadopted 300 s + 180 s = 3.78%. Same arithmetic, different anchor and delay rate. |
+| Tradable BULL2 reintroduces custody and rewards abandonment | **FEASIBLE AND IMPLEMENTED** (emulation; HP escrow on L1 is a gap) | BULL2 is a single-cycle claim on a locked leg, no uncapped top-up obligation; the HP leg distributes to BULL2 holders of record, so selling and walking away receives 0 (tested). The guarded CET still pays the HP script it is given; an HP-leg escrow output is in the gap list. |
+| Forced exit: vault user only, attested clock, no L1 release | **FEASIBLE AND IMPLEMENTED** (emulation only) | Any holder, SATD locked at request, 1,008 Bitcoin blocks, strict FIFO against oldest vaults, loss share applies. L1 inclusion proof and a real rollup testnet exit are not demonstrated; censorship resistance stays a **PLAUSIBLE CONJECTURE** until they are. |
+| Insurance fund: custody, unit, slow-decline melt, first-come race, orphan sink | Accounting **FEASIBLE AND IMPLEMENTED**; custody unresolved | Pending SATD fees and a satoshi reserve are separate units, swept explicitly; loss is pro-rata; the sink has named recipients. With free rolls the fund takes 17.50 years to target at zero churn (1.81 years was the counterfactual with charged rolls), so seeding is a real requirement, not a detail. Who holds reserve keys is still open — threshold custody if it exists. |
+| Price sources: centralized venues, 2-2 split attests an unfiltered median | Fail-closed **PROVEN** in code; source set **not fixed** | Fewer than three agreeing venues is no price, identically in the oracle and `simulate.py` (the old fallback attested $76,500 with the market at $63,000). Cost stated: three venues present, one outlier, no price. The source-set gate fails today and says so (three reachable centralized venues, one kind). |
+| Nonce burn persistence, state rollback, DKG liveness, non-constant-time Python | Burn **FEASIBLE AND IMPLEMENTED**; rest limits | `evidence_burn_store.py`: durable decision burns (one evidence root per session, one outcome per vault/tier), checksum + optional anchor. Rolling back store and anchor together still un-burns; no external monotonic witness. Audited constant-time crypto is a deployment blocker, not done here. |
+| Pre-signed fixed fees vs a congested fee market; keeper/oracle pay, stake, slashing | Anchor **PROVEN** in regtest; stake/slashing **PLAUSIBLE CONJECTURE** | P2A anchor output lets anyone CPFP a stale fee. Keeper/oracle fee pools exist in the engine. Trustless slashing without covenants: **IMPOSSIBLE TODAY**; a bond must exceed C per vault and needs a custodian, so it complements guards, never replaces them. |
+| Immutable caps that rise on judged evidence | State machine **FEASIBLE AND IMPLEMENTED**, not wired to mint | `prototype/engine/supply_cap.py`: tiers advance only on anchored clean-block conditions, no admin key; "depeg" input is an attested event, so the machine is only as honest as that attestation. Judged conditions made autonomous by wording: **IMPOSSIBLE TODAY**. |
+| L1 roll cost and economic minimum vault | **PROVEN** measurements, labelled | v1 sequential roll 632 vB measured on Signet (base 518 vB); guarded v2 single-transaction roll 339 vB measured in regtest (CET 352, tail-low 309, escrow 254; +~58 vB calculated per top-up input). At 20 sats/vB, $90,000 example, 0.50%/yr budget: minimum vault $118,636 v1 sequential, $97,236 v1 base, $63,635 guarded as measured, $74,523 guarded with one calculated top-up. Guarded figures exclude the not-yet-wired buffer outputs, so they are floors. ~275 vB cooperative v1 remains a **PLAUSIBLE CONJECTURE**, never a default. |
+| Monte Carlo: intra-week rolls, Gaussian paths, no backtest | **FEASIBLE AND IMPLEMENTED** (path engine); backtest **not done** | `simulate_price_path` checks the +-30% trigger at every observation (exact for the observed path), tail math, walk-away as a labelled scenario rule; jump (Merton-style) paths labelled as a model, not data. `load_price_series_csv` exists; **no real historical series is in this repository and no backtest result is claimed**. |
+| Double rounding in step selection; 1-satoshi divergence | **PROVEN**, one rule everywhere | Exact integer distance, midpoint ties to the even step, floor payout, conservation strict — identical in Rust, the oracle, FROST outcome v2, and (integration, 2026-12-17) the CLI ledger, each with boundary tests. Minimum core collateral 662 sats, not 661. |
+| Circuit breaker contradiction | **PROVEN** (code) | Fixed in docs, both languages, with a check_docs trap: the breaker pauses minting, never redemption. |
+| Post-quantum risk absent | **IMPOSSIBLE TODAY** to fix inside this project | Whitepaper §10.1, both languages; SATD claims no quantum resistance. |
+| Status/version drift, promise language, arithmetic slips, fictional layout | **PROVEN** against the repository | Fixed surgically, both languages where applicable. Versions bumped where behaviour changed: `satd-vault` crate 0.2.0, engine store format 3 (older files refuse; no production state exists). No release is claimed. |
+| Documentation CI | **FEASIBLE AND IMPLEMENTED** | `scripts/check_docs.py`: anchors, English/Portuguese table parity, README tables as the single source of suite counts, CONTRIBUTING coverage, contradiction traps; dated history exempt by name. |
+| Legal/regulatory characterization | **PLAUSIBLE CONJECTURE** at best | No deployment, no offer, no legal advice here; promise language corrected. A real legal review is post-v1.0 and human. |
+| External audit, live oracle set, real rollup exit, mainnet | **IMPOSSIBLE TODAY** inside this repository alone | Post-v1.0, express owner decision required. |
+
+## What is not closed
+
+One list, so nobody has to reconstruct it from four fronts:
+
+1. **Stability buffer and HP-leg escrow are not in the Rust guarded
+   CETs.** The regtest-proved vault locks 2C and pays escrow + HP
+   script + anchor; the simulated/emulated system locks 2C + buffer
+   and needs, per CET, holder escrow, an HP-leg escrow (BULL2 holders
+   of record), the HP fee to the hedge provider of record (the engine
+   deliberately does not move that entitlement when BULL2 trades),
+   the fund share, and the anchor — with dust rules for small buffers,
+   the buffer committed in the signed terms/entry attestation, refund
+   and roll shapes to match, and re-measured weights. Exact design in
+   [prototype/remediation/GUARDED_VAULT.md](prototype/remediation/GUARDED_VAULT.md).
+   Until then, guarded weights and minimum-vault figures are floors.
+2. **Subset coverage, tails, and guards are not combined.** Coverage
+   was computed on the 301-step core grid (8,428 CETs); the guarded
+   proof used one oracle key and one 603-outcome grid. A FROST outcome
+   point depends on the exact signer subset, so full coverage of the
+   tailed grid multiplies setup again, and which tier's outcome a
+   guarded CET is adaptor-locked to is a design decision not yet made.
+   Individual guard keys remove the subset problem for co-signing, not
+   for the oracle attestation itself.
+3. **v3 transport is not wired.** Round 0 proposals, acceptances, and
+   v3 fields do not yet travel over the authenticated transport, which
+   still speaks v2. The 10 bps coherence band is policy, not measured
+   venue behaviour.
+4. **No v2 funding builder.** Guarded spends, refunds, and the roll
+   shape are implemented and measured; building and verifying the joint
+   funding transaction (bundle verified whole, then published, then
+   funded) is specified, not implemented. v1 remains the bilateral
+   prototype; migration is at the roll, nothing retrofits a funded v1
+   vault.
+5. **Live guard policy is not a service**: setup verification, refund
+   updates, cooperative-roll checks, and escrow burn-evidence checking
+   are specified; no running guard, keeper, or oracle set exists.
+6. **Supply cap is not wired to mint**, oracle rotation and pause
+   conditions are not an on-chain state machine, and the depeg input is
+   an attested event.
+7. **The bridge is not a protocol.** The engine books attested proof
+   ids; it does not verify Bitcoin transactions, rollup burns, or L1
+   inclusion. Double-mint exclusion, forced exit on a real rollup, and
+   escrow distribution against real burns are undemonstrated.
+8. **No historical backtest.** The path engine and a CSV loader exist;
+   no real price series is in the repository, and model paths
+   (Gaussian, jump) are labelled models.
+9. **Fund custody, seeding, and source set.** The reserve needs keys
+   (threshold custody if it exists) and a seed — 17.50 years at zero
+   churn with free rolls. Price sources are still centralized venues;
+   the gate that says so fails today.
+10. **Economics that no code closes.** In a deep bear market no fee in
+    a 1-8% band necessarily clears; the honest outcome is settlement,
+    not a successor. Weekly L1 rolls make small vaults uneconomic
+    (minimums above); batching is not designed here. TWAP lag in a fast
+    crash is shrunk, not removed, and is not insured.
+11. **Deployment blockers, unchanged**: no external audit, no
+    constant-time audited crypto, no live oracle/guard set, no legal
+    review, no post-quantum path on Bitcoin, no mainnet anything.
+
+## What was verified
+
+Verification run at integration is recorded in the commit that lands
+this file, with exact commands; suite counts are in the README tables
+only. The standing commands are in [CONTRIBUTING.md](CONTRIBUTING.md):
+every Python suite, `cargo test` for the Rust vault,
+`python3 scripts/check_docs.py`, `python3 simulate.py --quick`, and
+the guarded regtest rehearsal
+(`prototype/regtest/rehearse_guarded.py`, Bitcoin Core regtest).
+Anything not run in a given round must be said in that round, not
+assumed from this list.
+
+## Honest state
+
+"v1.0" was a scope statement about documents and prototypes, and the
+audits showed the fungible dollar was not inside that scope. After
+this remediation the design closes further and in named places: the
+collusion hole and the tails are proved in regtest, price consensus
+and the fee circuit exist as tested protocol and accounting, and the
+holder's claim has an escrow shape instead of a sentence. It is still
+not a deployable stablecoin, not one wired system, not externally
+audited, and not trustless — five guards custody escrow proceeds,
+five oracle operators plus the pair can take a vault, and the price
+still comes from centralized venues. No percentage is claimed for
+"the stablecoin", because no honest denominator for one exists in
+this repository; the table and the gap list are the state.

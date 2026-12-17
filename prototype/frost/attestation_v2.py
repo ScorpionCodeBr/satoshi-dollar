@@ -10,7 +10,7 @@ existed side by side (``DLC_ORACLE_SPEC.md`` sections 5.1 and 5.3):
 - ``prototype/keeper/threshold_policy.py`` -- schema and tier/state
   policy (breaker requires stress to book, fallback opens only at
   ``maturity_at + 72h`` with no quorum in the first 24h, the signed
-  900-second stress window only for settlement/roll_check). It does
+  900-second stress window for settlement/roll_check/maturity, AUD-08). It does
   no signature verification and returns which tier key must verify;
 - this module -- the ``oracle_set_id`` commitment to the three tier
   keys, the canonical v2 message and its hash, preparation of the
@@ -152,7 +152,7 @@ _HEX = frozenset("0123456789abcdefABCDEF")
 
 # Types allowed the 900-second stress window (DECISIONS.md section 3;
 # mirrors threshold_policy, which re-checks it at verification).
-_STRESS_WINDOW_TYPES = frozenset({"settlement", "roll_check"})
+_STRESS_WINDOW_TYPES = frozenset({"settlement", "roll_check", "maturity"})
 
 
 class AttestationV2Error(ValueError):
@@ -478,8 +478,8 @@ def prepare_attestation_v2(
         and attestation_type not in _STRESS_WINDOW_TYPES
     ):
         raise AttestationV2Error(
-            "the 900-second stress window is allowed only for "
-            "settlement and roll_check (DECISIONS.md section 3)."
+            "the 900-second stress window is allowed for settlement, "
+            "roll_check and maturity, not default (AUD-08)."
         )
     if tier == "fallback" and attestation_type != "settlement":
         raise AttestationV2Error(

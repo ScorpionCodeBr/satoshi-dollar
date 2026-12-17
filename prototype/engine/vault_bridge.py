@@ -224,7 +224,8 @@ def _validate_record(record, *, require_funding=True,
 
     if require_activated:
         minted = record.get("satd_minted_cents")
-        expected = mint_cents - mint_cents * mint_fee_bps // 10_000
+        expected = mint_cents if rolled_from else \
+            mint_cents - mint_cents * mint_fee_bps // 10_000
         if not _is_int(minted) or minted != expected:
             raise BridgeError(
                 f"satd_minted_cents {minted!r} does not equal mint "
@@ -544,14 +545,11 @@ class VaultBridge:
             "mint_cents": old["mint_cents"],
             "user_account": old["user_account"],
             "hp_account": old["hp_account"],
-            "phase1_successor_mint_fee_cents":
-                old["mint_cents"] * MINT_FEE_BPS // 10_000,
+            "phase1_successor_mint_fee_cents": 0,
             "roll_fee_charged_cents": 0,
             "roll_fee_note": (
-                "Phase 1 successor activation books the mint fee "
-                "above in its own accounting; the engine roll "
-                "charges no fee (roll fee reading open, spec "
-                "section 11.7), so SATD supply is unchanged"),
+                "roll is fee-free in both phases by decision "
+                "(AUD-19 reading (a)); SATD supply is unchanged"),
         }
 
         if new["state"] == "PROPOSED":
@@ -692,12 +690,7 @@ class VaultBridge:
                     "days_accrued_delta": 0, "fee_cents_delta": 0}
         delta_days = total_days - engine_days
         delta_fee = total_fee_cents - engine_fees
-        balance = self.ledger.satd_balance(view["user_account"])
-        if balance < delta_fee:
-            raise BridgeError(
-                f"insufficient SATD balance for stability-fee payer "
-                f"{view['user_account']!r}: {balance} < {delta_fee}; "
-                "nothing accrued")
+        # No balance pre-check: the buffer was pre-funded (AUD-01).
         # The engine caps one accrual call at 36,500 days; chunk
         # longer deltas. The balance pre-check above means no chunk
         # can fail part-way for funds, and the cumulative formula

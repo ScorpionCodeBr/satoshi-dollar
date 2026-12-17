@@ -51,12 +51,24 @@ not by anything in this file. Likewise a ``default`` attestation never
 unlocks a CET (it authorizes the section 7 fund draw), so its
 ``cet_grid_tier`` is always ``None``.
 
-Window rule (``DECISIONS.md`` section 3, read literally): the signed
-900-second stress TWAP is allowed only for ``settlement`` and
-``roll_check`` attestations. ``maturity`` and ``default`` stay at 3600
-seconds. Whether a maturity exit during a stress hour should also get
-the shortened window is an open note (spec sections 5.3/11.6), not
-silently extended here.
+Window rule, as remediated 2026-12-17 (AUD-08): the signed
+900-second stress TWAP is allowed for ``settlement``, ``roll_check``
+**and ``maturity``**.  The original literal reading left a maturity
+that fell inside a crash hour on the 1-hour TWAP -- a 17.65% peg loss
+in the -30%/hour reference case, 21.76% with the full 600-second
+freshness delay, against 5.08% / 9.83% for the 15-minute window
+(arithmetic in ``stress_twap.py``).  A maturity exit is a settlement
+the calendar chose; pricing it worse than a settlement a party chose
+had no defence.  ``default`` stays at 3600 seconds: it authorizes a
+fund draw below the floor, where the slower window is the
+conservative direction and no CET is unlocked.
+
+v2 is the legacy format of already-funded vaults and keeps its
+fallback tier below, because deleting a verifier branch does not
+un-fund a pre-signed 4-of-7 CET grid on L1.  New vaults use
+``validate_attestation_v3`` at the end of this module: no fallback
+tier exists there at all (AUD-04), the evidence root of Round 0 is
+mandatory, and the stress freshness bound is 180 seconds.
 
 Phase 1 is unchanged: v1 attestations (fixed 3600-second window,
 ``"fallback": true`` marking) belong to the Phase 1 service and are
@@ -139,7 +151,7 @@ _V2_FIELDS = frozenset(
 _HEX = frozenset("0123456789abcdefABCDEF")
 
 # Types allowed the 900-second stress window (DECISIONS.md section 3).
-_STRESS_WINDOW_TYPES = frozenset({"settlement", "roll_check"})
+_STRESS_WINDOW_TYPES = frozenset({"settlement", "roll_check", "maturity"})
 
 
 @dataclass(frozen=True)
@@ -361,8 +373,8 @@ def validate_attestation_v2(
     if window == STRESS_WINDOW_SECONDS and attestation_type not in _STRESS_WINDOW_TYPES:
         return reject(
             "stress_window_not_allowed_for_type",
-            "the 900-second stress window is allowed only for settlement "
-            "and roll_check; maturity and default stay at 3600 "
+            "the 900-second stress window is allowed for settlement, "
+            "roll_check and maturity; default stays at 3600 "
             "(DECISIONS.md section 3).",
             tier=tier,
         )
@@ -503,3 +515,200 @@ def validate_attestation_v2(
             "attestation's tier (spec section 5.1)."
         ),
     )
+
+
+# --- v3 policy: no threshold downgrade, Round 0 evidence mandatory -------
+#
+# Audit remediation 2026-12-17 (B-09 / AUD-04, B-07 / AUD-02, AUD-08).
+#
+# The v2 fallback was the design's cheapest theft: four colluding
+# oracles (or three honest ones kept offline by a DDoS) plus 72 hours
+# of patience settled any vault at a price of their choosing.  The
+# nLockTime was cryptographic; the condition "no quorum signed" never
+# was -- Bitcoin cannot see it, so the grid was spendable at
+# maturity+72h whether or not a quorum had signed, as long as the
+# vault was still open.  v3 therefore does not *gate* the downgrade
+# better, it deletes it: a v3 oracle set has two tier keys (normal
+# 5-of-7, stress 6-of-7), no fallback key is committed in its
+# oracle_set_id, and no fallback CET grid is pre-signed.  A policy
+# function alone could never have done this -- the safety is that the
+# transactions do not exist -- so this validator's job is the smaller
+# one of refusing to book anything that claims otherwise.
+#
+# What replaces it when 5-of-7 will not sign is `no_quorum_path`
+# below: a public dispute/coordination window, then the timelocked
+# refund.  Stated plainly, because the external audit's "on-chain
+# dispute with a market-price proof" cannot move a DLC output without
+# covenants: the dispute window is evidence, coordination and an
+# emergency re-share opportunity, not an L1 enforcement mechanism.
+# The L1 exits remain exactly two -- a 5-of-7 (or 6-of-7) CET, or the
+# refund.  That makes refund design load-bearing (a static 50/50
+# refund pays whoever caused the silence); it is not this module's
+# to fix, and nothing here should be read as having fixed it.
+#
+# Stress tier, same honesty: 6-of-7 cannot be enforced on L1 against
+# an already-funded normal grid without covenants.  Five colluding
+# oracles can confirm a normal CET during a breaker.  What the keeper
+# can in fact impose is booking: mint pause, rejection of normal-tier
+# accounting, and public evidence that it happened.  The real L1
+# threshold of a v3 vault is 5-of-7, in every regime, and the
+# documentation must say that number and no other.
+
+#: v3 tiers.  There is no fallback tier to name.
+V3_TIER_THRESHOLDS = {"normal": 5, "stress": 6}
+
+#: v3 adds ``entry``: the signed price a vault's P0 must match
+#: (B-03).  It unlocks no CET and never books under a breaker.
+V3_ATTESTATION_TYPES = frozenset(
+    {"settlement", "roll_check", "maturity", "default", "entry"})
+
+#: Stress-window freshness in v3 (AUD-08).  At -30%/hour the
+#: 600-second bound added 4.75 points of peg loss on top of the
+#: 15-minute TWAP's own 5.08%; 180 seconds adds 1.42.  The cost is
+#: liveness: Round 0 plus a FROST session must finish inside it, and
+#: a session that misses is retried on the next window, never booked
+#: late.
+STRESS_FRESHNESS_BOUND_SECONDS = 180
+
+#: No-quorum timeline: quorum wait, then dispute/coordination.
+DISPUTE_WINDOW_SECONDS = 48 * 3600
+
+_V3_FIELDS = frozenset({
+    "version", "oracle_set_id", "vault_id", "attestation_type",
+    "threshold_tier", "price_usd_cents", "twap_window_seconds",
+    "twap_start", "twap_end", "sources", "session_id",
+    "evidence_root", "signature",
+})
+
+
+def no_quorum_path(maturity_at, now, *, quorum_signed):
+    """What happens when 5-of-7 has not signed -- never a downgrade.
+
+    Returns ``(state, detail)``: ``settled_by_quorum``,
+    ``quorum_wait`` (first 24h), ``dispute_window`` (24h..72h: public
+    evidence, emergency re-share after proven exclusion, booking
+    frozen), then ``refund_only``.  No state lowers the signer
+    threshold, however long the silence lasts and however many
+    oracles are offline: three oracles under DDoS delay a vault, they
+    do not make it cheaper to steal.
+    """
+    if not _is_int(maturity_at) or not _is_int(now) \
+            or not isinstance(quorum_signed, bool):
+        raise ValueError("maturity_at/now integers, quorum_signed boolean")
+    if quorum_signed:
+        return "settled_by_quorum", "a 5-of-7 or 6-of-7 CET is the exit"
+    if now < maturity_at + FALLBACK_QUORUM_WAIT_SECONDS:
+        return "quorum_wait", "normal threshold, retry each window"
+    if now < maturity_at + FALLBACK_QUORUM_WAIT_SECONDS + DISPUTE_WINDOW_SECONDS:
+        return ("dispute_window",
+                "public evidence and emergency re-share opportunity; "
+                "booking frozen; threshold unchanged; this window "
+                "cannot move the L1 output without covenants")
+    return ("refund_only",
+            "the timelocked refund is the remaining L1 exit; no "
+            "4-of-7 grid exists to fall back to")
+
+
+def validate_attestation_v3(attestation, *, breaker_active, now):
+    """Policy verdict on a v3 attestation.  Note the missing inputs.
+
+    No ``maturity_at`` and no ``quorum_reached_within_24h``: with no
+    fallback tier, no clock and no silence can change the required
+    threshold, so the validator does not even accept the values an
+    attacker would want to lie about.  Signature verification remains
+    the caller's (``attestation_v3.py``), under exactly the declared
+    tier's pinned key.
+    """
+    state_required = (required_threshold(breaker_active)
+                      if isinstance(breaker_active, bool) else None)
+
+    def reject(reason, detail="", tier=None):
+        return Verdict(False, reason, tier=tier,
+                       required_threshold=state_required,
+                       cet_grid_tier=None, detail=detail)
+
+    if not _is_int(now) or now < 0:
+        return reject("malformed_now")
+    if not isinstance(breaker_active, bool):
+        return reject("malformed_breaker_active")
+    if not isinstance(attestation, dict) \
+            or not all(isinstance(k, str) for k in attestation):
+        return reject("malformed_attestation")
+    if attestation.get("threshold_tier") == "fallback":
+        return reject(
+            "fallback_tier_does_not_exist_in_v3",
+            "v3 commits no 4-of-7 key and pre-signs no 4-of-7 grid; "
+            "silence never lowers the threshold (AUD-04)")
+    unknown = sorted(set(attestation) - _V3_FIELDS)
+    if unknown:
+        return reject("unknown_field", f"unknown v3 field(s) {unknown}")
+    missing = sorted(_V3_FIELDS - set(attestation))
+    if missing:
+        return reject("missing_field", f"missing v3 field(s) {missing}")
+    if attestation["version"] != 3 or not _is_int(attestation["version"]):
+        return reject("unsupported_version", "this validator judges v3 only")
+    for field in ("oracle_set_id", "vault_id", "session_id", "evidence_root"):
+        if not _is_hex(attestation[field], 64):
+            return reject(f"malformed_{field}",
+                          f"{field} must be 64 hex chars; Round 0 "
+                          "evidence is mandatory in v3, not an annex")
+    kind = attestation["attestation_type"]
+    tier = attestation["threshold_tier"]
+    if kind not in V3_ATTESTATION_TYPES:
+        return reject("unknown_attestation_type", repr(kind))
+    if tier not in V3_TIER_THRESHOLDS:
+        return reject("unknown_threshold_tier", repr(tier))
+    price = attestation["price_usd_cents"]
+    if not _is_int(price) or price <= 0:
+        return reject("malformed_price", tier=tier)
+    window = attestation["twap_window_seconds"]
+    if not _is_int(window) or window not in (NORMAL_WINDOW_SECONDS,
+                                             STRESS_WINDOW_SECONDS):
+        return reject("malformed_twap_window_seconds", tier=tier)
+    if window == STRESS_WINDOW_SECONDS and kind not in _STRESS_WINDOW_TYPES:
+        return reject("stress_window_not_allowed_for_type",
+                      "900s for settlement/roll_check/maturity; "
+                      "default and entry stay at 3600", tier=tier)
+    start, end = attestation["twap_start"], attestation["twap_end"]
+    if not _is_int(start) or not _is_int(end) or end - start != window:
+        return reject("window_span_mismatch", tier=tier)
+    if start % 60 or end % 60:
+        return reject("window_not_candle_aligned",
+                      "v3 windows sit on the deterministic 1-minute "
+                      "candle grid (Round 0)", tier=tier)
+    age = now - end
+    bound = (STRESS_FRESHNESS_BOUND_SECONDS
+             if window == STRESS_WINDOW_SECONDS else FRESHNESS_BOUND_SECONDS)
+    if age < 0:
+        return reject("future_attestation", tier=tier)
+    if age > bound:
+        return reject("stale_attestation",
+                      f"TWAP ended {age}s ago; bound is {bound}s", tier=tier)
+    sources = attestation["sources"]
+    if not isinstance(sources, list) \
+            or not all(isinstance(s, str) for s in sources) \
+            or len(set(sources)) != len(sources):
+        return reject("malformed_sources", tier=tier)
+    if set(sources) - KNOWN_SOURCES:
+        return reject("unknown_source",
+                      f"{sorted(set(sources) - KNOWN_SOURCES)}", tier=tier)
+    if len(sources) < 3:
+        return reject("insufficient_sources",
+                      "at least 3 venues common to the Round 0 quorum",
+                      tier=tier)
+    if not _is_hex(attestation["signature"], 128):
+        return reject("malformed_signature", tier=tier)
+    if kind == "entry" and breaker_active:
+        return reject("entry_paused_under_breaker",
+                      "the breaker pauses minting, and an entry price "
+                      "exists only to mint", tier=tier)
+    if breaker_active and tier == "normal" and kind != "entry":
+        return reject("normal_tier_rejected_under_breaker",
+                      "booking rule only: the normal grid remains "
+                      "spendable on L1 without covenants", tier=tier)
+    return Verdict(
+        accepted=True, reason=f"accepted_{tier}", tier=tier,
+        required_threshold=state_required,
+        cet_grid_tier=None if kind in ("default", "entry") else tier,
+        detail=f"verify under the {tier} tier key "
+               f"({V3_TIER_THRESHOLDS[tier]}-of-{ORACLE_COUNT})")

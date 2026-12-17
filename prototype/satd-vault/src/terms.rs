@@ -59,18 +59,19 @@ pub const P2TR_DUST_SATS: u64 = 330;
 /// Smallest per-side collateral whose whole CET grid can relay.
 /// The binding output is not the funding output (`C` itself) but
 /// the cap CET's user share: at the 2.0x cap the user is owed
-/// `round_half_up(M / 2P0)`, about `C / 2`, and `cet_outputs`
+/// `floor(M / 2P0)` (AUD-13 floor arithmetic), about `C / 2`, and `cet_outputs`
 /// refuses a user output at or below dust at any fee. That share
-/// clears dust exactly when `C >= 661`: `C = floor(M / P0)` in
-/// sats, so `C >= 661` puts the cap share at 331 or more, while
-/// `C <= 660` puts it at 330 or less. Premise check 2026-12-15:
+/// clears dust exactly when `C >= 662`: with floor payouts
+/// (AUD-13) `C = 661` puts the cap share at floor(661.x / 2) = 330,
+/// the dust limit itself -- the boundary moved one satoshi when
+/// round-half-up left. `C >= 662` puts it at 331 or more. Premise check 2026-12-15:
 /// terms and the ledger's `propose` refused only `C <= 330`, so a
 /// 500-sat vault validated, proposed, and funded cleanly while
 /// its cap CET (user 250 sats) could never be built — the grid
 /// cannot be pre-signed whole, and a settlement at the cap has
 /// no relayable exit, only the refund timelock returning `C`
 /// per side instead of the cap split.
-pub const MIN_COLLATERAL_SATS: u64 = 2 * P2TR_DUST_SATS + 1;
+pub const MIN_COLLATERAL_SATS: u64 = 2 * (P2TR_DUST_SATS + 1);
 
 /// Largest per-side collateral: the vault total `2 * C` cannot
 /// exceed the 21M BTC money supply.
@@ -510,13 +511,13 @@ pub(crate) mod tests {
         // funding output relays, but the cap CET's user share is
         // 250 sats, at or below dust, so `cet_outputs` refuses
         // that CET at any fee and the grid cannot be pre-signed
-        // whole. The exact boundary is C = 661 (cap share 331);
-        // at C = 660 the cap share is exactly the 330-sat dust
+        // whole. The exact boundary is C = 662 (cap share 331);
+        // at C = 661 the floor cap share is exactly the 330-sat dust
         // limit. P0 = $1,000,000 makes mint cents equal sats.
         assert!(VaultTerms::new(USER_PK, HP_PK, 9_000_000, 45, 1_700_000_000).is_err());
-        assert!(VaultTerms::new(USER_PK, HP_PK, 100_000_000, 660, 1_700_000_000).is_err());
+        assert!(VaultTerms::new(USER_PK, HP_PK, 100_000_000, 661, 1_700_000_000).is_err());
         let smallest =
-            VaultTerms::new(USER_PK, HP_PK, 100_000_000, 661, 1_700_000_000).expect("C = 661");
+            VaultTerms::new(USER_PK, HP_PK, 100_000_000, 662, 1_700_000_000).expect("C = 662");
         assert_eq!(smallest.collateral_sats, MIN_COLLATERAL_SATS);
         assert!(smallest.validate().is_ok());
         let cap = crate::cet::cet_payout(&smallest, 300).expect("cap CET");
@@ -524,8 +525,8 @@ pub(crate) mod tests {
         // Edited terms re-deriving to a too-small collateral
         // refuse in `validate` too, not only at construction.
         let mut edited = smallest.clone();
-        edited.mint_cents = 660;
-        assert!(edited.validate().is_err(), "edited to C = 660");
+        edited.mint_cents = 661;
+        assert!(edited.validate().is_err(), "edited to C = 661");
         // A notional whose collateral exceeds the money supply
         // must not truncate through the u128 -> u64 cast into a
         // plausible-looking lock.

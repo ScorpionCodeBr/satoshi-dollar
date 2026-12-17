@@ -50,3 +50,24 @@ Run: `python3 -m unittest discover -s prototype/keeper/tests -v`
 
 Undecided on purpose (open question, not settled here): roll fee (§11.7).
 Signet/test design only — no mainnet, no real funds, no token.
+
+## Audit remediation 2026-12-17
+
+- The 900-second stress window covers `maturity` as well as
+  `settlement`/`roll_check` (AUD-08); `default` and v3 `entry` stay
+  at 3600. Reference losses recomputed in `stress_twap.py`: 1-hour
+  TWAP 17.647% (21.765% with 600s delay), 15-minute 5.085% (9.831%
+  with 600s, 6.508% with the v3 180s stress freshness), 300s 1.754%
+  — and 300s is not adopted, because its manipulation cost is
+  unmeasured.
+- `delta_intra` (within-hour spot, selects the window) and
+  `delta_hoh` (hour-over-hour TWAP, the breaker) are distinct named
+  functions; roll checks run every 600 seconds, offset per vault by
+  whole minutes so vaults do not stampede one candle close.
+- `validate_attestation_v3` / `no_quorum_path`: no fallback tier, no
+  clock or silence input that could lower the threshold; three
+  oracles offline delay a vault through quorum wait and a public
+  dispute window to the timelocked refund. The dispute window cannot
+  move an L1 output without covenants, and the stress tier remains
+  booking policy — the keeper can pause minting and reject
+  accounting, it cannot make the normal grid unspendable.

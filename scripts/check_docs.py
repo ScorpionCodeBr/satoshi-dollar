@@ -9,9 +9,9 @@ Verifies, using only the standard library and no network:
    to an existing file or directory. This covers the prototype
    runbooks and setup notes, not only the root docs and component
    READMEs: those six files were previously never link-checked.
-   External URLs, ``mailto:`` links, and pure ``#anchor`` links are
-   skipped; ``#fragment``/``?query`` suffixes are stripped before the
-   existence check. Links inside fenced code blocks and inline code
+   External URLs and ``mailto:`` links are skipped;
+   ``?query`` suffixes are stripped before the existence check and
+   ``#fragment`` anchors are verified separately in (4). Links inside fenced code blocks and inline code
    spans are ignored, so examples in code do not count as links.
 2. The test counts claimed in the README.md and README.pt-BR.md
    component tables match the actual ``unittest`` loader counts for
@@ -33,6 +33,37 @@ Verifies, using only the standard library and no network:
    not a count of one.
 3. ``OPERATIONS.md``, ``SECURITY.md``, and ``CHANGELOG.md`` exist and
    each is linked from ``README.md`` or from one of the other two.
+4. ``#fragment`` anchors (same-file and cross-file) resolve to a real
+   heading, slugged the way GitHub slugs headings (duplicates get
+   ``-1``, ``-2`` ...). Fragments used to be stripped unchecked.
+5. English/Portuguese README table parity: the sequence of link
+   targets in table rows is identical in both languages, so a row
+   added to one edition cannot silently vanish from the other
+   (``scripts/check_docs.py`` and ``CHANGELOG.md`` once did).
+   Honest limit: structure only; prose inside a row can still drift.
+6. Suite test counts have one source of truth, the README tables
+   checked in (2). A parenthetical ``(N tests)`` / ``(N testes)`` or
+   a ``# N tests`` command comment anywhere else is a failure, not
+   (section-scoped counts like "13 tests in TestX" are not suite
+   counts and are not trapped; they can still drift, a stated limit)
+   a number to keep updating by hand. Exempt, by name, are dated
+   historical records whose counts are what they observed then:
+   ``CHANGELOG.md``, ``PHASE1_PLAN.md`` (work log), and
+   ``ADVERSARIAL_REVIEW_2026-12-09.md``.
+7. ``CONTRIBUTING.md`` names every test suite in (2), the Rust
+   suite, and this script, so a suite cannot be omitted from the
+   contributor instructions (``cli`` and ``satd-oracle`` once were).
+8. Corrected contradictions do not come back: the circuit breaker
+   pauses minting only, no satoshi dust is "swept" out of a UTXO,
+   and the status headers of both READMEs, both whitepapers, and
+   the spec point at the 2026-12-17 remediation record instead of
+   claiming three different versions at once.
+
+Not done here, deliberately: a single machine-readable parameter
+source. The 2026-12-17 remediation is still changing parameters in
+parallel fronts; freezing a registry now would canonize moving
+numbers. The integrator should add it once the redesigns land, and
+this script is where its check belongs.
 
 Exits 0 when everything checks out, 1 with one clear message per
 failure otherwise. Warnings do not affect the exit code.
@@ -310,6 +341,143 @@ def check_required_docs(root, failures, notes):
                          + ", ".join(sorted(linkers)))
 
 
+HISTORICAL_COUNT_DOCS = {"CHANGELOG.md", "PHASE1_PLAN.md",
+                         "ADVERSARIAL_REVIEW_2026-12-09.md"}
+STATUS_DOCS = ("README.md", "README.pt-BR.md", "WHITEPAPER.md",
+               "WHITEPAPER.pt-BR.md", "DLC_ORACLE_SPEC.md")
+BANNED_PHRASES = (
+    "except during the automatic circuit breaker",
+    "except for a short automatic circuit breaker",
+    "exceto por um curto circuit breaker",
+    "dust remainder stays in the vault",
+    "1 sat dust\n  to the insurance fund",
+    "Design v0.1 \u2014 not deployed",
+    "Design v0.1 \u2014 n\u00e3o implantado",
+    "Not implemented, not audited",
+)
+HEADING = re.compile(r"^(#{1,6})\s+(.*?)\s*#*\s*$", re.M)
+NARRATIVE_COUNT = re.compile(
+    r"\(\d+\s+(?:tests?|testes?)\)|#\s+\d+\s+tests?\b")
+
+
+def github_slug(heading):
+    """GitHub heading anchor: lowercase, drop punctuation, spaces to -."""
+    text = re.sub(r"\[([^\]]*)\]\([^)]*\)", r"\1", heading)
+    text = text.replace("`", "").strip().lower()
+    text = re.sub(r"[^\w\- ]", "", text, flags=re.UNICODE)
+    return text.replace(" ", "-")
+
+
+def heading_anchors(path):
+    anchors, seen = set(), {}
+    text = blank_code(path.read_text(encoding="utf-8"))
+    for match in HEADING.finditer(text):
+        slug = github_slug(match.group(2))
+        count = seen.get(slug, 0)
+        seen[slug] = count + 1
+        anchors.add(slug if count == 0 else f"{slug}-{count}")
+    return anchors
+
+
+def check_anchors(root, md_files, failures):
+    cache = {}
+    checked = 0
+    for path in md_files:
+        for line, target in extract_links(path):
+            if SCHEME.match(target) or target.startswith("//"):
+                continue
+            if "#" not in target:
+                continue
+            rel, fragment = target.split("#", 1)
+            fragment = unquote(fragment.split("?", 1)[0])
+            if not fragment:
+                continue
+            dest = (path.parent / unquote(rel)) if rel else path
+            if not dest.is_file() or dest.suffix != ".md":
+                continue  # existence is check_links' failure to report
+            checked += 1
+            cache.setdefault(dest.resolve(), heading_anchors(dest))
+            if fragment not in cache[dest.resolve()]:
+                failures.append(
+                    f"broken anchor: {path.relative_to(root)}:{line} "
+                    f"-> {target} (no such heading)")
+    return checked
+
+
+def table_link_targets(path):
+    targets = []
+    for line in path.read_text(encoding="utf-8").splitlines():
+        if line.lstrip().startswith("|"):
+            match = INLINE_LINK.search(line)
+            if match:
+                targets.append(match.group(1).strip("<>"))
+    return targets
+
+
+def check_readme_parity(root, failures, notes):
+    en, pt = root / "README.md", root / "README.pt-BR.md"
+    if not (en.exists() and pt.exists()):
+        return
+    a, b = table_link_targets(en), table_link_targets(pt)
+    if a != b:
+        failures.append(
+            "README table parity: link targets differ; only in "
+            f"README.md {sorted(set(a) - set(b))}, only in "
+            f"README.pt-BR.md {sorted(set(b) - set(a))}"
+            + ("" if set(a) != set(b) else " (same rows, different order)"))
+    else:
+        notes.append(f"README table parity ok: {len(a)} linked rows")
+
+
+def check_narrative_counts(root, md_files, failures):
+    for path in md_files:
+        rel = str(path.relative_to(root))
+        if rel in README_FILES or rel in HISTORICAL_COUNT_DOCS:
+            continue
+        for number, line in enumerate(
+                path.read_text(encoding="utf-8").splitlines(), 1):
+            if NARRATIVE_COUNT.search(line):
+                failures.append(
+                    f"narrative test count: {rel}:{number} restates a "
+                    "suite count outside the README tables (the single "
+                    f"source): {line.strip()[:100]}")
+
+
+def check_contributing(root, failures, notes):
+    path = root / "CONTRIBUTING.md"
+    if not path.exists():
+        failures.append("CONTRIBUTING.md is missing")
+        return
+    text = path.read_text(encoding="utf-8")
+    needed = sorted({d for d, _ in COUNT_CHECKS.values()})
+    needed += ["cargo test", "scripts/check_docs.py"]
+    for item in needed:
+        if item not in text:
+            failures.append(
+                f"CONTRIBUTING.md omits {item!r} from the test suites")
+    notes.append("CONTRIBUTING suites checked: " + ", ".join(needed))
+
+
+def check_corrected_contradictions(root, md_files, failures):
+    for path in md_files:
+        rel = str(path.relative_to(root))
+        if rel in HISTORICAL_COUNT_DOCS:
+            continue
+        text = path.read_text(encoding="utf-8")
+        for phrase in BANNED_PHRASES:
+            if phrase in text:
+                failures.append(
+                    f"corrected contradiction is back: {rel} contains "
+                    f"{phrase!r}")
+    for name in STATUS_DOCS:
+        path = root / name
+        if path.exists() and "AUDIT_REMEDIATION_2026-12-17.md" not in \
+                path.read_text(encoding="utf-8"):
+            failures.append(
+                f"status coherence: {name} does not point at "
+                "AUDIT_REMEDIATION_2026-12-17.md")
+
+
 def main(argv):
     root = (Path(argv[1]).resolve() if len(argv) > 1
             else Path(__file__).resolve().parent.parent)
@@ -319,6 +487,11 @@ def main(argv):
     links_checked = check_links(root, md_files, failures)
     check_test_counts(root, failures, warnings, notes)
     check_required_docs(root, failures, notes)
+    anchors_checked = check_anchors(root, md_files, failures)
+    check_readme_parity(root, failures, notes)
+    check_narrative_counts(root, md_files, failures)
+    check_contributing(root, failures, notes)
+    check_corrected_contradictions(root, md_files, failures)
 
     for note in notes:
         print(f"ok: {note}")
@@ -326,8 +499,8 @@ def main(argv):
         print(f"warning: {warning}")
     for failure in failures:
         print(f"FAIL: {failure}")
-    print(f"checked {links_checked} relative links in "
-          f"{len(md_files)} markdown files; "
+    print(f"checked {links_checked} relative links and "
+          f"{anchors_checked} anchors in {len(md_files)} markdown files; "
           f"{len(failures)} failure(s), {len(warnings)} warning(s)")
     return 1 if failures else 0
 

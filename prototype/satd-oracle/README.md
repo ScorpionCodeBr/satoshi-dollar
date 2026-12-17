@@ -8,7 +8,7 @@ real funds.
 ## Quick start
 
 ```sh
-python3 -m unittest discover -s tests   # 80 tests
+python3 -m unittest discover -s tests   # counts live in the root README table
 python3 attest.py keygen                 # once only (re-runs refused, never
                                          # an overwrite); test key, outside repo
 python3 attest.py bootstrap --minutes 60 # rebuild the last hour from candles
@@ -104,3 +104,18 @@ $8,235.29 at a true $63,000.
 
 See `RUNBOOK.md` for the full record, including keys, the breaker
 reading, and how to repeat the acceptance run.
+
+## Audit remediation 2026-12-17
+
+- Venue disagreement fails closed (AUD-15): a 2-2 split or fewer than
+  three sane venues raises `SourceDisagreementError` — no sample, no
+  candle close, no price — instead of attesting the unfiltered
+  median (+21.43% in the frozen-venues crash case).
+- `SOURCE_REGISTRY` / `source_set_gate`: the heterogeneous venue set
+  is a configuration structure with a stated gate (5 reachable, 2
+  kinds) that the current three reachable CEXs fail. No DEX/on-chain
+  feed is listed until a fetcher exists and its manipulation cost is
+  measured.
+- CET step selection is direct in integer cents (AUD-12), ties
+  round-half-to-even in the step index; see `oracle.nearest_cet_step`
+  for the exact rule the Rust vault must mirror.

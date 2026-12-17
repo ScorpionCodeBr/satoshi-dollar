@@ -132,7 +132,7 @@ class FullScenarioTest(IntegrationTestCase):
         self.assertEqual(record["state"], "ACTIVE")
         self.assertEqual(ledger.satd_balance("alice"), 999_000)
         self.assertEqual(ledger.fund_balance(), 500)
-        self.assertEqual(ledger.satd_balance(FEE_SINK_ACCOUNT), 500)
+        self.assertEqual(ledger.fee_sink_balance(), 500)
         self.assertEqual(ledger.satd_supply(), M)
         self.assertEqual(ledger.bull2_balance("vault-1", "henry"), M)
         self.assertAuditClean(ledger)
@@ -318,7 +318,7 @@ class FullScenarioTest(IntegrationTestCase):
         # Fee 10 bps of 500,000 = 500, split 250 fund / 250 sink.
         self.assertEqual(ledger.satd_balance("carol"), 499_500)
         self.assertEqual(ledger.fund_balance(), 750)
-        self.assertEqual(ledger.satd_balance(FEE_SINK_ACCOUNT), 750)
+        self.assertEqual(ledger.fee_sink_balance(), 750)
         self.assertEqual(ledger.satd_supply(), M + 500_000)
         self.assertAuditClean(ledger)
 
@@ -334,9 +334,9 @@ class FullScenarioTest(IntegrationTestCase):
         self.assertEqual(accrual["fee_cents"], 575)
         self.assertEqual(accrual["fee_to_insurance_fund_cents"], 115)
         self.assertEqual(accrual["fee_to_fee_sink_cents"], 460)
-        self.assertEqual(ledger.satd_balance("alice"), 998_425)
-        self.assertEqual(ledger.fund_balance(), 865)
-        self.assertEqual(ledger.satd_balance(FEE_SINK_ACCOUNT), 1_210)
+        self.assertEqual(ledger.satd_balance("alice"), 999_000)
+        self.assertEqual(ledger.fund_balance(), 750)
+        self.assertEqual(ledger.fee_sink_balance(), 750)
         self.assertEqual(ledger.fee_sink_claimable_cents("vault-2"), 460)
         self.assertEqual(ledger.satd_supply(), M + 500_000)  # conserved
         self.assertAuditClean(ledger)
@@ -346,8 +346,8 @@ class FullScenarioTest(IntegrationTestCase):
             ledger, lambda: ledger.claim_fee_sink("vault-2", "bob"))
         claim = ledger.claim_fee_sink("vault-2", "henry")
         self.assertEqual(claim["amount_cents"], 460)
-        self.assertEqual(ledger.satd_balance("henry"), 460)
-        self.assertEqual(ledger.satd_balance(FEE_SINK_ACCOUNT), 750)
+        self.assertEqual(ledger.satd_balance("henry"), 0)
+        self.assertEqual(ledger.fee_sink_balance(), 750)
         self.assertEqual(ledger.fee_sink_claimable_cents("vault-2"), 0)
         self.assertAuditClean(ledger)
         # A second claim has nothing to pay and is rejected atomically.
@@ -360,9 +360,9 @@ class FullScenarioTest(IntegrationTestCase):
         self.assertEqual(redeem["fee_cents"], 400)
         self.assertEqual(redeem["net_claim_cents"], 399_600)
         self.assertEqual(redeem["vault_state"], "ACTIVE")
-        self.assertEqual(ledger.satd_balance("alice"), 598_425)
-        self.assertEqual(ledger.fund_balance(), 1_065)
-        self.assertEqual(ledger.satd_balance(FEE_SINK_ACCOUNT), 950)
+        self.assertEqual(ledger.satd_balance("alice"), 599_000)
+        self.assertEqual(ledger.fund_balance(), 950)
+        self.assertEqual(ledger.fee_sink_balance(), 950)
         self.assertAuditClean(ledger)
 
         # Over-redeeming the remaining 600,000 is rejected atomically,
@@ -375,8 +375,7 @@ class FullScenarioTest(IntegrationTestCase):
             "vault-2", "alice", reason="manual"))
 
         # Gather the shortfall from the HP claim and carol's balance.
-        ledger.transfer_satd("henry", "alice", 460)
-        ledger.transfer_satd("carol", "alice", 1_115)
+        ledger.transfer_satd("carol", "alice", 1_000)
         self.assertEqual(ledger.satd_balance("alice"), 600_000)
         self.assertAuditClean(ledger)
 
@@ -394,7 +393,7 @@ class FullScenarioTest(IntegrationTestCase):
         # - 600,000 close burn = 500,400 (carol 498,385 + fund 1,065
         # + sink 950; vault-3 is still ACTIVE behind the remainder).
         self.assertEqual(ledger.satd_supply(), 500_400)
-        self.assertEqual(ledger.satd_balance("carol"), 498_385)
+        self.assertEqual(ledger.satd_balance("carol"), 498_500)
         self.assertEqual(ledger.vault_record("vault-3")["state"], "ACTIVE")
         self.assertAuditClean(ledger)
 

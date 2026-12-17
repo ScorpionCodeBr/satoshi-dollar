@@ -104,10 +104,10 @@ section 4 is pinned by the CLI suite).
 ```bash
 python3 simulate.py            # exit 0; last line: "All rows match
                                # WHITEPAPER.md sections 4.3, ... 8, 8.1."
-python3 -m unittest discover -s tests            # 119 tests, OK
-cd prototype/cli        && python3 -m unittest discover -s tests   # 174 tests, OK
-cd ../satd-oracle       && python3 -m unittest discover -s tests   # 80 tests, OK
-cd ..                   && cargo test --offline  # 82 tests passed
+python3 -m unittest discover -s tests # must pass; counts live in the README table
+cd prototype/cli        && python3 -m unittest discover -s tests # must pass; counts live in the README table
+cd ../satd-oracle       && python3 -m unittest discover -s tests # must pass; counts live in the README table
+cd ..                   && cargo test --offline # must pass; counts live in the README table
 ```
 
 The five spec §8 settlement rows (canonical vault: mint $10,000 at

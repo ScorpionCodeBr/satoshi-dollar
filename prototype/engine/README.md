@@ -10,10 +10,11 @@ It implements the 2026-12-15 decisions in `DECISIONS.md`: Citrea is
 the Phase 2 deployment target (this engine is rollup-agnostic and
 deploys nothing), and BULL2 is a tradable token issued 1:1 against
 funded vaults only, minted and burned with the vault lifecycle.
-Transferring BULL2 never transfers the DLC counterparty role:
-`hp_of_record` keeps the top-up and roll obligations. The roll fee
-reading is still open (spec section 11.7), so a roll charges no fee
-and records that explicitly instead of assuming a reading.
+BULL2 is a single-cycle claim on the locked HP leg, distributed to
+holders of record at settlement; nobody carries an uncapped top-up
+obligation (a roll happens only if a hedge provider funds the next
+cycle). Rolls are fee-free by decision (AUD-19 reading (a)), in the
+Phase 1 ledger too.
 
 ## Model in one paragraph
 
@@ -25,23 +26,14 @@ SATD against one vault, takes the 10 bps fee from the burned amount,
 and pays a net claim reduced by any recorded haircut (ceil). A roll
 touches no SATD — the same supply stays outstanding against the
 successor vault — and only swaps the BULL2 series, burning the old
-one with per-holder settlement claims recorded. The stability fee
-(300 bps annual, cumulative whole days, mirroring
-`prototype/cli/ledger.py`) is paid by the vault user, split 20% fund /
-80% sink. While the fund is at or above its 10.5%-of-supply target,
-the fund share of new fees goes to the sink instead. The stability
-fee is the hedge provider's pay (whitepaper section 7.4), so its
-sink share -- 80%, or the whole fee once the fund share redirects
--- is recorded per vault as claimable by that vault's
-`hp_of_record` and paid out by `claim_fee_sink`, in any vault state
-(including after close or roll; a successor's entitlement is its
-own) and regardless of the breaker. BULL2 holders get none of it:
-transferring BULL2 never moves the entitlement. The mint/redeem
-sink share has no recipient specified in the spec, so it stays in
-the sink as undistributed protocol balance, recorded per vault;
-no recipient is invented for it. The sink balance always equals
-the sum over vaults of HP-claimable plus protocol amounts, and a
-claim conserves supply. Every accepted
+one with per-holder settlement claims recorded. The stability fee is pre-funded by the issuer in BTC with the lock,
+one negotiated-rate cycle at a time (300 bps is a reference default,
+not a protocol constant): no SATD balance is ever billed, so full
+redemption and 1 SATD = $1 survive transfers. Accrual draws the
+buffer 20% BTC fund claim / 80% HP claim; `claim_fee_sink` pays a BTC
+claim and moves no SATD. Mint/redeem fees split 50% fund (pending
+SATD, swept to a satoshi reserve by `sweep_fund_to_btc`), 30% keeper
+pool, 20% oracle pool. Every accepted
 operation appends to an event log; `audit()` replays the log and must
 reproduce every balance and vault record exactly, and
 `to_dict`/`from_dict` reject tampered state through the same check.
@@ -233,14 +225,11 @@ python3 -m unittest discover -s prototype/engine/tests -v
   bridge derives it from the Phase 1 funding record and trusts that
   record's audit verdict; it reads no chain, and offline-fixture
   records have no lock behind them at all.
-- The insurance fund here is a SATD-denominated accounting balance;
-  spec section 7 holds the real fund in BTC and converts fee income
-  through the redeem path. That conversion is not modeled.
-- Fee-sink distribution covers only the stability fee's sink
-  share, payable to the vault's `hp_of_record` (above). The
-  mint/redeem sink share stays undistributed protocol balance
-  because the spec names no recipient for it; deciding that
-  recipient is a spec decision, not an engine one.
+- The fund is split by unit: pending SATD fees (sweep due above
+  0.25% of supply) and a BTC reserve in satoshis. The sweep price
+  and L1 proof are attested inputs here, not verified chain facts.
+- Keeper/oracle pools accrue their 30%/20% shares; paying individual
+  keepers/oracles against proofs is not modeled.
 - No admin functions exist by design: no mint without activation, no
   balance editing, and the breaker enters only as an attested input
   event that pauses minting, never redemption.
@@ -273,3 +262,20 @@ python3 -m unittest discover -s prototype/engine/tests -v
   service, never silent adoption), and a stale hard link/copy left
   behind by an atomic-replace write is still just an older valid
   ledger under another name (the rollback limit above).
+
+## Audit remediation 2026-12-17 (economics)
+
+`record_l1_settlement_without_roll` books an attested L1 settlement
+with no successor: remaining notional becomes an escrow obligation
+backed by the holder leg, any shortfall enters a socialised loss
+pool that every later redemption (vault, escrow, close, forced)
+bears pro-rata regardless of order, and the HP leg is distributed
+to BULL2 holders of record -- a seller who walks away keeps none of
+it. `request_forced_redeem`/`execute_forced_redeem` give any
+secondary holder a FIFO forced redemption clocked in Bitcoin block
+height (1,008 blocks), consuming the oldest vaults first.
+`supply_cap.py` is the autonomous cap state machine (no admin key;
+its depeg input is attested, which is its stated limit). All of this
+is emulation over attested proofs: the L1 half requires CET legs
+paying escrow addresses and an inclusion-proof queue, which this
+engine does not verify. Tests: `tests/test_audit_remediation.py`.

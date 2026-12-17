@@ -1508,7 +1508,10 @@ def cmd_sample(_args):
         print(f"  source {source} missing: {err}")
     if len(prices) < oracle.MIN_SOURCES:
         sys.exit(f"only {len(prices)} sources answered, need at least 3")
-    price, kept, discarded, fallback = oracle.attested_median(prices)
+    try:
+        price, kept, discarded, fallback = oracle.attested_median(prices)
+    except oracle.SourceDisagreementError as exc:
+        sys.exit(f"REFUSE TO SAMPLE: {exc} (fail closed, AUD-15)")
     # The writer must not poison its own evidence file (premise
     # check 2026-12-14): two `sample` runs inside one second (cron
     # plus a manual run) appended two rows at the same ts, and the

@@ -220,3 +220,105 @@ def select_attested_price(
         minting_paused=breaker_active,
         detail=detail,
     )
+
+
+# --- Remediation 2026-12-17 (AUD-08): named triggers, cadence, losses ----
+#
+# The two 20% triggers get the distinct symbols the specification
+# must use everywhere, because the shared phrase "a >20% move in an
+# hour" has already produced one wrong reading in this project:
+#
+#   delta_intra(t) = |P_spot(t) - P_spot(t-3600)| / P_spot(t-3600)
+#       > theta_win (20%)  -> shorten the attested window to 900s
+#   delta_hoh(t)   = |TWAP_3600(t) - TWAP_3600(t-3600)|
+#                    / TWAP_3600(t-3600)
+#       > theta_cb  (20%)  -> circuit breaker: mint pause, stress
+#                             tier required to book
+#
+# Reference losses, recomputed rather than copied from the audit.
+# Linear -30% hour, $90,000 -> $63,000, and the delay leg assumes the
+# fall continues at 30% of the *hour-end* spot per hour (the audit's
+# assumption; continuing at the original $27,000/hour is worse):
+#
+#   3600s TWAP $76,500:  1 - 63000/76500 = 17.647%   (+600s: 21.765%)
+#   900s  TWAP $66,375:  1 - 63000/66375 =  5.085%   (+600s:  9.831%)
+#   900s + 180s freshness (v3):                     6.508%
+#   300s  TWAP $64,125:  1 - 63000/64125 =  1.754%
+#
+# simulate.py::twap_stale_loss_frac is the OTHER labelled model
+# (total -30% at settlement, original absolute rate: 900s+600s
+# 11.11%, 900s+180s 6.98%). Different anchor, same arithmetic.
+#
+# So the audit's 9.83% / 5.08% / 17.65% / 21.76% are correct under
+# that stated assumption, and its "about 1.76%" for 300s is 1.754%.
+# The 300-second window is nevertheless NOT adopted: it cuts lag by
+# buying manipulation surface, in exactly the regime where the prize
+# is largest, and nobody has measured the cost of painting five
+# 1-minute closes across the venue set.  Adopting it on lag
+# arithmetic alone would trade a measured loss for an unmeasured
+# one.  v3 instead extends the 900s window to maturity and cuts
+# stress freshness to 180s (9.83% -> 6.51% in the reference case).
+
+from fractions import Fraction as _Fraction  # noqa: E402
+import hashlib as _hashlib  # noqa: E402
+
+#: Roll checks every 10 minutes in v3, not hourly: an hourly cadence
+#: lets a vault fall for up to 59 minutes past its trigger before
+#: anyone looks.  Checks are offset per vault (below), so shortening
+#: the cadence does not synchronise every vault onto one minute.
+ROLL_CHECK_INTERVAL_SECONDS = 600
+
+
+def delta_intra(hour_start_cents, hour_end_cents):
+    """Within-hour spot move, exact rational.  Selects the window."""
+    _require_positive_cents("hour_start_cents", hour_start_cents)
+    _require_positive_cents("hour_end_cents", hour_end_cents)
+    return _Fraction(abs(hour_end_cents - hour_start_cents), hour_start_cents)
+
+
+def delta_hoh(previous_hour_twap_cents, hour_twap_cents):
+    """Hour-over-hour 1-hour-TWAP move, exact rational.  The breaker."""
+    _require_positive_cents("previous_hour_twap_cents", previous_hour_twap_cents)
+    _require_positive_cents("hour_twap_cents", hour_twap_cents)
+    return _Fraction(abs(hour_twap_cents - previous_hour_twap_cents),
+                     previous_hour_twap_cents)
+
+
+def twap_lag_loss(attested_cents, spot_cents):
+    """Peg loss from settling at ``attested`` when spot is ``spot``.
+
+    ``1 - spot/attested``, exact: the user is owed M/attested BTC,
+    worth M*spot/attested dollars.  Positive in a crash (attested
+    above spot), negative in a pump.
+    """
+    _require_positive_cents("attested_cents", attested_cents)
+    _require_positive_cents("spot_cents", spot_cents)
+    return 1 - _Fraction(spot_cents, attested_cents)
+
+
+def roll_check_offset_seconds(vault_id_hex):
+    """Per-vault check offset: a whole minute inside the 10-minute slot.
+
+    Derived from the vault id, so every keeper computes the same
+    schedule without coordination, vaults spread over the ten
+    minutes instead of stampeding one candle close, and the offset
+    stays on the 1-minute candle grid Round 0 requires.
+    """
+    if not isinstance(vault_id_hex, str) or len(vault_id_hex) != 64:
+        raise ValueError("vault_id_hex must be 64 hex chars")
+    digest = _hashlib.sha256(
+        b"SATD-ROLL-CHECK-OFFSET-v3\x00" + bytes.fromhex(vault_id_hex)
+    ).digest()
+    return (digest[0] % (ROLL_CHECK_INTERVAL_SECONDS // 60)) * 60
+
+
+def next_roll_check(vault_id_hex, now):
+    """First scheduled roll check strictly after ``now``."""
+    if not _is_int(now) or now < 0:
+        raise ValueError("now must be a non-negative integer")
+    offset = roll_check_offset_seconds(vault_id_hex)
+    slot = (now - offset) // ROLL_CHECK_INTERVAL_SECONDS
+    candidate = slot * ROLL_CHECK_INTERVAL_SECONDS + offset
+    while candidate <= now:
+        candidate += ROLL_CHECK_INTERVAL_SECONDS
+    return candidate

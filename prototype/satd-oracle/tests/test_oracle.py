@@ -128,10 +128,14 @@ class TestMedian(unittest.TestCase):
               "bitstamp": 94500}, 90000),
             ({"binance": 90000, "coinbase": 90000, "kraken": 91800,
               "bitstamp": 91800}, 90900),
-            ({"binance": 90000, "coinbase": 90000, "kraken": 88200,
-              "bitstamp": 88200}, 89100),
-            ({"binance": 90000, "coinbase": 90000, "kraken": 94500,
-              "bitstamp": 94500}, 92250),
+            # 90,000/90,000/88,200/88,200 also left: the median 89,100
+            # is 1.01% from every venue, so the discard empties the set
+            # and AUD-15 refuses it (its +2% twin stays, at 0.99%).
+            # The 2-2 contested vector (90,000/90,000/94,500/94,500)
+            # left this list in the AUD-15 remediation: the oracle now
+            # refuses it instead of attesting the unfiltered median.
+            # simulate.py landed the same fail-closed rule at
+            # integration (2026-12-17); contested inputs refuse in both.
             ({"binance": 90000, "coinbase": 91800, "kraken": 91800,
               "bitstamp": 91800}, 91800),
         ]
@@ -145,15 +149,24 @@ class TestMedian(unittest.TestCase):
             self.assertEqual(fallback, sim_fallback)
 
     def test_frozen_sources_crash_case(self):
-        # Two frozen at $90,000, two honest at $63,000: 2-2 split,
-        # discard empties the set, fallback attests $76,500 (+21.43%).
+        # Two frozen at $90,000, two honest at $63,000: the discard
+        # empties the set.  The old rule attested $76,500 (+21.43%);
+        # AUD-15 fail-closed means there is no price at all.
         prices = {"binance": 90000, "coinbase": 90000,
                   "kraken": 63000, "bitstamp": 63000}
-        price, kept, discarded, fallback = oracle.attested_median(prices)
-        self.assertEqual(price, 76500)
-        self.assertTrue(fallback)
-        self.assertEqual(kept, [])
-        self.assertEqual(discarded, ["binance", "bitstamp", "coinbase", "kraken"])
+        with self.assertRaises(oracle.SourceDisagreementError):
+            oracle.attested_median(prices)
+        with self.assertRaises(oracle.SourceDisagreementError):
+            oracle.attested_median({"binance": 90000, "coinbase": 90000,
+                                    "kraken": 94500, "bitstamp": 94500})
+
+    def test_source_set_gate_fails_today_and_says_so(self):
+        ok, reasons = oracle.source_set_gate()
+        self.assertFalse(ok)          # 3 reachable CEXs, 1 kind
+        self.assertEqual(len(reasons), 2)
+        heterogeneous = {f"s{i}": {"kind": "cex" if i < 3 else "dex",
+                                   "reachable": True} for i in range(5)}
+        self.assertEqual(oracle.source_set_gate(heterogeneous), (True, []))
 
     def test_one_frozen_source_is_harmless(self):
         prices = {"binance": 90000, "coinbase": 63000,
@@ -164,12 +177,12 @@ class TestMedian(unittest.TestCase):
         self.assertEqual(discarded, ["binance"])
 
     def test_spread_amplification_case(self):
-        # Honest $89,000/$90,000/$91,000, middle pushed +0.56%:
-        # attests +0.84%.
+        # Honest $89,000/$90,000/$91,000 with the middle pushed used
+        # to attest +0.84% from two survivors.  Fewer than three sane
+        # venues is now no price, not a thinner median.
         prices = {"binance": 89000, "coinbase": 90504, "kraken": 91000}
-        price, _, _, _ = oracle.attested_median(prices)
-        self.assertEqual(price, 90752)  # median of survivors {90504, 91000}
-        self.assertAlmostEqual(price / 90000 - 1, 0.0084, places=4)
+        with self.assertRaises(oracle.SourceDisagreementError):
+            oracle.attested_median(prices)
 
     def test_requires_at_least_one_source(self):
         with self.assertRaises(ValueError):

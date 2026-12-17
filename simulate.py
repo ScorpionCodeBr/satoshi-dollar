@@ -9,6 +9,7 @@ Model:
   HP return = 2*(P1/P0 - 1).  Roll at +-30%, range [0.5x, 2.0x] P0.
 """
 import argparse
+import csv
 import math
 import random
 import statistics
@@ -639,20 +640,22 @@ def breaker_fires_hour_over_hour(move_per_hour, threshold=0.20):
 #   - The discard can empty the set. When the sample splits 2-2 more
 #     than 2% apart, the median sits between the clusters and every
 #     source is more than 1% from it, so the rule as written discards
-#     all four. The simulation models the natural fallback — keep the
-#     unfiltered median and flag it — and the spec records the corner
-#     as a WP3 implementation note: the fallback must be defined and
-#     logged, not silently assumed. Two frozen sources in a crash are
-#     the live case: true price $63,000, two sources stuck at $90,000,
-#     the discard empties the set and the fallback attests $76,500,
-#     21.43% above the true price. One frozen source is harmless
-#     (0.00% drag): the median ignores it.
-#   - With honest sources spread out, the discard can amplify a small
-#     push: honest prices $89,000 / $90,000 / $91,000, middle source
-#     pushed +0.56%, attests +0.84% — the discard removes the honest
-#     $89,000 source (1.66% from the median) and the median of the
-#     survivors sits higher than the push. A bigger push is capped at
-#     the gap to the next honest source (+2.22% in, +1.11% attested).
+#     all four. REMEDIATED 2026-12-17 (AUD-15), identically in
+#     prototype/satd-oracle/oracle.py and here: fewer than three
+#     survivors is NO price (SourceDisagreementError), never the old
+#     unfiltered-median fallback. Two frozen sources in a crash are
+#     the live case: true price $63,000, two sources stuck at $90,000
+#     -- the old fallback attested $76,500, 21.43% above the market;
+#     now the round refuses, because no price delays a vault and a
+#     contested price settles it wrong. The cost is liveness, stated:
+#     with only three venues present, one outlier leaves two
+#     survivors and also refuses. One frozen source of four is
+#     harmless (0.00% drag): the median ignores it.
+#   - With honest sources spread out, the old rule could amplify a
+#     small push ($89,000 / $90,000 / $91,000, middle pushed +0.56%,
+#     attested +0.84% from two survivors). Under the fail-closed rule
+#     that round has two survivors and refuses: a thinner median is
+#     not a price.
 # ---------------------------------------------------------------------------
 
 def median_price(values):
@@ -664,15 +667,26 @@ def median_price(values):
         _require_positive_finite("source price", v)
     return statistics.median(values)
 
+class SourceDisagreementError(ValueError):
+    """Fewer than three venues agree: there is no attested price.
+    Same name and rule as prototype/satd-oracle/oracle.py."""
+
+MIN_SOURCES = 3
+
 def attested_median(values, tol=0.01):
     """Attested price under the spec section 5.2 median + discard rule.
 
-    Returns (price, survivors, all_discarded). The median is computed
-    over all available sources; any source more than `tol` (1% in
-    v0.1, strict) from that median is discarded and the median is
-    recomputed over the survivors. If the discard empties the set,
-    the price falls back to the unfiltered median and `all_discarded`
-    is True — the caller must log that, not treat it as a clean round.
+    Returns (price, survivors, all_discarded=False). The median is
+    computed over all available sources; any source more than `tol`
+    (1%, strict) from it is discarded and the median recomputed over
+    the survivors. Fail closed (AUD-15, 2026-12-17, identical to
+    prototype/satd-oracle/oracle.py): fewer than MIN_SOURCES
+    survivors -- the 2-2 split, or one outlier among three present
+    venues -- raises SourceDisagreementError. The old unfiltered-
+    median fallback attested a price known to be contested
+    ($76,500 with the market at $63,000); no price delays a vault,
+    a wrong price settles it. The third tuple element stays, always
+    False, so stored evidence keeps one shape.
     """
     values = list(values)
     if not values:
@@ -682,8 +696,11 @@ def attested_median(values, tol=0.01):
     _require_nonnegative_finite("tol", tol)
     median = statistics.median(values)
     survivors = [v for v in values if abs(v - median) / median <= tol]
-    if not survivors:
-        return median, [], True
+    if len(survivors) < MIN_SOURCES:
+        raise SourceDisagreementError(
+            f"only {len(survivors)} of {len(values)} venues within "
+            f"{tol:.0%} of the median {median}; refusing to attest a "
+            "contested price")
     return statistics.median(survivors), survivors, False
 
 def source_drag_frac(values, index, delta_frac, tol=0.01):
@@ -728,12 +745,13 @@ def years_to_fund_target(start_frac, target_frac, annual_rate_frac):
 # annual volatility. The stability fee accrues weekly on the notional.
 #
 # Two modelling notes, stated plainly:
-# - Weekly steps ignore the intra-week +-30% roll trigger. A trigger only
-#   SPLITS a leg (a -40% week becomes a -30% leg plus a -10% leg), so the
-#   annual sum of leg returns is exact; drawdown and top-up statistics
-#   are slightly conservative (a single uncapped leg can look deeper
-#   than the capped reality). A +-30% weekly move is a 2.7-sigma event
-#   at 80% volatility, about 0.7% of weeks.
+# - Weekly steps ignore the intra-week +-30% roll trigger, and that is
+#   NOT exact (audit AUD-11, our A-09): splitting a leg changes the sum
+#   because the notional resets. 90k -> 63k -> 90k is $0 unsplit and
+#   +$2,571.43 with the -30% roll (see simulate_price_path, which
+#   applies the trigger at every observation). hp_year_paths is kept
+#   only as the closed-form cross-check it always was; path results
+#   must come from simulate_price_path / hp_path_mc.
 # - The HP is assumed to always top up (no walk-away) inside the year;
 #   the walk-away decision is analysed separately with the threshold
 #   below, using the same expected return.
@@ -882,21 +900,20 @@ def hp_year_paths(mu_log, sigma, fee_apy=0.03, n_paths=20000,
 #     vault charges the 0.10% mint fee: 0.20% per roll.
 # The spec says the new vault "inherits the same M, the same fee
 # schedule" (section 6.2) — a schedule, not a charge. Which reading
-# holds is a Phase 2 decision; this section prices all three.
+# holds was decided 2026-12-17: FREE. This section still prices all
+# three, the charged ones as counterfactuals.
 #
-# Who pays is equally undecided. The two natural payers bound the
+# Who pays the L1 fee is still to be stated in the vault terms. The two natural payers bound the
 # damage: if the USER pays, the fee compounds off the user's peg
 # ((1 - f)^N after N rolls); if the HP pays, it comes straight off
 # the HP's expected return in section 7.5 and moves the walk-away
 # threshold up. Either way the cost is real — the only question is
 # whose balance sheet it lands on.
 #
-# On top of the protocol fees, every roll touches L1 twice: one CET
-# broadcast settles the old vault and one funding transaction opens
-# the new one. The vsize figures below are ESTIMATES for budgeting
-# (a 2-input P2TR funding tx ~170 vB, a 1-input 2-output CET ~200 vB,
-# 370 vB per roll) — the real numbers come from WP2/WP5, when the
-# transactions are actually built. The fee rate is whatever the
+# On top of the protocol fees, rolls touch L1. Sizes below are
+# MEASURED (v1 sequential 632 vB on Signet, guarded v2 339 vB in
+# regtest; the old 370 vB budget missed a funding transaction, and
+# 275 vB is a labelled conjecture). The fee rate is whatever the
 # mempool charges that day; the table prices 5/20/50/100 sats/vB.
 # ---------------------------------------------------------------------------
 
@@ -1032,20 +1049,78 @@ def fund_income_with_roll_fees(rolls_per_year, reading,
     return base + rolls_per_year * roll_fee_frac(
         reading, mint_fee_bps, redeem_fee_bps) * 0.5
 
-def roll_onchain_cost_sats(fee_rate_sats_vb, funding_vbytes=170,
-                           cet_vbytes=200):
+# Measured L1 sizes (prototype/RUNBOOK.md WP5 Signet run, 2026-12-15):
+# each side's funding tx 153 vB (1 input + change), 210 vB in the
+# sequential roll (CET payout + change as inputs), two-input CET
+# 212 vB signed. A roll is therefore 518 vB base / 632 vB sequential,
+# not the 370 vB WP2 budget estimate (one funding tx was missing and
+# the CET was budgeted as one input). ~275 vB for a cooperative
+# single-transaction roll is a conjecture, not a measurement, and is
+# never the default here.
+# Guarded v2 (prototype/remediation/GUARDED_VAULT.md, Bitcoin Core
+# regtest 2026-12-17): single-transaction cooperative roll 339 vB
+# MEASURED (one change output; a top-up P2TR input adds ~58 vB,
+# calculated, not measured), guarded CET 352 vB, tail-low 309 vB,
+# escrow payout 254 vB. Caveat that travels with 339: those CETs do
+# not yet carry the pre-funded stability buffer or its fund/HP-fee
+# outputs (named wiring gap in GUARDED_VAULT.md), so the wired v2
+# roll will weigh more by an unmeasured amount. 275 vB remains a
+# conjecture for a cooperative v1 shape nobody has built.
+ROLL_VBYTES = {"measured_base": 2 * 153 + 212,
+               "measured_sequential": 2 * 210 + 212,
+               "guarded_measured": 339,
+               "guarded_topup_calculated": 339 + 58,
+               "cooperative_conjecture": 275,
+               "legacy_budget_370": 370}
+
+def roll_onchain_cost_sats(fee_rate_sats_vb, topology="measured_sequential",
+                           vbytes=None):
     """L1 cost of one roll in satoshis at `fee_rate_sats_vb`.
 
-    One CET broadcast (settle the old vault) plus one funding
-    transaction (open the new vault): 370 vB at the default sizes.
+    Default is the measured sequential roll actually executed on
+    Signet (632 vB). Pass topology="measured_base" for 518 vB, or
+    explicit vbytes. "legacy_budget_370" exists only to reproduce
+    superseded tables.
     """
-    return (funding_vbytes + cet_vbytes) * fee_rate_sats_vb
+    _require_nonnegative_finite("fee_rate_sats_vb", fee_rate_sats_vb)
+    if vbytes is None:
+        if topology not in ROLL_VBYTES:
+            raise ValueError(f"unknown roll topology {topology!r}; "
+                             f"expected one of {sorted(ROLL_VBYTES)}")
+        vbytes = ROLL_VBYTES[topology]
+    _require_positive_finite("vbytes", vbytes)
+    return vbytes * fee_rate_sats_vb
 
 def roll_onchain_cost_usd(fee_rate_sats_vb, btc_price,
-                          funding_vbytes=170, cet_vbytes=200):
-    """L1 cost of one roll in USD at a BTC price."""
-    return (roll_onchain_cost_sats(fee_rate_sats_vb, funding_vbytes,
-                                   cet_vbytes) / 1e8 * btc_price)
+                          topology="measured_sequential", vbytes=None):
+    """L1 cost of one roll in USD at a BTC price (measured sizes)."""
+    return (roll_onchain_cost_sats(fee_rate_sats_vb, topology, vbytes)
+            / 1e8 * btc_price)
+
+def minimum_economic_vault_usd(fee_rate_sats_vb, btc_price,
+                               max_annual_frac=0.005,
+                               topology="measured_sequential",
+                               rolls_per_year=None):
+    """Notional at which weekly L1 roll cost equals max_annual_frac.
+
+    M_min = annual L1 cost / max_annual_frac. At 20 sats/vB, a
+    $90,000 example price (labelled example, not a market quote) and
+    a 0.50%/yr budget: $118,636 sequential v1 (632 vB), $97,236 base
+    v1 (518 vB), $63,635 guarded v2 roll as measured (339 vB:
+    339 x 20 sats = 6,780 sats = $6.10, x 365/7 rolls = $318.18/yr,
+    / 0.005), $74,523 with one calculated top-up input (397 vB).
+    The guarded figures exclude the not-yet-wired buffer outputs
+    (see ROLL_VBYTES), so they are floors, not final v2 costs.
+    The external audit's ~$51,600 silently used the
+    unmeasured ~275 vB cooperative conjecture. Smaller users need
+    batched vaults; no batching design is claimed here.
+    """
+    _require_positive_finite("max_annual_frac", max_annual_frac)
+    if rolls_per_year is None:
+        rolls_per_year = maturity_rolls_per_year()
+    return (rolls_per_year
+            * roll_onchain_cost_usd(fee_rate_sats_vb, btc_price, topology)
+            / max_annual_frac)
 
 def hp_walkaway_threshold_with_roll_fees(sigma, fee_apy=0.03,
                                          annual_roll_cost=0.0, weeks=52):
@@ -1070,6 +1145,261 @@ def hp_walkaway_threshold_with_roll_fees(sigma, fee_apy=0.03,
         else:
             hi = mid
     return (lo + hi) / 2
+
+# ---------------------------------------------------------------------------
+# Normative integer CET with tails and a pre-funded stability buffer
+# (audit remediation 2026-12-17: AUD-01/13/14, our A-01/A-03/A-04/F-01/F-02)
+#
+# Decision: the stability fee is NOT debited from a SATD balance (a
+# transferable token's holder cannot be billed, and debiting the
+# vault user breaks full redemption) and is NOT paid out of mint fees
+# or the HP's own gain. The issuer pre-funds one cycle's fee in BTC
+# alongside the collateral. Two corrections to the external audit's
+# Option A as written: (1) a USD-fixed fee of gamma*M/P1 needs a
+# buffer of 2*gamma*C to survive the floor, not gamma*C -- at 0.5x
+# the fee in BTC has doubled; this design instead fixes the fee in
+# satoshis at cycle start (buffer = ceil(gamma*C)), so its USD value
+# floats with BTC and it is always fully funded; (2) the buffer is
+# subordinated to the holder by a waterfall, so below the floor it
+# pays the holder first and the HP/fund fee is whatever remains.
+#
+# The rate is a per-cycle negotiated parameter, not a protocol
+# constant. 3%/yr is a reference only: at arithmetic-zero drift the
+# HP's expected ex-fee return is 0 (so a positive fee is needed for
+# capital, L1 cost and risk), while the often-quoted negative
+# "equilibrium" fee (-26.5%/yr vs holding at zero LOG drift, 80%
+# vol) embeds a +37.7% expected BTC year. In a deep bear no fee in a
+# 1-8% band clears; the honest outcome is settlement, not a promise.
+#
+# Waterfall (all integer satoshis, one formula for every price):
+#   C = floor(M/P0) per side; total = 2C + buffer; net = total - fee
+#   holder escrow = min(floor(M/P1), net)      # $1 first, tails incl.
+#   buffer paid   = min(buffer, net - holder)  # 20% fund / rest HP
+#   HP leg        = net - holder - buffer paid
+# Below 0.5x the holder takes collateral then buffer (TAIL_LOW is
+# this same formula, saturating at net); above 2x the formula simply
+# continues (holder BTC falls, HP leg grows -- the HP is never
+# negative on the upside). A finite CET grid still needs a highest
+# pre-signed step; above it TAIL_HIGH must pay the holder that step's
+# amount or less, which is a grid-construction choice for the L1
+# front, not a gap in this math. Outputs go to escrow addresses
+# (holder leg / HP leg), never to the original vault user or
+# hp_of_record personally, or fungible holders have no claim.
+# ---------------------------------------------------------------------------
+
+def _require_int(name, value, low=0):
+    if isinstance(value, bool) or not isinstance(value, int) or value < low:
+        raise ValueError(f"{name} must be an integer >= {low}, not {value!r}")
+    return value
+
+def stability_buffer_sats(collateral_sats, rate_bps_annual=300, days=7):
+    """One cycle's pre-funded fee in satoshis, rounded up (fully funded)."""
+    _require_int("collateral_sats", collateral_sats, 1)
+    _require_int("rate_bps_annual", rate_bps_annual)
+    _require_int("days", days, 1)
+    num = collateral_sats * rate_bps_annual * days
+    den = 10_000 * 365
+    return -(-num // den)
+
+def cet_payout_sats(mint_cents, p0_cents, p1_cents, network_fee_sats=212,
+                    buffer_sats=0, fund_share_bps=2_000):
+    """Exact CET waterfall in satoshis for ANY positive attested price.
+
+    Returns every output plus the shortfall against $1 (which includes
+    the network fee: the holder cannot receive sats paid to miners --
+    this is the 212-sat divergence of AUD-14, resolved in favour of
+    the ledger). Conservation: holder + hp_leg + hp_fee + fund_fee +
+    network_fee == 2C + buffer, exactly, at every price.
+    """
+    _require_int("mint_cents", mint_cents, 1)
+    _require_int("p0_cents", p0_cents, 1)
+    _require_int("p1_cents", p1_cents, 1)
+    _require_int("network_fee_sats", network_fee_sats)
+    _require_int("buffer_sats", buffer_sats)
+    if not 0 <= fund_share_bps <= 10_000:
+        raise ValueError("fund_share_bps must be in [0, 10000]")
+    c = mint_cents * 10 ** 8 // p0_cents
+    total = 2 * c + buffer_sats
+    if network_fee_sats > total:
+        raise ValueError("network fee exceeds the locked total")
+    net = total - network_fee_sats
+    # Floor (AUD-13), matching Rust cet.rs and cli owed_sats: the
+    # same floor that defines C, so payout and re-lock agree.
+    owed = mint_cents * 10 ** 8 // p1_cents
+    holder = min(owed, net)
+    buffer_paid = min(buffer_sats, net - holder)
+    fund_fee = buffer_paid * fund_share_bps // 10_000
+    return {
+        "collateral_sats_per_side": c, "total_sats": total,
+        "holder_escrow_sats": holder,
+        "hp_leg_sats": net - holder - buffer_paid,
+        "hp_fee_sats": buffer_paid - fund_fee,
+        "fund_fee_sats": fund_fee,
+        "network_fee_sats": network_fee_sats,
+        "buffer_sats": buffer_sats,
+        "shortfall_sats": owed - holder,
+        "tail": ("low" if p1_cents * 2 < p0_cents else
+                 "high" if p1_cents > 2 * p0_cents else None),
+    }
+
+def twap_stale_loss_frac(move_frac_per_hour, window_seconds=900,
+                         staleness_seconds=600):
+    """Holder loss when a TWAP window ends `staleness` before settlement.
+
+    Linear move continuing at move_frac_per_hour (e.g. -0.30): the
+    TWAP centre sits staleness + window/2 before the spot, so
+    attested/spot = (1 + m*(1 - lag_h)) / (1 + m) over the final
+    hour and the holder receives spot/attested of $1. A -30%/h crash,
+    900 s window, 600 s freshness bound: 11.11% loss. TWO MODELS,
+    never mixed (integration 2026-12-17; the other is
+    prototype/keeper/stress_twap.py). THIS model anchors the total
+    move at settlement: spot is exactly -30% from the start, the
+    fall ran at the original absolute rate ($27,000/h on $90,000)
+    through the staleness, and the window ended `staleness` before
+    that spot. The keeper/audit reference anchors the -30% hour at
+    the window end ($63,000, 900 s TWAP $66,375) and then lets the
+    price fall during the delay at 30% of the hour-END spot per hour
+    ($18,900/h): 9.831% at +600 s, 6.508% at the adopted +180 s.
+    Same arithmetic, different anchor and delay rate -- neither
+    number refutes the other. Adopted v3 (900 s, 180 s stress
+    freshness, maturity included): 6.98% in this model, 6.508% in
+    the keeper reference. 300 s + 180 s would be 3.78% here; it was
+    NOT adopted (unmeasured manipulation surface, keeper record).
+    """
+    lag_h = (staleness_seconds + window_seconds / 2) / 3600
+    spot = 1 + move_frac_per_hour
+    attested = 1 + move_frac_per_hour * (1 - lag_h)
+    if spot <= 0 or attested <= 0:
+        raise ValueError("move takes the price to or below zero")
+    return 1 - spot / attested
+
+# ---------------------------------------------------------------------------
+# Path simulation with the exact intra-cycle trigger (AUD-11 / A-09)
+# ---------------------------------------------------------------------------
+
+def simulate_price_path(observations, mint=MINT, cycle_days=7.0,
+                        trigger=0.30, l1_cost_usd_per_roll=0.0,
+                        stability_apy=0.03, hp_walkaway_leg_loss_frac=None):
+    """Walk (day, price) observations, rolling on trigger or maturity.
+
+    The trigger is checked at every observation, so the result is
+    exact for the observed path (finer observations, finer trigger).
+    Each leg settles with the tail math: below 0.5x the HP leg is 0
+    and the holder bears the shortfall; above 2x the formula
+    continues. The pre-funded stability buffer is charged to the
+    issuer per cycle (80% to the HP, subordinated in the low tail in
+    proportion to what the waterfall leaves). L1 cost is charged per
+    roll to the HP side of the ledger shown (callers state their own
+    assumption by passing 0). hp_walkaway_leg_loss_frac, if set, ends
+    the chain after a leg whose HP loss reaches that fraction of
+    notional: no successor, holder settled in escrow -- endogenous
+    abandonment as a labelled scenario rule, not a prediction.
+    Prices are caller-supplied; nothing here invents market data.
+    """
+    obs = [(float(d), float(p)) for d, p in observations]
+    if len(obs) < 2 or any(p <= 0 for _, p in obs) or \
+            any(obs[i][0] < obs[i-1][0] for i in range(1, len(obs))):
+        raise ValueError("observations must be >=2 (day, positive price) "
+                         "pairs in non-decreasing day order")
+    legs, entry_day, p0 = [], obs[0][0], obs[0][1]
+    hp_pnl = holder_loss = l1_total = buffer_total = 0.0
+    stopped = None
+    for i, (day, price) in enumerate(obs[1:], 1):
+        last = i == len(obs) - 1
+        hit = abs(price / p0 - 1) >= trigger
+        mature = day - entry_day >= cycle_days
+        if not (hit or mature or last):
+            continue
+        r = price / p0
+        holder_usd = min(mint, 2 * mint * r)
+        short = mint - holder_usd
+        cycle_buffer = mint * stability_apy * cycle_days / 365
+        # Buffer (BTC-fixed, USD value floats) pays the holder first
+        # in the low tail; only the remainder is fee.
+        buffer_usd = cycle_buffer * r
+        to_holder = min(buffer_usd, short)
+        fee_usd = buffer_usd - to_holder
+        holder_usd += to_holder
+        hp_leg_usd = max(0.0, 2 * mint * r - mint) if r >= 0.5 else 0.0
+        leg_pnl = hp_leg_usd - mint + 0.80 * fee_usd
+        reason = "trigger" if hit else "maturity" if mature else "end"
+        roll_cost = 0.0 if last else l1_cost_usd_per_roll
+        hp_pnl += leg_pnl - roll_cost
+        holder_loss += mint - holder_usd
+        l1_total += roll_cost
+        buffer_total += cycle_buffer
+        legs.append({"p0": p0, "p1": price, "day": day, "reason": reason,
+                     "hp_leg_pnl_usd": leg_pnl, "holder_usd": holder_usd,
+                     "holder_shortfall_usd": mint - holder_usd,
+                     "l1_cost_usd": roll_cost})
+        if r < 0.5 and not last:
+            stopped = "low_tail_settlement"  # no successor at a loss
+            break
+        if hp_walkaway_leg_loss_frac is not None and not last and \
+                leg_pnl <= -hp_walkaway_leg_loss_frac * mint:
+            stopped = "hp_walkaway"
+            break
+        entry_day, p0 = day, price
+        if last:
+            break
+    return {"legs": legs, "rolls": max(0, len(legs) - 1),
+            "hp_net_pnl_usd": hp_pnl, "holder_loss_usd": holder_loss,
+            "l1_cost_usd": l1_total, "buffer_prefunded_usd": buffer_total,
+            "stopped": stopped}
+
+def load_price_series_csv(path):
+    """Load a REAL caller-supplied BTC/USD series: columns day,price.
+
+    No data is bundled or invented. A historical backtest is exactly
+    simulate_price_path(load_price_series_csv(...)) once a licensed
+    hourly series is supplied; until then the backtest is missing
+    data, not a number. Rejects gaps in ordering and bad prices.
+    """
+    with open(path, newline="") as fh:
+        rows = list(csv.DictReader(fh))
+    if not rows or not {"day", "price"} <= set(rows[0]):
+        raise ValueError("CSV needs day,price columns and >=1 row")
+    obs = [(float(r["day"]), float(r["price"])) for r in rows]
+    if any(p <= 0 for _, p in obs) or \
+            any(obs[i][0] <= obs[i-1][0] for i in range(1, len(obs))):
+        raise ValueError("days must strictly increase, prices positive")
+    return obs
+
+def hp_path_mc(mu_log, sigma, n_paths=500, seed=20261217, days=365,
+               step_days=1.0, jump_prob_per_step=0.0, jump_mu=0.0,
+               jump_sigma=0.0, **path_kwargs):
+    """Scenario Monte Carlo over observed-step paths with exact trigger.
+
+    Gaussian log steps plus an optional labelled jump component
+    (Merton-style). Parameters are scenario inputs, never calibrated
+    market claims. Returns HP P&L / holder-loss / roll summaries.
+    """
+    _require_nonnegative_finite("sigma", sigma)
+    rng = random.Random(seed)
+    steps = int(days / step_days)
+    dt = step_days / 365
+    pnls, losses, rolls, walkaways = [], [], [], 0
+    for _ in range(n_paths):
+        price, obs = 100.0, [(0.0, 100.0)]  # index, not a BTC price
+        for k in range(1, steps + 1):
+            r = rng.gauss(mu_log * dt, sigma * math.sqrt(dt))
+            if jump_prob_per_step and rng.random() < jump_prob_per_step:
+                r += rng.gauss(jump_mu, jump_sigma)
+            price *= math.exp(r)
+            obs.append((k * step_days, price))
+        out = simulate_price_path(obs, **path_kwargs)
+        pnls.append(out["hp_net_pnl_usd"]); losses.append(out["holder_loss_usd"])
+        rolls.append(len(out["legs"]))
+        walkaways += out["stopped"] == "hp_walkaway"
+    pnls_sorted = sorted(pnls)
+    return {"n_paths": n_paths, "hp_pnl_mean_usd": statistics.mean(pnls),
+            "hp_pnl_median_usd": statistics.median(pnls),
+            "hp_pnl_p10_usd": pnls_sorted[int(0.10 * n_paths)],
+            "holder_loss_mean_usd": statistics.mean(losses),
+            "holder_loss_max_usd": max(losses),
+            "legs_mean": statistics.mean(rolls),
+            "walkaway_frac": walkaways / n_paths}
+
 
 def show(label, mint, p0, p1):
     r = settle(mint, p0, p1)
@@ -1395,10 +1725,10 @@ if __name__ == "__main__":
               f"BTC log drift of {thr*100:+.1f}%/yr — at the first -30% roll")
         print(f"    they keep the $4,000 payout instead of injecting "
               f"$6,000 to continue.")
-    print("  Reading: the HP is a volatility harvester, not a yield earner.")
-    print("  Each weekly roll buys the dip and sells the rally at a fixed")
-    print("  $10,000 notional, so in flat-to-up years the HP beats holding")
-    print("  BTC 1x even at a zero fee — but 19-56% of paths still dip")
+    print("  Reading: zero LOG drift embeds a +37.7% expected BTC year at")
+    print("  80% vol; at arithmetic-zero drift the HP's expected ex-fee")
+    print("  return is exactly 0 -- there is no volatility free lunch,")
+    print("  and 19-56% of paths still dip")
     print("  below -100% at some point, and gross top-ups run 386-478% of")
     print("  initial capital a year. In a -50% drift year the fee that")
     print("  would attract HPs is +18.9% APY, above the 8% cap: mint")
@@ -1432,30 +1762,40 @@ if __name__ == "__main__":
         values = [P0] * 4
         for i in range(n_bad):
             values[i] *= (1 + delta)
-        price, survivors, emptied = attested_median(values)
+        try:
+            price, survivors, emptied = attested_median(values)
+        except SourceDisagreementError:
+            print(f"  {n_bad} bad source(s) pushed {delta:+.0%}: NO PRICE "
+                  f"— fewer than three venues agree (fail closed, AUD-15).")
+            continue
         print(f"  {n_bad} bad source(s) pushed {delta:+.0%}: attested "
-              f"${price:,.0f} ({price/P0-1:+.2%}), {len(survivors)} survivor(s)"
-              f"{' — discard EMPTIED the set, fallback to unfiltered median' if emptied else ''}")
+              f"${price:,.0f} ({price/P0-1:+.2%}), {len(survivors)} survivor(s)")
     price, _, _ = attested_median([63_000, 63_000, 63_000, 90_000])
     print(f"  Crash to $63,000, one source frozen at $90,000: attested "
           f"${price:,.0f} ({price/63_000-1:+.2%} drag) — the median ignores it.")
-    price, _, emptied = attested_median([63_000, 63_000, 90_000, 90_000])
-    print(f"  Same crash, two sources frozen: attested ${price:,.0f} "
-          f"({price/63_000-1:+.2%} vs the true price) — 2-2 split, discard "
-          f"emptied the set={emptied}, fallback is the unfiltered median.")
-    for delta in [0.0056, 0.0222]:
-        drag = source_drag_frac([89_000, 90_000, 91_000], 1, delta)
-        print(f"  Honest spread $89k/$90k/$91k, middle source pushed "
-              f"{delta:+.2%}: attested drag {drag:+.2%}"
-              f"{' — the discard removed the honest $89k source' if delta == 0.0056 else ' — capped at the gap to the next honest source'}")
+    try:
+        attested_median([63_000, 63_000, 90_000, 90_000])
+        print("  Same crash, two sources frozen: UNEXPECTED price")
+    except SourceDisagreementError:
+        print("  Same crash, two sources frozen: NO PRICE — 2-2 split, "
+              "fail closed (the old fallback attested $76,500, +21.43%).")
+    try:
+        source_drag_frac([89_000, 90_000, 91_000], 1, 0.0056)
+        print("  Honest spread push: UNEXPECTED price")
+    except SourceDisagreementError:
+        print("  Honest spread $89k/$90k/$91k, middle pushed +0.56%: "
+              "NO PRICE — two survivors is not a median (old rule: +0.84%).")
     print("  Headline: one bad source cannot move the median at all; two")
     print("  can drag it 1.00% without tripping the discard; three own it")
     print("  outright. The feed tolerates a minority of bad sources, not")
     print("  a majority — the same shape as the 5-of-7 trust assumption.")
-    print("\n-- Roll cost: the fee the design never prices (section 6.5) --")
+    print("  Contested rounds now refuse instead of attesting; the cost")
+    print("  is liveness (three venues present, one outlier: no price).")
+    print("\n-- Roll cost: free protocol rolls, measured L1 cost (section 6.5) --")
     print("  (the 7-day maturity clock means ~52 rolls a year; the section")
     print("   7.4 table assumes one mint + one redeem per 30 days, which")
-    print("   is only true if rolls are fee-free. Three readings:)")
+    print("   is only true if rolls are fee-free -- now decided (AUD-19")
+    print("   reading (a)); the charged readings below are counterfactuals:)")
     rolls_yr = maturity_rolls_per_year()
     for sigma in [0.0, 0.4, 0.8, 1.2]:
         r = rolls_per_year_mc(sigma, n_paths=_roll_paths)
@@ -1484,18 +1824,25 @@ if __name__ == "__main__":
     print("  The same fees that bleed the holder build the fund: under")
     print("  'both' the fund reaches its 10.5% target in 1.81 years from")
     print("  roll fees alone, against 17.50 years with fee-free rolls at")
-    print("  zero churn. The trade-off is one number, not two — Phase 2")
-    print("  must pick a payer and a reading together.")
-    print("  On-chain cost per roll (~370 vB: 1 CET + 1 funding tx):")
+    print("  zero churn. Decided: rolls are free, so the fund needs a")
+    print("  seed or churn -- 17.50 years at zero churn is the real row.")
+    print("  On-chain cost per roll (632 vB measured sequential: 212 CET + 2x210 funding):")
     for rate in [5, 20, 50, 100]:
         usd = roll_onchain_cost_usd(rate, P0)
         print(f"    {rate} sats/vB: "
               f"{roll_onchain_cost_sats(rate):,} sats = ${usd:.2f}/roll, "
               f"${usd*rolls_yr:,.2f}/yr "
               f"({usd*rolls_yr/MINT*100:.2f}% of notional/yr)")
-    print("  At 20 sats/vB the L1 cost alone is 3.47%/yr — more than the")
-    print("  3% stability fee. At 100 sats/vB it is 17.36%/yr: the roll")
+    print("  At 20 sats/vB the L1 cost alone is 5.93%/yr on $10,000 --")
+    print("  nearly twice the reference stability fee; the 0.5%/yr-budget")
+    print("  minimum vault is ~$118,636. At 100 sats/vB it is 29.66%/yr: roll")
     print("  cadence, not the fee schedule, is the binding cost driver.")
+    _g = roll_onchain_cost_usd(20, P0, topology="guarded_measured")
+    print(f"  Guarded v2 roll, measured in regtest (339 vB, single tx): "
+          f"${_g:.2f}/roll at 20 sats/vB, {_g*rolls_yr/MINT*100:.2f}% of "
+          f"$10,000/yr, 0.5%/yr-budget minimum vault "
+          f"~${minimum_economic_vault_usd(20, P0, topology='guarded_measured'):,.0f} "
+          f"(floor: buffer outputs not yet wired; 275 vB stays a conjecture).")
     print("  If the HP pays the protocol roll fees, its walk-away drift")
     print("  threshold (80% vol, 3% fee) moves from "
           f"{hp_walkaway_threshold(0.80)*100:.1f}%/yr (free rolls) to "

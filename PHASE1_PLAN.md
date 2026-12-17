@@ -139,25 +139,25 @@ simulation, so the spec and `simulate.py` stay the unchanging reference:
 
 ```
 prototype/
-  Cargo.toml                 # Rust workspace: vault + oracle
-  vault/                     # CET generation, MuSig2 funding, settlement
-    src/
-      terms.rs               # VaultTerms (§3)
-      cet.rs                 # 301 CETs, adaptor signatures (§4.2)
-      settle.rs              # CET selection + broadcast (§4.3)
-  oracle/                    # single-oracle attestation service
-    src/
-      twap.rs                # 1h TWAP from the 4 sources (§5.2)
-      attest.rs              # §5.3 message format + Schnorr signature
-  cli/                       # Python driver + local ledger (rollup stub)
-    satd.py                  # propose / fund / activate / settle / roll / redeem
-    ledger.py                # local vault-state + insurance-fund ledger (§9 stub)
-    vectors.py               # loads the §8 test vectors from simulate.py
-  tests/
-    test_vectors.py          # acceptance tests: every §8 row on Signet
-    test_gap_crash.py        # insurance-fund draw on a simulated gap crash
-  RUNBOOK.md                 # step-by-step operator runbook (WP7)
+  Cargo.toml / Cargo.lock   # Rust workspace
+  satd-vault/src/           # terms.rs, cet.rs, keys.rs, adaptor.rs,
+                            # oracle.rs, tx.rs (VaultTerms, CET grid,
+                            # MuSig2, adaptor signatures, CET tx builder)
+  satd-oracle/              # Phase 1 single-oracle attestation (Python):
+                            # attest.py, oracle.py, bip340.py, tests/
+  cli/                      # satd.py, ledger.py, vault_address.py, tests/
+  regtest/                  # rehearse_wp5.py and its README
+  engine/ keeper/ frost/    # Phase 2 prototypes (local emulation)
+  tools/                    # socks5_connect_bridge.py
+  README.md RUNBOOK.md RUST_DLC_EVALUATION.md SIGNET_ENV_SETUP.md
+  WP1_ENVIRONMENT.md
 ```
+
+(An earlier version of this section listed a planned layout —
+`prototype/vault/`, `prototype/oracle/src/`, `cli/vectors.py`,
+`prototype/tests/` — that was never what got built. Corrected
+2026-12-17 to the verified tree; the dated work log below keeps its
+own historical references.)
 
 ## 5. Work packages
 

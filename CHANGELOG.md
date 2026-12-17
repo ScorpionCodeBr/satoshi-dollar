@@ -6,6 +6,33 @@ contract exists, and no real funds have ever been involved. Dates
 are commit dates; details live in the linked documents and in git
 history.
 
+## 2026-12-17 — Audit remediation: guarded vault, v3 oracle, closed accounting, named gaps
+
+- Two independent audit passes showed the fungible-dollar design did
+  not close (cooperative key-path collusion, no secondary-holder
+  claim, token not extinguished at settlement, no tails, no price
+  consensus, designated signer subsets, open fee circuit). Full
+  record, classification, and gap list:
+  [AUDIT_REMEDIATION_2026-12-17.md](AUDIT_REMEDIATION_2026-12-17.md).
+- Guarded vault v2 proved on Bitcoin Core regtest (NUMS key, user +
+  HP + >=5 of 7 guard keys, 603 tailed adaptor-pre-signed outcomes,
+  holder escrow, decrementing-timelock refunds, authenticated entry
+  price; roll 339 vB measured, a floor until buffer outputs are
+  wired). `satd-vault` crate 0.2.0.
+- Oracle v3: Round 0 price consensus with evidence root in the signed
+  bytes, no 4-of-7 tier, fail-closed sources, stress window including
+  maturity, 180 s stress freshness; subset coverage costed, transport
+  and coverage not wired.
+- Engine/simulation: pre-funded BTC stability buffer, free rolls,
+  50/30/20 fee split, escrow obligations with pro-rata loss,
+  single-cycle BULL2, holder forced-redemption queue, exact integer
+  waterfall and step selection everywhere, path simulation with the
+  exact trigger (no historical backtest claimed). Engine store format
+  3. Documentation checks expanded; suite counts live only in the
+  README tables.
+- Honest state: not one wired system, not deployed, no token, no real
+  funds, no external audit. No release.
+
 ## 2026-12-17 — Post-v1.0 hardening: link check covers every doc
 
 - `scripts/check_docs.py` link-checked only the root `*.md` files

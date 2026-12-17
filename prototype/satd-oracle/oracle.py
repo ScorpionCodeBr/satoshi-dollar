@@ -44,6 +44,46 @@ ATTESTATION_VERSION = 1
 ATTESTATION_TYPES = ("settlement", "roll_check", "maturity", "default")
 BREAKER_THRESHOLD = 0.20  # spec section 5.4, strict `>`.
 
+
+class SourceDisagreementError(ValueError):
+    """Venues disagree beyond tolerance; there is no attestable price."""
+
+
+# Venue registry (AUD-15).  Four centralised exchanges, one of them
+# region-blocked from this environment, is 3-of-3 in practice: no
+# redundancy, one kind of venue, correlated failure.  The structure
+# below is what a heterogeneous set is configured through -- kind and
+# jurisdiction are declared per source, and `source_set_gate` states
+# the target -- but no feed is invented here: an on-chain or DEX
+# source enters this table when a fetcher for it exists and its
+# manipulation cost has been measured, not when a name would look
+# good in a table.  Today the gate fails, and says so.
+SOURCE_REGISTRY = {
+    "binance": {"kind": "cex", "pair": "BTCUSDT", "reachable": False},
+    "coinbase": {"kind": "cex", "pair": "BTC-USD", "reachable": True},
+    "kraken": {"kind": "cex", "pair": "XBTUSD", "reachable": True},
+    "bitstamp": {"kind": "cex", "pair": "BTCUSD", "reachable": True},
+}
+
+
+def source_set_gate(registry=SOURCE_REGISTRY, *, min_reachable=5,
+                    min_kinds=2):
+    """Does a configured venue set meet the v3 diversity target?
+
+    Returns (ok, reasons).  At least 5 reachable venues (so 3 sane
+    survive 2 failures) of at least 2 kinds (so one class of venue
+    failing or being pressured is not the whole feed).  The current
+    registry fails both, which is a deployment gate, not a detail.
+    """
+    reachable = {n: s for n, s in registry.items() if s.get("reachable")}
+    kinds = {s.get("kind") for s in reachable.values()}
+    reasons = []
+    if len(reachable) < min_reachable:
+        reasons.append(f"{len(reachable)} reachable venues, need {min_reachable}")
+    if len(kinds) < min_kinds:
+        reasons.append(f"venue kinds {sorted(map(str, kinds))}, need {min_kinds}")
+    return not reasons, reasons
+
 _SPOT_URLS = {
     "binance": "https://api.binance.com/api/v3/ticker/price?symbol=BTCUSDT",
     "coinbase": "https://api.coinbase.com/v2/prices/BTC-USD/spot",
@@ -388,7 +428,15 @@ def fetch_minute_medians(minutes=60):
         if len(present) < MIN_SOURCES:
             evidence.append({"ts": ts, "sources": sorted(present), "skipped": True})
             continue
-        price, kept, discarded, fallback = attested_median(present)
+        try:
+            price, kept, discarded, fallback = attested_median(present)
+        except SourceDisagreementError as exc:
+            # No close for this minute.  Density checks downstream
+            # then refuse the window if contested minutes pile up,
+            # instead of a contested median entering the TWAP.
+            evidence.append({"ts": ts, "sources": sorted(present),
+                             "skipped": True, "incident": str(exc)})
+            continue
         samples.append((ts, price))
         evidence.append({"ts": ts, "sources": sorted(present),
                          "kept": kept, "discarded": discarded,
@@ -404,9 +452,16 @@ def attested_median(prices, tol=DISCARD_TOL):
     (price, kept_sources, discarded_sources, fallback):
     the median over the survivors after discarding any source more
     than `tol` (strict) from the median of all available sources.
-    If the discard empties the set, the price falls back to the
-    unfiltered median and `fallback` is True — the caller must log
-    that, not treat it as a clean round.
+    Fail closed (B-12 / AUD-15, remediated 2026-12-17): if the
+    discard empties the set -- the 2-2 split, two venues frozen at
+    $90,000 and two honest at $63,000 -- or leaves fewer than
+    `MIN_SOURCES` sane venues, this raises `SourceDisagreementError`
+    and there is no price.  The old rule attested the unfiltered
+    median, $76,500, +21.43% above the market, and called it a
+    fallback: a price known to be contested is worse than no price,
+    because no price delays a vault and a wrong price settles it.
+    `fallback` is therefore always False on return; it stays in the
+    tuple so stored evidence keeps one shape.
     """
     if not isinstance(prices, dict) or not prices:
         raise ValueError("at least one source price is required")
@@ -427,8 +482,12 @@ def attested_median(prices, tol=DISCARD_TOL):
     median = statistics.median(values)
     kept = {s: v for s, v in prices.items() if abs(v - median) / median <= tol}
     discarded = sorted(set(prices) - set(kept))
-    if not kept:
-        return median, [], discarded, True
+    if len(kept) < MIN_SOURCES:
+        raise SourceDisagreementError(
+            f"only {len(kept)} of {len(prices)} venues within "
+            f"{tol:.0%} of the median {median}; refusing to attest a "
+            f"contested price (kept {sorted(kept)}, "
+            f"discarded {discarded})")
     return statistics.median(kept.values()), sorted(kept), discarded, False
 
 
@@ -873,17 +932,41 @@ def cet_grid_price_cents(p0_cents, step):
 
 
 def nearest_cet_step(price_cents, p0_cents):
-    """The CET step that settles `price_cents`, or None outside the
-    grid — mirror of `satd-vault::cet::cet_for_price`, including the
-    strict rejection one cent past either end price (no CET exists
-    there, even though it would round to the boundary step)."""
-    floor = cet_grid_price_cents(p0_cents, 0)
-    cap = cet_grid_price_cents(p0_cents, CET_COUNT - 1)
-    if price_cents < floor or price_cents > cap:
+    """The CET step that settles `price_cents`, or None outside the grid.
+
+    Direct selection in integer cents (AUD-12), replacing the double
+    rounding price -> bps -> step, which moved every boundary up to
+    0.5 bp of P0 below the midpoint -- at P0 = $90,000 step 101 fired
+    at $90,220.50 instead of the $90,225.00 midpoint, a systematic
+    transfer in one direction, not noise.  The rule, stated so the
+    Rust vault can implement it byte for byte:
+
+    * grid price g(k) = (P0 * (5000 + 50k) + 5000) // 10000,
+      k in 0..300 (unchanged);
+    * price outside [g(0), g(300)] has no CET (unchanged, strict);
+    * otherwise k minimises the exact integer distance
+      |price * 10000 - P0 * (5000 + 50k)| -- the rational grid
+      price, not the cent-rounded g(k), so no rounding enters the
+      comparison at all (identical to the Rust vault's
+      `cet::nearest_step`);
+    * an exact midpoint tie (at most two consecutive minimisers)
+      goes to the even k -- round-half-to-even, so exact midpoints
+      do not all pay the same side.
+
+    Scanning 301 steps is deliberate: it is trivially identical in
+    every language, where a closed form invites the next rounding
+    bug at a boundary.
+    """
+    price_cents, p0_cents = int(price_cents), int(p0_cents)
+    grid = [cet_grid_price_cents(p0_cents, k) for k in range(CET_COUNT)]
+    if price_cents < grid[0] or price_cents > grid[-1]:
         return None
-    bps = (int(price_cents) * 10000 + int(p0_cents) // 2) // int(p0_cents)
-    step = ((bps - RANGE_MIN_BPS) + CET_STEP_BPS // 2) // CET_STEP_BPS
-    return min(step, CET_COUNT - 1)
+    distances = [abs(price_cents * 10000 - p0_cents * (5000 + 50 * k))
+                 for k in range(CET_COUNT)]
+    best = min(distances)
+    minimisers = [k for k, d in enumerate(distances) if d == best]
+    even = [k for k in minimisers if k % 2 == 0]
+    return even[0] if even else minimisers[0]
 
 
 def outcome_message(vault_id_bytes, step):

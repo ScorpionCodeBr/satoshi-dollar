@@ -51,8 +51,8 @@ SECTION_8_ROWS = [
     (8_100_000, 12_345_679, 9_876_543),    # -10%
     (9_900_000, 10_101_010, 12_121_212),   # +10%
     (4_500_000, 22_222_222, 0),            # -50% floor
-    (18_000_000, 5_555_556, 16_666_666),   # +100% cap
-    (11_700_000, 8_547_009, 13_675_213),   # +30%
+    (18_000_000, 5_555_555, 16_666_667),   # +100% cap
+    (11_700_000, 8_547_008, 13_675_214),   # +30%
 ]
 
 
@@ -705,15 +705,15 @@ class TestRoll(unittest.TestCase):
                              user_confirmations=1, hp_confirmations=1,
                              mode="offline-fixture"))
         self.assertEqual(old["state"], "SETTLED")
-        self.assertEqual(detail["cet"]["hp_sats"], 13_675_213)
+        self.assertEqual(detail["cet"]["hp_sats"], 13_675_214)
         # Net of the agreed 212-sat CET fee, which the waterfall
         # takes from the HP share: the HP relocks from what the
         # CET pays it, so the withdrawal is the gross excess
         # minus the fee.
-        self.assertEqual(detail["cet_hp_paid_sats"], 13_675_001)
+        self.assertEqual(detail["cet_hp_paid_sats"], 13_675_002)
         self.assertEqual(detail["cet_effective_fee_sats"], 212)
         self.assertEqual(detail["new_lock_sats_per_side"], 8_547_008)
-        self.assertEqual(detail["hp_withdraw_sats"], 5_127_993)
+        self.assertEqual(detail["hp_withdraw_sats"], 5_127_994)
         self.assertEqual(detail["hp_topup_sats"], 0)
         self.assertEqual(detail["roll_fee_cents"], 0)  # Q11.7 undecided
         self.assertEqual(new["state"], "ACTIVE")
@@ -733,14 +733,14 @@ class TestRoll(unittest.TestCase):
         att = attestation(vault["vault_id"], 6_300_000)
         old, new, detail = led.roll(vault["vault_id"], att, ORACLE_PK,
                                     now=CREATED + 3600)
-        self.assertEqual(detail["cet"]["user_sats"], 15_873_016)
-        self.assertEqual(detail["cet"]["hp_sats"], 6_349_206)
+        self.assertEqual(detail["cet"]["user_sats"], 15_873_015)
+        self.assertEqual(detail["cet"]["hp_sats"], 6_349_207)
         self.assertEqual(detail["new_lock_sats_per_side"], 15_873_015)
         # $6,000 top-up at $63,000 (whitepaper section 6.4), plus
         # the 212-sat CET fee taken from the HP share: the HP
         # relocks from its net CET payout, not the gross split.
-        self.assertEqual(detail["cet_hp_paid_sats"], 6_348_994)
-        self.assertEqual(detail["hp_topup_sats"], 9_524_021)
+        self.assertEqual(detail["cet_hp_paid_sats"], 6_348_995)
+        self.assertEqual(detail["hp_topup_sats"], 9_524_020)
         self.assertEqual(new["state"], "PROPOSED")  # no funding supplied
 
     def test_roll_fails_closed_when_hp_cannot_top_up(self):
@@ -749,7 +749,7 @@ class TestRoll(unittest.TestCase):
         att = attestation(vault["vault_id"], 6_300_000)
         old, new, detail = led.roll(
             vault["vault_id"], att, ORACLE_PK, now=CREATED + 3600,
-            hp_available_topup_sats=9_524_020)  # one satoshi short
+            hp_available_topup_sats=9_524_019)  # one satoshi short
         self.assertIsNone(new)
         self.assertTrue(detail["fail_closed"])
         self.assertEqual(old["state"], "SETTLED")
@@ -771,17 +771,17 @@ class TestRoll(unittest.TestCase):
             hp_available_topup_sats=9_523_809)  # gross-split need
         self.assertIsNone(new)
         self.assertTrue(detail["fail_closed"])
-        self.assertEqual(detail["hp_topup_sats"], 9_524_021)
+        self.assertEqual(detail["hp_topup_sats"], 9_524_020)
 
         led = ledger_mod.Ledger()
         vault = active_vault(led)
         att = attestation(vault["vault_id"], 6_300_000)
         old, new, detail = led.roll(
             vault["vault_id"], att, ORACLE_PK, now=CREATED + 3600,
-            hp_available_topup_sats=9_524_021)  # net-of-fee need
+            hp_available_topup_sats=9_524_020)  # net-of-fee need
         self.assertIsNotNone(new)
-        self.assertEqual(detail["cet_user_paid_sats"], 15_873_016)
-        self.assertEqual(detail["cet_hp_paid_sats"], 6_348_994)
+        self.assertEqual(detail["cet_user_paid_sats"], 15_873_015)
+        self.assertEqual(detail["cet_hp_paid_sats"], 6_348_995)
         self.assertEqual(detail["cet_effective_fee_sats"], 212)
         # status() re-derives the same net detail, no mismatch.
         self.assertEqual(
@@ -1152,7 +1152,7 @@ class TestPersistenceAndCli(unittest.TestCase):
 # in simulate.py; the percentages are identical.
 GAP_ROWS = [
     # P1 cents, owed, shortfall, fund paid, remaining, haircut_bps (ceil)
-    (4_275_000, 23_391_813, 1_169_803, 1_166_667, 3_136, 2),      # $42,750
+    (4_275_000, 23_391_812, 1_169_802, 1_166_667, 3_135, 2),      # $42,750
     (4_000_000, 25_000_000, 2_777_990, 1_166_667, 1_611_323, 645),  # $40,000
     (3_000_000, 33_333_333, 11_111_323, 1_166_667, 9_944_656, 2_984),  # $30,000
 ]
@@ -1247,7 +1247,7 @@ class TestGapDefault(unittest.TestCase):
             vault["vault_id"], att, ORACLE_PK, now=CREATED + 3600)
         self.assertEqual(defaulted["state"], "DEFAULTED")
         self.assertEqual(detail["fund_paid_sats"], 0)
-        self.assertEqual(detail["remaining_shortfall_sats"], 1_169_803)
+        self.assertEqual(detail["remaining_shortfall_sats"], 1_169_802)
         # $500 on $10,000 = 5.00% = 500 bps (ceil of 500.0001...).
         self.assertEqual(detail["haircut_bps"], 501)
         self.assertEqual(led.status()["haircuts"][0]["haircut_bps"], 501)
@@ -1823,8 +1823,8 @@ class TestVerificationClock(unittest.TestCase):
                           attestation_type="roll_check")
         old, new, _detail = led.roll(
             vid, att, ORACLE_PK, now=wall, cet_txid="ef" * 32,
-            cet_evidence=self._cet_evidence(8_547_009,
-                                            13_675_213 - 212))
+            cet_evidence=self._cet_evidence(8_547_008,
+                                            13_675_214 - 212))
         self.assertEqual(old["settlement"]["verification_clock"],
                          "confirmed-cet")
         self.assertEqual(new["state"], "PROPOSED")
@@ -1921,9 +1921,9 @@ class TestRollSuccessorTerms(unittest.TestCase):
                        {"txid": "cd" * 32, "vout": 1}],
             "outputs": [
                 {"address": vault_address.payout_address(USER_PK),
-                 "sats": 8_547_009},
+                 "sats": 8_547_008},
                 {"address": vault_address.payout_address(HP_PK),
-                 "sats": 13_675_213 - 212}],
+                 "sats": 13_675_214 - 212}],
         }
         with self.assertRaises(ledger_mod.LedgerError):
             led.roll(vid, att, ORACLE_PK, now=wall,
@@ -1969,9 +1969,9 @@ class TestRollSuccessorTerms(unittest.TestCase):
                            {"txid": "cd" * 32, "vout": 1}],
                 "outputs": [
                     {"address": vault_address.payout_address(USER_PK),
-                     "sats": 8_547_009},
+                     "sats": 8_547_008},
                     {"address": vault_address.payout_address(HP_PK),
-                     "sats": 13_675_213 - 212}],
+                     "sats": 13_675_214 - 212}],
             }
             addr = led.status(vid)["funding_address"]
             # Successor lock per side: collateral_sats($10,000,
@@ -2131,7 +2131,7 @@ class TestTermsRederivation(unittest.TestCase):
         # at C = 660 the cap share is exactly the dust limit.
         # P0 = $1,000,000 makes mint cents equal sats.
         for mint_cents, p0_cents in ((45, P0_CENTS),
-                                     (660, 100_000_000)):
+                                     (661, 100_000_000)):
             with self.assertRaises(ledger_mod.LedgerError):
                 led.propose(user_pubkey33=USER_PK, hp_pubkey33=HP_PK,
                             oracle_pubkey32=ORACLE_PK,
@@ -2139,11 +2139,11 @@ class TestTermsRederivation(unittest.TestCase):
                             created_at=CREATED)
         self.assertEqual(led.status()["vaults"], [])
         vault = led.propose(user_pubkey33=USER_PK, hp_pubkey33=HP_PK,
-                            oracle_pubkey32=ORACLE_PK, mint_cents=661,
+                            oracle_pubkey32=ORACLE_PK, mint_cents=662,
                             p0_cents=100_000_000, created_at=CREATED)
         self.assertEqual(vault["collateral_sats_per_side"],
                          ledger_mod.MIN_COLLATERAL_SATS)
-        cap = ledger_mod.cet_for_price(661, 100_000_000,
+        cap = ledger_mod.cet_for_price(662, 100_000_000,
                                        vault["total_sats"],
                                        200_000_000)
         self.assertEqual(cap["user_sats"],
@@ -5862,9 +5862,9 @@ class TestRunbookWalkthrough(unittest.TestCase):
                 "--now", "1796003600")
             self.assertEqual(defaulted["vault"]["state"], "DEFAULTED")
             detail = defaulted["detail"]
-            self.assertEqual(detail["shortfall_sats"], 1_169_803)
+            self.assertEqual(detail["shortfall_sats"], 1_169_802)
             self.assertEqual(detail["fund_paid_sats"], 1_166_667)
-            self.assertEqual(detail["remaining_shortfall_sats"], 3_136)
+            self.assertEqual(detail["remaining_shortfall_sats"], 3_135)
             self.assertEqual(detail["haircut_bps"], 2)
             self.assertEqual(detail["hp_sats"], 0)
             self.assertEqual(detail["user_sats"], 23_388_677)
@@ -5879,11 +5879,14 @@ class TestRunbookWalkthrough(unittest.TestCase):
         self.assertIn(
             "successor funding cannot be\n   built from the "
             "change alone", runbook)
-        count = unittest.defaultTestLoader.loadTestsFromModule(
-            sys.modules[__name__]).countTestCases()
-        self.assertIn(f"# {count} tests", runbook)
+        # Suite counts live ONLY in the root README tables, enforced
+        # by scripts/check_docs.py (2026-12-17): a narrative count
+        # here is drift waiting to happen (one runbook still said a
+        # stale number), so neither document may restate one.
+        import re as _re
+        self.assertIsNone(_re.search(r"# \d+ tests", runbook))
         with open(os.path.join(CLI_DIR, "README.md")) as f:
-            self.assertIn(f"# {count} tests", f.read())
+            self.assertIsNone(_re.search(r"# \d+ tests", f.read()))
 
 
 class TestCanonicalIntegerGate(unittest.TestCase):
@@ -6011,6 +6014,32 @@ class TestSingleOptionGate(unittest.TestCase):
             self.assertEqual(
                 json.loads(proc.stdout)["insurance_fund_sats"],
                 100)
+
+
+class TestExactStepSelectionParity(unittest.TestCase):
+    """AUD-12 integration: the CLI selects CET steps by the one exact
+    rule shared with satd-oracle, frost outcome_v2, and Rust
+    cet::nearest_step -- no price -> bps -> step double rounding."""
+
+    def test_boundary_and_even_ties(self):
+        total = 22_222_222
+        def step(p1):
+            return ledger_mod.cet_for_price(
+                MINT_CENTS, P0_CENTS, total, p1)["step"]
+        # Old double rounding fired step 101 at $90,220.50; the true
+        # 100/101 midpoint is $90,225.00, and that exact tie goes to
+        # the even step, 100. One cent above it is 101.
+        self.assertEqual(step(9_022_050), 100)
+        self.assertEqual(step(9_022_500), 100)
+        self.assertEqual(step(9_022_501), 101)
+        # The 101/102 midpoint ($90,675.00) ties to even 102.
+        self.assertEqual(step(9_067_500), 102)
+        self.assertEqual(step(9_067_499), 101)
+        # Grid ends unchanged, one cent outside has no core CET.
+        self.assertEqual(step(4_500_000), 0)
+        self.assertEqual(step(18_000_000), 300)
+        self.assertIsNone(ledger_mod.cet_for_price(
+            MINT_CENTS, P0_CENTS, total, 4_499_999))
 
 
 if __name__ == "__main__":

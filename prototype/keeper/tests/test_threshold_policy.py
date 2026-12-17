@@ -197,16 +197,18 @@ class TestFallbackTier(unittest.TestCase):
 class TestStressWindow(unittest.TestCase):
     NOW = MATURITY - HOUR
 
-    def test_900_accepted_for_settlement_and_roll_check(self):
-        for attestation_type in ("settlement", "roll_check"):
+    def test_900_accepted_for_settlement_roll_check_and_maturity(self):
+        # Maturity joined in the AUD-08 remediation: a maturity inside
+        # a crash hour priced on the 1-hour TWAP lost 17.65%.
+        for attestation_type in ("settlement", "roll_check", "maturity"):
             verdict = validate(
                 attestation(self.NOW, window=900, attestation_type=attestation_type),
                 self.NOW,
             )
             self.assertTrue(verdict.accepted, attestation_type)
 
-    def test_900_rejected_for_maturity_and_default(self):
-        for attestation_type in ("maturity", "default"):
+    def test_900_rejected_for_default(self):
+        for attestation_type in ("default",):
             verdict = validate(
                 attestation(self.NOW, window=900, attestation_type=attestation_type),
                 self.NOW,

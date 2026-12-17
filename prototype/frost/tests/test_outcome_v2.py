@@ -270,18 +270,18 @@ class TestGridMath(unittest.TestCase):
         self.assertEqual(nearest_cet_step(2 * P0, P0), 300)
         self.assertIsNone(nearest_cet_step(P0 // 2 - 1, P0))
         self.assertIsNone(nearest_cet_step(2 * P0 + 1, P0))
-        # Premise check: Phase 1 rounds twice (price -> bps -> step),
-        # so the effective boundary sits 0.5 bp of P0 below the price
-        # midpoint between step 100 ($90,000) and step 101 ($90,450):
-        # $90,220.50 already settles at step 101, not the $90,225
-        # midpoint. Mirrored exactly -- the outcome step must match
-        # the CET the vault/ledger select (cet.rs cet_for_price uses
-        # the same formula); fixing the bias is a coordinated
-        # Phase 1 + Rust change, not an outcome-layer divergence.
-        self.assertEqual(nearest_cet_step(9_022_500, P0), 101)
-        self.assertEqual(nearest_cet_step(9_022_499, P0), 101)
-        self.assertEqual(nearest_cet_step(9_022_050, P0), 101)
-        self.assertEqual(nearest_cet_step(9_022_049, P0), 100)
+        # AUD-12 remediated: direct selection in cents.  The old
+        # double rounding fired step 101 at $90,220.50, 0.5 bp of P0
+        # below the $90,225.00 midpoint between steps 100 and 101.
+        # Now the midpoint itself ties to the even step (100), one
+        # cent past it is 101, and the next midpoint (101/102,
+        # $90,675.00) ties the other way, to 102.
+        self.assertEqual(nearest_cet_step(9_022_050, P0), 100)
+        self.assertEqual(nearest_cet_step(9_022_499, P0), 100)
+        self.assertEqual(nearest_cet_step(9_022_500, P0), 100)
+        self.assertEqual(nearest_cet_step(9_022_501, P0), 101)
+        self.assertEqual(nearest_cet_step(9_067_500, P0), 102)
+        self.assertEqual(nearest_cet_step(9_067_499, P0), 101)
         self.assertEqual(cet_grid_price_cents(P0, 0), 4_500_000)
         self.assertEqual(cet_grid_price_cents(P0, 100), P0)
         self.assertEqual(cet_grid_price_cents(P0, 300), 18_000_000)
@@ -553,7 +553,7 @@ class TestSignAndVerify(OutcomeFixture):
         for evidence, step in (
             (self.evidence_floor, 0),
             (self.evidence_cap, 300),
-            (self.evidence_tie, 101),
+            (self.evidence_tie, 100),   # exact midpoint -> even step (AUD-12)
         ):
             state = self.make_state("normal", seed=step + 3)
             outcome = sign_outcome_v2(

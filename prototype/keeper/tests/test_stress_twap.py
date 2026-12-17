@@ -257,3 +257,37 @@ class TestDeterminism(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class TestRemediationTriggersAndCadence(unittest.TestCase):
+    """AUD-08: named deltas, 10-minute cadence, recomputed losses."""
+
+    def test_delta_symbols_are_the_two_distinct_triggers(self):
+        import stress_twap as s
+        # -30% crash hour: delta_intra fires, delta_hoh does not.
+        self.assertEqual(s.delta_intra(9_000_000, 6_300_000),
+                         __import__("fractions").Fraction(3, 10))
+        self.assertLess(s.delta_hoh(9_000_000, 7_650_000),
+                        __import__("fractions").Fraction(1, 5))
+        self.assertTrue(s.stress_window_fires(9_000_000, 6_300_000))
+        self.assertFalse(s.circuit_breaker_fires(9_000_000, 7_650_000))
+
+    def test_reference_losses_recomputed(self):
+        import stress_twap as s
+        cases = [  # (attested, spot, percent) -- see stress_twap.py
+            (7_650_000, 6_300_000, 17.647), (7_650_000, 5_985_000, 21.765),
+            (6_637_500, 6_300_000, 5.085), (6_637_500, 5_985_000, 9.831),
+            (6_637_500, 6_205_500, 6.508), (6_412_500, 6_300_000, 1.754),
+        ]
+        for attested, spot, percent in cases:
+            self.assertAlmostEqual(
+                float(s.twap_lag_loss(attested, spot)) * 100, percent,
+                places=3, msg=(attested, spot))
+
+    def test_roll_checks_every_ten_minutes_on_the_candle_grid(self):
+        import stress_twap as s
+        for vault in ("ab" * 32, "cd" * 32, "01" * 32):
+            first = s.next_roll_check(vault, 1_796_000_000)
+            self.assertEqual(first % 60, 0)
+            self.assertLessEqual(first - 1_796_000_000, 600)
+            self.assertEqual(s.next_roll_check(vault, first), first + 600)

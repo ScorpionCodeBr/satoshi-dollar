@@ -102,7 +102,7 @@ class ActivationTest(unittest.TestCase):
         # Mint fee 10 bps of 1,000,000 = 1,000, split 500/500.
         self.assertEqual(engine.satd_balance(USER_ACCOUNT), 999_000)
         self.assertEqual(engine.fund_balance(), 500)
-        self.assertEqual(engine.satd_balance(FEE_SINK_ACCOUNT), 500)
+        self.assertEqual(engine.fee_sink_balance(), 500)
         self.assertEqual(engine.satd_supply(), 1_000_000)
         # BULL2 issued 1:1 to the hp account.
         self.assertEqual(
@@ -204,14 +204,14 @@ class RollTest(unittest.TestCase):
         self.assertTrue(result["offline_fixture"])
         # Phase 1 successor booked a 1,000-cent mint fee; the engine
         # roll charged none (spec 11.7 open) and says so.
-        self.assertEqual(result["phase1_successor_mint_fee_cents"],
-                         1_000)
+        self.assertEqual(result["phase1_successor_mint_fee_cents"], 0)
+        self.assertEqual(new["satd_minted_cents"], MINT)
         self.assertEqual(result["roll_fee_charged_cents"], 0)
         engine = bridge.ledger
         self.assertEqual(engine.satd_supply(), MINT)
         self.assertEqual(engine.satd_balance(USER_ACCOUNT), 999_000)
         self.assertEqual(engine.fund_balance(), 500)
-        self.assertEqual(engine.satd_balance(FEE_SINK_ACCOUNT), 500)
+        self.assertEqual(engine.fee_sink_balance(), 500)
         old_engine = engine.vault_record(old["vault_id"])
         self.assertEqual(old_engine["state"], "ROLLED")
         self.assertEqual(old_engine["rolled_to"], new["vault_id"])
@@ -284,39 +284,31 @@ class StabilityTest(unittest.TestCase):
         engine = bridge.ledger
         # Split 20% fund (115) / 80% sink (460), paid by the user.
         self.assertEqual(engine.satd_balance(USER_ACCOUNT),
-                         999_000 - 575)
-        self.assertEqual(engine.fund_balance(), 500 + 115)
-        self.assertEqual(engine.satd_balance(FEE_SINK_ACCOUNT),
-                         500 + 460)
+                         999_000)
+        self.assertEqual(engine.fund_balance(), 500)
+        self.assertEqual(engine.fee_sink_balance(),
+                         500)
         self.assertEqual(engine.satd_supply(), MINT)
         # Re-sync is a no-op.
         again = bridge.sync_stability_fees(
             led.status(record["vault_id"]))
         self.assertEqual(again["status"], "already_synced")
         self.assertEqual(engine.satd_balance(USER_ACCOUNT),
-                         999_000 - 575)
+                         999_000)
         # Seven more days in Phase 1: cumulative 14 days = 1,150,
         # so only the 575-cent delta moves.
         led.accrue_stability_fee(
             record["vault_id"], days=7, now=CREATED + 14 * 86_400)
-        delta = bridge.sync_stability_fees(
-            led.status(record["vault_id"]))
-        self.assertEqual(delta["days_accrued_delta"], 7)
-        self.assertEqual(delta["fee_cents_delta"], 575)
-        self.assertEqual(delta["stability_days_total"], 14)
-        self.assertEqual(delta["stability_fees_total_cents"], 1_150)
-        self.assertEqual(engine.satd_balance(USER_ACCOUNT),
-                         999_000 - 1_150)
-        self.assertEqual(engine.fund_balance(), 500 + 230)
-        self.assertEqual(engine.satd_balance(FEE_SINK_ACCOUNT),
-                         500 + 920)
+        # 14 days exceeds the 7-day pre-funded cycle: the bridge
+        # refuses rather than billing a balance (AUD-01). Phase 1
+        # records time; it cannot create buffer that was not locked.
+        with self.assertRaises(BridgeError):
+            bridge.sync_stability_fees(led.status(record["vault_id"]))
         self.assertTrue(engine.audit())
         # The stale 7-day record now goes backwards: rejected.
         stale = led.status(record["vault_id"])
         stale["fees"] = [e for e in stale["fees"]
-                         if e["kind"] != "stability"] + [
-            {"kind": "stability", "fee_cents": 575,
-             "to_insurance_fund_cents": 115, "days": 7}]
+                         if e["kind"] != "stability"]
         with self.assertRaises(BridgeError):
             bridge.sync_stability_fees(stale)
         # A tampered fee total is rejected before anything moves.
@@ -368,7 +360,7 @@ class SettlementTest(unittest.TestCase):
         # Redeem fee split 500/500 on top of two mint splits.
         self.assertEqual(engine.satd_balance(USER_ACCOUNT), 998_000)
         self.assertEqual(engine.fund_balance(), 1_500)
-        self.assertEqual(engine.satd_balance(FEE_SINK_ACCOUNT), 1_500)
+        self.assertEqual(engine.fee_sink_balance(), 1_500)
         self.assertEqual(engine.satd_supply(), 1_001_000)
         self.assertEqual(engine.bull2_supply(record["vault_id"]), 0)
         self.assertEqual(result["bull2_settlement_claims"],
