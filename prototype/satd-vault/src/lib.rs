@@ -9,6 +9,7 @@
 //! Signet only. No mainnet transaction, no real BTC, no token.
 
 pub mod adaptor;
+pub mod bond;
 pub mod cet;
 pub mod guarded;
 pub mod keys;

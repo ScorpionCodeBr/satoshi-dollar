@@ -3,3 +3,5 @@ __pycache__/
 .pytest_cache/
 prototype/tools/logs/
 prototype/satd-oracle/samples.jsonl.lock
+prototype/judges/contracts/out/
+prototype/judges/contracts/cache/

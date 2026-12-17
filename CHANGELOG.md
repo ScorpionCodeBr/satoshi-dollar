@@ -31,6 +31,31 @@ history.
   DECISIONS.md stay named, since a decision record without its
   target records nothing. No code, numbers, or claims changed.
 
+## 2026-12-17 — Bonded judges: stake, equivocation slashing, honest limits
+
+- Bitcoin-native judge bond in `satd-vault` (crate 0.3.0): NUMS
+  Taproot output, EOTS duty statements with nonce commitments whose
+  root sits inside the script, slashing pre-signed by five of the six
+  other judges to a fixed compensation script, seven-day minimum
+  challenge window, CLTV honest exit, eligibility gate. Bitcoin Core
+  regtest accepted slashing completed with the extracted duty key and
+  nobody live, and rejected a slash without the duty key, with four
+  others, redirected, and withdrawal before the CLTV.
+- `prototype/judges`: coalition gain and stake sizing (EXAMPLE $1M
+  supply at safety 1.5 needs $600,000 per judge; full bonding 21.0%/yr
+  at an EXAMPLE 5% cost of capital, so capital, not gas, decides),
+  bonded-custodian wrapped and hybrid-tribunal simulation, measured
+  local contract gas against dated observed chain prices.
+- Design record:
+  [prototype/remediation/BONDED_JUDGES.md](prototype/remediation/BONDED_JUDGES.md).
+  Equivocation is permissionlessly slashable; direct escrow theft is
+  detectable but not automatically slashable on Bitcoin, one false
+  price and silence are not slashable, and the SPV tribunal that
+  could slash theft is a labelled conjecture, not built. Custodial
+  wrapped bitcoin rejected; a layer 2 only if the token's daily life
+  moves there. Not wired into price consensus or mint, not deployed,
+  no real funds.
+
 ## 2026-12-17 — Post-v1.0 hardening: no settlement outside the DLC range
 
 - `simulate.py::settle()` extrapolated the v0.1 payout formula

@@ -27,7 +27,7 @@ class CheckDocsCountTests(unittest.TestCase):
     def test_every_python_suite_is_a_hard_check(self):
         for target in ("prototype/frost", "prototype/cli",
                        "prototype/satd-oracle", "prototype/engine",
-                       "prototype/keeper"):
+                       "prototype/keeper", "prototype/judges"):
             self.assertIn(target, check_docs.COUNT_CHECKS)
         self.assertFalse(hasattr(check_docs, "WARNING_ONLY"))
 

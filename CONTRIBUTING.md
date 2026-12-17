@@ -39,6 +39,7 @@ python3 -m unittest discover -s prototype/keeper/tests -v
 python3 -m unittest discover -s prototype/frost/tests -v
 python3 -m unittest discover -s prototype/cli/tests -v
 python3 -m unittest discover -s prototype/satd-oracle/tests -v
+python3 -m unittest discover -s prototype/judges/tests -v
 python3 scripts/check_docs.py
 ```
 
