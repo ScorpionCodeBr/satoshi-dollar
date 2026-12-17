@@ -133,8 +133,11 @@ judge-set gate into it would blur two custody models), there is no Bitcoin
 verifier here (vault, escrow and price arrive as numbers the caller must
 verify), and the tribunal that slashes vault theft
 ([THEFT_TRIBUNAL.md](THEFT_TRIBUNAL.md)) is a construction now but is
-not wired to this gate: its consent checks a per-vault bond floor,
-never the summed coverage this document requires.
+not wired to this gate: its contract now refuses a consent whose
+summed coverage charge would pass the bond (1x the registered
+coverage, bond-asset units, THEFT_TRIBUNAL.md section 4), but the
+1.5 margin, disjoint shards, the incident halt and satoshi exposure
+through the mint path this document requires are not in it.
 
 ## Who pays for security — dated comparables, no promised market
 

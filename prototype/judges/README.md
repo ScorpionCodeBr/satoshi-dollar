@@ -167,8 +167,10 @@ coalition and refused; see
 A tribunal that can slash objective evidence now exists as a local
 prototype for the guarded vault, rehearsed against Core
 ([../remediation/THEFT_TRIBUNAL.md](../remediation/THEFT_TRIBUNAL.md));
-the escrow's authorized set, a challenge phase and the summed-coverage
-wiring do not, and "the price was false" still needs a price source
+its consent now refuses summed coverage above the bond (1x registered
+coverage; the profile's margin, disjointness and incident halt remain
+unwired), while the escrow's authorized set and a challenge phase do
+not exist, and "the price was false" still needs a price source
 somebody trusts.
 
 ## Limits

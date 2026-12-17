@@ -190,6 +190,33 @@ contract TheftTribunal {
     }
 
     Vault[] internal _vaults;
+    /// The summed-coverage gate (THEFT_TRIBUNAL.md section 4). Consent
+    /// used to check only that a judge's bond met one vault's floor, so
+    /// one bond could be promised to vault after vault: a judge with a
+    /// bond of 100 consented, in the test that named this gap, to two
+    /// live vaults of 80 coverage each. Now every consent commits a
+    /// charge against the bond, and a consent that would take the sum
+    /// above the bond is refused. The charge for one vault is
+    /// ceil(coverage / minJudgeSigners), not the whole coverage: at
+    /// least that many judges must sign a theft (or the whole set is
+    /// slashed collectively), so the thieves' charges always sum to at
+    /// least the coverage, which is the security profile's sizing
+    /// (only the thieves can be slashed; charging every judge the full
+    /// coverage would multiply the capital by the threshold and price
+    /// a different product). A single-judge vault charges its whole
+    /// coverage, as it should. What the gate does NOT enforce, named:
+    /// the safety margin above 1x coverage (bond size and the vault's
+    /// floor are the parties' sizing, section 2), the bond asset's
+    /// price drift after registration (no price ever enters here), and
+    /// a halt on new consents after an incident. The bounty is paid
+    /// from what was seized before compensation, so bonds sitting
+    /// exactly at this gate with no margin and no reserve can leave
+    /// victims the bounty short; the margin exists for that too.
+    /// `committedCoverage` may include charges whose liability has
+    /// passed but nobody has released yet: it is an upper bound on
+    /// live commitment, never an understatement.
+    mapping(address => uint256) public committedCoverage;
+    mapping(uint256 => mapping(address => uint256)) public coverageCommittedFor;
     mapping(uint256 => mapping(address => bool)) public hasConsented;
     mapping(uint256 => mapping(address => uint256)) public shareOf; // bps
     mapping(uint256 => mapping(address => bool)) public hasClaimed;
@@ -212,6 +239,7 @@ contract TheftTribunal {
     );
     event JudgeSlashed(uint256 indexed vaultId, address indexed judge, uint256 bond);
     event CompensationClaimed(uint256 indexed vaultId, address indexed beneficiary, uint256 paid);
+    event CoverageReleased(uint256 indexed vaultId, address indexed judge, uint256 amount);
 
     constructor(address relay_, uint256 minConfirmations_, uint256 unbondingDelay_, uint256 bountyBps_) {
         require(relay_ != address(0), "no relay");
@@ -246,7 +274,14 @@ contract TheftTribunal {
     /// since the request, and the latest liability the judge consented
     /// to. Either alone is a door: delay alone lets a judge exit under
     /// a live vault by asking early; liability alone lets a theft on
-    /// the last day outrun the proof.
+    /// the last day outrun the proof. There is no partial withdrawal,
+    /// so this is also the only way a bond shrinks short of slashing,
+    /// and it cannot shrink under live coverage: `liabilityUntil` is
+    /// the latest liability end consented to, so once it has passed no
+    /// commitment is live, released or not. Expired charges nobody
+    /// released stay in `committedCoverage` as bookkeeping a returning
+    /// judge clears with `releaseCoverage`; they can only make the
+    /// gate stricter, never looser.
     function withdrawBond() external {
         Judge storage j = judges[msg.sender];
         require(j.exitRequestedAt != 0, "exit not requested");
@@ -344,6 +379,14 @@ contract TheftTribunal {
             if (v.judgeSet[i] == msg.sender) named = true;
         }
         require(named, "not a judge of this vault");
+        // The summed-coverage gate: this vault's charge on top of
+        // everything the judge's keys already answer for must fit
+        // inside the bond standing here now. Equal passes; one wei
+        // over is refused. Topping the bond up is how capacity grows.
+        uint256 charge = _coverageCharge(v);
+        require(committedCoverage[msg.sender] + charge <= j.bond, "summed coverage above bond");
+        committedCoverage[msg.sender] += charge;
+        coverageCommittedFor[vaultId][msg.sender] = charge;
         hasConsented[vaultId][msg.sender] = true;
         v.consents++;
         if (v.liabilityEnd > j.liabilityUntil) j.liabilityUntil = v.liabilityEnd;
@@ -353,6 +396,48 @@ contract TheftTribunal {
             v.active = true;
             emit VaultActive(vaultId);
         }
+    }
+
+    /// One judge's charge for one vault: ceil(coverage / threshold),
+    /// rounding against the judge so the thieves' charges never sum
+    /// to less than the coverage. See `committedCoverage`.
+    function _coverageCharge(Vault storage v) internal view returns (uint256) {
+        return (v.coverage + v.minJudgeSigners - 1) / v.minJudgeSigners;
+    }
+
+    function coverageChargeOf(uint256 vaultId) external view returns (uint256) {
+        return _coverageCharge(_vaults[vaultId]);
+    }
+
+    /// Free one judge's charge for one vault — callable by anyone,
+    /// because freeing expired bookkeeping harms nobody and a judge
+    /// should not need to be awake for it. Never early: without an
+    /// incident the charge stands until the vault's liability end has
+    /// passed, the same clock that lets the bond itself leave, and
+    /// the registration must set that end past the full proof window
+    /// (section 5). A vault that merely looks finished — settled by
+    /// a committed transaction, refunded, quiet — frees nothing
+    /// here: this contract cannot see an honest settlement, and a
+    /// charge released on appearances is a bond promised twice while
+    /// a theft proof for the first vault could still land and be
+    /// paid. The price is real and named: capital stays committed
+    /// for the whole liability window even after an honest cycle, so
+    /// cycles must be sized with that overlap counted. An adjudicated
+    /// vault is the other case and needs no call: the sentence itself
+    /// releases every judge's charge for that vault, because one
+    /// incident per vault means no second proof for it can ever be
+    /// heard. A proof presented after the liability end is still
+    /// heard against whatever stands (the reserve, bonds not yet
+    /// withdrawn); what ends at the liability end is the promise
+    /// that this judge's bond is still here.
+    function releaseCoverage(uint256 vaultId, address judge) external {
+        Vault storage v = _vaults[vaultId];
+        require(v.incident || block.timestamp > v.liabilityEnd, "coverage still live");
+        uint256 amount = coverageCommittedFor[vaultId][judge];
+        require(amount > 0, "nothing committed");
+        coverageCommittedFor[vaultId][judge] = 0;
+        committedCoverage[judge] -= amount;
+        emit CoverageReleased(vaultId, judge, amount);
     }
 
     // ------------------------------------------------------------ the proof
@@ -448,6 +533,22 @@ contract TheftTribunal {
         v.incident = true;
         v.collective = !attributed;
         v.theftTxid = theftTxid;
+        // This vault can never be judged again (one incident, one
+        // UTXO), so its charge on every judge ends with the sentence:
+        // honest judges get that capacity back at once, and for the
+        // slashed it is bookkeeping only — their bond is taken whole
+        // below, they never judge again, and their charges for OTHER
+        // live vaults stay recorded, which is the honest statement
+        // that those vaults now stand on the reserve, not on bonds.
+        for (uint256 i = 0; i < v.judgeSet.length; i++) {
+            address judge = v.judgeSet[i];
+            uint256 amount = coverageCommittedFor[vaultId][judge];
+            if (amount > 0) {
+                coverageCommittedFor[vaultId][judge] = 0;
+                committedCoverage[judge] -= amount;
+                emit CoverageReleased(vaultId, judge, amount);
+            }
+        }
         uint256 seized = 0;
         for (uint256 i = 0; i < v.judgeSet.length; i++) {
             if (attributed && !signed[i]) continue; // the honest keep their bond

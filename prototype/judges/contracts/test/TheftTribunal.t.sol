@@ -99,7 +99,10 @@ contract TheftTribunalTest is Assertions {
         r.sharesBps = new uint256[](2);
         r.sharesBps[0] = 6000;
         r.sharesBps[1] = 4000;
-        r.coverage = 40 ether;
+        // Sized by the summed-coverage gate: ceil(25 / 5 signers) = 5
+        // charged per judge, so a bond of 10 answers for exactly two
+        // such vaults live at once and a third consent is refused.
+        r.coverage = 25 ether;
         r.minBondPerJudge = 5 ether;
         r.liabilityEnd = block.timestamp + 90 days;
     }
@@ -200,13 +203,13 @@ contract TheftTribunalTest is Assertions {
         (,,, bool slashed5) = tribunal.judges(judgeAddrs[5]);
         assertFalse(slashed5, "honest judge marked slashed");
 
-        // 50 seized, 1% bounty, 40 coverage, 9.5 kept for what the
+        // 50 seized, 1% bounty, 25 coverage, 24.5 kept for what the
         // same keys can still reach.
         assertEq(presenter.balance, 0.5 ether, "bounty");
-        assertEq(tribunal.reservePool(), 9.5 ether, "reserve");
+        assertEq(tribunal.reservePool(), 24.5 ether, "reserve");
         (,,,,,,, bool incident, bool collective,, uint256 total,) = tribunal.getVault(vaultId);
         assertTrue(incident && !collective, "incident should be attributed");
-        assertEq(total, 40 ether, "compensation total");
+        assertEq(total, 25 ether, "compensation total");
 
         vm.prank(bob); // late or early, the shares were fixed at slash time
         g0 = gasleft();
@@ -214,8 +217,8 @@ contract TheftTribunalTest is Assertions {
         emit log_named_uint("gas claimCompensation", g0 - gasleft());
         vm.prank(alice);
         tribunal.claimCompensation(vaultId);
-        assertEq(alice.balance, 24 ether, "alice 60%");
-        assertEq(bob.balance, 16 ether, "bob 40%");
+        assertEq(alice.balance, 15 ether, "alice 60%");
+        assertEq(bob.balance, 10 ether, "bob 40%");
 
         vm.prank(alice);
         vm.expectRevert();
@@ -335,7 +338,7 @@ contract TheftTribunalTest is Assertions {
         for (uint256 i = 0; i < 7; i++) {
             assertEq(_bond(judgeAddrs[i]), 0, "collective slash missed a judge");
         }
-        assertEq(tribunal.reservePool(), 29.3 ether, "70 seized, 0.7 bounty, 40 paid");
+        assertEq(tribunal.reservePool(), 44.3 ether, "70 seized, 0.7 bounty, 25 paid");
     }
 
     function testAnnexCannotForceCollectiveSlashing() public {
@@ -354,15 +357,17 @@ contract TheftTribunalTest is Assertions {
         _consentAll(id2);
         bytes memory theft1 = _theftRaw(OUTPOINT, THIEVES, _leaf());
         tribunal.proveTheft(_proof(vaultId, theft1, _mine(theft1, 2)));
-        assertEq(tribunal.reservePool(), 9.5 ether, "reserve after first theft");
+        assertEq(tribunal.reservePool(), 24.5 ether, "reserve after first theft");
         // The same keys, bonds already gone, steal the second vault.
-        // Nothing left to seize; the reserve is what the victims get —
-        // partial here because this fixture's coverage was not sized
-        // for two vaults, and the contract does not pretend otherwise.
+        // Nothing left to seize; the reserve is what the victims get.
+        // The gate had sized the bonds for both vaults at exactly 1x
+        // coverage, so the second vault is the first theft's bounty
+        // short — 24.5 of 25 — which is why the safety margin above
+        // the gate exists, and the contract does not pretend otherwise.
         bytes memory theft2 = _theftRaw(OUTPOINT2, THIEVES, _leaf());
         tribunal.proveTheft(_proof(id2, theft2, _mine(theft2, 2)));
         (,,,,,,,,,, uint256 total,) = tribunal.getVault(id2);
-        assertEq(total, 9.5 ether, "second vault paid from reserve");
+        assertEq(total, 24.5 ether, "second vault paid from reserve");
         assertEq(tribunal.reservePool(), 0, "reserve not spent");
         assertEq(_bond(judgeAddrs[6]), 10 ether, "honest judge punished in round two");
     }
@@ -459,5 +464,180 @@ contract TheftTribunalTest is Assertions {
         vm.prank(judgeAddrs[0]);
         vm.expectRevert();
         tribunal.lockBond{value: 10 ether}();
+    }
+
+    // ------------------------------------------- the summed-coverage gate
+
+    /// A one-judge, one-signer vault: its charge is its whole coverage,
+    /// which makes the gate's arithmetic readable to the wei.
+    function _solo(address judge, uint256 coverage, uint256 tag, uint256 liabilityDays)
+        internal
+        returns (uint256)
+    {
+        TheftTribunal.VaultRegistration memory r;
+        r.outpointTxid = bytes32(uint256(0xd000 + tag));
+        r.vout = 1;
+        r.authorizedRoot = keccak256("root");
+        r.judges = new address[](1);
+        r.judges[0] = judge;
+        r.judgeWitnessSlots = new uint256[](1);
+        r.judgeWitnessSlots[0] = 0;
+        r.leafScriptHash = keccak256("leaf");
+        r.expectedStackLength = 3;
+        r.minJudgeSigners = 1;
+        r.beneficiaries = new address[](1);
+        r.beneficiaries[0] = alice;
+        r.sharesBps = new uint256[](1);
+        r.sharesBps[0] = 10000;
+        r.coverage = coverage;
+        r.minBondPerJudge = 1;
+        r.liabilityEnd = block.timestamp + liabilityDays * 1 days;
+        return tribunal.registerVault(r);
+    }
+
+    function _freshJudge(uint256 bond) internal returns (address judge) {
+        judge = address(0xCA7E);
+        vm.deal(judge, 1000 ether);
+        vm.prank(judge);
+        tribunal.lockBond{value: bond}();
+    }
+
+    function testSummedCoverageGateRefusesTheReproducedFlaw() public {
+        // The gap as reproduced against the contract before this gate:
+        // a bond of 100 consented to two live vaults of 80 each, 160
+        // promised on 100 standing, because consent checked one
+        // vault's floor and never the sum.
+        address judge = _freshJudge(100 ether);
+        uint256 a = _solo(judge, 80 ether, 1, 90);
+        vm.prank(judge);
+        tribunal.confirmVault(a);
+        assertEq(tribunal.committedCoverage(judge), 80 ether, "first charge");
+        uint256 b = _solo(judge, 80 ether, 2, 90);
+        vm.prank(judge);
+        vm.expectRevert();
+        tribunal.confirmVault(b); // 160 on 100: refused now
+        // The exact boundary: 20 more fits to the wei, 1 wei more does not.
+        uint256 c = _solo(judge, 20 ether, 3, 90);
+        vm.prank(judge);
+        tribunal.confirmVault(c);
+        assertEq(tribunal.committedCoverage(judge), 100 ether, "equal to the bond passes");
+        uint256 d = _solo(judge, 1, 4, 90);
+        vm.prank(judge);
+        vm.expectRevert();
+        tribunal.confirmVault(d); // one wei over
+    }
+
+    function testChargeIsTheThresholdShareRoundedAgainstTheJudge() public {
+        // At least minJudgeSigners must sign a theft, so each judge is
+        // charged ceil(coverage / threshold): the thieves' charges
+        // always sum to at least the coverage, and nobody is charged
+        // a whole vault seven times over.
+        TheftTribunal.VaultRegistration memory r = _registration(OUTPOINT2);
+        r.coverage = 24 ether + 1; // one wei past divisible, never rounded down
+        uint256 id = tribunal.registerVault(r);
+        assertEq(tribunal.coverageChargeOf(id), 4.8 ether + 1, "ceil share");
+        assertTrue(tribunal.coverageChargeOf(id) * 5 >= 24 ether + 1, "thieves cover it");
+        // A vault nobody else consented to still charges the one who
+        // did: consent is the commitment, activation is not.
+        vm.prank(judgeAddrs[6]);
+        tribunal.confirmVault(id);
+        assertEq(tribunal.committedCoverage(judgeAddrs[6]), 9.8 ether + 1, "inactive still charges");
+        (,,,,,, bool active,,,,,) = tribunal.getVault(id);
+        assertFalse(active, "one consent activated a vault");
+    }
+
+    function testCoverageIsNeverReleasedEarly() public {
+        address judge = _freshJudge(100 ether);
+        uint256 a = _solo(judge, 80 ether, 1, 90);
+        vm.prank(judge);
+        tribunal.confirmVault(a);
+        // Quiet, settled-looking, nearly expired: none of it frees the
+        // charge while a theft proof could still land and be paid.
+        vm.expectRevert();
+        tribunal.releaseCoverage(a, judge);
+        vm.warp(T0 + 90 days); // the liability end itself, not past it
+        vm.expectRevert();
+        tribunal.releaseCoverage(a, judge);
+        uint256 b = _solo(judge, 80 ether, 2, 90);
+        vm.prank(judge);
+        vm.expectRevert();
+        tribunal.confirmVault(b); // still promised to the first vault
+        vm.warp(T0 + 90 days + 1);
+        vm.prank(presenter); // anyone may clear expired bookkeeping
+        tribunal.releaseCoverage(a, judge);
+        assertEq(tribunal.committedCoverage(judge), 0, "expired charge released");
+        vm.prank(judge);
+        tribunal.confirmVault(b); // the same bond, honestly free now
+        vm.expectRevert();
+        tribunal.releaseCoverage(a, judge); // twice is nothing
+    }
+
+    function testTopUpGrowsCapacityAndWithdrawalCannotUndercutLiveCoverage() public {
+        address judge = _freshJudge(100 ether);
+        uint256 a = _solo(judge, 80 ether, 1, 90);
+        uint256 b = _solo(judge, 80 ether, 2, 90);
+        vm.prank(judge);
+        tribunal.confirmVault(a);
+        vm.prank(judge);
+        vm.expectRevert();
+        tribunal.confirmVault(b);
+        vm.prank(judge);
+        tribunal.lockBond{value: 60 ether}(); // capacity grows only this way
+        vm.prank(judge);
+        tribunal.confirmVault(b);
+        assertEq(tribunal.committedCoverage(judge), 160 ether, "topped up and committed");
+        // No partial withdrawal exists, and the whole bond cannot
+        // leave under live coverage however long the delay was served.
+        vm.prank(judge);
+        tribunal.requestUnbonding();
+        vm.warp(T0 + 31 days); // delay served, liability live
+        vm.prank(judge);
+        vm.expectRevert();
+        tribunal.withdrawBond();
+    }
+
+    function testDuplicateConsentCountsOnceAndExpiredVaultRefusesConsent() public {
+        address judge = _freshJudge(100 ether);
+        uint256 a = _solo(judge, 80 ether, 1, 90);
+        vm.prank(judge);
+        tribunal.confirmVault(a);
+        vm.prank(judge);
+        vm.expectRevert();
+        tribunal.confirmVault(a);
+        assertEq(tribunal.committedCoverage(judge), 80 ether, "counted twice");
+        uint256 short_ = _solo(judge, 10 ether, 2, 1);
+        vm.warp(T0 + 2 days);
+        vm.prank(judge);
+        vm.expectRevert();
+        tribunal.confirmVault(short_); // liability already over
+        assertEq(tribunal.committedCoverage(judge), 80 ether, "expired vault charged");
+    }
+
+    function testIncidentReleasesThatVaultAndOnlyThatVault() public {
+        uint256 id2 = tribunal.registerVault(_registration(OUTPOINT2));
+        _consentAll(id2); // every bond of 10 now carries 5 + 5
+        assertEq(tribunal.committedCoverage(judgeAddrs[6]), 10 ether, "two vaults, full bond");
+        bytes memory theft = _theftRaw(OUTPOINT, THIEVES, _leaf());
+        tribunal.proveTheft(_proof(vaultId, theft, _mine(theft, 2)));
+        // The judged vault can never be judged again, so its charge
+        // ends with the sentence; the other live vault's charge stands
+        // for everyone — for the honest as capacity still promised,
+        // for the slashed as the honest record that it now stands on
+        // the reserve.
+        assertEq(tribunal.committedCoverage(judgeAddrs[6]), 5 ether, "honest charge not freed");
+        assertEq(tribunal.committedCoverage(judgeAddrs[0]), 5 ether, "thief's other vault erased");
+        assertEq(_bond(judgeAddrs[0]), 0, "thief kept bond");
+        // The honest judge may promise the freed capacity again; the
+        // slashed judge may not judge at all, gate or no gate.
+        uint256 id3 = tribunal.registerVault(_registration(bytes32(uint256(0xcc))));
+        vm.prank(judgeAddrs[6]);
+        tribunal.confirmVault(id3);
+        vm.prank(judgeAddrs[0]);
+        vm.expectRevert();
+        tribunal.confirmVault(id3);
+        // And the judged vault itself takes no new consent.
+        vm.prank(judgeAddrs[6]);
+        vm.expectRevert();
+        tribunal.confirmVault(vaultId);
     }
 }

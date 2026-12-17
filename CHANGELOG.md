@@ -6,6 +6,28 @@ contract exists, and no real funds have ever been involved. Dates
 are commit dates; details live in the linked documents and in git
 history.
 
+## 2026-12-17 — The summed-coverage gate: one bond, promised once
+
+- The theft tribunal's first named gap, closed in maintenance and
+  reproduced before it was fixed: a bond of 100 consented to two live
+  vaults of 80 coverage each — 160 promised on 100 standing — because
+  consent checked one vault's floor and never the sum. Now every
+  consent charges ceil(coverage / minJudgeSigners) against the bond
+  (at least that many judges must sign a theft, so the thieves'
+  charges always sum to at least the coverage) and a consent that
+  would pass the bond is refused, equal passing and one wei over not.
+  Release is never early: a charge stands until the liability end has
+  passed, anyone may then clear it, and an adjudicated vault's charge
+  ends with the sentence while other live vaults' charges stand. No
+  partial withdrawal; topping up grows capacity; no price anywhere.
+  Honest bounds: 1x the registered coverage only — the security
+  profile's 1.5 margin, disjoint shards and incident halt stay in
+  simulation, bonds exactly at the gate leave a second vault the
+  first bounty short (24.5 of 25, tested), price drift and the escrow
+  remain open, and the reserve still has no exit. Contract suite
+  42/42, the Core rehearsal 26/26 again with the gate. Local
+  prototype only, nothing deployed, no real funds.
+
 ## 2026-12-17 — The theft tribunal: the direct theft, punished by arithmetic
 
 - `BitcoinSPV`, `HeaderRelay` and `TheftTribunal` contracts: headers

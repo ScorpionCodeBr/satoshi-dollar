@@ -275,8 +275,9 @@ governing profile, the refused tricks and the honest price are in
 [SECURITY_PROFILE.md](SECURITY_PROFILE.md). The tribunal is the only road found
 to slashing theft itself; a Bitcoin inclusion proof is now verified
 in a contract here and the vault theft punished in rehearsal, while
-the escrow, the challenge phase and the summed-coverage wiring stay
-labelled conjecture or gap in that document. Custodial
+the escrow and the challenge phase stay labelled conjecture or gap
+in that document; the summed-coverage gate is in the contract at 1x
+registered coverage, the profile's margin and halt still unwired. Custodial
 wrapped bitcoin stays rejected at any gas price.
 
 ## Classification

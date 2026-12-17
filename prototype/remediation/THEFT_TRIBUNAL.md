@@ -279,15 +279,47 @@ small bounty), compensation capped at the registered coverage and
 fixed at slash time so nobody races, and the excess kept in a mutual
 reserve that pays later incidents — a contract test pays the patient
 coalition's second vault from it, and the rehearsal reserved 69 of
-100 seized. Three gaps against the invariants above. First, **no
-summed-coverage gate in the contract**: consent checks only that the
-judge's bond meets that vault's floor, so a judge can consent to more
-live coverage than the bond answers for; the security profile's gate
-exists in simulation and is not wired to this contract, and until it
-is, summed coverage is checked by the parties before funding, not
-enforced. Second, **the reserve has no exit**: no release function
+100 seized. The first gap named here is closed (2026-12-17,
+maintenance): **the summed-coverage gate is in the contract**. It was
+reproduced before it was fixed — a bond of 100 consented to two live
+vaults of 80 coverage each, 160 promised on 100 standing, because
+consent checked one vault's floor and never the sum. Now every
+consent commits a charge of ceil(coverage / minJudgeSigners) against
+the bond, and a consent that would take the sum above the bond is
+refused: equal passes, one wei over does not. The threshold share,
+not the whole coverage, because at least that many judges must sign
+a theft (or the whole set is slashed collectively), so the thieves'
+charges always sum to at least the coverage — the security profile's
+sizing, in which only the thieves can be slashed; charging every
+judge the full coverage would multiply the capital by the threshold
+and price a different product. Release is never early. Without an
+incident a charge stands until the vault's liability end has passed,
+the same clock that lets the bond itself leave, and anyone may then
+clear it; a vault that merely looks finished frees nothing, because
+this contract cannot see an honest settlement and a charge released
+on appearances is a bond promised twice while a theft proof for the
+first vault could still land and be paid. The price is named:
+capital stays committed for the whole liability window even after an
+honest cycle, so cycles must be sized with that overlap counted. An
+adjudicated vault needs no call: the sentence releases that vault's
+charge for every judge, since one incident per vault means no second
+proof for it can ever be heard — the honest get the capacity back at
+once, and the slashed keep their charges for other live vaults on
+the books, the honest statement that those vaults now stand on the
+reserve. No partial withdrawal exists, and the whole bond cannot
+leave under live coverage; topping up is how capacity grows. What
+this gate is not, plainly: it enforces 1x the registered coverage in
+bond-asset units, with no price anywhere. The security profile's
+full gate — the 1.5 safety margin, disjoint shards, issuance halted
+on an incident, exposure in satoshis through the real mint path —
+still exists in simulation and is not wired to this contract; bonds
+sitting exactly at this gate leave a second vault's victims the
+first theft's bounty short (a contract test pays 24.5 of 25), price
+drift between registration and theft is unpriced here, and nothing
+halts new consents after an incident. Two gaps remain against the
+invariants above. First, **the reserve has no exit**: no release function
 exists, so reserve money that no later incident needs is locked
-forever — safe, and not a production answer. Third, a slashed address
+forever — safe, and not a production answer. Second, a slashed address
 never judges again in this contract, which is identity-thin by
 construction: the same person with a fresh key is a selection
 problem, not a contract one.
@@ -403,6 +435,16 @@ integration rerun — so they are measurements of a run, not constants):
 | Request unbonding / withdraw | 51,586 / 33,688 | |
 | Deploy relay / tribunal, once | 1,469,246 / 3,687,226 | |
 
+That table predates the summed-coverage gate. The rehearsal rerun
+with the gate (2026-12-17, 26/26 PASS again, same bonds and coverage:
+a charge of 6 per vault against a bond of 20) measured the first
+consent at 175,609 gas, the attributed proof at 664,706 and tribunal
+deployment at 3,924,464 — the gate's storage, paid where it should
+be, at consent and sentence. The dollar examples below still
+multiply the earlier table and therefore understate consent and
+proof by roughly a tenth to a third; the standing costs that decide
+the section, relay and capital, did not move.
+
 The proof at the recommended 144 confirmations was not measured; the
 relay's ancestor walk adds roughly one cold storage read (~2,100 gas)
 per extra block of depth, so about 881,000 gas by arithmetic on top of
@@ -465,7 +507,7 @@ is a relay bill with a stablecoin attached.
 | Guarded leaf: pair alone and guards alone cannot spend the vault; 5-of-7 + pair can | **PROVEN** in Core regtest (GUARDED_VAULT.md, 8/8) |
 | EOTS equivocation slashing on Bitcoin | **PROVEN** in Core regtest (BONDED_JUDGES.md) |
 | Authorized txids are fixed before funding; witness excluded from txid; sorted-tree non-membership | **PROVEN** as construction (Bitcoin rules + tree arithmetic) and verified in the contract: 602 distinct txids under the root (603 CET outcomes, the tails duplicating the end grid splits, plus the refund), non-membership and member-refusal tested in the contract suite and again against Core in both rehearsals |
-| SPV verifier: headers, proof of work, retarget, txid and wtxid trees, coinbase commitment, raw-tx and witness parsing | **IMPLEMENTED**: `BitcoinSPV`, `HeaderRelay`, `TheftTribunal`; the contract suite passes 36 of 36 (7 SPV, 5 relay, 14 tribunal, 10 earlier bonded-tribunal), including a real Core block parsed and proved, retarget vectors and boundary, lighter fork never becoming tip, collective fallback, annex, patient-coalition reserve. The Bitcoin half alone (`rehearse_tribunal_btc.py`) passes 25 of 25 against Core v32.1 |
+| SPV verifier: headers, proof of work, retarget, txid and wtxid trees, coinbase commitment, raw-tx and witness parsing | **IMPLEMENTED**: `BitcoinSPV`, `HeaderRelay`, `TheftTribunal`; the contract suite passes 42 of 42 (7 SPV, 5 relay, 20 tribunal, 10 earlier bonded-tribunal), including a real Core block parsed and proved, retarget vectors and boundary, lighter fork never becoming tip, collective fallback, annex, patient-coalition reserve. The Bitcoin half alone (`rehearse_tribunal_btc.py`) passes 25 of 25 against Core v32.1 |
 | End to end: real guarded vault funded in regtest, coalition theft confirmed, proof presented, signing judges slashed, non-signers untouched, bounty and compensation paid | **IMPLEMENTED, 26/26 PASS, 2026-12-17** (`rehearse_tribunal.py`, one run, in the design's order): bonds locked, each vault registered and consented to by all seven judges while Core had never seen its funding transaction, only then funded; one vault settled by committed CET; four guards rejected by Core, user + provider + guards 0,2,3,5,6 accepted by Core paying themselves; twelve confirmations relayed; a presenter who is not a judge proved it in one call (604,054 gas); 100 test units seized from the five signers in full, silent judges 1 and 4 untouched to the wei, bounty 1, beneficiaries 15 + 9 + 6 = the full 30 of coverage, 69 reserved, contract balance accounting for every unit. Rehearsal parameters (6 confirmations required, 7-day unbonding), never security parameters |
 | Negatives: legitimate CET cannot be proved theft; forged proof fails; honest judge cannot be slashed; early unbonding fails | **IMPLEMENTED, same run, each separately**: honest CET with the closest forged pair refused; flipped Merkle sibling refused; one changed witness byte refused; proof below depth refused; repeated proof refused; no bond moved for any refused proof; withdrawal before the delay refused, delay served but liability live refused again, honest judge leaving whole after both clocks |
 | Gas per operation | **IMPLEMENTED** as measurement: section 7's table, from the rehearsal's real transactions; the 144-confirmation proof is arithmetic on top of it, labeled |
@@ -474,7 +516,8 @@ is a relay bill with a stablecoin attached.
 | Amendment path for rolls/refund updates (unanimity + delay + veto); batch registration; optimistic checkpoints; mid-cycle top-up feed | **CONJECTURE** |
 | Escrow tribunal via challenged snapshot; holder-snapshot compensation | **CONJECTURE** — the headline open case |
 | Challenge-phase (two-step) slashing | **CONJECTURE** — the prototype slashes immediately; the relay kept current is an operational premise, and the challenge window is the named future hardening (sections 5-6) |
-| Summed-coverage gate wired to this contract; reserve release; batch registration measured at 13-of-15 | **CONJECTURE / gap named** — consent checks a per-vault floor only, the reserve has no exit (section 4) |
+| Summed-coverage gate in this contract: consent charges ceil(coverage / threshold), the sum never above the bond, release never before the liability end or the sentence | **IMPLEMENTED** — reproduced first (a bond of 100 took 160 of live coverage), then refused at the wei; 1x registered coverage only, the profile's margin, disjointness and incident halt still unwired (section 4) |
+| Reserve release; batch registration measured at 13-of-15 | **CONJECTURE / gap named** — the reserve has no exit (section 4) |
 | Slashing one false price, silence, or miner censorship; a contract seizing bitcoin; finality against a >144-block reorg; full coverage at a fee the market has ever paid for safety alone | **IMPOSSIBLE TODAY** |
 
 Nothing here is deployed, externally audited, or a product. The
