@@ -3,8 +3,12 @@
 
 Verifies, using only the standard library and no network:
 
-1. Every relative markdown link in the root ``*.md`` files and in
-   ``prototype/*/README.md`` resolves to an existing file or directory.
+1. Every relative markdown link in every ``*.md`` file in the
+   repository (hidden directories, ``target/``, and ``__pycache__/``
+   excluded, so tool caches and build output do not count) resolves
+   to an existing file or directory. This covers the prototype
+   runbooks and setup notes, not only the root docs and component
+   READMEs: those six files were previously never link-checked.
    External URLs, ``mailto:`` links, and pure ``#anchor`` links are
    skipped; ``#fragment``/``?query`` suffixes are stripped before the
    existence check. Links inside fenced code blocks and inline code
@@ -98,6 +102,18 @@ def extract_links(path):
 
 def is_relative(target):
     return not (SCHEME.match(target) or target.startswith(("//", "#")))
+
+
+def find_markdown_files(root):
+    """All repository *.md files, minus caches and build output."""
+    files = []
+    for path in sorted(root.rglob("*.md")):
+        rel = path.relative_to(root)
+        if any(part.startswith(".") or part in ("target", "__pycache__")
+               for part in rel.parts[:-1]):
+            continue
+        files.append(path)
+    return files
 
 
 def check_links(root, md_files, failures):
@@ -297,8 +313,7 @@ def check_required_docs(root, failures, notes):
 def main(argv):
     root = (Path(argv[1]).resolve() if len(argv) > 1
             else Path(__file__).resolve().parent.parent)
-    md_files = sorted(root.glob("*.md")) + sorted(
-        root.glob("prototype/*/README.md"))
+    md_files = find_markdown_files(root)
     failures, warnings, notes = [], [], []
 
     links_checked = check_links(root, md_files, failures)

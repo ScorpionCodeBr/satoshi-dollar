@@ -6,7 +6,9 @@ four tests behind the suite while check_docs still exited 0, because
 frost was warning-only and the Portuguese table was never parsed.
 Every Python suite in the component table is now a hard check in
 both languages, and so is the Rust satd-vault count (counted from
-#[test] attributes), which used to be reported unchecked.
+#[test] attributes), which used to be reported unchecked. Link
+checking likewise covers every repository markdown file, not only
+the root docs and component READMEs.
 """
 import importlib.util
 import tempfile
@@ -119,6 +121,42 @@ class CheckDocsCountTests(unittest.TestCase):
             self.assertEqual(len(failures), 2)
             self.assertTrue(all("claims 81 tests for prototype/satd-vault"
                                 in f for f in failures))
+
+
+class CheckDocsLinkCoverageTests(unittest.TestCase):
+    def test_prototype_runbook_links_are_checked(self):
+        # prototype/RUNBOOK.md and its sibling setup notes were never
+        # link-checked: main() globbed only root *.md and
+        # prototype/*/README.md.
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / "prototype").mkdir()
+            (root / "prototype" / "RUNBOOK.md").write_text(
+                "See [missing](NOPE.md) and [ok](../README.md).\n",
+                encoding="utf-8")
+            (root / "README.md").write_text("# x\n", encoding="utf-8")
+            files = check_docs.find_markdown_files(root)
+            self.assertIn(root / "prototype" / "RUNBOOK.md", files)
+            failures = []
+            checked = check_docs.check_links(root, files, failures)
+            self.assertEqual(checked, 2)
+            self.assertEqual(len(failures), 1)
+            self.assertIn("prototype/RUNBOOK.md:1", failures[0])
+
+    def test_caches_and_build_output_are_excluded(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            for rel in (".pytest_cache/README.md",
+                        "prototype/target/doc.md",
+                        "prototype/__pycache__/x.md",
+                        "prototype/RUNBOOK.md", "README.md"):
+                path = root / rel
+                path.parent.mkdir(parents=True, exist_ok=True)
+                path.write_text("[broken](NOPE.md)\n", encoding="utf-8")
+            files = check_docs.find_markdown_files(root)
+            self.assertEqual(
+                [str(f.relative_to(root)) for f in files],
+                ["README.md", "prototype/RUNBOOK.md"])
 
 
 if __name__ == "__main__":

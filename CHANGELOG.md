@@ -6,6 +6,23 @@ contract exists, and no real funds have ever been involved. Dates
 are commit dates; details live in the linked documents and in git
 history.
 
+## 2026-12-17 — Post-v1.0 hardening: link check covers every doc
+
+- `scripts/check_docs.py` link-checked only the root `*.md` files
+  and `prototype/*/README.md` (18 files, 111 relative links): the
+  six prototype documents beside the component READMEs
+  (`prototype/README.md`, `RUNBOOK.md`, `RUST_DLC_EVALUATION.md`,
+  `SIGNET_ENV_SETUP.md`, `WP1_ENVIRONMENT.md`, and
+  `prototype/satd-oracle/RUNBOOK.md`) were never checked, so a
+  broken link in a runbook would have passed silently. It now
+  checks every repository markdown file (24 files, 118 relative
+  links, all resolving when this was added), excluding hidden
+  directories, `target/`, and `__pycache__/` so tool caches and
+  build output do not count. `tests/test_check_docs.py` pins the
+  coverage and the exclusions (2 new tests, 8 total). Honest
+  limit: existence only -- link anchors (`#fragment`) are still
+  stripped, not verified against the target's headings.
+
 ## 2026-12-17 — Post-v1.0 hardening: Rust test count enforced
 
 - The previous round left the Rust `prototype/satd-vault` count
