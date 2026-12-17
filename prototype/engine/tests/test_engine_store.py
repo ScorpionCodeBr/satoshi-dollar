@@ -316,7 +316,7 @@ class FailClosedLoadTest(StoreTestCase):
             "tampered generation, stale checksum": mutated(
                 lambda env: env.__setitem__("generation", 99)),
             "wrong version": mutated(
-                lambda env: env.__setitem__("version", 3)),
+                lambda env: env.__setitem__("version", 2)),  # pre-remediation format refuses
             "bool version": mutated(
                 lambda env: env.__setitem__("version", True)),
             "wrong format": mutated(

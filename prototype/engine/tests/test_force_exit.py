@@ -85,7 +85,7 @@ class RequestExecuteTest(unittest.TestCase):
         self.assertIn("oracle attestation", out["note"])
         self.assertEqual(ledger.satd_balance("alice"), 0)
         self.assertEqual(ledger.fund_balance(), 1_500)
-        self.assertEqual(ledger.satd_balance(FEE_SINK_ACCOUNT), 1_500)
+        self.assertEqual(ledger.fee_sink_balance(), 1_500)
         self.assertEqual(ledger.satd_supply(), 1_001_000)
         record = ledger.vault_record("vault-1")
         self.assertEqual(record["state"], "CLOSED")
@@ -315,8 +315,8 @@ class InteractionTest(unittest.TestCase):
         self.assertEqual(forced_out["net_claim_cents"],
                          redeem_out["net_claim_cents"])
         self.assertEqual(forced.fund_balance(), redeemed.fund_balance())
-        self.assertEqual(forced.satd_balance(FEE_SINK_ACCOUNT),
-                         redeemed.satd_balance(FEE_SINK_ACCOUNT))
+        self.assertEqual(forced.fee_sink_balance(),
+                         redeemed.fee_sink_balance())
         self.assertEqual(forced.satd_supply(), redeemed.satd_supply())
 
 

@@ -491,7 +491,7 @@ class TestTamperAndTierProof(AttestationFixture):
 
     def test_900_window_wrong_type_rejects_at_verify(self):
         verdict = self.verify(
-            {**self.stress_window, "attestation_type": "maturity"}
+            {**self.stress_window, "attestation_type": "default"}  # maturity is allowed since AUD-08
         )
         self.assertFalse(verdict.accepted)
         self.assertEqual(
@@ -556,8 +556,8 @@ class TestSignRefusals(AttestationFixture):
         self.assert_refused(twap_start=-3600, twap_end=0)
 
     def test_window_and_fallback_type_rules(self):
-        self.assert_refused(attestation_type="maturity",
-                            twap_window_seconds=900, twap_start=END - 900)
+        # maturity + 900s is accepted since the AUD-08 remediation
+        # (keeper policy tests); only default stays at 3600.
         self.assert_refused(attestation_type="default",
                             twap_window_seconds=900, twap_start=END - 900)
         self.assert_refused(tier="fallback",

@@ -3,22 +3,23 @@
 **Working name:** Satoshi Dollar
 **Token:** SATD — 1 SATD = US$ 1.00
 **Hedge-provider token:** BULL2 — a 2x long BTC position
-**Status:** Design v0.1 — not deployed, no code audited, no mainnet launch
+**Status:** Design + prototypes, audit remediation implemented with named gaps (2026-12-17) — not deployed, no code externally audited, no token, no mainnet launch. "v1.0" named the design documents and prototypes finished against their own stated scope; it never meant a deployable stablecoin, and the 2026-12-17 audits showed the fungible-dollar design did not yet close. See [AUDIT_REMEDIATION_2026-12-17.md](AUDIT_REMEDIATION_2026-12-17.md).
+**Remediation outcome (2026-12-17).** Where the body below and this paragraph disagree, this paragraph and [AUDIT_REMEDIATION_2026-12-17.md](AUDIT_REMEDIATION_2026-12-17.md) are newer. The 2-of-2 vault is superseded for any token third parties hold by the guarded vault ([prototype/remediation/GUARDED_VAULT.md](prototype/remediation/GUARDED_VAULT.md)): unspendable NUMS key, user + hedge provider + at least 5 of 7 guard keys, 603 adaptor-pre-signed outcomes including both tails, holder escrow, decrementing-timelock refunds — proved on Bitcoin Core regtest, with escrow proceeds as declared threshold custody. The oracle gains Round 0 price consensus, an authenticated entry price, no 4-of-7 tier, fail-closed sources, a 900-second stress window including maturity, and 180-second stress freshness (lag in the reference crash: 6.508% in the keeper model, 6.98% in the `simulate.py` model; both labelled in the record). The fee circuit is a pre-funded BTC stability buffer, free rolls, and 50/30/20 mint-redeem fee split; loss is pro-rata, BULL2 is single-cycle, and any holder can queue a block-clocked forced redemption in emulation. Measured rolls: 632 vB v1 sequential, 339 vB guarded (a floor until buffer outputs are wired). **Not one wired system yet**: buffer/HP escrow in the Rust CETs, v3 transport, subset coverage, v2 funding builder, bridge protocol, historical backtest, and fund custody are open, listed exactly in the record. Nothing is deployed, externally audited, or trustless.
 **Language:** American English. Portuguese version: [WHITEPAPER.pt-BR.md](WHITEPAPER.pt-BR.md).
 
 ## Abstract
 
-SATD is a dollar stablecoin backed 1:1 in value by bitcoin, with no bank, no custodian, no wrapped BTC, no centralized exchange, and no governance token with admin powers.
+SATD is a design for a dollar stablecoin backed 1:1 in value by bitcoin inside stated bounds, aiming at no bank, no custodian, no wrapped BTC, no centralized exchange, and no governance token with admin powers. Several of those aims are not yet properties: the insurance fund's key custody and a tradable BULL2 holder's enforceable claim are unresolved, and this abstract says so rather than borrowing the finished system's language.
 
 It combines three pieces that already exist separately:
 
-1. **DLC (Discreet Log Contract) on Bitcoin L1** — the BTC never leaves Bitcoin. It is locked in a Taproot 2-of-2 address (user + hedge provider). Only an oracle signature can release the correct split.
+1. **DLC (Discreet Log Contract) on Bitcoin L1** — the BTC never leaves Bitcoin. It is locked in a Taproot 2-of-2 address (user + hedge provider). A pre-signed CET needs an oracle attestation to release the correct split; as originally specified, however, the two parties together could also spend cooperatively through the Taproot key path — the collusion hole found in 2026-12-17. An unspendable internal key (script paths only) is a feasible close on Bitcoin today; the remediation record states what was actually implemented and proved.
 2. **A DLC hedge, not a perp on a CEX** — the hedge counterparty also locks BTC. If BTC falls, it pays the minter. If BTC rises, the minter pays it. Both sides are fully collateralized.
-3. **Issuance on a ZK rollup anchored to Bitcoin, with immutable contracts** — mint/redeem, peg arbitrage, and liquidation are permissionless code. No admin key, no upgrade proxy, no pause controlled by a company. A censored user can force-exit to L1 via a BitVM2 proof.
+3. **Issuance on a ZK rollup anchored to Bitcoin, with immutable contracts** — mint/redeem, peg arbitrage, and liquidation are permissionless code. No admin key, no upgrade proxy, no pause controlled by a company. Forced exit under censorship is a requirement, not a demonstrated feature: the emulation covers only the original vault user, after a 7-day attested-clock window, with no L1 release by itself. A holder-accessible, L1-block-anchored queue is the named feasible path, still to be demonstrated.
 
-The residual trust is explicit and minimal: a 5-of-7 threshold oracle set, and correctness of the DLC / ZK / BitVM code. There is no single custodian, bridge federation, or exchange that can steal or freeze the collateral.
+The residual trust is explicit and minimal: a 5-of-7 threshold oracle set, and correctness of the DLC / ZK / BitVM code. There is no single bridge federation or exchange in the vault path; whether anyone can steal or freeze value depends on the unresolved pieces named below (key-path collusion, fund keys, holder claim), not on this sentence.
 
-100% trustless in the mathematical sense does not exist for a dollar peg, because the dollar price is external data. SATD is trust-minimized: it only breaks if a majority of independent oracles collude on the same price, or if there is a critical bug in audited code.
+100% trustless in the mathematical sense does not exist for a dollar peg, because the dollar price is external data. SATD is trust-minimized by intent, and the honest list of ways it can break is longer than collusion and bugs — most entries need no attacker at all: oracle collusion; oracle failure or non-convergence (how seven oracles agree on identical price bytes, and how many designated signers may be offline); the two DLC parties spending collateral cooperatively through the Taproot key path after mint; a fungible token whose holder has no enforceable claim on a fixed-address CET, and settlement that does not extinguish the token; TWAP lag in a fast move; gap moves outside the DLC range, where the original grid had no L1 exit; hedge-provider walk-away in a deep bear market; insurance-fund exhaustion and its still-unspecified key custody; fee-market congestion against pre-signed transactions; rollup sequencer censorship without a demonstrated holder exit; unaudited-code bugs (no code here is externally audited, so "audited code" names nothing that exists); and, on a decades horizon, a cryptographically relevant quantum computer (§10.1). The 2026-12-17 audit remediation record ([AUDIT_REMEDIATION_2026-12-17.md](AUDIT_REMEDIATION_2026-12-17.md)) classifies each of these as proven, feasible and implemented in simulation/regtest, plausible conjecture, or impossible today. Nothing in this paper should be read as a promise that 1 SATD will equal US$ 1.00 outside the bounds its own math states.
 
 ---
 
@@ -37,10 +38,10 @@ SATD removes the bridge, the custodian, and the CEX. The BTC stays on L1, the he
 ## 2. Design principles
 
 1. **BTC never leaves L1.** No wBTC, tBTC, rBTC, or any wrapped token in the core path.
-2. **No single party can move collateral alone.** Every payout needs the oracle attestation.
+2. **No single party can move collateral alone.** Every *pre-signed* payout needs the oracle attestation; the two parties together are the exception the original text missed (cooperative key path), and removing that path is a remediation item, not an assumption.
 3. **Both sides of the hedge are fully collateralized.** No credit, no undercollateralized counterparty.
-4. **No governance.** Parameters are fixed at deployment. No token vote can change collateral rules, mint a bailout, or freeze redemptions.
-5. **Redemption is always open.** Mint can pause if there is no hedge liquidity. Redeem never pauses, except for a short automatic circuit breaker after an extreme oracle move.
+4. **No governance — as a goal with a named contradiction.** Parameters are meant to be fixed at deployment, with no token vote able to change collateral rules, mint a bailout, or freeze redemptions. But supply caps that rise after audits and clean history, pauses pending a post-mortem, and oracle rotation are human judgments; either their advance conditions become autonomous on-chain-verifiable code (feasible, not implemented) or a limited, timelocked safety power is declared. Claiming both plain immutability and judged progression is false, and this paper no longer does.
+5. **Redemption is never paused by the circuit breaker.** The breaker pauses *minting* only, for 1 hour, while settlements and redemptions stay open under the raised threshold (§5.2; spec §5.4; the keeper and engine code implement exactly this). Mint can also pause if there is no hedge liquidity. An earlier wording here and in spec invariant I5 said the opposite; it was wrong and is corrected. Honest bound: "never paused" is a protocol rule, not a liveness guarantee — oracle failure, fee congestion, or sequencer censorship can still delay an exit in practice.
 6. **Failure is transparent and pro-rata.** If the insurance fund is exhausted in a gap crash, holders share the haircut proportionally. No hidden bailout, no promise of full backing beyond the math in this paper.
 
 ## 3. Architecture — three layers
@@ -71,7 +72,7 @@ and proving it on L1 — the rollup never holds user BTC)
 
 The rollup holds **no BTC**. It only holds accounting: who minted how much SATD against which DLC vault. The BTC is on L1 in the DLC.
 
-If the rollup sequencer censors a user, the user submits a forced-exit transaction on L1 with a BitVM2 / ZK proof of their DLC ownership. The exit window is 7 days. This is the same trust model as a ZK rollup on Ethereum, anchored to Bitcoin security instead.
+If the rollup sequencer censors a user, the design *requires* a forced-exit path on L1 with a BitVM2 / ZK proof. What exists today is emulation: only the original vault user, executable after (not within) a 7-day window on an attested clock, releasing no L1 BTC by itself, and nothing for a secondary holder. The feasible path is a public forced-redeem queue anchored to L1 block height with proof of balance inclusion; until demonstrated on a real rollup testnet it is a plausible conjecture, and censorship resistance must not be claimed.
 
 If the rollup code has a bug, the L1 DLC still cannot be stolen by the rollup operator alone — a payout still needs the oracle signature and the DLC script conditions.
 
@@ -134,7 +135,7 @@ The DLC payoff is defined only inside `[0.5 * P0, 2.0 * P0]`. Outside that range
 
 Example: at US$ 30,000 (-66.7%), total locked is worth only US$ 6,667, even if the HP gets zero. The user would be short US$ 3,333.
 
-The two sides outside the range are not symmetric, and only one has a designed exit. Below the floor, a `default` attestation authorizes the insurance-fund draw and the remaining pro-rata haircut (§8; spec §7). Above the cap there is no settlement CET and no default path: an attestation there is invalid (spec I3), so a vault whose TWAP gaps past 2.0x before a roll executes cannot settle at the peg at all — its only exit is the timelocked joint refund at maturity + 7 days, which returns each side its own lock and therefore does not honor the dollar split. That is an honest open design limit, not a solved case. `simulate.py` now refuses to extrapolate either side: `settle()` and the attested price in `settle_at_attested()` raise outside `[0.5 * P0, 2.0 * P0]` (boundaries inclusive), instead of paying the HP negative BTC below the floor or a never-signed CET above the cap.
+In the v0.1 vault the two sides outside the range are not symmetric: below the floor a `default` attestation authorizes the insurance-fund draw and the remaining pro-rata haircut (§8; spec §7), while above the cap there is no settlement CET and no default path — an attestation there is invalid (spec I3), leaving only the timelocked joint refund at maturity + 7 days, which returns each side its own lock and does not honor the dollar split. The 2026-12-17 guarded vault closes the tails with its own pre-signed outcomes, tails included (see [AUDIT_REMEDIATION_2026-12-17.md](AUDIT_REMEDIATION_2026-12-17.md) and [prototype/remediation/GUARDED_VAULT.md](prototype/remediation/GUARDED_VAULT.md)); it is not yet wired into one system. Either way, `simulate.py` must not extrapolate the v0.1 formula: `settle()` and the attested price in `settle_at_attested()` raise outside `[0.5 * P0, 2.0 * P0]` (boundaries inclusive), instead of paying the HP negative BTC below the floor or a never-signed CET above the cap.
 
 That is why there is an early roll at ±30% and an insurance fund (§6, §8). In a slow move the vault rolls long before the floor or cap is reached, resetting `P0` to the current price. In a sustained *fast* crash that is not true: the hourly roll check reads the 1-hour TWAP, which lags the spot price so far that the floor is reached before the TWAP trigger can fire — quantified in §6.2 (roll-trigger lag). The roll still fires at the next hourly check, settled at the TWAP; the user is paid at the TWAP while the BTC is worth the lower spot price, so the loss is staleness (§5.3), not a fund shortfall.
 
@@ -183,9 +184,9 @@ Two consequences, stated plainly:
 1. **Even the spec's own freshness bound costs money.** An attestation may be signed up to 10 minutes after its TWAP window ends (spec §5.3). In a -30%/h crash that maximum allowed staleness adds 4.12 points of user loss (17.65% → 21.76%).
 2. **The insurance fund does not cover staleness.** The fund pays only when the vault total, measured at the settlement (attested) price, is worth less than the SATD minted (§8). At an attested $76,500 the vault total is worth $17,000 against $10,000 minted, so the fund's trigger never fires — the user's $4,235.29 loss at a true $44,100 is a staleness loss, not a gap loss. The worst case is the §5.2 fallback path: no 5-of-7 attestation within 24 hours, then a 48-hour timelock, means settlement can be stuck for 72 hours while the price keeps moving; a further -30% in that window costs the user 42.35%.
 
-### 5.4 Staleness mitigations — quantified, not decided
+### 5.4 Staleness mitigations — quantified; (a) decided 2026-12-15
 
-The three candidates from spec §11.6, modeled on the same -30% crash hour ($90,000 → $63,000, linear). Baseline (1-hour TWAP, instant settlement): the user loses 17.65%. None of these is decided in v0.1 — the rule stays the 1-hour TWAP, and this section is the evidence the Phase 2 decision will be made from.
+The three candidates from spec §11.6, modeled on the same -30% crash hour ($90,000 → $63,000, linear). Baseline (1-hour TWAP, instant settlement): the user loses 17.65%. Candidate (a) was decided on 2026-12-15 (DECISIONS.md §3) for Phase 2 settlement and roll-check attestations; Phase 1 keeps the plain 1-hour TWAP. The 2026-12-17 audits add that the literal decision left *maturity* attestations on the 1-hour window and that a 9.83% residual loss at maximum freshness delay remains — see the remediation record for what was changed. This section is the evidence that decision was made from.
 
 **(a) 15-minute TWAP when the 1-hour move exceeds 20%.** The attested price is the TWAP of the last 15 minutes of the hour — the midpoint of $69,750 and $63,000, i.e. $66,375 for the -30% hour. The trigger is strict: a move of exactly -20% does *not* fire it.
 
@@ -215,7 +216,6 @@ With the maximum 10-minute freshness delay the same ranking holds: baseline 21.7
 
 All numbers verified by `simulate.py` (`twap_window`, `short_twap_user_frac`, `short_twap_applies`, `spot_trigger_move`, `spot_distortion_user_frac`, `reattest_user_frac`, `settle_at_attested`) and covered by 13 tests in `tests/test_simulate.py` (plus the 9 staleness tests of §5.3).
 
-All numbers verified by `simulate.py` (`twap_of_linear_move`, `settle_at_attested`, `twap_lag_user_frac`) and covered by 9 tests in `tests/test_simulate.py`.
 
 ### 5.5 CET quantization — a second, much smaller rounding
 
@@ -253,7 +253,7 @@ Two consequences, stated plainly:
 1. **The "20%" in the headline is the hour-over-hour reading.** Under the within-window reading the breaker is a ±40%/h device, and the -30%/h crash hour — this paper's central stress case — never triggers it.
 2. **Firing changes nothing about the settlement.** It pauses minting for an hour and raises the threshold to 6-of-7; the user still settles at the TWAP and still loses the staleness amount. The breaker protects future minters, not the vault being settled.
 
-The rule is unchanged in v0.1 — this section is the evidence that the spec must pin which reading the breaker implements (spec §5.4).
+The reading was pinned on 2026-12-15 (DECISIONS.md §3): hour-over-hour (b) for the circuit breaker, while the within-hour move is the separate trigger that shortens the TWAP window in §5.4. Two different 20% comparisons, and they must never share one symbol. Phase 1 keeps the plain 1-hour TWAP.
 
 All numbers verified by `simulate.py` (`breaker_twap_move_within_window`, `breaker_spot_move_needed`, `breaker_fires_within_window`, `hour_over_hour_twap_move`, `breaker_fires_hour_over_hour`) and covered by 8 tests in `tests/test_simulate.py` (`TestCircuitBreakerLag`).
 
@@ -265,18 +265,18 @@ Each oracle takes the median of the four spot sources and discards any source mo
 |---|---|---|---|---|
 | 1 of 4 | +5% | $90,000 | 0.00% | pushed source discarded |
 | 2 of 4 | +2% | $90,900 | +1.00% | nothing discarded (0.99% from median) |
-| 2 of 4 | +5% | $92,250 | +2.50% | set emptied — fallback to unfiltered median |
+| 2 of 4 | +5% | **no price** | — | fewer than three agree, fail closed (old fallback: $92,250) |
 | 3 of 4 | +2% | $91,800 | +2.00% | honest source discarded instead |
 | 3 of 4 | +5% | $94,500 | +5.00% | honest source discarded instead |
 
-Why one bad source cannot move the median: with four sources the median is the mean of the middle two, and a single pushed source is an extreme, never one of the middle two — whatever the size of the push. The same holds with three sources (one missing): the median is the middle value. Two bad sources can drag the attested price by up to 1.00% without tripping the discard — at exactly +2% they sit 0.99% from the moved median and survive. The boundary is not symmetric: two sources pushed -2% put the median at $89,100, where the same $900 gap is 1.01% of the lower median, so the discard empties the set and the fallback attests the unfiltered $89,100. Three bad sources own the median outright: the drag is the full push, and the discard fires on the honest source instead.
+Why one bad source cannot move the median: with four sources the median is the mean of the middle two, and a single pushed source is an extreme, never one of the middle two — whatever the size of the push. With three sources present a large push leaves two survivors and the fail-closed rule refuses. Two bad sources can drag the attested price by up to 1.00% without tripping the discard — at exactly +2% they sit 0.99% from the moved median and survive. The boundary is not symmetric: two sources pushed -2% put the median at $89,100, where the same $900 gap is 1.01% of the lower median, so fewer than three venues agree and there is no price (the old fallback attested $89,100). Three bad sources own the median outright: the drag is the full push, and the discard fires on the honest source instead.
 
 Two more cases, from the same rule:
 
-- **Frozen source in a crash.** True price $63,000, one source frozen at $90,000: attested $63,000, 0.00% drag — the median ignores it. Two frozen sources: a 2-2 split, the median ($76,500) sits between the clusters, every source is 17.65% from it, the discard empties the set and the fallback attests $76,500 — 21.43% above the true price, the same magnitude as the TWAP lag itself.
-- **Honest spread amplifies a small push.** Honest sources $89,000 / $90,000 / $91,000, middle source pushed +0.56%: attested drag +0.84% — the discard removes the honest $89,000 source (1.66% from the median) and the median of the survivors sits higher than the push. A bigger push is capped at the gap to the next honest source (+2.22% in, +1.11% attested).
+- **Frozen source in a crash.** True price $63,000, one source frozen at $90,000: attested $63,000, 0.00% drag — the median ignores it. Two frozen sources: a 2-2 split, the median ($76,500) sits between the clusters, every source is 17.65% from it, and since 2026-12-17 that round produces **no price** (the old fallback attested $76,500, 21.43% above the true price).
+- **Honest spread, small push.** $89,000 / $90,000 / $91,000, middle pushed +0.56%: the old rule attested +0.84% from two survivors; two survivors is now no price.
 
-Headline: the price feed tolerates a minority of bad sources, not a majority — the same shape as the 5-of-7 oracle trust assumption. One bad source is free; two cost up to 1.00% (or the fallback, past the boundary); three cost whatever they claim. And the discard rule as written has an undefined corner — when it empties the set — which the Phase 1 oracle service must define and log (spec §5.2), not silently assume.
+Headline: the price feed tolerates a minority of bad sources, not a majority — the same shape as the 5-of-7 oracle trust assumption. One bad source is free; two cost up to 1.00% (or no price, past the boundary); three cost whatever they claim. The empty-set corner is defined since 2026-12-17: fail closed, identically in the oracle and the simulation, at a stated liveness cost (three venues present, one outlier: no price).
 
 All numbers verified by `simulate.py` (`median_price`, `attested_median`, `source_drag_frac`) and covered by 12 tests in `tests/test_simulate.py` (`TestMedianRobustness`).
 
@@ -361,13 +361,13 @@ The §7.4 table is only true under reading (a). Under (c) the 30-day cost is 2.9
 
 Who pays is equally undecided, and the two natural payers bound the damage. If the **user** pays, the fee compounds off the user's balance (`M * (1 - f)^N`). If the **HP** pays, it comes straight off the HP's expected return in §7.5 and moves the walk-away threshold up: at 80% volatility the drift below which a rational HP walks away moves from **−33.5%/yr** (free rolls) to **−30.9%** under (b) and **−28.3%** under (c). Either way the cost is real — the only question is whose balance sheet it lands on.
 
-The same fees that bleed the holder build the insurance fund, because the fund takes 50% of mint/redeem fees. At zero churn the fund grows 0.60% of supply a year under (a) — 17.50 years to the 10.5% target — but 3.21%/yr under (b) (3.27 years) and 5.81%/yr under (c) (1.81 years). The trade-off is one number, not two: charging roll fees buys a funded insurance fund in under a year and charges the holder up to 13.43% a year for it; free rolls keep holding cheap and leave the fund dependent on the seed (§8.1).
+The same fees that bleed the holder build the insurance fund, because the fund takes 50% of mint/redeem fees. At zero churn the fund grows 0.60% of supply a year under (a) — 17.50 years to the 10.5% target — but 3.21%/yr under (b) (3.27 years) and 5.81%/yr under (c) (1.81 years). The trade-off is one number, not two: charging roll fees buys a funded insurance fund in under two years (1.81 years under (c), not under one — an earlier sentence here carried over the old 5% target's arithmetic) and charges the holder up to 13.43% a year for it; free rolls keep holding cheap and leave the fund dependent on the seed (§8.1).
 
-On top of the protocol fees, every roll touches L1 twice — one CET broadcast settles the old vault, one funding transaction opens the new one — about 370 vB per roll at the WP2 budgeting estimates (a 2-input P2TR funding tx ~170 vB, a 1-input 2-output CET ~200 vB; real sizes come from WP2/WP5). At 20 sats/vB that is US$ 6.66 per roll, US$ 347.27 a year on a US$ 10,000 vault — 3.47% of notional a year, more than the 3% stability fee. At 5 sats/vB it is 0.87%/yr; at 100 sats/vB it is 17.36%/yr. The roll cadence, not the fee schedule, is the binding cost driver — and the §9 parameter table's rationale for the 7-day cycle ("long enough to limit fees") holds only under reading (a).
+On top of the protocol fees, rolls touch L1. Measured, not budgeted (2026-12-17): the v1 sequential roll actually executed on Signet is **632 vB** (212 vB CET + two 210 vB funding transactions; base 518 vB) — the old ~370 vB WP2 estimate missed a funding transaction — and the guarded v2 single-transaction roll is **339 vB** in regtest, a floor until the stability-buffer outputs are wired. At 20 sats/vB and $90,000 that is $11.38 vs $6.10 per roll, 5.93% vs 3.18% of a $10,000 vault a year; minimum economic vaults at a 0.50%/yr budget are $118,636 and $63,635. ~275 vB for a cooperative v1 shape remains a conjecture. The roll cadence, not the fee schedule, is the binding cost driver.
 
-Phase 2 must pick a reading and a payer together, and state both in the token terms: a holder cannot price SATD until the roll fee is priced, and an HP cannot price the hedge until it knows whether it pays it. This section does not pick either — it prices all three, so the decision is made from numbers.
+Decided 2026-12-17: protocol rolls are fee-free (reading (a)); the charged readings above are counterfactuals kept because they price the decision. Who pays the L1 fee must still be stated in the vault terms — an HP cannot price the hedge until it knows whether it pays it.
 
-Run `python3 simulate.py` to reproduce this section, or `python3 -m unittest discover -s tests -v` for the full test suite (119 tests).
+Run `python3 simulate.py` to reproduce this section, or `python3 -m unittest discover -s tests -v` for the full test suite.
 
 ## 7. Mint, redeem, peg, and fees
 
@@ -423,7 +423,7 @@ Monte Carlo means agree with the closed forms within 0.4 points (HP mean ex-fee 
 
 **Finding 4 — path risk: the HP needs deep pockets.** The mean is flattering; the path is brutal. Even in a flat year, **34.9%** of HPs at some point lose more than their entire initial US$ 10,000 (cumulative P&L below −US$ 10,000), the 10th percentile year is **−136.4%**, and gross top-ups average **430% of initial capital** (US$ 43,000 on a US$ 10,000 vault) over 52 rolls. The typical HP must have about **US$ 6,600 of spare capital** (median peak extra capital) beyond its initial lock ready to inject at the worst point of the year — US$ 8,600 on average. A small HP with exactly US$ 10,000 and no reserve gets stopped out by the path, not by the expectation. HP recruitment is therefore a *capital* problem, not a fee problem: the design needs HPs with reserves, or a BULL2 market that spreads the position across many holders (decided 2026-12-15: BULL2 tradable, §13).
 
-Run `python3 simulate.py` to reproduce this table, or `python3 -m unittest discover -s tests -v` for the full test suite (119 tests).
+Run `python3 simulate.py` to reproduce this table, or `python3 -m unittest discover -s tests -v` for the full test suite.
 
 ## 8. Insurance fund
 
@@ -464,7 +464,7 @@ A draw is equally slow to refill. After a US$ 200,000 draw (fund US$ 1,050,000 �
 
 Design consequence: **the fund must be seeded to its 10.5% target before the supply cap rises above US$ 100,000** (see §12, Phase 3). Launching at the US$ 100,000 cap with an empty fund would leave the first holders with no gap-crash buffer for years. Seeding can come from the launch allocation (e.g. the founding hedge providers post the first 10.5% as part of their collateral) or from holding the cap at US$ 100,000 until fee income builds the fund — the mechanism is a Phase 3 decision, but the requirement is in the design now: no cap raise without a full fund.
 
-Run `python3 simulate.py` to reproduce this table, or `python3 -m unittest discover -s tests -v` for the full test suite (119 tests).
+Run `python3 simulate.py` to reproduce this table, or `python3 -m unittest discover -s tests -v` for the full test suite.
 
 ## 9. Parameters (v0.1)
 
@@ -477,31 +477,35 @@ Run `python3 simulate.py` to reproduce this table, or `python3 -m unittest disco
 | Oracle threshold | 5-of-7 FROST, 6-of-7 in stress | No single oracle can lie; stress needs a supermajority |
 | Oracle TWAP | 1 hour | Kills single-spike manipulation |
 | Attestation freshness | TWAP window ends ≤10 min before signing | Bounds staleness; even the max costs +4.12 points of user loss in a -30%/h crash (§5.3) |
-| Circuit breaker | >20% in 1h (TWAP) | Reads the TWAP: the within-window reading needs a ±40% spot move in the hour, the hour-over-hour reading needs ±20% — the spec must pin which (§5.6) |
+| Circuit breaker | >20% in 1h (TWAP) | Reads the TWAP: the within-window reading needs a ±40% spot move in the hour, the hour-over-hour reading needs ±20% — pinned 2026-12-15: hour-over-hour for the breaker, within-hour only to shorten the TWAP (§5.6, DECISIONS.md §3) |
 | Oracle price source | Median of 4, discard >1% from median | 1 bad source: 0.00% drag; 2: up to 1.00%; 3: the full push; a 2-2 split empties the discard set (§5.7) |
 | Mint / redeem fee | 0.10% each | Pays insurance fund + HP |
 | Stability fee | 1–8% APY, default 3% | Algorithmic by HP liquidity — but §7.5 shows the band barely moves HP participation: it is unneeded in flat-to-up years and insufficient in a deep bear |
 | HP walk-away threshold | ≈ −34% BTC log drift/yr at 3% fee (−36% at 8%) | Below it a rational HP keeps the US$ 4,000 payout at a −30% roll instead of injecting US$ 6,000 (§7.5) |
 | Insurance target | 10.5% of supply (BTC at entry price) | Covers a gap crash to US$ 42,755 (-52.5%) from entry; a 5% BTC fund would break even only at US$ 43,902 and leave a 2.63% haircut at US$ 42,750 |
 | Insurance fund seeding | 10.5% of supply before cap rises above US$ 100k | Fee income alone takes 5.8–17.5 years to build the fund (see §8.1) |
-| Forced-exit window | 7 days | L2 censorship escape to L1 |
-| Supply caps (phased) | US$ 100k → US$ 1M → US$ 10M | See roadmap; caps are in immutable code per phase |
+| Forced-exit window | 7 days (requirement) | Emulated for the vault user only, after the window, attested clock; holder-accessible L1-anchored exit not demonstrated |
+| Supply caps (phased) | US$ 100k → US$ 1M → US$ 10M | Contradicts plain immutability unless advance conditions are autonomous on-chain code; feasible, not implemented (§2.4) |
 
 ## 10. Risks
 
 | Risk | Likelihood | Mitigation |
 |---|---|---|
 | 5-of-7 oracle collusion | Low, but the core residual risk | Independent oracles, public keys/feeds, 6-of-7 in stress, dispute pause |
-| Oracle attestation stale / TWAP lag in a fast move | Medium | Quantified in §5.3–§5.4: -30% in 1h costs the user 17.65% even with instant settlement; a 72h fallback delay with a further -30% costs 42.35%. The insurance fund does not cover staleness. Mitigation candidates quantified in §5.4 — (a) 15-min TWAP cuts the loss to 5.08%, (b) window-end spot to 0.00% if the spot is honest, (c) re-attestation only helps if the move reverts — open for Phase 2 (spec §11.6). Roll-trigger lag (§6.2): in a sustained fast crash the TWAP roll fires only after spot passes the 0.50× floor (spot 0.40× at the trigger, any rate); slow crashes roll in time. Candidate (b) would fire first (0.61 h into a -30%/h crash vs the floor at 1.67 h) — evidence for Phase 2, not decided. Circuit-breaker reading (§5.6): under the within-window reading a -30%/h crash never fires the breaker, so minting does not pause and settlement stays 5-of-7. |
-| Oracle source split (2-2) / median discard empties | Low | Median + 1% discard empties the set when the sample splits 2-2 more than 2% apart; the fallback attests the unfiltered median (+21.43% in the two-frozen-sources crash case, §5.7). The Phase 1 oracle service must define and log the fallback (spec §5.2). |
+| Oracle attestation stale / TWAP lag in a fast move | Medium | Quantified in §5.3–§5.4: -30% in 1h costs the user 17.65% even with instant settlement; a 72h fallback delay with a further -30% costs 42.35%. The insurance fund does not cover staleness. Mitigation candidates quantified in §5.4 — (a) 15-min TWAP cuts the loss to 5.08%, (b) window-end spot to 0.00% if the spot is honest, (c) re-attestation only helps if the move reverts — (a) decided 2026-12-15 for Phase 2 (DECISIONS.md §3), maturity and residual lag under 2026-12-17 remediation. Roll-trigger lag (§6.2): in a sustained fast crash the TWAP roll fires only after spot passes the 0.50× floor (spot 0.40× at the trigger, any rate); slow crashes roll in time. Candidate (b) would fire first (0.61 h into a -30%/h crash vs the floor at 1.67 h) — evidence for Phase 2, not decided. Circuit-breaker reading (§5.6): under the within-window reading a -30%/h crash never fires the breaker, so minting does not pause and settlement stays 5-of-7. |
+| Oracle source split (2-2) / median discard empties | Low | Median + 1% discard empties the set when the sample splits 2-2 more than 2% apart; since 2026-12-17 that is no price, fail closed (the old fallback attested +21.43% in the two-frozen-sources crash case, §5.7); the residual risk is liveness, not a contested settlement. |
 | Flash crash >50% in <1h, before roll | Low | ±30% early roll, 1h TWAP, 10.5% insurance fund, pro-rata haircut as last resort |
 | HP liquidity dries up (no one wants 2x long in a bear market) | Medium | Quantified in §7.5: the 1–8% fee band is nearly irrelevant — the break-even fee is negative in flat-to-up years (HP beats holding at zero fee) but +18.9% APY in a −50% drift year, above the 8% cap. HPs walk away below about −34% log drift/yr (−36% at the 8% cap). The real fallback is the design's: vault settles, user made whole, mint pauses, redeem stays open |
 | HP cannot top up at a roll in a sustained downtrend | Medium | Roll fails closed: vault settles, user redeemable immediately; mint pauses until a funded HP posts collateral (§6.4). Each -30% leg costs the HP US$ 6,000 per US$ 10,000 vault, uncapped |
 | Insurance fund starts empty at launch | Medium | Fund seeded to its 10.5% target before the cap rises above US$ 100,000 (§8.1); fee income alone needs 5.8–17.5 years |
 | DLC / Taproot implementation bug | Medium | Rust DLC library, 2 independent audits, formal verification of payout math, bug bounty, phased caps |
-| ZK rollup / BitVM2 bug or sequencer censorship | Medium | Forced exit to L1 in 7 days; rollup holds no BTC; DLC still needs oracle signature |
+| ZK rollup / BitVM2 bug or sequencer censorship | Medium | Forced exit is a requirement, not demonstrated for holders (see §3.1); rollup holds no BTC; a CET still needs an oracle attestation |
 | SATD depegs on secondary markets if redeem is slow | Low | Redeem is on-chain and permissionless; arbitrage in §7.3; redeem fee is only 0.10% |
 | Regulatory | Uncertain | No fiat, no bank, no issuer holding user funds; mint/redeem is a smart-contract interaction. Legal review needed per jurisdiction before any public launch. This paper is not legal advice. |
+
+### 10.1 Post-quantum risk — honest and short
+
+A cryptographically relevant quantum computer (CRQC) running Shor's algorithm breaks Schnorr/Taproot, FROST, and classical ZK proofs. SATD's vaults expose a Taproot key on L1, so a CRQC would threaten the backing itself, exactly as it threatens every exposed Bitcoin key — SATD is not special here, and pretending otherwise in either direction would be theater. Classification: **impossible to fix inside this project today** (no post-quantum signature scheme is active on Bitcoin; a migration depends on a future Bitcoin soft fork and on post-quantum proof systems maturing). Feasible mitigations that only shrink exposure, and must not be sold as a fix: short vault lifetimes with fresh keys per roll (each vault key lives about 7 days, though the funds roll into a new exposed key), and keeping the design's key and proof choices replaceable at the spec level so a future fork can be adopted. If a credible CRQC timeline ever becomes shorter than a vault cycle plus an orderly wind-down, the correct response is to stop minting and wind down, not to patch around Shor.
 
 ## 11. Comparison
 
@@ -517,7 +521,8 @@ Run `python3 simulate.py` to reproduce this table, or `python3 -m unittest disco
 
 ## 12. Roadmap (proposed)
 
-- **Phase 0 — Spec + simulation (now):** this whitepaper + `simulate.py`. No funds, no testnet.
+- **Phase 0 — Spec + simulation (done):** this whitepaper + `simulate.py`.
+- **Audit remediation (2026-12-17, current):** two independent audit passes found that the fungible-dollar design did not yet close; remediation and its evidence-bounded classification live in [AUDIT_REMEDIATION_2026-12-17.md](AUDIT_REMEDIATION_2026-12-17.md). No deployment follows from it automatically.
 - **Phase 1 — DLC prototype on Signet:** single-oracle DLC, manual roll, 1 vault, no real value. Prove the payout math on Bitcoin testnet. Interfaces are pinned in [DLC_ORACLE_SPEC.md](DLC_ORACLE_SPEC.md) (vault terms, CETs, oracle attestation format, rollup engine, Phase 1 subset in §10); the build sequence is in [PHASE1_PLAN.md](PHASE1_PLAN.md) (work packages WP1–WP7, acceptance tests, exit criteria).
 - **Phase 2 — Threshold oracle + rollup testnet:** 5-of-7 FROST oracle, auto-roll, mint/redeem on a ZK rollup testnet. Oracle staleness rule decided from the §5.4 quantified options. HP fee calibration decided from §7.5: the 1–8% band does not hold HPs in a deep bear, so Phase 2 decides whether to widen the band, recruit reserve-backed HPs, or accept mint pauses in bear years (BULL2 tradability decided 2026-12-15: tradable from Phase 2 deployment, DECISIONS.md §2). Public testnet, bug bounty.
 - **Phase 3 — Audit + guarded mainnet:** 2 independent audits + formal verification of the payout formula. Supply cap US$ 100,000 in immutable code. Real BTC, real users, limited. The insurance fund is seeded to its 10.5% target before the cap rises above US$ 100,000 (§8.1).

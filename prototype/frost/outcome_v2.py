@@ -64,13 +64,12 @@ Grid math mirrors Phase 1 exactly: ``price_bps = 5000 + 50*m``,
 grid price ``(P0 * price_bps + 5000) // 10000`` (round-half-up),
 nearest step by ``oracle.nearest_cet_step``'s integer formula,
 including strict rejection one cent past either grid end. That
-formula rounds twice (price to bps, then bps to step), so the
-effective step boundary sits up to 0.5 bp of ``P0`` below the price
-midpoint between steps -- mirrored exactly, because the outcome
-step must match the CET the vault and ledger select
-(``satd-vault::cet::cet_for_price`` uses the same formula); removing
-the bias is a coordinated Phase 1 + Rust change, not an
-outcome-layer divergence. The tests cross-check this module's grid
+formula used to round twice (price to bps, then bps to step), so
+every boundary sat up to 0.5 bp of ``P0`` below the midpoint.
+Remediated 2026-12-17 (AUD-12) by direct selection in cents in both
+Python copies at once; the Rust vault must land the identical rule
+in the same release, because the outcome step must match the CET
+the vault and ledger select. The tests cross-check this module's grid
 functions against the Phase 1 oracle module.
 
 Burn rules (two distinct burns, do not conflate them):
@@ -431,25 +430,29 @@ def cet_grid_price_cents(p0_cents: int, step: int) -> int:
 def nearest_cet_step(price_cents: int, p0_cents: int) -> int | None:
     """Nearest CET step for ``price_cents``, or None outside the grid.
 
-    Identical integer formula to Phase 1 ``oracle.nearest_cet_step``
-    (and ``satd-vault::cet::cet_for_price``): prices one cent past
-    either grid end have no CET even though they would round to the
-    boundary step. The double rounding (price to bps, bps to step)
-    puts the effective boundary up to 0.5 bp of ``P0`` below the
-    price midpoint between steps; see the module docstring.
+    Direct selection in integer cents (AUD-12), identical to Phase 1
+    ``oracle.nearest_cet_step`` and the Rust ``cet::nearest_step``:
+    k minimises ``|price*10000 - P0*(5000+50k)|`` exactly, midpoint
+    ties to the even k, prices one cent past either
+    grid end have no CET.  The old double rounding (price to bps,
+    bps to step) put every boundary up to 0.5 bp of ``P0`` below the
+    midpoint; it is gone from both Python copies in the same change,
+    and the Rust vault must land the same rule before any grid built
+    by one side is settled by the other.
     """
     if not _is_int(p0_cents) or p0_cents <= 0:
         raise OutcomeV2Error("p0_cents must be a positive integer (USD cents).")
     if not _is_int(price_cents):
         raise OutcomeV2Error("price_cents must be an integer (USD cents).")
-    floor = cet_grid_price_cents(p0_cents, 0)
-    cap = cet_grid_price_cents(p0_cents, CET_COUNT - 1)
-    if price_cents < floor or price_cents > cap:
+    grid = [cet_grid_price_cents(p0_cents, k) for k in range(CET_COUNT)]
+    if price_cents < grid[0] or price_cents > grid[-1]:
         return None
-    bps = (price_cents * 10000 + p0_cents // 2) // p0_cents
-    step = ((bps - RANGE_MIN_BPS) + CET_STEP_BPS // 2) // CET_STEP_BPS
-    return min(step, CET_COUNT - 1)
-
+    distances = [abs(price_cents * 10000 - p0_cents * (5000 + 50 * k))
+                 for k in range(CET_COUNT)]
+    best = min(distances)
+    minimisers = [k for k, d in enumerate(distances) if d == best]
+    even = [k for k in minimisers if k % 2 == 0]
+    return even[0] if even else minimisers[0]
 
 def outcome_message_v2(
     *, oracle_set_id: bytes, tier: str, vault_id: bytes,

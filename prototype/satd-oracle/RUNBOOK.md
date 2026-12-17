@@ -151,7 +151,7 @@ prices):
 
 ```sh
 cd prototype/satd-oracle
-python3 -m unittest discover -s tests          # 25 tests, all pass
+python3 -m unittest discover -s tests          # must pass; counts live in the root README table
 python3 attest.py keygen                        # once; key stays outside the repo
 python3 attest.py bootstrap --minutes 60        # or run `sample` once a minute
 python3 attest.py attest --vault-id <hex> --p0-cents <cents>

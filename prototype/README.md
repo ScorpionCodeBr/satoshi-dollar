@@ -26,12 +26,12 @@ prototype/
     satd.py                  # propose / fund / activate / settle / roll / redeem / status
     ledger.py                # spec section 2 state machine + fee/fund accounting
     vault_address.py         # MuSig2/Taproot funding + payout address derivation (WP4/WP5 binding)
-    tests/test_cli.py        # 174 tests
+    tests/test_cli.py        # counts: README table
   satd-oracle/               # WP3: single-oracle attestation service (Python)
     bip340.py                # pure-Python BIP340 Schnorr sign/verify
     oracle.py                # fetchers, median/discard, TWAP, price + outcome attestation, breaker
     attest.py                # CLI: keygen, sample, bootstrap, attest, verify, announce, attest-outcome, verify-outcome
-    tests/test_oracle.py     # 80 tests
+    tests/test_oracle.py     # counts: README table
     RUNBOOK.md               # WP3 runbook (breaker reading, keys, live run)
   RUNBOOK.md                 # WP7 operator runbook (repeat WP5/WP6; WP5 txid table filled from the 2026-12-15 Signet run)
   RUST_DLC_EVALUATION.md     # rust-dlc 0.8 evaluation (WP2, plan section 7 risk 1)
@@ -1050,7 +1050,7 @@ prototype/
 
 ```bash
 cd prototype
-cargo test --offline   # 82 tests; dependencies are in the local cargo cache
+cargo test --offline   # counts: README table; dependencies are in the local cargo cache
 cargo clippy --offline --all-targets
 cargo fmt --check
 ```

@@ -159,5 +159,75 @@ class CheckDocsLinkCoverageTests(unittest.TestCase):
                 ["README.md", "prototype/RUNBOOK.md"])
 
 
+class CheckDocsAudit20261217Tests(unittest.TestCase):
+    def _root(self, tmp, files):
+        root = Path(tmp)
+        for rel, text in files.items():
+            path = root / rel
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_text(text, encoding="utf-8")
+        return root
+
+    def test_anchors_resolve_against_headings(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = self._root(tmp, {
+                "README.md": "# Top\n[a](#top) [b](DOC.md#54-stress-twap) "
+                             "[c](DOC.md#nope) [d](DOC.md#dup-1)\n",
+                "DOC.md": "### 5.4 Stress TWAP\n## Dup\n## Dup\n"
+                          "```\n## In Code\n```\n"})
+            failures = []
+            checked = check_docs.check_anchors(
+                root, check_docs.find_markdown_files(root), failures)
+            self.assertEqual(checked, 4)
+            self.assertEqual(len(failures), 1)
+            self.assertIn("#nope", failures[0])
+            self.assertNotIn("in-code", check_docs.heading_anchors(
+                root / "DOC.md"))
+
+    def test_readme_table_parity_catches_a_vanished_row(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = self._root(tmp, {
+                "README.md": "| [a](a.md) | x |\n",
+                "README.pt-BR.md": "| [a](a.md) | x |\n"
+                                   "| [c](CHANGELOG.md) | x |\n"})
+            failures, notes = [], []
+            check_docs.check_readme_parity(root, failures, notes)
+            self.assertEqual(len(failures), 1)
+            self.assertIn("CHANGELOG.md", failures[0])
+
+    def test_narrative_counts_banned_except_dated_history(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = self._root(tmp, {
+                "WHITEPAPER.md": "the full suite (119 tests).\n",
+                "prototype/RUNBOOK.md": "run it  # 25 tests, all pass\n",
+                "CHANGELOG.md": "then: (119 tests)\n",
+                "README.md": "| [x](x) | (119 tests) |\n"})
+            failures = []
+            check_docs.check_narrative_counts(
+                root, check_docs.find_markdown_files(root), failures)
+            self.assertEqual(len(failures), 2)
+
+    def test_contributing_must_name_every_suite(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = self._root(tmp, {"CONTRIBUTING.md": "tests only\n"})
+            failures, notes = [], []
+            check_docs.check_contributing(root, failures, notes)
+            joined = " ".join(failures)
+            for item in ("prototype/cli/tests", "prototype/satd-oracle/tests",
+                         "cargo test", "scripts/check_docs.py"):
+                self.assertIn(item, joined)
+
+    def test_circuit_breaker_contradiction_cannot_return(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = self._root(tmp, {
+                "WHITEPAPER.md": "Redeem never pauses, except for a short "
+                                 "automatic circuit breaker.\n"})
+            failures = []
+            check_docs.check_corrected_contradictions(
+                root, check_docs.find_markdown_files(root), failures)
+            self.assertTrue(any("circuit breaker" in f for f in failures))
+            self.assertTrue(any("status coherence" in f for f in failures))
+
+
 if __name__ == "__main__":
     unittest.main()

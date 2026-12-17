@@ -203,8 +203,7 @@ def assert_invariants(test, ledger, state, ghost, context):
     supply = sum(satd.values())
     user_total = sum(balance for account, balance in satd.items()
                      if account not in RESERVED_ACCOUNTS)
-    check(user_total + satd[INSURANCE_FUND_ACCOUNT]
-          + satd[FEE_SINK_ACCOUNT] == supply,
+    check(user_total + sum(satd[a] for a in RESERVED_ACCOUNTS) == supply,
           "user + fund + sink != supply")
     check(supply == ledger.satd_supply(),
           f"balance sum {supply} != satd_supply() "
@@ -224,12 +223,19 @@ def assert_invariants(test, ledger, state, ghost, context):
 
     # Fee-sink attribution: every cent in the sink is either
     # HP-claimable stability pay or undistributed protocol balance.
-    attributed = sum(v["fee_sink_hp_claimable_cents"]
-                     + v["fee_sink_protocol_cents"]
-                     for v in vaults.values())
-    check(satd[FEE_SINK_ACCOUNT] == attributed,
-          f"fee sink {satd[FEE_SINK_ACCOUNT]} != attributed "
-          f"{attributed}")
+    attributed = sum(v["fee_sink_protocol_cents"] for v in vaults.values())
+    check(ledger.fee_sink_balance() == attributed,
+          f"keeper+oracle pools {ledger.fee_sink_balance()} != "
+          f"attributed {attributed}")
+    for v in vaults.values():
+        check(v["stability_buffer_initial_cents"] ==
+              v["stability_buffer_remaining_cents"]
+              + v["stability_buffer_refunded_cents"]
+              + v["stability_buffer_to_holder_cents"]
+              + v["stability_fees_cents"]
+              + (0 if v["state"] != "CLOSED" else 0)
+              or v["close_reason"] == "l1_settlement_escrow",
+              "stability buffer not conserved")
 
     # (4) BULL2 per-series conservation, plus vault-record sanity.
     check(set(bull2) == set(vaults),
@@ -927,7 +933,7 @@ class ScriptedLifecycleInvariantTest(unittest.TestCase):
                                 "to_account": "bob",
                                 "amount_units": 250_000}),
             ("accrue_stability_fee", {"vault_id": "life-1",
-                                      "days": 30}),
+                                      "days": 7}),
             ("claim_fee_sink", {"vault_id": "life-1",
                                 "claimant": "erin"}),
             ("record_breaker", {"active": True,

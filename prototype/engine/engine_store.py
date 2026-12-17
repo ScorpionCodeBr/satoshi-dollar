@@ -13,7 +13,9 @@ deploys nothing, creates no token, and touches no real funds.
 On-disk format: one JSON envelope with exactly five keys --
 
 - ``format``: the string ``"satd-engine-store"``;
-- ``version``: the integer ``2``;
+- ``version``: the integer ``3`` (2026-12-17 remediation changed
+  the ledger shape; version-2 files refuse, there is no production
+  state to migrate);
 - ``generation``: a positive integer, incremented by exactly one on
   every persisted change (a fresh, never-persisted store is
   generation 0 and has no state file yet);
@@ -197,7 +199,7 @@ except ImportError:  # imported as part of a package
     from .vault_bridge import BridgeError, VaultBridge  # type: ignore
 
 FORMAT = "satd-engine-store"
-VERSION = 2
+VERSION = 3
 MAX_GENERATION = 2 ** 63 - 1
 
 _ENVELOPE_KEYS = frozenset(

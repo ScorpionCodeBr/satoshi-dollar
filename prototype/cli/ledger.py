@@ -102,13 +102,13 @@ TRANSITIONS = {
 P2TR_DUST_SATS = 330
 # Smallest per-side collateral whose whole CET grid can relay
 # (mirrors satd-vault terms.rs::MIN_COLLATERAL_SATS). The binding
-# output is the cap CET's user share, round_half_up(M / 2P0) --
-# about C/2 -- which clears dust exactly when C >= 661. Premise
+# output is the cap CET's user share, floor(M / 2P0) --
+# about C/2 -- which clears dust exactly when C >= 662. Premise
 # check 2026-12-15: propose refused only C <= 330, so a 500-sat
 # vault proposed and funded cleanly while its cap CET (user 250
 # sats) could never be built by the Rust signer -- no relayable
 # exit at the cap, only the refund timelock.
-MIN_COLLATERAL_SATS = 2 * P2TR_DUST_SATS + 1
+MIN_COLLATERAL_SATS = 2 * (P2TR_DUST_SATS + 1)  # floor cap share (AUD-13)
 # The vault total 2*C cannot exceed the 21M BTC money supply.
 MAX_COLLATERAL_SATS = 21_000_000 * SATS_PER_BTC // 2
 # Vault terms are big-endian u64 in the vault-id preimage (spec
@@ -733,19 +733,21 @@ def collateral_sats(mint_cents, p0_cents):
 
 
 def owed_sats(mint_cents, p1_cents):
-    """Satoshis the user is owed at a price: round_half_up(M / P1),
-    unclamped. Below the DLC floor this exceeds the vault total —
-    the excess is the gap-crash shortfall (spec section 7)."""
+    """Satoshis the user is owed at a price: floor(M / P1), unclamped
+    (AUD-13: the floor that defines C_sats, matching Rust cet.rs;
+    round-half-up created one satoshi against the re-locked
+    collateral at $117,000). Below the DLC floor this exceeds the
+    vault total -- the excess is the gap shortfall (spec section 7).
+    """
     _require_math_int("mint_cents", mint_cents, 0)
     _require_math_int("p1_cents", p1_cents, 1)
-    num = mint_cents * SATS_PER_BTC
-    return (2 * num + p1_cents) // (2 * p1_cents)
+    return mint_cents * SATS_PER_BTC // p1_cents
 
 
 def settle_sats(mint_cents, total_sats, p1_cents):
     """Exact split at a price, mirroring satd-vault cet.rs::settle_sats.
 
-    user = round_half_up(M_cents * 1e8 / p1_cents), clamped to
+    user = floor(M_cents * 1e8 / p1_cents), clamped to
     [0, total]; hp = total - user, so user + hp == total always.
     A zero or negative price refuses (ValueError): the split is
     undefined there and must not masquerade as the floor split.
@@ -789,8 +791,21 @@ def cet_for_price(mint_cents, p0_cents, total_sats, p1_cents):
     cap_price, _ = grid_price(CET_COUNT - 1)
     if p1_cents < floor_price or p1_cents > cap_price:
         return None
-    bps = (p1_cents * 10_000 + p0_cents // 2) // p0_cents
-    step = ((bps - RANGE_MIN_BPS) + CET_STEP_BPS // 2) // CET_STEP_BPS
+    # AUD-12, integration 2026-12-17: ONE exact integer comparison,
+    # identical to satd-oracle oracle.nearest_cet_step, frost
+    # outcome_v2, and Rust cet::nearest_step. The old price -> bps ->
+    # step double rounding moved the step-101 boundary at
+    # P0 = $90,000 from the $90,225.00 midpoint down to $90,220.50,
+    # a systematic half-bp transfer, not noise. Nearest exact
+    # rational grid price wins; an exact midpoint tie goes to the
+    # even step (round-half-to-even).
+    distances = [abs(p1_cents * 10_000
+                     - p0_cents * (RANGE_MIN_BPS + k * CET_STEP_BPS))
+                 for k in range(CET_COUNT)]
+    best = min(distances)
+    minimisers = [k for k, d in enumerate(distances) if d == best]
+    even = [k for k in minimisers if k % 2 == 0]
+    step = even[0] if even else minimisers[0]
     price_cents, price_bps = grid_price(step)
     user, hp = settle_sats(mint_cents, total_sats, price_cents)
     return {
@@ -1582,7 +1597,10 @@ class Ledger:
         mint = vault.get("mint_cents")
         if not is_int(mint) or mint <= 0:
             return ["mint_cents"]
-        mint_fee = mint * MINT_FEE_BPS // 10_000
+        # AUD-19: roll is fee-free (reading (a)); a lineage-validated
+        # successor books a zero mint fee, matching the engine.
+        mint_fee = 0 if vault.get("rolled_from") else \
+            mint * MINT_FEE_BPS // 10_000
         events = [
             e for e in self.data.get("events") or []
             if isinstance(e, dict)
@@ -3543,7 +3561,8 @@ class Ledger:
                 "outputs re-read as unspent from the node "
                 "(funding_unspent); the fund-time check does not "
                 "cover a spend between fund and activate")
-        fee_cents = vault["mint_cents"] * MINT_FEE_BPS // 10_000
+        fee_cents = 0 if vault.get("rolled_from") else \
+            vault["mint_cents"] * MINT_FEE_BPS // 10_000
         detail = {"mint_fee_cents": fee_cents}
         if funding_unspent is not None:
             detail["funding_unspent"] = {"user": True, "hp": True}

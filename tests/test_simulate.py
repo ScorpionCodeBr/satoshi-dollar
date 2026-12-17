@@ -26,6 +26,7 @@ from simulate import (  # noqa: E402
     P0,
     apply_insurance_fund,
     apply_insurance_fund_btc,
+    SourceDisagreementError,
     attested_median,
     breaker_fires_hour_over_hour,
     breaker_fires_within_window,
@@ -66,6 +67,13 @@ from simulate import (  # noqa: E402
     roll_lag_path,
     roll_onchain_cost_sats,
     roll_onchain_cost_usd,
+    cet_payout_sats,
+    hp_path_mc,
+    load_price_series_csv,
+    minimum_economic_vault_usd,
+    simulate_price_path,
+    stability_buffer_sats,
+    twap_stale_loss_frac,
     roll_twap_crossing_hours,
     rolls_per_year_mc,
     satoshi_floor_loss_frac,
@@ -1145,8 +1153,9 @@ class TestMedianRobustness(unittest.TestCase):
 
     One bad source cannot move the median at all; two can drag it
     1.00% without tripping the discard; three own it outright. The
-    discard can empty the set on a 2-2 split — the fallback is the
-    unfiltered median, flagged, not a clean round.
+    discard can empty the set on a 2-2 split — since AUD-15
+    (2026-12-17) that is NO price, identically in the oracle and
+    here, never the old unfiltered-median fallback.
     """
 
     def test_median_price_basics(self):
@@ -1182,14 +1191,18 @@ class TestMedianRobustness(unittest.TestCase):
         self.assertFalse(emptied)
 
     def test_one_bad_source_zero_drag(self):
-        """A single pushed source is an extreme, never one of the
-        middle two — the median does not move, for any size of push,
-        with 4 sources or with 3 (one missing)."""
+        """A single pushed source of four is an extreme, never one
+        of the middle two — the median does not move, for any push.
+        With only three venues present a large push leaves two
+        survivors and the fail-closed rule refuses (liveness cost,
+        stated); a push inside the 1% band still moves nothing."""
         for delta in [0.01, 0.02, 0.05, 0.50, -0.05]:
             self.assertAlmostEqual(
                 source_drag_frac([90_000] * 4, 0, delta), 0.0, places=9)
-            self.assertAlmostEqual(
-                source_drag_frac([90_000] * 3, 0, delta), 0.0, places=9)
+        self.assertAlmostEqual(
+            source_drag_frac([90_000] * 3, 0, 0.01), 0.0, places=9)
+        with self.assertRaises(SourceDisagreementError):
+            source_drag_frac([90_000] * 3, 0, 0.05)
 
     def test_two_bad_sources_drag_1pct_at_boundary(self):
         """Two sources pushed +2%: the median moves to $90,900
@@ -1204,30 +1217,17 @@ class TestMedianRobustness(unittest.TestCase):
 
     def test_two_bad_sources_downside_empties_set(self):
         """The boundary is not symmetric: two sources pushed -2%
-        put the median at $89,100, and the same $900 gap is 1.01%
-        of that lower median — the discard empties the set and the
-        fallback attests the unfiltered $89,100 (-1.00%)."""
-        price, survivors, emptied = attested_median(
-            [88_200, 88_200, 90_000, 90_000])
-        self.assertAlmostEqual(price, 89_100.0)
-        self.assertEqual(survivors, [])
-        self.assertTrue(emptied)
+        put the median at $89,100, 1.01% from every venue — no
+        price now (the old fallback attested $89,100)."""
+        with self.assertRaises(SourceDisagreementError):
+            attested_median([88_200, 88_200, 90_000, 90_000])
 
     def test_two_bad_sources_beyond_boundary(self):
-        """Two sources pushed +2.1%: the median ($90,945) sits
-        between the clusters and every source is 1.04% from it, so
-        the discard empties the set; the fallback attests $90,945
-        (+1.05%). At +5% the fallback attests $92,250 (+2.50%)."""
-        price, survivors, emptied = attested_median(
-            [90_000, 90_000, 91_890, 91_890])
-        self.assertAlmostEqual(price, 90_945.0)
-        self.assertTrue(emptied)
-        self.assertAlmostEqual(price / 90_000 - 1, 0.0105, places=4)
-        price, _, emptied = attested_median(
-            [90_000, 90_000, 94_500, 94_500])
-        self.assertAlmostEqual(price, 92_250.0)
-        self.assertTrue(emptied)
-        self.assertAlmostEqual(price / 90_000 - 1, 0.025, places=9)
+        """Two pushed +2.1% or +5%: contested, no price (the old
+        fallback attested $90,945 / $92,250)."""
+        for pushed in (91_890, 94_500):
+            with self.assertRaises(SourceDisagreementError):
+                attested_median([90_000, 90_000, pushed, pushed])
 
     def test_three_bad_sources_own_the_median(self):
         """Three pushed sources set the median outright: +2% in,
@@ -1245,48 +1245,27 @@ class TestMedianRobustness(unittest.TestCase):
             self.assertAlmostEqual(price / 90_000 - 1, delta, places=9)
 
     def test_one_frozen_source_no_drag(self):
-        """Crash to $63,000 with one source frozen at $90,000: the
-        median is $63,000 with 4 sources and with 3 — the frozen
-        source is an extreme the median ignores."""
+        """Crash to $63,000, one of four frozen at $90,000: median
+        $63,000. With three present the frozen venue leaves two
+        survivors and the round refuses."""
         price, _, emptied = attested_median([63_000, 63_000, 63_000, 90_000])
         self.assertEqual(price, 63_000)
         self.assertFalse(emptied)
-        price, _, emptied = attested_median([63_000, 63_000, 90_000])
-        self.assertEqual(price, 63_000)
-        self.assertFalse(emptied)
+        with self.assertRaises(SourceDisagreementError):
+            attested_median([63_000, 63_000, 90_000])
 
     def test_two_frozen_sources_split(self):
-        """Crash to $63,000 with two sources frozen at $90,000: a
-        2-2 split. The median ($76,500) sits between the clusters,
-        every source is 17.65% from it, the discard empties the set
-        and the fallback attests $76,500 — 21.43% above the true
-        price, the same magnitude as the TWAP lag itself."""
-        price, survivors, emptied = attested_median(
-            [63_000, 63_000, 90_000, 90_000])
-        self.assertEqual(price, 76_500)
-        self.assertEqual(survivors, [])
-        self.assertTrue(emptied)
-        self.assertAlmostEqual(price / 63_000 - 1, 0.2143, places=4)
+        """2-2 split ($63,000 x2, $90,000 x2): NO price. The old
+        fallback attested $76,500, 21.43% above the market."""
+        with self.assertRaises(SourceDisagreementError):
+            attested_median([63_000, 63_000, 90_000, 90_000])
 
     def test_spread_honest_discard_can_amplify(self):
-        """Honest sources spread $89,000 / $90,000 / $91,000. Push
-        the middle source +0.56% and the attested drag is +0.84%:
-        the discard removes the honest $89,000 source (1.66% from
-        the median) and the median of the survivors sits higher than
-        the push. A bigger push is capped at the gap to the next
-        honest source: +2.22% in, +1.11% attested."""
-        self.assertAlmostEqual(
-            source_drag_frac([89_000, 90_000, 91_000], 1, 0.0056),
-            0.0084, places=4)
-        price, survivors, _ = attested_median(
-            [89_000, 90_000 * 1.0056, 91_000])
-        self.assertAlmostEqual(price, 90_752.0)
-        self.assertEqual(len(survivors), 2)
-        self.assertAlmostEqual(survivors[0], 90_504.0)
-        self.assertAlmostEqual(survivors[1], 91_000.0)
-        self.assertAlmostEqual(
-            source_drag_frac([89_000, 90_000, 91_000], 1, 0.0222),
-            0.0111, places=4)
+        """$89,000/$90,000/$91,000, middle pushed +0.56%: the old
+        rule attested +0.84% from two survivors; two survivors is
+        now no price, matching prototype/satd-oracle exactly."""
+        with self.assertRaises(SourceDisagreementError):
+            attested_median([89_000, 90_504, 91_000])
 class TestRollCost(unittest.TestCase):
     def test_roll_fee_frac_readings(self):
         """The three readings of whether a roll charges fees: free 0,
@@ -1407,21 +1386,30 @@ class TestRollCost(unittest.TestCase):
                 years_to_fund_target(0.0, 0.105, income), years, places=2)
 
     def test_roll_onchain_cost(self):
-        """~370 vB per roll (1 CET + 1 funding tx): 7,400 sats at
-        20 sats/vB = $6.66 at $90,000, $347.27/yr at 52.14 rolls —
-        3.47% of notional a year, more than the 3% stability fee.
-        Cost scales linearly with the fee rate."""
-        self.assertEqual(roll_onchain_cost_sats(20), 7_400)
-        self.assertEqual(roll_onchain_cost_sats(5), 1_850)
-        self.assertAlmostEqual(roll_onchain_cost_usd(20, P0), 6.66,
-                              places=2)
-        self.assertAlmostEqual(roll_onchain_cost_usd(5, P0), 1.665,
-                              places=3)
-        self.assertAlmostEqual(roll_onchain_cost_usd(100, P0), 33.30,
-                              places=2)
+        """Measured WP5 sizes (AUD-09): 632 vB sequential default
+        (212 CET + 2x210 funding), 518 base; 370 was a budget error."""
+        self.assertEqual(roll_onchain_cost_sats(20), 12_640)
+        self.assertEqual(roll_onchain_cost_sats(20, "measured_base"), 10_360)
+        self.assertEqual(roll_onchain_cost_sats(20, "legacy_budget_370"), 7_400)
+        self.assertAlmostEqual(roll_onchain_cost_usd(20, P0), 11.376, places=3)
         self.assertAlmostEqual(
             roll_onchain_cost_usd(20, P0) * maturity_rolls_per_year(),
-            347.27, places=2)
+            593.18, places=2)
+        self.assertAlmostEqual(minimum_economic_vault_usd(20, P0),
+                               118_635.43, places=2)
+        self.assertAlmostEqual(
+            minimum_economic_vault_usd(20, P0, topology="measured_base"),
+            97_236.0, places=2)
+        # Guarded v2 roll as measured in regtest (339 vB; buffer
+        # outputs not yet wired, so a floor) and with one calculated
+        # top-up input (397 vB). 275 vB remains conjecture.
+        self.assertAlmostEqual(
+            minimum_economic_vault_usd(20, P0, topology="guarded_measured"),
+            63_635.14, places=2)
+        self.assertAlmostEqual(
+            minimum_economic_vault_usd(
+                20, P0, topology="guarded_topup_calculated"),
+            74_522.57, places=2)
 
     def test_walkaway_threshold_with_zero_roll_cost_matches_analytic(self):
         """With no roll cost the bisection reproduces the closed-form
@@ -1512,6 +1500,66 @@ class TestCommandLine(unittest.TestCase):
         proc = self._run("--bogus")
         self.assertEqual(proc.returncode, 2)
         self.assertIn("unrecognized arguments", proc.stderr)
+
+
+class TestAuditRemediation20261217(unittest.TestCase):
+    def test_cet_waterfall_conserves_at_every_price(self):
+        buf = stability_buffer_sats(11_111_111)
+        self.assertEqual(buf, 6_393)
+        for p1 in (900_000, 4_275_000, 4_500_000, 9_000_000,
+                   18_000_000, 36_000_000, 90_000_000):
+            r = cet_payout_sats(1_000_000, 9_000_000, p1, 212, buf)
+            self.assertEqual(r["holder_escrow_sats"] + r["hp_leg_sats"]
+                             + r["hp_fee_sats"] + r["fund_fee_sats"] + 212,
+                             r["total_sats"])
+    def test_holder_gets_exact_dollar_in_range_and_above_2x(self):
+        buf = stability_buffer_sats(11_111_111)
+        r = cet_payout_sats(1_000_000, 9_000_000, 36_000_000, 212, buf)
+        self.assertEqual(r["tail"], "high"); self.assertEqual(r["shortfall_sats"], 0)
+        self.assertEqual(r["holder_escrow_sats"], 2_777_777)
+        self.assertGreater(r["hp_leg_sats"], 0)  # HP never negative upside
+    def test_low_tail_buffer_subordinated_and_fee_in_shortfall(self):
+        # AUD-14: 1,169,802 incl. 212-sat network fee, matching ledger.
+        self.assertEqual(cet_payout_sats(1_000_000, 9_000_000, 4_275_000,
+                                         212, 0)["shortfall_sats"], 1_169_802)
+        r = cet_payout_sats(1_000_000, 9_000_000, 1_800_000, 212, 6_393)
+        self.assertEqual((r["hp_leg_sats"], r["hp_fee_sats"], r["fund_fee_sats"]), (0,0,0))
+        self.assertEqual(r["holder_escrow_sats"], r["total_sats"] - 212)
+    def test_usd_fixed_buffer_would_be_half_funded_at_floor(self):
+        # External Option A as written: gamma*C vs gamma*M/(0.5 P0)=2 gamma*C.
+        self.assertEqual(2 * stability_buffer_sats(11_111_111), 12_786)
+    def test_intraweek_trigger_counterexample_aud11(self):
+        out = simulate_price_path([(0,90_000),(3,63_000),(7,90_000)], stability_apy=0)
+        self.assertAlmostEqual(out["hp_net_pnl_usd"], 2_571.43, places=2)
+        self.assertEqual([l["reason"] for l in out["legs"]], ["trigger","trigger"])
+    def test_path_low_tail_stops_and_walkaway(self):
+        out = simulate_price_path([(0,100),(1,40),(2,100)])
+        self.assertEqual(out["stopped"], "low_tail_settlement")
+        self.assertGreater(out["holder_loss_usd"], 1_900)
+        out = simulate_price_path([(0,100),(1,70),(8,70)], stability_apy=0,
+                                  hp_walkaway_leg_loss_frac=0.5)
+        self.assertEqual(out["stopped"], "hp_walkaway")
+    def test_twap_staleness_numbers(self):
+        self.assertAlmostEqual(twap_stale_loss_frac(-0.30), 0.1111, places=4)
+        self.assertAlmostEqual(twap_stale_loss_frac(-0.30,300,180), 0.0378, places=4)
+        # Adopted v3 (900 s + 180 s) in THIS model (total -30% at
+        # settlement, original absolute rate): 6.98%. The keeper
+        # reference model (delay at 30% of hour-end spot/h) gives
+        # 6.508% for the same window -- different anchor, both
+        # labelled in simulate.py and prototype/keeper/stress_twap.py.
+        self.assertAlmostEqual(twap_stale_loss_frac(-0.30,900,180), 0.0698, places=4)
+        self.assertAlmostEqual(1 - 62_055/66_375, 0.06508, places=5)
+    def test_series_loader_synthetic_labelled(self):
+        import tempfile
+        with tempfile.NamedTemporaryFile("w", suffix=".csv", delete=False) as f:
+            f.write("day,price\n0,100\n1,70\n2,100\n"); name=f.name
+        self.assertEqual(len(load_price_series_csv(name)), 3)  # SYNTHETIC fixture
+    def test_jump_mc_deterministic_and_jumps_hurt(self):
+        a = hp_path_mc(0, .8, n_paths=30); b = hp_path_mc(0, .8, n_paths=30)
+        self.assertEqual(a, b)
+        j = hp_path_mc(0, .8, n_paths=30, jump_prob_per_step=.02,
+                       jump_mu=-.5, jump_sigma=.1)
+        self.assertGreaterEqual(j["holder_loss_mean_usd"], a["holder_loss_mean_usd"])
 
 
 if __name__ == "__main__":

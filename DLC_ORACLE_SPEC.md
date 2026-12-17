@@ -1,6 +1,7 @@
-# DLC / Oracle Interface Specification (SATD) — v0.1
+# DLC / Oracle Interface Specification (SATD)
 
-**Status:** Draft interface spec for Phase 1 (Signet prototype). Not implemented, not audited.
+**Status:** Interface spec, originally v0.1 for Phase 1; large parts are implemented in the Phase 1/Phase 2 prototypes (Signet rehearsal, local emulation), none deployed, none externally audited. Under audit remediation since 2026-12-17 — where this spec and [AUDIT_REMEDIATION_2026-12-17.md](AUDIT_REMEDIATION_2026-12-17.md) disagree, the remediation record is the newer statement.
+**v2/v3 redesign (2026-12-17), normative where it conflicts with the sections below.** The sections below specify the v1 bilateral vault and v2 attestation as built; they remain accurate for that prototype and are **not** sufficient for a token third parties hold. The redesign rules live, with code, in: [prototype/remediation/GUARDED_VAULT.md](prototype/remediation/GUARDED_VAULT.md) (guarded leaf, NUMS key, 603 tailed outcomes, escrow, decrementing-timelock refunds, authenticated entry price, measured weights, integration gaps); `prototype/frost/price_consensus.py` and `attestation_v3.py` (Round 0 consensus, evidence root in the signed bytes, two tiers only — no 4-of-7 key exists in v3, entry-price verification); `prototype/frost/subset_coverage.py` (designated subsets do not tolerate offline signers; full coverage costed, not wired); `prototype/keeper/stress_twap.py` and `threshold_policy.py` (`delta_intra` vs `delta_hoh`, 900 s stress window including maturity, 180 s stress freshness, 600 s roll checks, stress as booking policy, not an L1 lock); `simulate.py::cet_payout_sats` (integer waterfall, pre-funded buffer, tails, conservation) and the engine (escrow obligation, pro-rata loss, single-cycle BULL2, holder forced redemption). One integer rule everywhere: floor payout, exact-distance step selection, midpoint ties to the even step. Price sources fail closed below three agreeing venues. What is not wired between these pieces is listed in [AUDIT_REMEDIATION_2026-12-17.md](AUDIT_REMEDIATION_2026-12-17.md); do not read this spec as a closed system.
 **Companion docs:** [WHITEPAPER.md](WHITEPAPER.md) (design), [simulate.py](simulate.py) (verified math).
 **Language:** American English.
 
@@ -11,13 +12,14 @@ each can be built and tested independently:
 
 1. **DLC vault** — Bitcoin L1, Taproot 2-of-2 (user + hedge provider).
 2. **Oracle set** — 5-of-7 FROST threshold signatures over a 1-hour TWAP.
-3. **Rollup engine** — mint / redeem / roll accounting (rollup choice still open;
-   this spec is rollup-agnostic on purpose).
+3. **Rollup engine** — mint / redeem / roll accounting (rollup target decided
+   2026-12-15, DECISIONS.md §1; this spec stays rollup-agnostic on purpose).
 
-It deliberately does **not** decide the two open questions in the whitepaper
-(§13): the rollup choice (Alpen Strata vs Citrea vs custom BitVM2 rollup) and
-whether BULL2 is a tradable token or internal accounting only. Every interface
-below works under either answer. Where BULL2 appears, it is named as an
+The two questions this spec once left open were decided on 2026-12-15
+(DECISIONS.md §1-§2): the rollup target, and BULL2 tradable from a Phase 2
+deployment. The interfaces below were written to work under either answer;
+the 2026-12-17 audits found that tradable BULL2 in fact needs an enforceable
+claim this spec does not yet give it (see the remediation record). Where BULL2 appears, it is named as an
 accounting entry; a tradable token is a wrapper around the same entry.
 
 All payout numbers in this spec are taken from `simulate.py`, which reproduces
@@ -39,9 +41,18 @@ them. No number here is asserted without a simulation run behind it.
 | `apy` | Stability fee | 1–8% APY, default 3% (v0.1) |
 
 **Money on-chain is satoshis, always integers.** All BTC amounts in this spec
-are computed in satoshis with floor division toward the user on any remainder
-of 1 satoshi or less; the dust remainder stays in the vault and is swept to
-the insurance fund at settlement. No floating point on-chain, ever. The
+are computed in satoshis with integer division. There is no dust remainder
+that "stays in the vault" or is "swept to the insurance fund": a Bitcoin
+transaction conserves exactly, so for every CET step k,
+`U_out(k) + H_out(k) + effective_fee(k) == 2 * C_sats`, and any rounding
+difference is inside one of those three terms by construction (the hedge
+provider's output is the subtraction `T - user - fee`, so it absorbs it).
+An earlier dust clause here and in I2 described something physically
+impossible in a UTXO and is removed. Which side the rounding favors, and
+the observed 1-satoshi difference between a floored collateral
+(8,547,008 sats at $117,000) and a regtest CET user output (8,547,009),
+are arithmetic-unification items in the 2026-12-17 remediation; the
+conservation identity above is not negotiable either way. No floating point on-chain, ever. The
 Python simulation uses floats for readability; an implementation must use
 integer satoshi arithmetic and reproduce the simulation rows in §8 within
 1 satoshi.
@@ -81,15 +92,22 @@ PROPOSED -> FUNDED -> ACTIVE -> SETTLING -> SETTLED
 
 - I1. The vault address can only spend via a CET signed with a valid oracle
   attestation, or via the refund/timeout path after its timelock.
-- I2. `user_payout + hp_payout == T` (in satoshis, minus at most 1 sat dust
-  to the insurance fund). The payout never creates or destroys BTC.
+- I2. Strict conservation, in satoshis, for every exit transaction:
+  `user_out + hp_out + effective_fee == 2 * C_sats` (a folded dust output
+  moves its satoshis into the fee term, it does not vanish). No satoshi
+  is swept anywhere the transaction does not pay. The payout never
+  creates or destroys BTC.
 - I3. The user payout is `M / P1` BTC for any `P1` inside `[0.5 * P0, 2.0 * P0]`.
   Outside the range the vault must already have rolled or defaulted — it must
   never settle a price outside the range.
 - I4. A vault in `ACTIVE` has exactly one live roll clock: maturity at
   `created_at + 604800` s (7 days) or the ±30% trigger, whichever comes first.
-- I5. Redemption never pauses except during the automatic circuit breaker
-  (§5.4). Mint may pause when hedge-provider liquidity is exhausted.
+- I5. The circuit breaker never pauses redemption or settlement; it
+  pauses minting only, for 1 hour, under the raised threshold (§5.4).
+  Mint may also pause when hedge-provider liquidity is exhausted. (An
+  earlier I5 said the opposite of §5.4 and of the keeper/engine code;
+  corrected 2026-12-17.) This is a protocol rule, not a liveness
+  guarantee against oracle failure, fee congestion, or censorship.
 
 ---
 
@@ -736,12 +754,12 @@ its signature, so anyone can recompute and check it.
 **Discard corner (measured, not assumed).** The discard rule can empty
 the set: when the sample splits 2-2 more than 2% apart, the median sits
 between the clusters and every source is more than 1% from it, so the
-rule as written discards all four. The simulation models the natural
-fallback — keep the unfiltered median and flag the round — and the
-Phase 1 oracle service (PHASE1_PLAN.md WP3) must define that fallback
-and log it whenever it happens, not silently assume one. The live case
+rule discards all four. Defined 2026-12-17, identically in the oracle
+and `simulate.py`: fewer than three agreeing venues is **no price**
+(fail closed), never the old unfiltered-median fallback. The live case
 is two frozen sources in a crash: true price $63,000, two sources stuck
-at $90,000, fallback attests $76,500 (21.43% above the true price).
+at $90,000 — the old fallback attested $76,500 (21.43% above the true
+price); now the round refuses, at a stated liveness cost.
 One frozen source is harmless (0.00% drag). Robustness of the rule as
 specified (verified by `simulate.py`: `median_price`,
 `attested_median`, `source_drag_frac`; 12 tests): one bad source cannot
@@ -1305,11 +1323,12 @@ pass as a trigger exit after the fact.
    `hp_walkaway_threshold_with_roll_fees`; 15 tests): the §7.4 table
    ($44.66 per 30 days) holds only under the free reading; under
    mint+redeem the 30-day cost is $130.37 and the holder loses 9.89%
-   of the peg a year to roll fees alone. Every roll also touches L1
-   twice (one CET + one funding tx, ~370 vB at WP2 budgeting
-   estimates): $6.66 per roll at 20 sats/vB, 3.47% of notional a year
-   — more than the 3% stability fee. Phase 2 must pick a reading and
-   a payer together; the rollup engine must not assume either.
+   of the peg a year to roll fees alone. Measured L1 rolls (2026-12-17): v1 sequential 632 vB
+   ($11.38 at 20 sats/vB, 5.93% of $10,000 a year), guarded v2 339 vB
+   in regtest ($6.10, 3.18%, a floor until buffer outputs are wired);
+   ~370 vB was a superseded budget estimate and ~275 vB is a
+   conjecture. Protocol rolls are fee-free by decision; who pays the
+   L1 fee must still be stated in the vault terms.
 
 **Verified example** (from `simulate.py`, whitepaper §6.2): mint $10,000 at
 $90,000; BTC $117,000 (+30%) on day 5 triggers a roll; user keeps 0.085470
@@ -1467,16 +1486,15 @@ Median of sources (§5.2; honest price $90,000; 1% discard, strict `>`):
 | 1 of 4 | +5% | $90,000 | 0.00% | pushed source discarded |
 | 2 of 4 | +2% | $90,900 | +1.00% | nothing discarded |
 | 2 of 4 | -2% | $89,100 | -1.00% | set emptied — fallback |
-| 2 of 4 | +5% | $92,250 | +2.50% | set emptied — fallback |
+| 2 of 4 | +5% | no price | — | fail closed (old fallback $92,250) |
 | 3 of 4 | +2% | $91,800 | +2.00% | honest source discarded |
 | 3 of 4 | +5% | $94,500 | +5.00% | honest source discarded |
 
 Frozen sources, crash to a true $63,000: one frozen at $90,000 →
 attested $63,000 (0.00% drag); two frozen → 2-2 split, discard empties
-the set, fallback attests $76,500 (+21.43%). Honest spread $89,000 /
-$90,000 / $91,000, middle source pushed +0.56% → attested drag +0.84%
-(the discard removes the honest $89,000 source); pushed +2.22% →
-attested drag +1.11% (capped at the gap to the next honest source).
+the set and, since 2026-12-17, there is no price (old fallback $76,500, +21.43%). Honest spread $89,000 /
+$90,000 / $91,000, middle source pushed +0.56% → two survivors, no
+price (old rule: +0.84% attested).
 
 ---
 
@@ -1498,12 +1516,12 @@ The rollup holds accounting only — no BTC. Its contract exposes, at minimum:
 
 **What the rollup must never be able to do:** move vault BTC without a valid
 oracle attestation; change `M`, `P0`, fees, or the oracle set of a live vault;
-pause redemption outside the §5.4 circuit breaker; mint SATD without a
+pause redemption or settlement at all (the §5.4 breaker pauses minting only); mint SATD without a
 verified L1 lock proof. These are enforced by making the contract immutable
 at deployment — no admin key, no upgrade proxy (whitepaper §2, principle 4).
 
 **Phase 2 emulated engine status (2026-12-15).** The accounting above now
-exists as an emulation in `prototype/engine/` (142 tests): SATD balances,
+exists as an emulation in `prototype/engine/`: SATD balances,
 per-vault BULL2 series issued 1:1 against funded vaults and burned with
 the vault lifecycle (transfer never moves `hp_of_record` or its
 obligations, per DECISIONS.md), mint/redeem/stability fee splitting into
@@ -1573,11 +1591,13 @@ draw path is demonstrated on a simulated gap crash.
 
 ## 11. Open questions (not decided by this spec)
 
-1. **Rollup choice** (Alpen Strata vs Citrea vs custom BitVM2 rollup) — for
-   The project owner. Decides the bridge proof and the §9 implementation, not the DLC
-   or oracle math.
-2. **BULL2 tradable vs internal accounting** — for the project owner. Either way the
-   HP's position is the §4.2 payout; a tradable token wraps it.
+1. **Rollup choice — DECIDED 2026-12-15** (DECISIONS.md §1, with
+   re-evaluation gates). Kept here only so old references resolve.
+2. **BULL2 tradable — DECIDED 2026-12-15** (DECISIONS.md §2), but the
+   2026-12-17 audits showed a tradable token needs an enforceable claim
+   against the hedge provider of record that wrapping the §4.2 payout
+   does not by itself provide; that mechanism, not the decision, is the
+   open item (remediation record).
 3. **DLC library** (`rust-dlc` vs a new implementation) — implementation
    decision for Phase 1; pick the one with the best-maintained adaptor
    signature support and test it against §8.
@@ -1657,7 +1677,7 @@ draw path is demonstrated on a simulated gap crash.
    roll charges the mint fee, the redeem fee, both, or neither, and
    the whitepaper §7.4 table (one mint + one redeem per 30 days) is
    only true if rolls are free. The three readings are quantified in
-   WHITEPAPER.md §6.5 and `simulate.py` (15 tests): a 7-day clock
+   WHITEPAPER.md §6.5 and `simulate.py`: a 7-day clock
    means ~52 rolls a year at any volatility up to 80% (Monte Carlo,
    2,000 paths; early rolls add <1/yr even at 120% vol), so under
    "mint+redeem" the holder pays 10.43%/yr in roll fees and loses

@@ -37,10 +37,19 @@ python3 -m unittest discover -s tests -v
 python3 -m unittest discover -s prototype/engine/tests -v
 python3 -m unittest discover -s prototype/keeper/tests -v
 python3 -m unittest discover -s prototype/frost/tests -v
+python3 -m unittest discover -s prototype/cli/tests -v
+python3 -m unittest discover -s prototype/satd-oracle/tests -v
+python3 scripts/check_docs.py
 ```
 
-The Rust prototype (`prototype/satd-vault`) has its own suite; see
-`PHASE1_PLAN.md`. New behavior needs a test; a bug fix needs a
+Test counts live in exactly one place — the component tables of
+`README.md` and `README.pt-BR.md`, enforced by `scripts/check_docs.py`.
+Do not restate a suite count in narrative text, runbooks, or command
+comments; dated historical records (CHANGELOG, PHASE1_PLAN work log,
+the 2026-12-09 adversarial review) keep the counts they observed.
+
+The Rust prototype (`prototype/satd-vault`) has its own suite
+(`cargo test` under `prototype/`); see `PHASE1_PLAN.md`. New behavior needs a test; a bug fix needs a
 regression test that fails without the fix. Emulated components
 must stay labelled as emulation in code and docs — never present
 in-process or offline-fixture behavior as distributed or on-chain

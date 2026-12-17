@@ -13,12 +13,11 @@ Design decisions pinned here (DECISIONS.md, 2026-12-15):
   rollup-agnostic accounting and deploys nothing.
 - BULL2 is a tradable token, issued 1:1 against funded vaults only
   (one unit per cent of vault notional ``M``), minted and burned with
-  the vault lifecycle. Transferring BULL2 never transfers the DLC
-  counterparty role: ``hp_of_record`` keeps the top-up and roll
-  obligations no matter who holds the series.
-- The roll fee reading is OPEN (spec section 11.7). A roll therefore
-  charges no fee in this engine and records ``fee_charged_cents = 0``
-  with an explicit note, rather than assuming a reading.
+  the vault lifecycle. BULL2 is a single-cycle claim on the locked
+  HP leg, distributed to holders of record at settlement; nobody
+  carries an uncapped top-up obligation (remediation 2026-12-17).
+- Rolls are fee-free by decision (AUD-19 reading (a)), here and in
+  the Phase 1 ledger.
 
 Conservation model
 ------------------
@@ -43,23 +42,15 @@ SATD balances in reserved system accounts, so they are part of supply.
   backed by the successor vault with the same ``M``. Only the BULL2
   series rolls (old series burned, holder claims recorded, new series
   issued 1:1 to the successor's hedge provider of record).
-- Stability fees and transfers move SATD between accounts and
-  conserve supply. The stability fee is the hedge provider's pay
-  (whitepaper section 7.4): its sink share -- 80%, or the whole fee
-  once the fund is at target and the fund share redirects to the
-  sink -- is recorded per vault as claimable by that vault's
-  ``hp_of_record`` and leaves the sink only when that HP claims it
-  (``claim_fee_sink``). BULL2 holders get none of it: transferring
-  BULL2 never moves the entitlement, which stays with the HP of
-  record in every vault state, including after close or roll. The
-  mint/redeem sink share has no recipient specified in the spec, so
-  it stays in the sink as undistributed protocol balance, recorded
-  per vault as such; this engine invents no recipient for it. At
-  all times the sink balance equals the sum over vaults of
-  HP-claimable plus protocol amounts, and a claim conserves supply.
-  Insurance draws burn SATD from the fund account,
-  extinguishing that claim against the pool; the BTC payout itself is
-  an L1 event outside this engine.
+- The stability fee is pre-funded in BTC with the lock, one
+  negotiated cycle at a time; no SATD balance is billed. Accrual
+  draws the buffer 20% fund claim / 80% HP claim, and a claim moves
+  no SATD. Mint/redeem fees split 50% fund (pending SATD, swept to
+  a satoshi reserve), 30% keeper pool, 20% oracle pool. A vault
+  settled on L1 without a roll becomes escrow backing plus a
+  socialised loss pool every redemption bears pro-rata; any holder
+  may queue a block-clocked FIFO forced redemption. L1 facts enter
+  as attested proof ids -- this engine verifies no chain.
 
 Invariant: at all times, total SATD supply (including system
 accounts) equals the sum of ``M`` over every vault ever activated,
@@ -130,7 +121,17 @@ FUND_TARGET_BPS = 1_050              # 10.5% of SATD supply, spec section 7
 
 INSURANCE_FUND_ACCOUNT = "system:insurance-fund"
 FEE_SINK_ACCOUNT = "system:fee-sink"
-RESERVED_ACCOUNTS = frozenset({INSURANCE_FUND_ACCOUNT, FEE_SINK_ACCOUNT})
+# AUD-14: the mint/redeem sink share is no longer orphaned. Of each
+# mint/redeem fee: 50% insurance fund (pending SATD, swept to BTC),
+# 30% keeper incentive pool, 20% oracle compensation pool.
+KEEPER_POOL_ACCOUNT = "system:keeper-pool"
+ORACLE_POOL_ACCOUNT = "system:oracle-pool"
+FORCED_REDEEM_ESCROW_ACCOUNT = "system:forced-redeem-escrow"
+RESERVED_ACCOUNTS = frozenset({INSURANCE_FUND_ACCOUNT, FEE_SINK_ACCOUNT,
+                               KEEPER_POOL_ACCOUNT, ORACLE_POOL_ACCOUNT,
+                               FORCED_REDEEM_ESCROW_ACCOUNT})
+FORCE_EXIT_WINDOW_BLOCKS = 1008  # 7 days of Bitcoin blocks (AUD-06)
+PENDING_FUND_SWEEP_BPS = 25      # sweep due above 0.25% of supply
 
 MAX_ID_LENGTH = 128
 MAX_AMOUNT_CENTS = 10 ** 18
@@ -146,8 +147,9 @@ VAULT_ROLLED = "ROLLED"      # superseded by a successor vault
 CLOSE_REASONS = frozenset({"maturity", "roll_trigger", "manual"})
 
 ROLL_FEE_NOTE = (
-    "roll fee reading is open (spec section 11.7); "
-    "no roll fee charged by this engine"
+    "roll is fee-free by decision (audit remediation 2026-12-17, "
+    "AUD-19 reading (a)); Phase 1 successor activation charges no "
+    "mint fee either"
 )
 
 FORCE_EXIT_NOTE = (
@@ -225,7 +227,7 @@ class TokenLedger:
     """Emulated Phase 2 rollup accounting: SATD + BULL2 + vaults."""
 
     def __init__(self):
-        self._satd = {INSURANCE_FUND_ACCOUNT: 0, FEE_SINK_ACCOUNT: 0}
+        self._satd = {a: 0 for a in sorted(RESERVED_ACCOUNTS)}
         self._bull2 = {}          # series (vault_id) -> {holder: units}
         self._vaults = {}         # vault_id -> record dict
         self._breaker_active = False
@@ -236,6 +238,13 @@ class TokenLedger:
         # operation; forced-exit timestamps must never regress below
         # it. Caller-supplied in this emulation, not L1 block time.
         self._clock = 0
+        # Remediation state (2026-12-17): BTC reserve vs pending SATD
+        # fund fees; escrow backing for vaults settled on L1 without
+        # a roll; socialised loss pool; secondary-holder forced
+        # redemption queue clocked in Bitcoin block height.
+        self._rem = {"reserve_btc_sats": 0, "escrow_obligation_cents": 0,
+                     "escrow_assets_cents": 0, "global_loss_cents": 0,
+                     "forced_redeem_queue": [], "next_request_id": 1}
         self._events = []         # append-only log of accepted operations
 
     # -- internal helpers -------------------------------------------------
@@ -245,13 +254,13 @@ class TokenLedger:
         backup = (copy.deepcopy(self._satd), copy.deepcopy(self._bull2),
                   copy.deepcopy(self._vaults), self._breaker_active,
                   copy.deepcopy(self._force_exits), self._clock,
-                  copy.deepcopy(self._events))
+                  copy.deepcopy(self._rem), copy.deepcopy(self._events))
         try:
             return fn()
         except Exception:
             (self._satd, self._bull2, self._vaults,
              self._breaker_active, self._force_exits, self._clock,
-             self._events) = backup
+             self._rem, self._events) = backup
             raise
 
     def _log(self, event_type, **fields):
@@ -319,27 +328,65 @@ class TokenLedger:
 
     def _charge_fee(self, vault, kind, fee_cents, fund_share_bps,
                     supply_for_target):
+        """Mint/redeem SATD fee: fund share, then keeper/oracle pools.
+
+        The sink remainder splits 60/40 keeper/oracle, which at the
+        50% fund share is exactly 30%/20% of the whole fee (AUD-14).
+        Stability fees never pass through here: they are pre-funded
+        BTC buffer claims, not SATD. ``vault`` may be None (escrow
+        and forced redemptions have no single vault).
+        """
+        if kind not in ("mint", "redeem"):
+            raise TokenLedgerError(f"unknown SATD fee kind {kind!r}")
         to_fund, to_sink = self._split_fee(
             fee_cents, fund_share_bps, supply_for_target)
+        keeper = to_sink * 6_000 // 10_000
+        oracle = to_sink - keeper
         self._credit_satd(INSURANCE_FUND_ACCOUNT, to_fund)
-        self._credit_satd(FEE_SINK_ACCOUNT, to_sink)
-        # Sink attribution: the stability fee is the HP's pay, so its
-        # sink share is claimable by the vault's hp_of_record. The
-        # mint/redeem sink share has no specified recipient in the
-        # spec and stays undistributed protocol balance.
-        if kind == "stability":
-            vault["fee_sink_hp_claimable_cents"] += to_sink
-        elif kind in ("mint", "redeem"):
+        self._credit_satd(KEEPER_POOL_ACCOUNT, keeper)
+        self._credit_satd(ORACLE_POOL_ACCOUNT, oracle)
+        if vault is not None:
             vault["fee_sink_protocol_cents"] += to_sink
-        else:  # internal callers only; never guess an attribution
-            raise TokenLedgerError(f"unknown fee kind {kind!r}")
-        vault["fees"].append({
-            "kind": kind,
-            "fee_cents": fee_cents,
-            "to_insurance_fund_cents": to_fund,
-            "to_fee_sink_cents": to_sink,
-        })
+            vault["fee_sink_keeper_cents"] += keeper
+            vault["fee_sink_oracle_cents"] += oracle
+            vault["fees"].append({
+                "kind": kind, "fee_cents": fee_cents,
+                "to_insurance_fund_cents": to_fund,
+                "to_fee_sink_cents": to_sink,
+                "to_keeper_pool_cents": keeper,
+                "to_oracle_pool_cents": oracle})
         return to_fund, to_sink
+
+    def _release_buffer(self, vault, to_holder=False):
+        remaining = vault["stability_buffer_remaining_cents"]
+        if to_holder:
+            vault["stability_buffer_to_holder_cents"] += remaining
+        else:
+            vault["stability_buffer_refunded_cents"] += remaining
+        vault["stability_buffer_remaining_cents"] = 0
+        return remaining
+
+    def _total_obligations_cents(self):
+        return (sum(v["mint_cents"] - v["redeemed_cents"]
+                    for v in self._vaults.values()
+                    if v["state"] in (VAULT_ACTIVE, VAULT_DEFAULTED))
+                + self._rem["escrow_obligation_cents"])
+
+    def _take_global_loss(self, gross_cents):
+        """This redemption's pro-rata share of the socialised loss.
+
+        Share = ceil(loss * gross / obligations before), deducted
+        from the pool, so order cannot change who bears the loss
+        beyond one cent of rounding: redeeming a healthy vault does
+        not escape a loss booked from a settled one (A-01/F-10).
+        """
+        loss = self._rem["global_loss_cents"]
+        obligations = self._total_obligations_cents()
+        if not loss or not obligations or not gross_cents:
+            return 0
+        share = min(loss, _ceil_div(loss * gross_cents, obligations))
+        self._rem["global_loss_cents"] -= share
+        return share
 
     def _burn_bull2_series(self, vault):
         """Burn every unit of the vault's BULL2 series; record claims."""
@@ -352,7 +399,9 @@ class TokenLedger:
 
     def _new_vault_record(self, vault_id, user, hp_of_record, mint_cents,
                           mint_fee_bps, mint_fee_cents, lock_proof_id,
-                          rolled_from=None):
+                          rolled_from=None, stability_bps_annual=300,
+                          stability_cycle_days=7,
+                          stability_buffer_cents=0):
         return {
             "vault_id": vault_id,
             "user": user,
@@ -371,6 +420,18 @@ class TokenLedger:
             "fee_sink_hp_claimable_cents": 0,
             "fee_sink_distributed_to_hp_cents": 0,
             "fee_sink_protocol_cents": 0,
+            "fee_sink_keeper_cents": 0,
+            "fee_sink_oracle_cents": 0,
+            "stability_bps_annual": stability_bps_annual,
+            "stability_cycle_days": stability_cycle_days,
+            "stability_buffer_initial_cents": stability_buffer_cents,
+            "stability_buffer_remaining_cents": stability_buffer_cents,
+            "stability_buffer_refunded_cents": 0,
+            "stability_buffer_to_holder_cents": 0,
+            "stability_fund_claim_cents": 0,
+            "activation_seq": len(self._events),
+            "bull2_leg_distribution_cents": None,
+            "escrow_obligation_cents": 0,
             "bull2_issued_units": mint_cents,
             "bull2_settlement_claims": None,
             "rolled_from": rolled_from,
@@ -409,7 +470,22 @@ class TokenLedger:
         return self.fund_balance() >= self.fund_target_cents()
 
     def fee_sink_balance(self):
-        return self._satd[FEE_SINK_ACCOUNT]
+        """Keeper + oracle pools (the old orphan sink, now allocated)."""
+        return (self._satd[FEE_SINK_ACCOUNT]
+                + self._satd[KEEPER_POOL_ACCOUNT]
+                + self._satd[ORACLE_POOL_ACCOUNT])
+
+    def remediation_state(self):
+        return copy.deepcopy(self._rem)
+
+    def fund_status(self):
+        """Pending SATD fees vs BTC reserve (AUD-14 unit separation)."""
+        supply = self.satd_supply()
+        pending = self.fund_balance()
+        return {"pending_satd_fees_cents": pending,
+                "reserve_btc_sats": self._rem["reserve_btc_sats"],
+                "sweep_due": pending * 10_000 > supply * PENDING_FUND_SWEEP_BPS,
+                "pending_cap_bps_of_supply": PENDING_FUND_SWEEP_BPS}
 
     def fee_sink_claimable_cents(self, vault_id):
         """Stability-fee sink share claimable by the vault's HP."""
@@ -455,7 +531,10 @@ class TokenLedger:
     # -- vault activation (the only mint path) ------------------------------
 
     def activate_vault(self, vault_id, user, hp_of_record, mint_cents,
-                       lock_proof_id, mint_fee_bps=MINT_FEE_BPS):
+                       lock_proof_id, mint_fee_bps=MINT_FEE_BPS,
+                       stability_bps_annual=STABILITY_FEE_BPS_ANNUAL,
+                       stability_cycle_days=7,
+                       stability_buffer_cents=None):
         """Mint SATD + BULL2 against a caller-attested funded L1 lock.
 
         ``lock_proof_id`` is an opaque attestation id in this
@@ -480,9 +559,35 @@ class TokenLedger:
             fee_cents = mint_cents * mint_fee_bps // 10_000
             if fee_cents >= mint_cents:
                 raise TokenLedgerError("mint fee would consume the mint")
+            _check_bps(stability_bps_annual, "stability_bps_annual")
+            if not isinstance(stability_cycle_days, int) or \
+                    isinstance(stability_cycle_days, bool) or \
+                    not 1 <= stability_cycle_days <= 36_500:
+                raise TokenLedgerError("stability_cycle_days must be a "
+                                       "positive integer")
+            # AUD-01: the issuer pre-funds the cycle's stability fee
+            # in BTC with the lock (cents here are its entry-price
+            # value; the satoshi amount is fixed, see simulate.py
+            # cet_payout_sats). No SATD balance is ever billed, so
+            # 1 SATD = $1 and full redemption survive. The rate is
+            # negotiated per cycle; 300 bps is a reference default.
+            required = _ceil_div(mint_cents * stability_bps_annual
+                                 * stability_cycle_days, 10_000 * 365)
+            buffer = required if stability_buffer_cents is None \
+                else _check_amount(stability_buffer_cents,
+                                   "stability_buffer_cents", allow_zero=True)
+            if buffer < required:
+                raise TokenLedgerError(
+                    f"stability buffer {buffer} underfunds the cycle: "
+                    f"{required} cents required at "
+                    f"{stability_bps_annual} bps for "
+                    f"{stability_cycle_days} days")
             vault = self._new_vault_record(
                 vault_id, user, hp_of_record, mint_cents, mint_fee_bps,
-                fee_cents, lock_proof_id)
+                fee_cents, lock_proof_id,
+                stability_bps_annual=stability_bps_annual,
+                stability_cycle_days=stability_cycle_days,
+                stability_buffer_cents=buffer)
             self._vaults[vault_id] = vault
             self._credit_satd(user, mint_cents - fee_cents)
             to_fund, to_sink = self._charge_fee(
@@ -492,7 +597,10 @@ class TokenLedger:
             self._log("activate_vault", vault_id=vault_id, user=user,
                       hp_of_record=hp_of_record, mint_cents=mint_cents,
                       lock_proof_id=lock_proof_id,
-                      mint_fee_bps=mint_fee_bps)
+                      mint_fee_bps=mint_fee_bps,
+                      stability_bps_annual=stability_bps_annual,
+                      stability_cycle_days=stability_cycle_days,
+                      stability_buffer_cents=stability_buffer_cents)
             record = copy.deepcopy(vault)
             record["mint_fee_to_insurance_fund_cents"] = to_fund
             record["mint_fee_to_fee_sink_cents"] = to_sink
@@ -587,12 +695,14 @@ class TokenLedger:
             gross_claim = amount_cents - fee_cents
             haircut_cents = _ceil_div(
                 gross_claim * vault["haircut_bps"], 10_000)
+            global_loss = self._take_global_loss(amount_cents)
             vault["redeemed_cents"] += amount_cents
             vault["redeem_fees_cents"] += fee_cents
             claims = None
             if vault["redeemed_cents"] == vault["mint_cents"]:
                 vault["state"] = VAULT_CLOSED
                 vault["close_reason"] = "redeemed"
+                self._release_buffer(vault)
                 claims = self._burn_bull2_series(vault)
                 self._force_exits.pop(vault_id, None)
             self._log("redeem", vault_id=vault_id, holder=holder,
@@ -603,7 +713,9 @@ class TokenLedger:
                 "fee_to_insurance_fund_cents": to_fund,
                 "fee_to_fee_sink_cents": to_sink,
                 "haircut_cents": haircut_cents,
-                "net_claim_cents": gross_claim - haircut_cents,
+                "global_loss_cents": global_loss,
+                "net_claim_cents": max(0, gross_claim - haircut_cents
+                                       - global_loss),
                 "vault_state": vault["state"],
                 "bull2_settlement_claims": claims,
             }
@@ -641,9 +753,11 @@ class TokenLedger:
             self._debit_satd(presenter, remaining)
             haircut_cents = _ceil_div(
                 remaining * vault["haircut_bps"], 10_000)
+            global_loss = self._take_global_loss(remaining)
             vault["redeemed_cents"] = vault["mint_cents"]
             vault["state"] = VAULT_CLOSED
             vault["close_reason"] = reason
+            self._release_buffer(vault)
             claims = self._burn_bull2_series(vault)
             self._force_exits.pop(vault_id, None)
             self._log("close_vault", vault_id=vault_id,
@@ -652,14 +766,17 @@ class TokenLedger:
                 "vault_id": vault_id, "presenter": presenter,
                 "reason": reason, "burned_cents": remaining,
                 "fee_cents": 0, "haircut_cents": haircut_cents,
-                "net_claim_cents": remaining - haircut_cents,
+                "global_loss_cents": global_loss,
+                "net_claim_cents": max(0, remaining - haircut_cents
+                                       - global_loss),
                 "vault_state": vault["state"],
                 "bull2_settlement_claims": claims,
             }
         return self._atomic(op)
 
     def roll_vault(self, old_vault_id, new_vault_id, lock_proof_id,
-                   new_hp_of_record=None):
+                   new_hp_of_record=None, stability_bps_annual=None,
+                   stability_cycle_days=None, stability_buffer_cents=None):
         """Roll an ACTIVE vault into a successor with the same ``M``.
 
         SATD is untouched (supply unchanged, balances unchanged) and
@@ -687,13 +804,32 @@ class TokenLedger:
                     f"vault {new_vault_id!r} already exists; vault ids "
                     "are single-use")
             claims = self._burn_bull2_series(old)
+            self._release_buffer(old)
             old["state"] = VAULT_ROLLED
             old["close_reason"] = "rolled"
             old["rolled_to"] = new_vault_id
+            cycle_days = old["stability_cycle_days"] \
+                if stability_cycle_days is None else stability_cycle_days
+            bps = old["stability_bps_annual"] \
+                if stability_bps_annual is None else stability_bps_annual
+            _check_bps(bps, "stability_bps_annual")
+            required = _ceil_div(old["mint_cents"] * bps
+                                 * cycle_days, 10_000 * 365)
+            buffer = required if stability_buffer_cents is None \
+                else _check_amount(stability_buffer_cents,
+                                   "stability_buffer_cents", allow_zero=True)
+            if buffer < required:
+                raise TokenLedgerError(
+                    f"successor stability buffer {buffer} underfunds "
+                    f"the cycle: {required} required; a roll with no "
+                    "pre-funded fee does not happen")
             new = self._new_vault_record(
                 new_vault_id, old["user"], hp, old["mint_cents"],
                 mint_fee_bps=0, mint_fee_cents=0,
-                lock_proof_id=lock_proof_id, rolled_from=old_vault_id)
+                lock_proof_id=lock_proof_id, rolled_from=old_vault_id,
+                stability_bps_annual=bps,
+                stability_cycle_days=cycle_days,
+                stability_buffer_cents=buffer)
             self._vaults[new_vault_id] = new
             self._bull2[new_vault_id] = {hp: old["mint_cents"]}
             pending = self._force_exits.pop(old_vault_id, None)
@@ -703,7 +839,10 @@ class TokenLedger:
             self._log("roll_vault", old_vault_id=old_vault_id,
                       new_vault_id=new_vault_id,
                       lock_proof_id=lock_proof_id,
-                      new_hp_of_record=new_hp_of_record)
+                      new_hp_of_record=new_hp_of_record,
+                      stability_bps_annual=stability_bps_annual,
+                      stability_cycle_days=stability_cycle_days,
+                      stability_buffer_cents=stability_buffer_cents)
             return {
                 "old_vault_id": old_vault_id,
                 "new_vault_id": new_vault_id,
@@ -849,6 +988,8 @@ class TokenLedger:
             gross_claim = remaining - fee_cents
             haircut_cents = _ceil_div(
                 gross_claim * vault["haircut_bps"], 10_000)
+            global_loss = self._take_global_loss(remaining)
+            self._release_buffer(vault)
             vault["redeemed_cents"] = vault["mint_cents"]
             vault["redeem_fees_cents"] += fee_cents
             vault["state"] = VAULT_CLOSED
@@ -863,7 +1004,9 @@ class TokenLedger:
                 "fee_to_insurance_fund_cents": to_fund,
                 "fee_to_fee_sink_cents": to_sink,
                 "haircut_cents": haircut_cents,
-                "net_claim_cents": gross_claim - haircut_cents,
+                "global_loss_cents": global_loss,
+                "net_claim_cents": max(0, gross_claim - haircut_cents
+                                       - global_loss),
                 "vault_state": vault["state"],
                 "close_reason": vault["close_reason"],
                 "bull2_settlement_claims": claims,
@@ -901,6 +1044,7 @@ class TokenLedger:
                 self._debit_satd(INSURANCE_FUND_ACCOUNT, fund_draw_cents)
                 vault["insurance_drawn_cents"] += fund_draw_cents
             vault["haircut_bps"] = haircut_bps
+            self._release_buffer(vault, to_holder=True)
             vault["state"] = VAULT_DEFAULTED
             self._log("apply_haircut", vault_id=vault_id,
                       haircut_bps=haircut_bps,
@@ -963,19 +1107,28 @@ class TokenLedger:
                     "stability fee accrues only on an ACTIVE vault, "
                     f"not {vault['state']}")
             total_days = vault["stability_days_accrued"] + days
-            cumulative = (vault["mint_cents"] * STABILITY_FEE_BPS_ANNUAL
+            if total_days > vault["stability_cycle_days"]:
+                raise TokenLedgerError(
+                    f"cycle is {vault['stability_cycle_days']} days; "
+                    f"{total_days} accrued days would bill time no "
+                    "buffer was pre-funded for -- roll or settle")
+            cumulative = (vault["mint_cents"]
+                          * vault["stability_bps_annual"]
                           * total_days // (10_000 * 365))
             fee_cents = cumulative - vault["stability_fees_cents"]
-            payer = vault["user"]
-            if self._satd.get(payer, 0) < fee_cents:
-                raise TokenLedgerError(
-                    f"insufficient SATD balance for stability-fee "
-                    f"payer {payer!r}: {self._satd.get(payer, 0)} < "
-                    f"{fee_cents}")
-            self._debit_satd(payer, fee_cents)
-            to_fund, to_sink = self._charge_fee(
-                vault, "stability", fee_cents, FUND_SHARE_STABILITY_BPS,
-                supply_for_target=self.satd_supply() + fee_cents)
+            payer = "prefunded_buffer"
+            if fee_cents > vault["stability_buffer_remaining_cents"]:
+                raise TokenLedgerError("stability buffer exhausted")
+            vault["stability_buffer_remaining_cents"] -= fee_cents
+            to_fund = fee_cents * FUND_SHARE_STABILITY_BPS // 10_000
+            to_sink = fee_cents - to_fund
+            vault["stability_fund_claim_cents"] += to_fund
+            vault["fee_sink_hp_claimable_cents"] += to_sink
+            vault["fees"].append({
+                "kind": "stability", "fee_cents": fee_cents,
+                "to_insurance_fund_cents": to_fund,
+                "to_fee_sink_cents": to_sink,
+                "source": "prefunded_btc_buffer"})
             vault["stability_days_accrued"] = total_days
             vault["stability_fees_cents"] += fee_cents
             self._log("accrue_stability_fee", vault_id=vault_id, days=days)
@@ -1024,8 +1177,9 @@ class TokenLedger:
                 raise TokenLedgerError(
                     f"vault {vault_id!r} has no claimable fee-sink "
                     "balance")
-            self._debit_satd(FEE_SINK_ACCOUNT, amount)
-            self._credit_satd(claimant, amount)
+            # BTC buffer claim, not SATD: supply and balances do
+            # not move; the L1 payout is outside this emulation.
+            pass
             vault["fee_sink_hp_claimable_cents"] = 0
             vault["fee_sink_distributed_to_hp_cents"] += amount
             self._log("claim_fee_sink", vault_id=vault_id,
@@ -1037,7 +1191,201 @@ class TokenLedger:
                     "fee_sink_distributed_to_hp_cents":
                         vault["fee_sink_distributed_to_hp_cents"],
                     "fee_sink_protocol_cents":
-                        vault["fee_sink_protocol_cents"]}
+                        vault["fee_sink_protocol_cents"],
+                    "satd_moved_cents": 0,
+                    "paid_from": "prefunded_btc_buffer"}
+        return self._atomic(op)
+
+    # -- L1 settlement escrow, socialised loss, fund sweep, queue --------
+    # Audit remediation 2026-12-17. Emulation boundary, stated once:
+    # these operations book attested L1 facts (proof ids) and make the
+    # accounting executable; they do not verify Bitcoin transactions.
+    # The L1 design they require is CET legs paying ESCROW addresses,
+    # never the original user / hp_of_record personally.
+
+    def record_l1_settlement_without_roll(self, vault_id, holder_leg_cents,
+                                          hp_leg_cents, proof_id):
+        """Book a vault settled on L1 with no successor (A-01).
+
+        SATD is not stranded and not unbacked: the remaining notional
+        becomes an escrow obligation backed by the holder leg, any
+        shortfall enters the socialised loss pool every later
+        redemption bears pro-rata, and the HP leg is distributed to
+        BULL2 holders of record -- hp_of_record receives only its own
+        holder share, so selling BULL2 and walking away cannot keep
+        the leg (AUD-05; BULL2 is a single-cycle claim on a locked
+        leg, with no uncapped top-up obligation to abandon).
+        """
+        def op():
+            vault = self._vault(vault_id)
+            _check_amount(holder_leg_cents, "holder_leg_cents", allow_zero=True)
+            _check_amount(hp_leg_cents, "hp_leg_cents", allow_zero=True)
+            _check_id(proof_id, "proof_id")
+            if vault["state"] not in (VAULT_ACTIVE, VAULT_DEFAULTED):
+                raise TokenLedgerError(f"settlement needs an open vault, "
+                                       f"not {vault['state']}")
+            remaining = vault["mint_cents"] - vault["redeemed_cents"]
+            loss = max(0, remaining - holder_leg_cents)
+            claims = self._burn_bull2_series(vault)
+            total_units = sum(claims.values())
+            dist = {}
+            if total_units and hp_leg_cents:
+                dist = {h: hp_leg_cents * u // total_units
+                        for h, u in claims.items()}
+                dust = hp_leg_cents - sum(dist.values())
+                for h in sorted(dist)[:dust]:
+                    dist[h] += 1
+            vault["bull2_leg_distribution_cents"] = dist
+            if loss:
+                self._release_buffer(vault, to_holder=True)
+            else:
+                buf = vault["stability_buffer_remaining_cents"]
+                fund = buf * FUND_SHARE_STABILITY_BPS // 10_000
+                vault["stability_fund_claim_cents"] += fund
+                vault["fee_sink_hp_claimable_cents"] += buf - fund
+                vault["stability_buffer_remaining_cents"] = 0
+            vault["state"] = VAULT_CLOSED
+            vault["close_reason"] = "l1_settlement_escrow"
+            vault["escrow_obligation_cents"] = remaining
+            self._force_exits.pop(vault_id, None)
+            self._rem["escrow_obligation_cents"] += remaining
+            self._rem["escrow_assets_cents"] += holder_leg_cents
+            self._rem["global_loss_cents"] += loss
+            self._log("record_l1_settlement_without_roll", vault_id=vault_id,
+                      holder_leg_cents=holder_leg_cents,
+                      hp_leg_cents=hp_leg_cents, proof_id=proof_id)
+            return {"vault_id": vault_id, "escrow_obligation_cents": remaining,
+                    "holder_leg_cents": holder_leg_cents,
+                    "global_loss_added_cents": loss,
+                    "bull2_leg_distribution_cents": dist,
+                    "bull2_settlement_claims": claims}
+        return self._atomic(op)
+
+    def redeem_escrow(self, holder, amount_cents):
+        """Any holder burns SATD against escrow backing, pro-rata loss."""
+        def op():
+            _check_account(holder, "holder"); _check_amount(amount_cents)
+            if amount_cents > self._rem["escrow_obligation_cents"]:
+                raise TokenLedgerError("amount exceeds escrow obligation")
+            loss = self._take_global_loss(amount_cents)
+            fee = amount_cents * REDEEM_FEE_BPS // 10_000
+            self._debit_satd(holder, amount_cents)
+            to_fund, to_sink = self._charge_fee(
+                None, "redeem", fee, FUND_SHARE_MINT_REDEEM_BPS,
+                self.satd_supply() + fee)
+            self._rem["escrow_obligation_cents"] -= amount_cents
+            self._rem["escrow_assets_cents"] = max(
+                0, self._rem["escrow_assets_cents"] - (amount_cents - loss))
+            self._log("redeem_escrow", holder=holder, amount_cents=amount_cents)
+            return {"holder": holder, "amount_cents": amount_cents,
+                    "fee_cents": fee, "global_loss_cents": loss,
+                    "net_claim_cents": max(0, amount_cents - fee - loss)}
+        return self._atomic(op)
+
+    def sweep_fund_to_btc(self, amount_cents, btc_price_cents, proof_id):
+        """Burn pending SATD fund fees into the BTC reserve (AUD-14).
+
+        Permissionless in design; here the price and L1 proof are
+        attested inputs. The reserve is satoshis and never shares a
+        unit with the token it insures.
+        """
+        def op():
+            _check_amount(amount_cents); _check_id(proof_id, "proof_id")
+            if not isinstance(btc_price_cents, int) or btc_price_cents <= 0:
+                raise TokenLedgerError("btc_price_cents must be a positive int")
+            if amount_cents > self.fund_balance():
+                raise TokenLedgerError("sweep exceeds pending fund fees")
+            sats = amount_cents * 10 ** 8 // btc_price_cents
+            self._debit_satd(INSURANCE_FUND_ACCOUNT, amount_cents)
+            self._rem["reserve_btc_sats"] += sats
+            self._log("sweep_fund_to_btc", amount_cents=amount_cents,
+                      btc_price_cents=btc_price_cents, proof_id=proof_id)
+            return {"swept_cents": amount_cents, "reserve_btc_sats_added": sats,
+                    **self.fund_status()}
+        return self._atomic(op)
+
+    def request_forced_redeem(self, holder, amount_cents, block_height):
+        """Secondary-holder forced redemption (AUD-06), block-clocked.
+
+        Any SATD holder, not only a vault user. The SATD is locked in
+        escrow at request time so it cannot be spent twice; the
+        window is 1,008 Bitcoin blocks of attested height, never a
+        sequencer timestamp. L1 inclusion proof is the real-world
+        half this emulation does not verify.
+        """
+        def op():
+            _check_account(holder, "holder"); _check_amount(amount_cents)
+            if not isinstance(block_height, int) or \
+                    isinstance(block_height, bool) or block_height < 0:
+                raise TokenLedgerError("block_height must be a non-negative int")
+            self._debit_satd(holder, amount_cents)
+            self._credit_satd(FORCED_REDEEM_ESCROW_ACCOUNT, amount_cents)
+            rid = self._rem["next_request_id"]; self._rem["next_request_id"] += 1
+            req = {"request_id": rid, "holder": holder,
+                   "amount_cents": amount_cents,
+                   "requested_at_block": block_height,
+                   "executable_at_block": block_height + FORCE_EXIT_WINDOW_BLOCKS}
+            self._rem["forced_redeem_queue"].append(req)
+            self._log("request_forced_redeem", holder=holder,
+                      amount_cents=amount_cents, block_height=block_height)
+            return dict(req)
+        return self._atomic(op)
+
+    def execute_forced_redeem(self, request_id, block_height):
+        """Execute the OLDEST queued forced redemption, FIFO vaults.
+
+        Backing is consumed from the oldest open vaults first, then
+        escrow obligation; the socialised loss share applies, so a
+        forced exit is neither a fee dodge nor a loss dodge.
+        """
+        def op():
+            queue = self._rem["forced_redeem_queue"]
+            if not queue or queue[0]["request_id"] != request_id:
+                raise TokenLedgerError("forced redemption is strictly FIFO: "
+                                       "only the oldest request executes")
+            req = queue[0]
+            if block_height < req["executable_at_block"]:
+                raise TokenLedgerError(
+                    f"window runs to block {req['executable_at_block']}, "
+                    f"not {block_height}")
+            amount = req["amount_cents"]
+            if amount > self._total_obligations_cents():
+                raise TokenLedgerError("amount exceeds total backing obligations")
+            loss = self._take_global_loss(amount)
+            fee = amount * REDEEM_FEE_BPS // 10_000
+            self._debit_satd(FORCED_REDEEM_ESCROW_ACCOUNT, amount)
+            self._charge_fee(None, "redeem", fee, FUND_SHARE_MINT_REDEEM_BPS,
+                             self.satd_supply() + fee)
+            left, allocations = amount, []
+            for vault in sorted(
+                    (v for v in self._vaults.values()
+                     if v["state"] in (VAULT_ACTIVE, VAULT_DEFAULTED)),
+                    key=lambda v: (v["activation_seq"], v["vault_id"])):
+                if not left:
+                    break
+                take = min(left, vault["mint_cents"] - vault["redeemed_cents"])
+                if not take:
+                    continue
+                vault["redeemed_cents"] += take; left -= take
+                allocations.append({"vault_id": vault["vault_id"],
+                                    "cents": take})
+                if vault["redeemed_cents"] == vault["mint_cents"]:
+                    vault["state"] = VAULT_CLOSED
+                    vault["close_reason"] = "forced_redeem_fifo"
+                    self._release_buffer(vault)
+                    self._burn_bull2_series(vault)
+                    self._force_exits.pop(vault["vault_id"], None)
+            if left:
+                self._rem["escrow_obligation_cents"] -= left
+                self._rem["escrow_assets_cents"] = max(
+                    0, self._rem["escrow_assets_cents"] - left)
+                allocations.append({"vault_id": None, "cents": left})
+            queue.pop(0)
+            self._log("execute_forced_redeem", request_id=request_id,
+                      block_height=block_height)
+            return {**req, "fee_cents": fee, "global_loss_cents": loss,
+                    "net_claim_cents": max(0, amount - fee - loss),
+                    "allocations": allocations}
         return self._atomic(op)
 
     # -- circuit breaker (attested input, not an admin switch) ----------------
@@ -1074,6 +1422,7 @@ class TokenLedger:
             "breaker_active": self._breaker_active,
             "force_exits": copy.deepcopy(self._force_exits),
             "clock": self._clock,
+            "remediation": copy.deepcopy(self._rem),
             "events": copy.deepcopy(self._events),
         }
 
@@ -1090,7 +1439,8 @@ class TokenLedger:
         """
         if not isinstance(data, dict) or set(data) != {
                 "satd_balances", "bull2_balances", "vaults",
-                "breaker_active", "force_exits", "clock", "events"}:
+                "breaker_active", "force_exits", "clock", "remediation",
+                "events"}:
             raise TokenLedgerError("serialized ledger has wrong shape")
         if not isinstance(data["breaker_active"], bool):
             raise TokenLedgerError("breaker_active must be a bool")
@@ -1112,6 +1462,9 @@ class TokenLedger:
         ledger._breaker_active = data["breaker_active"]
         ledger._force_exits = copy.deepcopy(data["force_exits"])
         ledger._clock = data["clock"]
+        if not isinstance(data["remediation"], dict):
+            raise TokenLedgerError("remediation must be a dict")
+        ledger._rem = copy.deepcopy(data["remediation"])
         ledger._events = copy.deepcopy(data["events"])
         ledger.audit()
         return ledger

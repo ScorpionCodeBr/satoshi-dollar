@@ -532,7 +532,7 @@ indistinguishable from a backup restore.
 
 ```
 cd prototype/cli
-python3 -m unittest discover -s tests -v   # 174 tests, no network
+python3 -m unittest discover -s tests -v   # no network; counts live in the root README table
 ```
 
 Test keys in the tests are the integers 1, 2, 3 as secrets — public,

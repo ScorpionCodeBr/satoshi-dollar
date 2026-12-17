@@ -125,6 +125,9 @@ ACTION_PARAMS = {
                                     "cancelled_at"}),
     "execute_force_exit": frozenset({"vault_id", "requester",
                                      "executed_at"}),
+    "redeem_escrow": frozenset({"holder", "amount_cents"}),
+    "request_forced_redeem": frozenset({"holder", "amount_cents",
+                                        "block_height"}),
 }
 _ACTOR_FIELD = {
     "transfer_satd": "from_account",
@@ -135,6 +138,8 @@ _ACTOR_FIELD = {
     "request_force_exit": "requester",
     "cancel_force_exit": "requester",
     "execute_force_exit": "requester",
+    "redeem_escrow": "holder",
+    "request_forced_redeem": "holder",
 }
 _INTENT_KEYS = frozenset({"version", "domain", "account", "nonce",
                           "action", "params"})

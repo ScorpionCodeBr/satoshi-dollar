@@ -4,7 +4,9 @@
 //! (0..=300) sits at `P0 * (5000 + 50*i) / 10000` bps. The payout at
 //! a step is the exact settlement split at that grid price:
 //! user `M / P_i` BTC, HP the rest of the `2C` total, in integer
-//! satoshis. Rounding is round-half-up on the user's share, clamped
+//! satoshis. Rounding is floor on the user's share (AUD-13: the same
+//! floor that defines `C_sats`, so a CET payout and a re-locked
+//! collateral at the same price are the same integer), clamped
 //! to `[0, total]`; the HP takes the remainder, so `user + hp == total`
 //! holds for every CET by construction.
 //!
@@ -36,7 +38,7 @@ pub struct CetPayout {
 
 /// Settlement split at an arbitrary price, in integer satoshis.
 ///
-/// `user = round_half_up(M_cents * 1e8 / p1_cents)`, clamped to
+/// `user = floor(M_cents * 1e8 / p1_cents)`, clamped to
 /// `[0, total_sats]`; `hp = total_sats - user`. Matches `simulate.py`
 /// `settle()` within 1 satoshi on every price in the range (verified
 /// in the tests against the five section 8 rows).
@@ -54,10 +56,16 @@ pub fn settle_sats(terms: &VaultTerms, p1_cents: u64) -> Option<(u64, u64)> {
         return None;
     }
     let total = terms.total_sats() as u128;
-    // round-half-up of (M * 1e8) / P1, in u128 (no overflow: M is a
-    // u64, so the numerator stays below 2^91).
+    // Floor of (M * 1e8) / P1, in u128 (no overflow: M is a u64, so
+    // the numerator stays below 2^91). AUD-13: floor, not
+    // round-half-up, because `C_sats` is a floor -- at $117,000 the
+    // old CET paid 8,547,009 while the successor vault re-locked
+    // C2 = 8,547,008, one satoshi created by rounding alone. The
+    // sub-satoshi remainder is not swept anywhere: `hp = total -
+    // user`, so it is HP money by subtraction, and the transaction
+    // conserves strictly (user_out + hp_out + effective_fee == 2C).
     let num = terms.mint_cents as u128 * crate::terms::SATS_PER_BTC as u128;
-    let user = (2 * num + p1_cents as u128) / (2 * p1_cents as u128);
+    let user = num / p1_cents as u128;
     let user = user.min(total) as u64;
     Some((user, (total as u64) - user))
 }
@@ -109,6 +117,36 @@ pub fn all_cets(terms: &VaultTerms) -> Vec<CetPayout> {
         .collect()
 }
 
+
+/// The 301 core grid prices in bps of `P0` (5000..=20000, 50 bps).
+pub fn core_grid_bps() -> Vec<u32> {
+    (0..CET_COUNT as u32).map(|k| RANGE_MIN_BPS + k * CET_STEP_BPS).collect()
+}
+
+/// Index of the grid price nearest `p1_cents`, by exact integer
+/// distance `|p1 * 10000 - P0 * bps(k)|` (AUD-12). Exact midpoint
+/// ties go to the even index. `None` only for an empty grid or a
+/// zero price. Shared by the core grid and the tailed v2 grid
+/// (`crate::guarded`), so both select by one rule.
+pub fn nearest_step(p0_cents: u64, p1_cents: u64, grid_bps: &[u32]) -> Option<usize> {
+    if p0_cents == 0 || p1_cents == 0 || grid_bps.is_empty() {
+        return None;
+    }
+    let target = p1_cents as i128 * 10_000;
+    let mut best: Option<(i128, usize)> = None;
+    for (k, bps) in grid_bps.iter().enumerate() {
+        let dist = (target - p0_cents as i128 * *bps as i128).abs();
+        match best {
+            None => best = Some((dist, k)),
+            Some((bd, bk)) if dist < bd || (dist == bd && k % 2 == 0 && bk % 2 == 1) => {
+                best = Some((dist, k))
+            }
+            _ => {}
+        }
+    }
+    best.map(|(_, k)| k)
+}
+
 /// The CET that settles a price: the nearest grid step, or `None` when
 /// the price is outside `[0.5x, 2.0x]` of `P0` (spec section 4.2: no
 /// CET exists outside the range; an attestation there is rejected).
@@ -132,12 +170,17 @@ pub fn cet_for_price(terms: &VaultTerms, p1_cents: u64) -> Option<CetPayout> {
     if p1_cents < floor || p1_cents > cap {
         return None;
     }
-    // Nearest step in bps, rounded: bps = round(P1 / P0 * 10000).
-    let bps = (p1_cents as u128 * 10_000 + terms.p0_cents as u128 / 2) / terms.p0_cents as u128;
-    // Nearest 50-bps grid step (ties round up; either neighbour is
-    // within half a step of the price — see the test below).
-    let step = ((bps as u32 - RANGE_MIN_BPS) + CET_STEP_BPS / 2) / CET_STEP_BPS;
-    cet_payout(terms, step)
+    // AUD-12: ONE exact comparison, no price -> bps -> step double
+    // rounding (the old form moved the step-101 boundary at
+    // P0 = $90,000 from $90,225.00 down to $90,220.50, a systematic
+    // half-bp bias). Step k sits at the exact rational price
+    // P0 * (5000 + 50k) / 10000; comparing p1 * 10000 against
+    // P0 * bps(k) is exact integer arithmetic in u128. The nearest
+    // step wins; an exact midpoint tie goes to the EVEN step index
+    // (round-half-to-even, so ties carry no signed bias). This is
+    // the rule every other implementation must match bit for bit.
+    let step = nearest_step(terms.p0_cents, p1_cents, &core_grid_bps())?;
+    cet_payout(terms, step as u32)
 }
 
 #[cfg(test)]
@@ -152,8 +195,8 @@ mod tests {
         (8_100_000, 12_345_679, 9_876_543), // -10% -> 0.123457 / 0.098765 BTC
         (9_900_000, 10_101_010, 12_121_212), // +10% -> 0.101010 / 0.121212 BTC
         (4_500_000, 22_222_222, 0),         // -50% floor -> 0.222222 / 0.000000
-        (18_000_000, 5_555_556, 16_666_666), // +100% cap -> 0.055556 / 0.166667
-        (11_700_000, 8_547_009, 13_675_213), // +30% -> 0.085470 / 0.136752
+        (18_000_000, 5_555_555, 16_666_667), // +100% cap -> 0.055556 / 0.166667
+        (11_700_000, 8_547_008, 13_675_214), // +30% -> 0.085470 / 0.136752
     ];
 
     #[test]
@@ -162,7 +205,8 @@ mod tests {
         for (p1, user, hp) in SECTION_8_ROWS {
             let (u, h) = settle_sats(&t, p1).expect("nonzero price settles");
             assert_eq!((u, h), (user, hp), "P1 = {p1}");
-            // Cross-check against the float reference: |int - float| < 1 sat.
+            // Cross-check against the float reference: floor is within
+            // 1 sat below it (AUD-13).
             let float_user = 10_000f64 / (p1 as f64 / 100.0) * 1e8;
             let float_hp = 2.0 * 10_000f64 / 90_000.0 * 1e8 - float_user;
             assert!(
@@ -209,7 +253,7 @@ mod tests {
         assert_eq!(cets[300].price_bps, 20_000);
         assert_eq!(
             (cets[300].user_sats, cets[300].hp_sats),
-            (5_555_556, 16_666_666)
+            (5_555_555, 16_666_667)
         );
         // Peg step (10000 bps, P1 = P0): each side takes its own collateral.
         assert_eq!(cets[100].price_bps, 10_000);

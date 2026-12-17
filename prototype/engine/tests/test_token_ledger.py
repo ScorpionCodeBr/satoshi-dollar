@@ -25,7 +25,8 @@ def make_vault(ledger, vault_id="vault-1", user="alice", hp="henry",
                mint_cents=M, **kwargs):
     return ledger.activate_vault(
         vault_id, user, hp, mint_cents,
-        lock_proof_id=f"lock-{vault_id}", **kwargs)
+        lock_proof_id=f"lock-{vault_id}",
+        **{"stability_cycle_days": 365, **kwargs})
 
 
 class MintTest(unittest.TestCase):
@@ -36,7 +37,7 @@ class MintTest(unittest.TestCase):
         self.assertEqual(record["mint_fee_cents"], 1_000)
         self.assertEqual(ledger.satd_balance("alice"), 999_000)
         self.assertEqual(ledger.fund_balance(), 500)
-        self.assertEqual(ledger.satd_balance(FEE_SINK_ACCOUNT), 500)
+        self.assertEqual(ledger.fee_sink_balance(), 500)
         self.assertEqual(ledger.satd_supply(), M)
         self.assertEqual(record["state"], "ACTIVE")
         self.assertTrue(ledger.audit())
@@ -72,7 +73,7 @@ class MintTest(unittest.TestCase):
         make_vault(ledger, mint_cents=1_500)
         self.assertEqual(ledger.satd_balance("alice"), 1_499)
         self.assertEqual(ledger.fund_balance(), 0)
-        self.assertEqual(ledger.satd_balance(FEE_SINK_ACCOUNT), 1)
+        self.assertEqual(ledger.fee_sink_balance(), 1)
         self.assertEqual(ledger.satd_supply(), 1_500)
 
 
@@ -150,7 +151,7 @@ class RedeemTest(unittest.TestCase):
         # second fee is redirected to the sink because the fund is
         # already above 10.5% of the shrunken supply.
         self.assertEqual(ledger.fund_balance(), 200)
-        self.assertEqual(ledger.satd_balance(FEE_SINK_ACCOUNT), 300)
+        self.assertEqual(ledger.fee_sink_balance(), 300)
         self.assertEqual(ledger.satd_supply(), 500)
         self.assertTrue(ledger.audit())
 
@@ -201,7 +202,7 @@ class RollTest(unittest.TestCase):
         self.assertEqual(ledger.satd_supply(), supply_before)
         self.assertEqual(ledger.to_dict()["satd_balances"], balances_before)
         self.assertEqual(result["fee_charged_cents"], 0)
-        self.assertIn("11.7", result["fee_note"])  # roll fee is open
+        self.assertIn("fee-free", result["fee_note"])
         self.assertEqual(result["bull2_settlement_claims"],
                          {"bob": 300_000, "henry": 700_000})
         self.assertEqual(ledger.bull2_supply("vault-1"), 0)
@@ -313,12 +314,12 @@ class StabilityFeeTest(unittest.TestCase):
         result = ledger.accrue_stability_fee("vault-1", 30)
         # floor(1,000,000 * 300 * 30 / (10,000 * 365)) = 2,465.
         self.assertEqual(result["fee_cents"], 2_465)
-        self.assertEqual(result["payer"], "alice")
+        self.assertEqual(result["payer"], "prefunded_buffer")
         # 20% to fund (floor 493), 80% remainder to sink.
         self.assertEqual(result["fee_to_insurance_fund_cents"], 493)
         self.assertEqual(result["fee_to_fee_sink_cents"], 1_972)
-        self.assertEqual(ledger.satd_balance("alice"), 999_000 - 2_465)
-        self.assertEqual(ledger.fund_balance(), 993)
+        self.assertEqual(ledger.satd_balance("alice"), 999_000)
+        self.assertEqual(ledger.fund_balance(), 500)  # BTC claim separate
         self.assertEqual(ledger.satd_supply(), M)  # transfer, conserved
         self.assertTrue(ledger.audit())
 
@@ -336,13 +337,12 @@ class StabilityFeeTest(unittest.TestCase):
     def test_stability_fee_insufficient_balance_atomic(self):
         ledger = TokenLedger()
         make_vault(ledger)
+        # AUD-01 regression: an empty user balance no longer blocks
+        # or bills the fee; the buffer was pre-funded with the lock.
         ledger.transfer_satd("alice", "bob", 998_000)
-        before = ledger.to_dict()
-        with self.assertRaises(TokenLedgerError):
-            ledger.accrue_stability_fee("vault-1", 30)
-        self.assertEqual(ledger.to_dict(), before)
+        ledger.accrue_stability_fee("vault-1", 30)
         self.assertEqual(ledger.vault_record("vault-1")
-                         ["stability_days_accrued"], 0)
+                         ["stability_days_accrued"], 30)
 
     def test_stability_fee_rejections(self):
         ledger = TokenLedger()

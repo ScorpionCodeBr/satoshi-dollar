@@ -10,6 +10,7 @@
 
 pub mod adaptor;
 pub mod cet;
+pub mod guarded;
 pub mod keys;
 pub mod oracle;
 pub mod terms;

@@ -8,22 +8,44 @@ history.
 
 ## 2026-12-17 — Post-v1.0 hardening: no settlement outside the DLC range
 
-- `simulate.py::settle()` extrapolated the payout formula outside
-  `[0.5 * P0, 2.0 * P0]`, contradicting spec invariant I3 ("it must
-  never settle a price outside the range"): at $30,000 from a
-  $90,000 entry it paid the HP -0.111111 BTC and reported the user
-  whole out of a vault worth $6,667, and at $270,000 it paid out a
-  CET that was never signed. `settle()`, roll-chain legs, and the
-  attested price in `settle_at_attested()` now refuse prices outside
-  the range (boundaries inclusive); the true price in the staleness
-  case may still leave it, since spot below the floor while the TWAP
-  settles inside is exactly what that function measures. 3 new tests
-  (124 in `tests/test_simulate.py`, counts updated in both READMEs).
-  Whitepaper §4.4 (both languages) now states the asymmetry plainly:
-  below the floor has the default/fund/haircut exit; above the cap
-  has no peg settlement at all, only the timelocked joint refund at
-  maturity + 7 days returning each side its own lock -- an honest
-  open design limit, not a solved case.
+- `simulate.py::settle()` extrapolated the v0.1 payout formula
+  outside `[0.5 * P0, 2.0 * P0]`, contradicting spec invariant I3:
+  at $30,000 from a $90,000 entry it paid the HP -0.111111 BTC and
+  reported the user whole out of a vault worth $6,667, and at
+  $270,000 it paid a CET that was never signed. `settle()`,
+  roll-chain legs, and the attested price in `settle_at_attested()`
+  now refuse prices outside the range (boundaries inclusive); the
+  true spot in the staleness case may still leave it. 3 new tests
+  (133 in `tests/test_simulate.py`). Whitepaper §4.4 (both languages)
+  states the v0.1 asymmetry and points to the guarded vault, whose
+  pre-signed tails are the designed exit -- not this formula.
+
+## 2026-12-17 — Audit remediation: guarded vault, v3 oracle, closed accounting, named gaps
+
+- Two independent audit passes showed the fungible-dollar design did
+  not close (cooperative key-path collusion, no secondary-holder
+  claim, token not extinguished at settlement, no tails, no price
+  consensus, designated signer subsets, open fee circuit). Full
+  record, classification, and gap list:
+  [AUDIT_REMEDIATION_2026-12-17.md](AUDIT_REMEDIATION_2026-12-17.md).
+- Guarded vault v2 proved on Bitcoin Core regtest (NUMS key, user +
+  HP + >=5 of 7 guard keys, 603 tailed adaptor-pre-signed outcomes,
+  holder escrow, decrementing-timelock refunds, authenticated entry
+  price; roll 339 vB measured, a floor until buffer outputs are
+  wired). `satd-vault` crate 0.2.0.
+- Oracle v3: Round 0 price consensus with evidence root in the signed
+  bytes, no 4-of-7 tier, fail-closed sources, stress window including
+  maturity, 180 s stress freshness; subset coverage costed, transport
+  and coverage not wired.
+- Engine/simulation: pre-funded BTC stability buffer, free rolls,
+  50/30/20 fee split, escrow obligations with pro-rata loss,
+  single-cycle BULL2, holder forced-redemption queue, exact integer
+  waterfall and step selection everywhere, path simulation with the
+  exact trigger (no historical backtest claimed). Engine store format
+  3. Documentation checks expanded; suite counts live only in the
+  README tables.
+- Honest state: not one wired system, not deployed, no token, no real
+  funds, no external audit. No release.
 
 ## 2026-12-17 — Post-v1.0 hardening: link check covers every doc
 

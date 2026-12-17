@@ -1166,3 +1166,49 @@ tests; the defaults are secure randomness.
   remains the deployment's duty.
 
 Signet/test design only — no mainnet, no real funds, no token.
+
+## Audit remediation 2026-12-17 (v3)
+
+New modules, each carrying its own honest limits in the docstring:
+
+- `price_consensus.py` — Round 0 before FROST (B-07/AUD-02):
+  deterministic 1-minute candle grid (gaps refused, never
+  interpolated), identity-signed proposals binding session, price in
+  cents and samples hash, coherence band (10 bps default, policy not
+  measurement), lower median, `evidence_root` over the signed
+  proposals, exportable equivocation proofs, and a quorum
+  certificate of single acceptances — because a deterministic median
+  per view is not agreement across views.
+- `attestation_v3.py` — two tier keys (normal 5-of-7, stress 6-of-7;
+  no 4-of-7 key exists to fund under, AUD-04), signed
+  `session_id`/`evidence_root`, quorum certificate required before
+  any partial, and `verify_entry_price` (B-03: P0 must match the
+  pinned canonical set's fresh Round 0 price, exact by default).
+  In-process signer; the authenticated transport still speaks v2.
+- `evidence_burn_store.py` — durable single-use burns for Round 0
+  acceptances, nonce commitments and one outcome per vault/tier
+  across subset grids, with an optional separate anchor. Rolling
+  back store and anchor together still un-burns; no external witness
+  is claimed. Evidence nonces were already fresh `secrets` pairs
+  consumed in memory — the live restart risk was decision reuse.
+- `subset_coverage.py` — exact subset combinatorics (AUD-03): real
+  5-of-7 needs all 21 grids and 6-of-7 all 7 (8,428 CETs per v3
+  vault); one-failure normal coverage is 4 grids; 6-of-7 tolerating
+  two failures is impossible. Proven by enumerating failure sets.
+  The per-vault DKG-nonce route is a named conjecture, not code; a
+  nonce shared across vaults in an epoch would leak the group secret
+  by subtraction. Wiring 28 announcements through the outcome and
+  vault builders is not done here.
+- CET step selection is direct in cents in both Python copies
+  (AUD-12): minimise `|price*10000 - P0*(5000+50k)|` exactly,
+  midpoint ties to the even step -- checked identical to the Rust
+  vault's `cet::nearest_step` in this same remediation.
+
+Not fixed, stated plainly: pure-Python arithmetic is not
+constant-time and no audited Rust FROST migration was done in this
+round; DKG finalisation is still all-participant (one dropout forces
+an abort/restart of the ceremony — liveness of setup, with
+identifiable abort, not a safety break) and round-2 private shares
+still carry no signed evidence of what was sent; the stress tier is
+booking policy, not an L1 gate, and the real L1 threshold of a v3
+vault is 5-of-7 in every regime.
