@@ -11,6 +11,7 @@ chain prices carry their dates in `chain_costs.py`.
   capital per $1 by architecture, who pays, price-fall coverage.
 - `wrapped.py` — simulation (not a chain): bond registry, bonded-custodian
   wrapped token, unbonded custodial contrast, hybrid tribunal core.
+- `security_profile.py` — the default profile: full-coverage issuance gate, patient-coalition test, design frontier.
 - `chain_costs.py` — measured gas units times observed prices, operations
   per user per year, reliability facts with dates.
 - `contracts/` — a small local contract with the same core rules and real
@@ -147,10 +148,15 @@ token's life under a sequencer and a council. Custodial wrapped without a
 bond is cheapest and is rejected by the project's own premise: one party
 can take everything and the remedy is a court.
 
-None of this rescues full bonding's fee. The honest programme is exposure
-caps per epoch, yield-bearing stake, a partial bond named as such, and a
-tribunal that can slash objective evidence — while saying plainly that
-"the price was false" still needs a price source somebody trusts.
+None of this rescues full bonding's fee, and the owner decided that is
+acceptable: the best product is security. `security_profile.py` is the
+governing gate — no issuance beyond full coverage of live exposure, stake
+as a supply cap in satoshis, disjoint shards, halt and full compensation
+on adjudicated theft. The epoch-cap saving was tested against a patient
+coalition and refused; see
+[../remediation/SECURITY_PROFILE.md](../remediation/SECURITY_PROFILE.md).
+A tribunal that can slash objective evidence is still missing, and "the
+price was false" still needs a price source somebody trusts.
 
 ## Limits
 

@@ -259,8 +259,12 @@ and when the SPV verifier is built; a layer 2 only if the token's
 daily life moves there for users, with week-long windows, and not
 before.** The native bond is worth adopting for what it provably is —
 priced seats and permissionless punishment of conflicting statements
-— sized as a partial bond with epoch exposure caps, honestly named,
-not as full coverage at 21%/yr. The tribunal is the only road found
+— and, by the owner's decision the same day ("the best product is
+security"), sized for **full coverage of everything theft can reach**,
+with posted stake as a supply cap and no partial default. The epoch-cap
+saving proposed here did not survive a patient-coalition test; the
+governing profile, the refused tricks and the honest price are in
+[SECURITY_PROFILE.md](SECURITY_PROFILE.md). The tribunal is the only road found
 to slashing theft itself, and it stays labelled conjecture until a
 Bitcoin inclusion proof is verified in a contract here. Custodial
 wrapped bitcoin stays rejected at any gas price.

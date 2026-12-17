@@ -200,3 +200,15 @@ Nothing there deploys anything or touches real funds.
 - §1 (rollup target) and §4 (smaller-notional acceptance) are
   unchanged. Nothing here deploys anything; the gap list in the
   remediation record governs what may be claimed.
+
+## 2026-12-17 — Security is the product
+
+Owner's decision, verbatim in substance: the best product is security.
+Full coverage of everything theft can reach is the default and only
+profile; posted stake is a supply cap in satoshis; issuance stops rather
+than issue uncovered; partial coverage is not a tier. The epoch-cap
+saving was tested against a patient coalition and refused. Chosen shape:
+13-of-15 judges, disjoint shards, EXAMPLE stake fee 17.308%/yr (6.923%
+with risky EXAMPLE yield), charged to the minter if to anyone. A coverage
+gate does not create a tribunal: slashing theft itself remains the open
+construction. Record: [prototype/remediation/SECURITY_PROFILE.md](prototype/remediation/SECURITY_PROFILE.md).
