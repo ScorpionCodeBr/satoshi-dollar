@@ -84,7 +84,7 @@ It prints the settlement table ($81k / $99k / $45k / $180k / $117k), the two-leg
 | [simulate.py](simulate.py) | DLC vault simulation (verified) |
 | [tests/test_simulate.py](tests/test_simulate.py) | Test suite for the payout, roll-chain, fee, insurance-fund, oracle-staleness, staleness-mitigation, roll-trigger-lag, CET-quantization, hedge-provider-economics, circuit-breaker-lag, median-robustness, and roll-cost math (121 tests) |
 | [tests/test_signet_env.py](tests/test_signet_env.py) | Test suite for the WP1 environment check (5 tests) |
-| [tests/test_check_docs.py](tests/test_check_docs.py) | Test suite for the documentation consistency check: every Python suite's claimed test count is enforced in both README languages (3 tests) |
+| [tests/test_check_docs.py](tests/test_check_docs.py) | Test suite for the documentation consistency check: every Python suite's and the Rust vault's claimed test count is enforced in both README languages (6 tests) |
 | [prototype/satd-vault](prototype/satd-vault) | Rust crate (WP2): `VaultTerms`, the 301-CET payout grid in integer satoshis, MuSig2 key aggregation, adaptor signatures, and the hand-rolled CET transaction builder with the real BIP-341 sighash (82 tests) |
 | [prototype/RUST_DLC_EVALUATION.md](prototype/RUST_DLC_EVALUATION.md) | rust-dlc 0.8 evaluation: builds as `dlc`, does not build as `dlc-manager` on current stable Rust, and its CET machinery is ECDSA-based, not the spec's Taproot/Schnorr design |
 | [scripts/check_signet_env.py](scripts/check_signet_env.py) | WP1 environment check: reports which Signet prerequisites are present on the machine |

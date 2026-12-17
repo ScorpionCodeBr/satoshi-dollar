@@ -6,6 +6,21 @@ contract exists, and no real funds have ever been involved. Dates
 are commit dates; details live in the linked documents and in git
 history.
 
+## 2026-12-17 — Post-v1.0 hardening: Rust test count enforced
+
+- The previous round left the Rust `prototype/satd-vault` count
+  (82 in both READMEs) reported unchecked, since
+  `scripts/check_docs.py` counted Python unittest suites only.
+  It now also counts `#[test]` attributes under
+  `prototype/satd-vault/src/` and hard-fails on a stale claim in
+  either README language, exactly like the Python suites; the
+  attribute count was verified equal to `cargo test -- --list`
+  (82) when this check was added. `tests/test_check_docs.py`
+  pins the enforcement (3 new tests, 6 total). Honest limit:
+  attribute counting cannot see macro-generated, cfg-gated, or
+  doc tests, so it can drift from cargo if the crate ever gains
+  those.
+
 ## 2026-12-16 — Post-v1.0 hardening: doc test counts enforced
 
 - `scripts/check_docs.py` let the frost test count drift four tests

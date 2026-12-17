@@ -16,9 +16,14 @@ Verifies, using only the standard library and no network:
    ``prototype/frost/tests``, ``prototype/cli/tests``, and
    ``prototype/satd-oracle/tests``). A stale count in either language
    is a failure, never a warning: the frost count once drifted four
-   tests behind the suite while this check still exited 0. Counts for
-   non-Python components (e.g. the Rust ``prototype/satd-vault``) are
-   reported as unchecked, not silently passed. Note that counting via
+   tests behind the suite while this check still exited 0. The Rust
+   ``prototype/satd-vault`` count is checked the same way against the
+   number of ``#[test]`` attributes under its ``src/`` (verified equal
+   to ``cargo test -- --list`` when this check was added). Honest
+   limit: attribute counting cannot see macro-generated, cfg-gated, or
+   doc tests, so it can drift from cargo if the crate ever gains
+   those; any other non-Python claim is reported as unchecked, not
+   silently passed. Note that counting via
    the unittest loader imports the test modules, exactly as running
    the suites would; a module that fails to import is a failure here,
    not a count of one.
@@ -51,6 +56,11 @@ COUNT_CHECKS = {
     "prototype/cli": ("prototype/cli/tests", None),
     "prototype/satd-oracle": ("prototype/satd-oracle/tests", None),
 }
+# README component-table row (link target) -> Rust source directory
+# whose #[test] attributes are counted.
+RUST_COUNT_CHECKS = {
+    "prototype/satd-vault": "prototype/satd-vault/src",
+}
 # Both language editions of the component table are checked; the
 # Portuguese table claims counts as "(N testes)".
 README_FILES = ("README.md", "README.pt-BR.md")
@@ -63,6 +73,7 @@ SCHEME = re.compile(r"^[a-zA-Z][a-zA-Z0-9+.-]*:")
 FENCED_CODE = re.compile(r"^(```|~~~).*?^\1\s*$", re.M | re.S)
 INLINE_CODE = re.compile(r"`[^`\n]*`")
 TEST_COUNT_CLAIM = re.compile(r"\((\d+)\s+(?:tests?|testes?)\b")
+RUST_TEST_ATTR = re.compile(r"^\s*#\[(?:[A-Za-z_]\w*::)*test(?:\([^)]*\))?\]")
 
 
 def blank_code(text):
@@ -145,6 +156,19 @@ def loader_count(root, test_dir, pattern):
     return result["count"], result["errors"]
 
 
+def rust_test_count(root, src_dir):
+    """(count, [errors]) of #[test] attributes under a Rust src/ tree."""
+    start = root / src_dir
+    if not start.is_dir():
+        return 0, [f"{src_dir} does not exist"]
+    count = 0
+    for path in sorted(start.rglob("*.rs")):
+        for line in path.read_text(encoding="utf-8").splitlines():
+            if RUST_TEST_ATTR.match(line):
+                count += 1
+    return count, []
+
+
 def parse_claims(path):
     """{link target: claimed count} from a README component table."""
     claims = {}
@@ -208,9 +232,32 @@ def check_test_counts(root, failures, warnings, notes):
     else:
         notes.append(f"test count ok: tests/ total = {actual}")
 
+    for target, src_dir in RUST_COUNT_CHECKS.items():
+        actual, errors = rust_test_count(root, src_dir)
+        if errors:
+            failures.append(
+                f"test count: {src_dir} could not be counted: "
+                + "; ".join(errors))
+            continue
+        for name in README_FILES:
+            claims = claims_by_readme[name]
+            if target not in claims:
+                failures.append(
+                    f"test count: {name} component table has no "
+                    f"'(N tests)' claim for {target}")
+                continue
+            claimed = claims[target]
+            if claimed != actual:
+                failures.append(
+                    f"test count: {name} claims {claimed} tests for "
+                    f"{target}, #[test] attributes count {actual} "
+                    f"in {src_dir}")
+            else:
+                notes.append(f"test count ok: {name} {target} = {actual}")
+
     for name in README_FILES:
         for target, claimed in sorted(claims_by_readme[name].items()):
-            if target not in COUNT_CHECKS:
+            if target not in COUNT_CHECKS and target not in RUST_COUNT_CHECKS:
                 notes.append(
                     f"test count unchecked (not a Python unittest suite): "
                     f"{name} {target} claims {claimed} tests")

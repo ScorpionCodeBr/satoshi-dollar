@@ -5,7 +5,8 @@ Regression pinned here: the frost count in both READMEs once drifted
 four tests behind the suite while check_docs still exited 0, because
 frost was warning-only and the Portuguese table was never parsed.
 Every Python suite in the component table is now a hard check in
-both languages.
+both languages, and so is the Rust satd-vault count (counted from
+#[test] attributes), which used to be reported unchecked.
 """
 import importlib.util
 import tempfile
@@ -52,7 +53,8 @@ class CheckDocsCountTests(unittest.TestCase):
             for name, word in (("README.md", "tests"),
                                ("README.pt-BR.md", "testes")):
                 rows = []
-                for target in check_docs.COUNT_CHECKS:
+                for target in list(check_docs.COUNT_CHECKS) + list(
+                        check_docs.RUST_COUNT_CHECKS):
                     claimed = 0 if (name.endswith("pt-BR.md")
                                     and target == "prototype/frost") else 1
                     rows.append(f"| [{target}]({target}) | x "
@@ -65,12 +67,58 @@ class CheckDocsCountTests(unittest.TestCase):
                         else 1), []
 
             failures, warnings, notes = [], [], []
-            with mock.patch.object(check_docs, "loader_count", fake_count):
+            with mock.patch.object(check_docs, "loader_count", fake_count), \
+                    mock.patch.object(check_docs, "rust_test_count",
+                                      lambda root_, src: (1, [])):
                 check_docs.check_test_counts(root, failures, warnings, notes)
             self.assertEqual(warnings, [])
             self.assertEqual(len(failures), 1)
             self.assertIn("README.pt-BR.md claims 0 tests for "
                           "prototype/frost", failures[0])
+
+
+    def test_rust_vault_is_a_hard_check(self):
+        self.assertIn("prototype/satd-vault", check_docs.RUST_COUNT_CHECKS)
+
+    def test_rust_test_count_counts_attributes_not_comments(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            src = Path(tmp) / "src" / "nested"
+            src.mkdir(parents=True)
+            (src / "a.rs").write_text(
+                "#[test]\nfn a() {}\n"
+                "    #[tokio::test]\n    async fn b() {}\n"
+                "// #[test] in a comment does not count\n"
+                "#[cfg(test)]\nmod tests {}\n", encoding="utf-8")
+            count, errors = check_docs.rust_test_count(Path(tmp), "src")
+            self.assertEqual((count, errors), (2, []))
+            count, errors = check_docs.rust_test_count(Path(tmp), "nope")
+            self.assertEqual(count, 0)
+            self.assertEqual(len(errors), 1)
+
+    def test_stale_rust_count_is_a_failure(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            for name, word in (("README.md", "tests"),
+                               ("README.pt-BR.md", "testes")):
+                rows = [f"| [{t}]({t}) | x (1 {word}) |"
+                        for t in check_docs.COUNT_CHECKS]
+                rows.append("| [prototype/satd-vault](prototype/satd-vault)"
+                            f" | x (81 {word}) |")
+                (root / name).write_text("\n".join(rows) + "\n",
+                                         encoding="utf-8")
+
+            def fake_count(root_, test_dir, pattern):
+                return (3 if pattern is None and test_dir == "tests"
+                        else 1), []
+
+            failures, warnings, notes = [], [], []
+            with mock.patch.object(check_docs, "loader_count", fake_count), \
+                    mock.patch.object(check_docs, "rust_test_count",
+                                      lambda root_, src: (82, [])):
+                check_docs.check_test_counts(root, failures, warnings, notes)
+            self.assertEqual(len(failures), 2)
+            self.assertTrue(all("claims 81 tests for prototype/satd-vault"
+                                in f for f in failures))
 
 
 if __name__ == "__main__":
