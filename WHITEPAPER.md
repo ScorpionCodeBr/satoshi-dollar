@@ -134,6 +134,8 @@ The DLC payoff is defined only inside `[0.5 * P0, 2.0 * P0]`. Outside that range
 
 Example: at US$ 30,000 (-66.7%), total locked is worth only US$ 6,667, even if the HP gets zero. The user would be short US$ 3,333.
 
+The two sides outside the range are not symmetric, and only one has a designed exit. Below the floor, a `default` attestation authorizes the insurance-fund draw and the remaining pro-rata haircut (§8; spec §7). Above the cap there is no settlement CET and no default path: an attestation there is invalid (spec I3), so a vault whose TWAP gaps past 2.0x before a roll executes cannot settle at the peg at all — its only exit is the timelocked joint refund at maturity + 7 days, which returns each side its own lock and therefore does not honor the dollar split. That is an honest open design limit, not a solved case. `simulate.py` now refuses to extrapolate either side: `settle()` and the attested price in `settle_at_attested()` raise outside `[0.5 * P0, 2.0 * P0]` (boundaries inclusive), instead of paying the HP negative BTC below the floor or a never-signed CET above the cap.
+
 That is why there is an early roll at ±30% and an insurance fund (§6, §8). In a slow move the vault rolls long before the floor or cap is reached, resetting `P0` to the current price. In a sustained *fast* crash that is not true: the hourly roll check reads the 1-hour TWAP, which lags the spot price so far that the floor is reached before the TWAP trigger can fire — quantified in §6.2 (roll-trigger lag). The roll still fires at the next hourly check, settled at the TWAP; the user is paid at the TWAP while the BTC is worth the lower spot price, so the loss is staleness (§5.3), not a fund shortfall.
 
 ## 5. Oracle — the last trust point, minimized

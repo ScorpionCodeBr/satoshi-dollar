@@ -6,6 +6,25 @@ contract exists, and no real funds have ever been involved. Dates
 are commit dates; details live in the linked documents and in git
 history.
 
+## 2026-12-17 — Post-v1.0 hardening: no settlement outside the DLC range
+
+- `simulate.py::settle()` extrapolated the payout formula outside
+  `[0.5 * P0, 2.0 * P0]`, contradicting spec invariant I3 ("it must
+  never settle a price outside the range"): at $30,000 from a
+  $90,000 entry it paid the HP -0.111111 BTC and reported the user
+  whole out of a vault worth $6,667, and at $270,000 it paid out a
+  CET that was never signed. `settle()`, roll-chain legs, and the
+  attested price in `settle_at_attested()` now refuse prices outside
+  the range (boundaries inclusive); the true price in the staleness
+  case may still leave it, since spot below the floor while the TWAP
+  settles inside is exactly what that function measures. 3 new tests
+  (124 in `tests/test_simulate.py`, counts updated in both READMEs).
+  Whitepaper §4.4 (both languages) now states the asymmetry plainly:
+  below the floor has the default/fund/haircut exit; above the cap
+  has no peg settlement at all, only the timelocked joint refund at
+  maturity + 7 days returning each side its own lock -- an honest
+  open design limit, not a solved case.
+
 ## 2026-12-17 — Post-v1.0 hardening: link check covers every doc
 
 - `scripts/check_docs.py` link-checked only the root `*.md` files

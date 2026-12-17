@@ -41,10 +41,34 @@ def _require_nonnegative_finite(name, value):
                          f"not {value!r}")
     return value
 
+def _require_in_dlc_range(name, p0, price):
+    """Refuse a settlement price no pre-signed CET can pay.
+
+    Spec invariant I3 (DLC_ORACLE_SPEC.md): the payout is defined only
+    inside [0.5 * P0, 2.0 * P0]; a vault must never settle a price
+    outside it. Extrapolating the formula instead silently invented
+    exits that do not exist -- below the floor it paid the HP a
+    negative amount of BTC (at $30,000 from a $90,000 entry:
+    -0.111111 BTC, user "whole" out of a vault worth $6,667), and
+    above the cap it paid out a CET that was never signed. Below the
+    floor the real path is the default attestation plus insurance
+    fund and pro-rata haircut (shortfall() and friends); above the
+    cap there is no settlement CET and no default path -- an honest
+    open limit, not a formula to extrapolate.
+    """
+    if not 0.5 * p0 <= price <= 2.0 * p0:
+        raise ValueError(
+            f"{name} {price!r} is outside the DLC range "
+            f"[{0.5 * p0!r}, {2.0 * p0!r}] for p0 {p0!r}: no CET "
+            f"settles it (spec I3); below the floor use the default/"
+            f"shortfall path, above the cap no settlement path exists")
+    return price
+
 def settle(mint, p0, p1):
     _require_positive_finite("mint", mint)
     _require_positive_finite("p0", p0)
     _require_positive_finite("p1", p1)
+    _require_in_dlc_range("p1", p0, p1)
     c = mint / p0
     total = 2 * c
     user_btc = mint / p1
@@ -245,7 +269,17 @@ def settle_at_attested(mint, p0, p_attest, p_true):
     transferred between user and HP: in a crash the user bears it, in a
     pump the HP bears it. Returns user/hp BTC and USD at the true price,
     plus the user's loss vs the $1 peg (positive = loss).
+
+    The attested price must lie inside the DLC range (a CET has to
+    exist for it, spec I3); the true price deliberately may not --
+    spot below the floor while the TWAP still settles inside it is
+    exactly the staleness case this function measures.
     """
+    _require_positive_finite("mint", mint)
+    _require_positive_finite("p0", p0)
+    _require_positive_finite("p_attest", p_attest)
+    _require_positive_finite("p_true", p_true)
+    _require_in_dlc_range("p_attest", p0, p_attest)
     total_btc = 2 * mint / p0
     user_btc = mint / p_attest
     hp_btc = total_btc - user_btc

@@ -117,6 +117,38 @@ class TestSettlement(unittest.TestCase):
             self.assertAlmostEqual(r["hp_btc"], hp_btc, places=6)
             self.assertAlmostEqual(r["hp_return"], hp_return, places=2)
 
+    def test_settle_refuses_prices_no_cet_can_pay(self):
+        """Spec I3: never settle outside [0.5x, 2.0x] P0.
+
+        Regression: settle() extrapolated the formula -- at $30,000
+        it paid the HP -0.111111 BTC and reported the user whole out
+        of a $6,667 vault; at $270,000 it paid a CET never signed.
+        Boundaries stay inclusive (floor and cap CETs exist).
+        """
+        for p1 in (30_000, 44_999.99, 180_000.01, 270_000):
+            with self.assertRaises(ValueError):
+                settle(MINT, P0, p1)
+        for p1 in (45_000, 180_000):
+            r = settle(MINT, P0, p1)
+            self.assertGreaterEqual(r["hp_btc"], 0.0)
+            self.assertAlmostEqual(r["user_usd"], MINT, places=2)
+
+    def test_roll_chain_leg_outside_range_refuses(self):
+        # A leg that gaps past the floor is a default, not a roll.
+        with self.assertRaises(ValueError):
+            roll_chain(MINT, P0, [40_000])
+
+    def test_attested_price_in_range_true_price_may_leave_it(self):
+        # Staleness case: TWAP settles inside, spot already below the
+        # floor -- allowed and measured. An attestation outside the
+        # range has no CET and is refused.
+        r = settle_at_attested(MINT, P0, 53_550, 44_100)
+        self.assertLess(r["user_usd"], MINT)
+        with self.assertRaises(ValueError):
+            settle_at_attested(MINT, P0, 44_100, 44_100)
+        with self.assertRaises(ValueError):
+            settle_at_attested(MINT, P0, 200_000, 200_000)
+
     def test_hp_zero_at_floor_user_whole(self):
         """At -50% the HP gets zero and the user keeps the whole vault."""
         r = settle(MINT, P0, 45_000)

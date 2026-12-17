@@ -61,7 +61,7 @@ Também não há implantação ativa, auditoria nem garantia de que os números 
 
 ## Rodar a simulação
 
-A matemática de pagamento do whitepaper (§4.3, §5.2, §5.3, §5.4, §5.5, §5.6, §5.7, §6.2, §6.3, §6.4, §6.5, §7.4, §7.5, §8, §8.1) é verificada por `simulate.py` e coberta por uma suíte de testes em `tests/test_simulate.py` (121 testes, só biblioteca padrão; Python 3.10 ou mais novo). Sem chamadas de rede, sem fundos reais. As mesmas cinco linhas de liquidação da §8 também são reproduzidas em satoshis inteiros pelo protótipo Rust (`prototype/satd-vault`, 82 testes) — ver [PHASE1_PLAN.md](PHASE1_PLAN.md) WP2.
+A matemática de pagamento do whitepaper (§4.3, §5.2, §5.3, §5.4, §5.5, §5.6, §5.7, §6.2, §6.3, §6.4, §6.5, §7.4, §7.5, §8, §8.1) é verificada por `simulate.py` e coberta por uma suíte de testes em `tests/test_simulate.py` (124 testes, só biblioteca padrão; Python 3.10 ou mais novo). Sem chamadas de rede, sem fundos reais. As mesmas cinco linhas de liquidação da §8 também são reproduzidas em satoshis inteiros pelo protótipo Rust (`prototype/satd-vault`, 82 testes) — ver [PHASE1_PLAN.md](PHASE1_PLAN.md) WP2.
 
 ```bash
 python3 simulate.py --quick   # primeira olhada, cerca de um segundo
@@ -82,7 +82,7 @@ Ele imprime a tabela de liquidação (US$ 81 mil / 99 mil / 45 mil / 180 mil / 1
 | [DLC_ORACLE_SPEC.md](DLC_ORACLE_SPEC.md) | Especificação de interfaces DLC / oráculo (em inglês): termos do vault, CETs, formato de atestação, motor do rollup, subconjunto da Fase 1 |
 | [PHASE1_PLAN.md](PHASE1_PLAN.md) | Plano de implementação da Fase 1 (em inglês): protótipo DLC na Signet, pacotes de trabalho WP1–WP7, testes de aceitação, critérios de saída |
 | [simulate.py](simulate.py) | Simulação do vault DLC (verificada) |
-| [tests/test_simulate.py](tests/test_simulate.py) | Suíte de testes da matemática de pagamento, cadeia de rolls, taxas, fundo de seguro, defasagem do oráculo, mitigações da defasagem, atraso do gatilho de roll, quantização das CETs, economia do hedge provider, atraso do circuit breaker, robustez da mediana e custo do roll (121 testes) |
+| [tests/test_simulate.py](tests/test_simulate.py) | Suíte de testes da matemática de pagamento, cadeia de rolls, taxas, fundo de seguro, defasagem do oráculo, mitigações da defasagem, atraso do gatilho de roll, quantização das CETs, economia do hedge provider, atraso do circuit breaker, robustez da mediana e custo do roll (124 testes) |
 | [tests/test_signet_env.py](tests/test_signet_env.py) | Suíte de testes da verificação de ambiente do WP1 (5 testes) |
 | [tests/test_check_docs.py](tests/test_check_docs.py) | Suíte de testes da verificação de consistência da documentação: a contagem de testes declarada de cada suíte Python e do vault Rust é exigida nos dois idiomas do README, e todo arquivo markdown do repositório tem os links verificados (8 testes) |
 | [prototype/satd-vault](prototype/satd-vault) | Crate Rust (WP2): `VaultTerms`, a grade de 301 CETs em satoshis inteiros, agregação de chaves MuSig2, assinaturas adaptadoras e o construtor manual de transações CET com o sighash BIP-341 real (82 testes) |

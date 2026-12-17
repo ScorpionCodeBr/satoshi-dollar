@@ -61,7 +61,7 @@ There is also no live deployment, no audit, and no guarantee the numbers hold in
 
 ## Run the simulation
 
-The payout math in the whitepaper (§4.3, §5.2, §5.3, §5.4, §5.5, §5.6, §5.7, §6.2, §6.3, §6.4, §6.5, §7.4, §7.5, §8, §8.1) is verified by `simulate.py` and covered by a test suite in `tests/test_simulate.py` (121 tests, standard library only; Python 3.10 or newer). No network calls, no real funds. The same five §8 settlement rows are also reproduced in integer satoshis by the Rust prototype (`prototype/satd-vault`, 82 tests) — see [PHASE1_PLAN.md](PHASE1_PLAN.md) WP2.
+The payout math in the whitepaper (§4.3, §5.2, §5.3, §5.4, §5.5, §5.6, §5.7, §6.2, §6.3, §6.4, §6.5, §7.4, §7.5, §8, §8.1) is verified by `simulate.py` and covered by a test suite in `tests/test_simulate.py` (124 tests, standard library only; Python 3.10 or newer). No network calls, no real funds. The same five §8 settlement rows are also reproduced in integer satoshis by the Rust prototype (`prototype/satd-vault`, 82 tests) — see [PHASE1_PLAN.md](PHASE1_PLAN.md) WP2.
 
 ```bash
 python3 simulate.py --quick   # first look, about a second
@@ -82,7 +82,7 @@ It prints the settlement table ($81k / $99k / $45k / $180k / $117k), the two-leg
 | [DLC_ORACLE_SPEC.md](DLC_ORACLE_SPEC.md) | DLC / oracle interface spec: vault terms, CETs, attestation format, rollup engine, Phase 1 subset |
 | [PHASE1_PLAN.md](PHASE1_PLAN.md) | Phase 1 implementation plan: Signet DLC prototype, work packages WP1–WP7, acceptance tests, exit criteria |
 | [simulate.py](simulate.py) | DLC vault simulation (verified) |
-| [tests/test_simulate.py](tests/test_simulate.py) | Test suite for the payout, roll-chain, fee, insurance-fund, oracle-staleness, staleness-mitigation, roll-trigger-lag, CET-quantization, hedge-provider-economics, circuit-breaker-lag, median-robustness, and roll-cost math (121 tests) |
+| [tests/test_simulate.py](tests/test_simulate.py) | Test suite for the payout, roll-chain, fee, insurance-fund, oracle-staleness, staleness-mitigation, roll-trigger-lag, CET-quantization, hedge-provider-economics, circuit-breaker-lag, median-robustness, and roll-cost math (124 tests) |
 | [tests/test_signet_env.py](tests/test_signet_env.py) | Test suite for the WP1 environment check (5 tests) |
 | [tests/test_check_docs.py](tests/test_check_docs.py) | Test suite for the documentation consistency check: every Python suite's and the Rust vault's claimed test count is enforced in both README languages, and every repository markdown file is link-checked (8 tests) |
 | [prototype/satd-vault](prototype/satd-vault) | Rust crate (WP2): `VaultTerms`, the 301-CET payout grid in integer satoshis, MuSig2 key aggregation, adaptor signatures, and the hand-rolled CET transaction builder with the real BIP-341 sighash (82 tests) |
