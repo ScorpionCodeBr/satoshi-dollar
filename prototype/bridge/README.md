@@ -410,7 +410,12 @@ implementation.
   the real design is the pre-signed CET's work, and tag scripts are
   not Bitcoin Script.
 - **The verifier is a full node** of both emulated chains.
-  Light-client verification depends on the real L2's proofs.
+  `state_checkpoint.py` adds a signed L1 state checkpoint with
+  suffix-only replay and floor/ancestry rollback refusal
+  (`STATE_CHECKPOINT_DECISION.md`), but a signature is trust in the
+  key holder, not a state proof, so no live path adopts it and
+  whole-chain replay remains the authority. Light-client
+  verification depends on the real L2's proofs.
 - **Mint and roll are wired; the rest is not.** `engine_wiring.py`
   above replaces the attested proof id with this verifier for births
   in emulation, and `engine_exits.py` and `engine_rotation.py` add
