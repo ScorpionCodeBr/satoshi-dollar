@@ -123,8 +123,12 @@ breaker never blocks requesting, cancelling, or executing.
 
 Limits: accounts are bare string ids with no signatures or
 authentication -- the caller is a trusted sequencer. A
-``lock_proof_id`` is an opaque attestation id, not a verified L1
-proof. Forced-exit timestamps are caller-supplied attested values,
+A ``lock_proof_id`` alone is an opaque
+attestation string in the undeclared regime, stated as such; under
+the genesis birth-proof regime (``birth_proof.py``) every mint and
+roll instead carries a pinned verifier's certificate this engine
+re-derives and binds to the exact birth, and one lock proof births
+once in either regime. Forced-exit timestamps are caller-supplied attested values,
 not L1 block time: the engine only enforces that they never go
 backwards (a monotonic attested clock), so a lying clock defeats
 the 7-day window -- anchoring the request on L1 is what makes the
@@ -144,10 +148,14 @@ try:
     from supply_cap import CAP_TIERS_CENTS, CLEAN_BLOCKS_REQUIRED, SupplyCap
     from stake_coverage import CoverageRefused, StakeCoverage
     from issuance_state import IssuanceRefused, IssuanceState
+    from birth_proof import (MIN_CONFIRMATIONS_FLOOR, BirthProofRefused,
+                             BirthProofRegime)
 except ImportError:  # imported as part of a package
     from .supply_cap import CAP_TIERS_CENTS, CLEAN_BLOCKS_REQUIRED, SupplyCap  # type: ignore
     from .stake_coverage import CoverageRefused, StakeCoverage  # type: ignore
     from .issuance_state import IssuanceRefused, IssuanceState  # type: ignore
+    from .birth_proof import (MIN_CONFIRMATIONS_FLOOR, BirthProofRefused,  # type: ignore
+                              BirthProofRegime)
 
 MINT_FEE_BPS = 10
 REDEEM_FEE_BPS = 10
@@ -289,6 +297,9 @@ class TokenLedger:
         # genesis or not at all, and the state says which -- a ledger
         # that never declares it is uncovered, never quietly covered.
         self._coverage = StakeCoverage()
+        # The birth-proof regime (birth_proof.py): genesis-pinned
+        # verifier keys or a stated opaque string, never a quiet mix.
+        self._birth = BirthProofRegime()
         self._satd = {a: 0 for a in sorted(RESERVED_ACCOUNTS)}
         self._bull2 = {}          # series (vault_id) -> {holder: units}
         self._vaults = {}         # vault_id -> record dict
@@ -321,14 +332,15 @@ class TokenLedger:
                   copy.deepcopy(self._issuance),
                   copy.deepcopy(self._force_exits), self._clock,
                   copy.deepcopy(self._rem), copy.deepcopy(self._events),
-                  copy.deepcopy(self._cap), copy.deepcopy(self._coverage))
+                  copy.deepcopy(self._cap), copy.deepcopy(self._coverage),
+                  copy.deepcopy(self._birth))
         try:
             return fn()
         except Exception:
             (self._satd, self._bull2, self._vaults,
              self._issuance, self._force_exits, self._clock,
              self._rem, self._events, self._cap,
-             self._coverage) = backup
+             self._coverage, self._birth) = backup
             raise
 
     def _log(self, event_type, **fields):
@@ -469,7 +481,8 @@ class TokenLedger:
                           mint_fee_bps, mint_fee_cents, lock_proof_id,
                           rolled_from=None, stability_bps_annual=300,
                           stability_cycle_days=7,
-                          stability_buffer_cents=0, oracle_set_id=None):
+                          stability_buffer_cents=0, oracle_set_id=None,
+                          birth_proof=None):
         return {
             "vault_id": vault_id,
             "user": user,
@@ -506,6 +519,9 @@ class TokenLedger:
             # keep it across rotations (spec section 5.1).  None is
             # the undeclared regime, stated.
             "oracle_set_id": oracle_set_id,
+            # The verified certificate summary, or None in the stated
+            # undeclared regime (birth_proof.py).
+            "birth_proof": birth_proof,
             "rolled_from": rolled_from,
             "rolled_to": None,
             "close_reason": None,
@@ -636,6 +652,39 @@ class TokenLedger:
         except CoverageRefused as exc:
             raise TokenLedgerError(str(exc)) from exc
 
+    def _check_birth(self, lock_proof_id, lock_proof, expected):
+        """One lock, one birth; and under the regime, no opaque door.
+
+        The nullifier is unconditional and read from the ledger itself,
+        so a renamed vault, a second minter or a roll onto the
+        predecessor's own lock are refused by the same scan.  Regime
+        declared: the certificate the engine re-derives, or nothing.
+        Never declared: a certificate is refused too, so no caller can
+        dress an opaque ledger in verified clothing."""
+        for vault in self._vaults.values():
+            if vault["lock_proof_id"] == lock_proof_id:
+                raise TokenLedgerError(
+                    f"lock proof {lock_proof_id!r} already birthed vault "
+                    f"{vault['vault_id']!r}; one lock backs one supply, "
+                    "whatever the second vault is called")
+        if not self._birth.required:
+            if lock_proof is not None:
+                raise TokenLedgerError(
+                    "lock proof supplied to a ledger that never declared "
+                    "the birth-proof regime; opaque is stated, never "
+                    "dressed up")
+            return None
+        if lock_proof is None:
+            raise TokenLedgerError(
+                "the birth-proof regime is declared: an opaque "
+                "lock_proof_id births nothing -- present the "
+                "genesis-pinned verifier's certificate over exactly "
+                "this birth, or do not birth")
+        try:
+            return self._birth.verify(lock_proof, expected)
+        except BirthProofRefused as exc:
+            raise TokenLedgerError(str(exc)) from exc
+
     # -- vault activation (the only mint path) ------------------------------
 
     def activate_vault(self, vault_id, user, hp_of_record, mint_cents,
@@ -643,12 +692,15 @@ class TokenLedger:
                        stability_bps_annual=STABILITY_FEE_BPS_ANNUAL,
                        stability_cycle_days=7,
                        stability_buffer_cents=None, coverage=None,
-                       oracle_set_id=None):
-        """Mint SATD + BULL2 against a caller-attested funded L1 lock.
+                       oracle_set_id=None, lock_proof=None):
+        """Mint SATD + BULL2 against a funded L1 lock.
 
-        ``lock_proof_id`` is an opaque attestation id in this
-        emulation, not a verified L1 proof; without one there is no
-        mint. Vault ids are single-use forever, including after close.
+        Under the genesis birth-proof regime ``lock_proof`` is the
+        pinned verifier's certificate, re-derived and bound to this
+        exact resolved birth (birth_proof.py), and an opaque
+        ``lock_proof_id`` alone births nothing.  Undeclared, the id
+        is a stated opaque attestation string.  Either way one lock
+        proof births once, and vault ids are single-use forever.
         """
         def op():
             _check_id(vault_id, "vault_id")
@@ -707,6 +759,14 @@ class TokenLedger:
                     f"{required} cents required at "
                     f"{stability_bps_annual} bps for "
                     f"{stability_cycle_days} days")
+            verified = self._check_birth(lock_proof_id, lock_proof, {
+                "kind": "mint", "vault_id": vault_id,
+                "old_vault_id": None, "user": user,
+                "hp_of_record": hp_of_record, "mint_cents": mint_cents,
+                "outpoint": lock_proof_id,
+                "stability_bps_annual": stability_bps_annual,
+                "stability_cycle_days": stability_cycle_days,
+                "stability_buffer_cents": buffer})
             charged = self._commit_coverage(
                 vault_id, mint_cents, buffer, stability_cycle_days,
                 coverage)
@@ -716,7 +776,7 @@ class TokenLedger:
                 stability_bps_annual=stability_bps_annual,
                 stability_cycle_days=stability_cycle_days,
                 stability_buffer_cents=buffer,
-                oracle_set_id=issuing_set)
+                oracle_set_id=issuing_set, birth_proof=verified)
             self._vaults[vault_id] = vault
             self._credit_satd(user, mint_cents - fee_cents)
             to_fund, to_sink = self._charge_fee(
@@ -731,7 +791,8 @@ class TokenLedger:
                       stability_cycle_days=stability_cycle_days,
                       stability_buffer_cents=stability_buffer_cents,
                       coverage=copy.deepcopy(coverage),
-                      oracle_set_id=oracle_set_id)
+                      oracle_set_id=oracle_set_id,
+                      lock_proof=copy.deepcopy(lock_proof))
             record = copy.deepcopy(vault)
             record["stake_coverage"] = charged
             record["mint_fee_to_insurance_fund_cents"] = to_fund
@@ -910,7 +971,7 @@ class TokenLedger:
     def roll_vault(self, old_vault_id, new_vault_id, lock_proof_id,
                    new_hp_of_record=None, stability_bps_annual=None,
                    stability_cycle_days=None, stability_buffer_cents=None,
-                   coverage=None, oracle_set_id=None):
+                   coverage=None, oracle_set_id=None, lock_proof=None):
         """Roll an ACTIVE vault into a successor with the same ``M``.
 
         SATD is untouched (supply unchanged, balances unchanged) and
@@ -981,6 +1042,14 @@ class TokenLedger:
             # a fall the successor lock holds more satoshis, so it is
             # charged beside its predecessor, whose charge stands
             # until its liability has passed (stake_coverage.py).
+            verified = self._check_birth(lock_proof_id, lock_proof, {
+                "kind": "roll", "vault_id": new_vault_id,
+                "old_vault_id": old_vault_id, "user": old["user"],
+                "hp_of_record": hp, "mint_cents": old["mint_cents"],
+                "outpoint": lock_proof_id,
+                "stability_bps_annual": bps,
+                "stability_cycle_days": cycle_days,
+                "stability_buffer_cents": buffer})
             charged = self._commit_coverage(
                 new_vault_id, old["mint_cents"], buffer, cycle_days,
                 coverage)
@@ -991,7 +1060,7 @@ class TokenLedger:
                 stability_bps_annual=bps,
                 stability_cycle_days=cycle_days,
                 stability_buffer_cents=buffer,
-                oracle_set_id=issuing_set)
+                oracle_set_id=issuing_set, birth_proof=verified)
             self._vaults[new_vault_id] = new
             self._bull2[new_vault_id] = {hp: old["mint_cents"]}
             pending = self._force_exits.pop(old_vault_id, None)
@@ -1006,7 +1075,8 @@ class TokenLedger:
                       stability_cycle_days=stability_cycle_days,
                       stability_buffer_cents=stability_buffer_cents,
                       coverage=copy.deepcopy(coverage),
-                      oracle_set_id=oracle_set_id)
+                      oracle_set_id=oracle_set_id,
+                      lock_proof=copy.deepcopy(lock_proof))
             return {
                 "old_vault_id": old_vault_id,
                 "stake_coverage": charged,
@@ -1894,6 +1964,39 @@ class TokenLedger:
             return {"vault_id": vault_id, "released": record}
         return self._atomic(op)
 
+    # -- the birth-proof regime (the opaque door) -----------------------------
+
+    def birth_proof_state(self):
+        return self._birth.to_dict()
+
+    def declare_birth_proof_regime(
+            self, verifier_pubkeys, attestation_id,
+            min_confirmations=MIN_CONFIRMATIONS_FLOOR):
+        """Pin the verifier keys at genesis, irreversibly.
+
+        Refused once any vault exists: a ledger that already birthed
+        on strings cannot switch the gate on and call the result
+        verified.  There is no off switch and no key rotation by
+        redeclaration; what a caller who wants opaque births has is
+        a different, honestly labelled ledger (birth_proof.py)."""
+        def op():
+            _check_id(attestation_id, "attestation_id")
+            if self._vaults:
+                raise TokenLedgerError(
+                    "the birth-proof regime is declared at genesis or "
+                    "not at all: this ledger already has vaults born "
+                    "on opaque strings")
+            try:
+                self._birth.declare(verifier_pubkeys, min_confirmations)
+            except BirthProofRefused as exc:
+                raise TokenLedgerError(str(exc)) from exc
+            self._log("declare_birth_proof_regime",
+                      verifier_pubkeys=list(self._birth.verifiers),
+                      attestation_id=attestation_id,
+                      min_confirmations=min_confirmations)
+            return self.birth_proof_state()
+        return self._atomic(op)
+
     # -- serialization and audit ----------------------------------------------
 
     def to_dict(self):
@@ -1911,6 +2014,7 @@ class TokenLedger:
             "remediation": copy.deepcopy(self._rem),
             "supply_cap": self._cap.to_dict(),
             "stake_coverage": self._coverage.to_dict(),
+            "birth_proof": self._birth.to_dict(),
             "events": copy.deepcopy(self._events),
         }
 
@@ -1928,8 +2032,8 @@ class TokenLedger:
         if not isinstance(data, dict) or set(data) != {
                 "satd_balances", "bull2_balances", "vaults",
                 "breaker_active", "issuance", "force_exits", "clock",
-                "remediation",
-                "supply_cap", "stake_coverage", "events"}:
+                "remediation", "supply_cap", "stake_coverage",
+                "birth_proof", "events"}:
             raise TokenLedgerError("serialized ledger has wrong shape")
         if not isinstance(data["breaker_active"], bool):
             raise TokenLedgerError("breaker_active must be a bool")
@@ -1970,6 +2074,10 @@ class TokenLedger:
             ledger._coverage = StakeCoverage.from_dict(
                 copy.deepcopy(data["stake_coverage"]))
         except CoverageRefused as exc:
+            raise TokenLedgerError(str(exc)) from exc
+        try:
+            ledger._birth = BirthProofRegime.from_dict(data["birth_proof"])
+        except BirthProofRefused as exc:
             raise TokenLedgerError(str(exc)) from exc
         ledger._events = copy.deepcopy(data["events"])
         ledger.audit()

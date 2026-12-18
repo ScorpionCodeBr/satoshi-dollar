@@ -229,11 +229,16 @@ python3 -m unittest discover -s prototype/engine/tests -v
   persisted atomically with the ledger by `engine_store.py`, but
   sequencer-side operations (activation, roll, stability fee,
   haircut, breaker) are still trusted-sequencer calls.
-- A `lock_proof_id` is an opaque attestation id, not a verified L1
-  lock proof. Nothing here checks that BTC was actually locked. The
-  bridge derives it from the Phase 1 funding record and trusts that
-  record's audit verdict; it reads no chain, and offline-fixture
-  records have no lock behind them at all.
+- A `lock_proof_id` alone is an opaque attestation string in the
+  undeclared regime, stated in the ledger's own state; under the
+  genesis birth-proof regime (`birth_proof.py`, below) every mint and
+  roll instead carries a pinned verifier's certificate the engine
+  re-derives and binds to the exact birth. Nothing here checks that
+  BTC was actually locked either way: the chain check is the
+  verifier's (the bridge's emulated chain, the funding tracker's node
+  evidence), and a pinned key signing a fiction is a compromised
+  verifier, named as such. One lock proof births once in both
+  regimes.
 - The fund is split by unit: pending SATD fees (sweep due above
   0.25% of supply) and a BTC reserve in satoshis. The sweep price
   and L1 proof are attested inputs here, not verified chain facts.
@@ -346,6 +351,30 @@ new ledger shape. All of this
 is emulation over attested proofs: the L1 half requires CET legs
 paying escrow addresses and an inclusion-proof queue, which this
 engine does not verify. Tests: `tests/test_audit_remediation.py`.
+
+The fourth gate is `birth_proof.py` (2026-12-18), closing the raw
+door the funding minter named: measured before it, a direct
+`activate_vault` with an invented string minted 1,000,000 cents, the
+identical string minted a second vault to 2,000,000, and `roll_vault`
+birthed a successor on another invented string. Under a regime
+declared at genesis or not at all -- pinned secp256k1 verifier keys,
+a confirmation floor of six the declaration cannot lower, no off
+switch, no redeclaration -- mint and roll require the verifier's
+certificate over exactly the resolved birth (kind, vault and
+predecessor, accounts, notional, `txid:vout` outpoint, collateral
+satoshis, terms hash, stability rate/cycle/buffer, depth, instant),
+re-derived and signature-checked by the engine itself, replayed by
+`audit()`. An opaque string, an unpinned key, a tampered or
+mismatched field, a mint certificate in roll costume and a shallow
+lock are refused whole, by name. The lock nullifier is unconditional:
+one proof, one birth, even undeclared. An undeclared ledger says so
+and refuses a certificate as decoration. What remains integration,
+not claimed: the bridge's `_birth` and the funding `LiveMinter`
+still book on the bare outpoint, so their ledgers are undeclared
+until they pin keys at construction and sign with
+`build_birth_proof`/`sign_birth_proof` after their own live checks --
+every field is already in their verified record and frozen plan.
+Tests: `tests/test_birth_proof.py` (9 tests; engine suite 237).
 
 ## The wired path, where the regime is mandatory
 
