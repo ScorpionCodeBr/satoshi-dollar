@@ -222,10 +222,16 @@ Limits, kept declared
   presented through recovery instead of compulsion is only bounded,
   so the exactness guarantee holds for vaults this system compels,
   not for every coin that reaches escrow.
-- **Custody is open, unchanged.** A payout is a verified
+- **Custody is a path, not a solution.** A payout is a verified
   instruction; moving escrow coins still takes the guard threshold,
   and an escrow outpoint spent on L1 before payout refuses the
-  batch instead of issuing an unbacked instruction.  Fee accounts
+  batch instead of issuing an unbacked instruction.  What closed
+  2026-12-18 is the accounting of an honest execution
+  (``rebook_escrow_change``): change re-books, the pool lives, and
+  which outstanding instructions one coin executes stays the
+  guards' choice -- censorship of execution is open, multi-coin
+  consolidation and fee bumping are not designed, and the fee cap
+  is pinned emulation policy, not a fee market.  Fee accounts
   (fund, keeper and oracle pools) hold SATD no key signs for here,
   so their claim cents and the sats behind them stay in the pool;
   sweeping them is not wired.  Dust is real: a claim whose floored
@@ -264,9 +270,13 @@ Limits, kept declared
   the snapshot must be a validated node's mempool; in the real
   design a spend of the escrow needs the guard threshold, here a
   crafted raw spend in the snapshot can only delay, never take.
-  Any escrow spend, theft or a legitimate guard payout alike, ends
-  pool records once confirmed -- change-output re-booking is not
-  designed, the custody limit above sharpened, not solved.  The
+  A confirmed legitimate payout no longer ends pool records
+  (``CHANGE_REBOOKING_DECISION.md``, 2026-12-18): one coin alone,
+  exactly the outstanding instructions it executes plus at most one
+  committed change output, fee capped, re-books exactly the change
+  that exists.  A theft, or any spend that is not exactly that,
+  still books nothing and pool records keep refusing -- recovery is
+  the tribunal's and the bonds', not an accounting entry.  The
   Phase 1 ``Bridge`` in ``bridge.py`` has no clock at
   all -- its mint, escrow and payouts are the un-wired door, kept
   empty by the wired path and named with the raw engine door.
@@ -346,6 +356,17 @@ MAX_SETTLEMENTS_PER_REDEEM = 64
 EXIT_LOCK_ACCOUNT = "wired:exit-lock"
 SATS_PER_BTC = 100_000_000
 MAX_CLAIMS_PER_BATCH = 256
+# Escrow custody execution (CHANGE_REBOOKING_DECISION.md).  A payout
+# output is its own tag script committing to one issued instruction;
+# change returns to the escrow script committing to the coin it came
+# from.  The fee cap is a pinned emulation policy, not a fee market:
+# an uncapped difference is pool satoshis burned to miners at the
+# guards' discretion, one re-booking at a time.  1,000 satoshis is
+# roughly five pre-signed CET fees -- generous for the labelled
+# emulation, and named as a policy a real deployment must re-derive
+# from transaction weight and a fee-rate ceiling, never copy.
+PAYOUT_SCRIPT = "satd-escrow-payout-v1"
+MAX_ESCROW_PAYOUT_FEE_SATS = 1_000
 _HEX = frozenset("0123456789abcdef")
 _ESCROW_FIELDS = {"version", "kind", "seq", "vault_id",
                   "obligation_cents", "outpoint", "price_cents_per_btc",
@@ -461,6 +482,29 @@ def cet_outputs(vault_id, mint_cents, split):
     return outputs
 
 
+def payout_commitment(nullifier, destination):
+    """One issued payout instruction, and where its holder signed for
+    it to go.  The satoshis are checked against the books separately;
+    this binds the output to one nullifier so an instruction can
+    never be executed twice, redirected, or invented."""
+    return hashlib.sha256(
+        b"satd-wired-escrow-payout-v1\x00" + canonical(
+            {"nullifier": nullifier,
+             "destination": destination})).hexdigest()
+
+
+def escrow_change_commitment(parent_outpoint):
+    """Change of one pooled escrow coin, back under the escrow script.
+
+    Bound to the parent outpoint alone, so the guards can build it
+    before anyone presents the record, a change output of some other
+    coin never re-books as this one, and change of change is the
+    same rule applied again -- no counter, no operator word."""
+    return hashlib.sha256(
+        b"satd-wired-escrow-change-v1\x00" + canonical(
+            {"parent_outpoint": parent_outpoint})).hexdigest()
+
+
 def exit_anchor_commitment(lock_id):
     """The L1 anchor for one applied exit lock.  The Phase 1 bridge
     anchors an issuance header; this path has no issuance chain, so
@@ -503,15 +547,34 @@ def replay_exit_log(log, locks):
     log says they were paid from; a hand-edited satoshi, fee or
     order fails here.  Returns the derived books, or raises
     :class:`WiringRefused` naming the disagreement."""
+    return _replay_exit_log(log, locks)[0]
+
+
+def _replay_exit_log(log, locks):
+    """The replay, plus the coin and instruction books it proves.
+
+    ``coins`` is every pooled escrow outpoint with the satoshis the
+    verified booking (or change re-booking) read off the chain;
+    ``outstanding`` is every positive payout instruction issued and
+    not yet executed on L1.  Neither is stored separately -- the log
+    is the book, so a store cannot carry a coin or an instruction
+    the log never made, and stores written before change re-booking
+    replay exactly as they did.  The invariant the whole replay
+    keeps: pool satoshis are the live coins minus the instructions
+    already issued against them, because a payout left the pool
+    books when it was instructed and leaves the coins only when the
+    guards execute it."""
     pool_sats = pool_claims = 0
-    outpoints, settled, paid, nonces = [], [], [], {}
+    seen, settled, paid, nonces = [], [], [], {}
+    coins, outstanding = {}, {}
 
     def book(entry):
         nonlocal pool_sats, pool_claims
-        if entry["outpoint"] in outpoints or \
+        if entry["outpoint"] in seen or \
                 entry["vault_id"] in settled:
             raise WiringRefused("exit log books one escrow twice")
-        outpoints.append(entry["outpoint"])
+        seen.append(entry["outpoint"])
+        coins[entry["outpoint"]] = entry["sats"]
         settled.append(entry["vault_id"])
         pool_sats += entry["sats"]
         pool_claims += entry["obligation_cents"]
@@ -533,6 +596,12 @@ def replay_exit_log(log, locks):
             paid.append(q["nullifier"])
         pool_sats -= sum(q["sats"] for q in payouts)
         pool_claims -= sum(q["net_cents"] for q in payouts)
+        for q in payouts:
+            # A zero-satoshi instruction has no L1 output to execute
+            # (the chain refuses one, as dust rules would); it is
+            # complete as issued, and its remainder stayed pooled.
+            if q["sats"] > 0:
+                outstanding[q["nullifier"]] = q
         if advance_nonces:
             for q in payouts:
                 if nonces.get(q["account"], 0) != q["nonce"]:
@@ -561,6 +630,47 @@ def replay_exit_log(log, locks):
             pay(entry["payouts"], True)
         elif kind in ("burn", "forced_exit"):
             pay(entry["payouts"], kind == "burn")
+        elif kind == "escrow_change":
+            parent = entry["parent_outpoint"]
+            executed = entry["executed"]
+            if parent not in coins or \
+                    entry["parent_sats"] != coins[parent] or \
+                    not executed or \
+                    [q["nullifier"] for q in executed] != \
+                    sorted({q["nullifier"] for q in executed}) or any(
+                        q["nullifier"] not in outstanding or
+                        q["sats"] != outstanding[q["nullifier"]]["sats"] or
+                        q["destination"] !=
+                        outstanding[q["nullifier"]]["destination"]
+                        for q in executed):
+                raise WiringRefused(
+                    "exit log re-books a coin the pool does not hold, "
+                    "or executes an instruction never issued, already "
+                    "executed, or at other satoshis or destination")
+            if not _is_int(entry["fee_sats"]) or \
+                    not 0 <= entry["fee_sats"] <= \
+                    MAX_ESCROW_PAYOUT_FEE_SATS or \
+                    not _is_int(entry["change_sats"]) or \
+                    entry["change_sats"] < 0 or \
+                    entry["parent_sats"] != \
+                    sum(q["sats"] for q in executed) + \
+                    entry["change_sats"] + entry["fee_sats"] or \
+                    bool(entry["change_sats"]) != \
+                    bool(entry["change_outpoint"]) or \
+                    entry["change_outpoint"] in seen:
+                raise WiringRefused(
+                    "exit log change does not conserve the parent "
+                    "coin: executed plus change plus a capped fee is "
+                    "the parent exactly, or the entry is refused")
+            for q in executed:
+                del outstanding[q["nullifier"]]
+            del coins[parent]
+            if entry["change_outpoint"]:
+                seen.append(entry["change_outpoint"])
+                coins[entry["change_outpoint"]] = entry["change_sats"]
+            # The payouts left the pool when instructed; only the
+            # network fee is new money out of the holders' coins.
+            pool_sats -= entry["fee_sats"]
         elif kind == "exit_lock":
             if nonces.get(entry["account"], 0) != entry["nonce"]:
                 raise WiringRefused("exit log nonces skip or repeat")
@@ -571,11 +681,17 @@ def replay_exit_log(log, locks):
             raise WiringRefused("exit log pays out of an empty pool")
     reserved = sum(lock["cents"] for lock in locks.values()
                    if lock["state"] == "locked")
-    return {"pool_sats": pool_sats, "pool_claim_cents": pool_claims,
-            "reserved_cents": reserved,
-            "escrow_outpoints": sorted(outpoints),
-            "settled_vaults": sorted(settled),
-            "paid_nullifiers": sorted(paid), "nonces": nonces}
+    if pool_sats != sum(coins.values()) - \
+            sum(q["sats"] for q in outstanding.values()):
+        raise WiringRefused(
+            "exit log pool is not the live coins minus the "
+            "instructions issued against them")
+    return ({"pool_sats": pool_sats, "pool_claim_cents": pool_claims,
+             "reserved_cents": reserved,
+             "escrow_outpoints": sorted(coins),
+             "settled_vaults": sorted(settled),
+             "paid_nullifiers": sorted(paid), "nonces": nonces},
+            coins, outstanding)
 
 
 class WiredExitsEngine(WiredBridgeEngine):
@@ -1522,4 +1638,167 @@ class WiredExitsEngine(WiredBridgeEngine):
                                  "labelled emulation; no rollup, no "
                                  "Bitcoin, no token, and moving escrow "
                                  "coins still takes the guard threshold"}
+        return self._atomic(apply)
+
+    # -- custody execution: change re-booking ------------------------------
+
+    def rebook_escrow_change(self, record, l1_blocks, proof, mempool=()):
+        """Book the guards' confirmed payout of one escrow coin, whole.
+
+        CHANGE_REBOOKING_DECISION.md carries the measurement and the
+        council reasoning.  The record names only the parent
+        outpoint; everything else is read from the canonical chain
+        and the exit log, never typed.  The transaction must be
+        :data:`L1_CONFIRMATIONS` deep, spend that one pooled coin
+        alone -- no extra input can inflate the change, no second
+        escrow coin hides inside -- and carry exactly: one output
+        per outstanding payout instruction it executes, under the
+        payout script, committing to that nullifier and the
+        destination its holder signed, at the instructed satoshis
+        to the satoshi, in nullifier order, at least one of them;
+        then at most one change output, last, back under the escrow
+        script committing to the parent.  Anything else refuses
+        whole: a foreign script, an invented or replayed
+        instruction, one satoshi moved, two candidate changes,
+        change to a stranger's commitment, a pure consolidation
+        that pays nobody, or a fee above the pinned cap -- the
+        difference between coin and outputs is the holders' money,
+        and an uncapped fee is theft to miners in instalments.
+
+        What re-books is exactly the change output that exists,
+        unspent at the tip and clear of the operator's mempool,
+        never more: parent = executed + change + fee, checked here
+        and again on every load.  The payouts already left the pool
+        books when they were instructed, so only the fee leaves
+        ``pool_sats`` now; claim cents do not move at all, because
+        executing an instruction owes nobody anything new.  No
+        change output is the exact-drain case -- the coin ends,
+        the fee still capped -- not an ambiguity.
+
+        Other pooled coins are deliberately not required unspent:
+        if the guards executed against two coins before anyone
+        presented a record, requiring each other's absence would
+        deadlock both forever.  Each record repairs one coin, and
+        pool records keep refusing until every coin is accounted
+        for.  A theft still ends pool records, and now precisely:
+        a spend that is not exactly issued instructions plus
+        committed change books nothing, so the books never bless
+        it -- recovery of stolen coins is the tribunal's and the
+        guards' bonds, not an accounting entry.  Which outstanding
+        instructions one coin executes is the guards' choice
+        (censorship, unchanged and named); that each is exact,
+        once, is not.
+        """
+        self._check_seq(record, "escrow_change",
+                        {"version", "kind", "seq", "parent_outpoint"})
+        if not isinstance(record["parent_outpoint"], str):
+            raise WiringRefused("parent_outpoint must be an outpoint id")
+        l1_blocks = self._canonical(l1_blocks, mempool)
+
+        def apply():
+            parent = record["parent_outpoint"]
+            _, coins, outstanding = _replay_exit_log(
+                self._exits["log"], self._exits["locks"])
+            if parent not in coins:
+                raise WiringRefused(
+                    "parent is not a pooled escrow coin: never booked, "
+                    "or already re-booked (nullifier)")
+            raw, height, _ = self._bridge.l1.verify_inclusion(
+                l1_blocks, proof, L1_CONFIRMATIONS)
+            tx, txid = decode_tx(raw), item_id(raw)
+            if tx["kind"] != "spend" or \
+                    [f"{t}:{v}" for t, v in tx["inputs"]] != [parent]:
+                raise WiringRefused(
+                    "a custody payout spends the one pooled escrow "
+                    "coin, whole and alone: extra inputs inflating "
+                    "the change, or a second escrow coin inside, is "
+                    "not an execution anyone can account")
+            outputs = tx["outputs"]
+            if len(outputs) > MAX_CLAIMS_PER_BATCH + 1:
+                raise WiringRefused("a custody payout is bounded, as "
+                                    "every batch here is")
+            changes = [o for o in outputs
+                       if o["script"] == ESCROW_SCRIPT]
+            if len(changes) > 1 or (changes and outputs[-1] is not
+                                    changes[0]):
+                raise WiringRefused(
+                    "two candidate change outputs, or change not "
+                    "last: ambiguity about which coin is the pool's "
+                    "is refused, never resolved by the presenter")
+            change = changes[0] if changes else None
+            if change is not None and change["commitment"] != \
+                    escrow_change_commitment(parent):
+                raise WiringRefused(
+                    "change does not commit to this parent coin: "
+                    "escrow-script coins of some other origin are "
+                    "not this pool's change")
+            by_commitment = {}
+            for q in outstanding.values():
+                key = payout_commitment(q["nullifier"],
+                                        q["destination"])
+                if key in by_commitment:
+                    raise WiringRefused("two instructions, one "
+                                        "commitment; refusing")
+                by_commitment[key] = q
+            executed = []
+            for out in outputs[:-1] if change else outputs:
+                q = by_commitment.get(out["commitment"]) \
+                    if out["script"] == PAYOUT_SCRIPT else None
+                if q is None or out["sats"] != q["sats"]:
+                    raise WiringRefused(
+                        "an output is not an outstanding instruction "
+                        "at its instructed satoshis: a foreign "
+                        "script, an invented, replayed or redirected "
+                        "payout, or one satoshi moved books nothing")
+                executed.append({"nullifier": q["nullifier"],
+                                 "destination": q["destination"],
+                                 "sats": q["sats"]})
+            if not executed or [q["nullifier"] for q in executed] != \
+                    sorted({q["nullifier"] for q in executed}):
+                raise WiringRefused(
+                    "a custody payout executes at least one issued "
+                    "instruction, each once, in nullifier order: a "
+                    "consolidation that pays nobody only burns a fee")
+            change_sats = change["sats"] if change else 0
+            fee = coins[parent] - sum(q["sats"] for q in executed) \
+                - change_sats
+            if not 0 <= fee <= MAX_ESCROW_PAYOUT_FEE_SATS:
+                raise WiringRefused(
+                    f"payout fee {fee} satoshis is outside the pinned "
+                    f"0..{MAX_ESCROW_PAYOUT_FEE_SATS} policy: the "
+                    "difference is the holders' money, and an "
+                    "uncapped fee is theft to miners in instalments")
+            change_outpoint = None
+            if change:
+                change_outpoint = f"{txid}:{len(outputs) - 1}"
+                if (txid, len(outputs) - 1) not in \
+                        L1Chain.utxo_set(l1_blocks):
+                    raise WiringRefused(
+                        "change outpoint already spent on L1; booking "
+                        "coins that are not there is refused")
+                self._check_mempool_clear(change_outpoint,
+                                          "escrow change")
+            exits = self._exits
+            exits["escrow_outpoints"] = sorted(
+                [o for o in exits["escrow_outpoints"] if o != parent]
+                + ([change_outpoint] if change_outpoint else []))
+            exits["pool_sats"] -= fee
+            entry = {"seq": record["seq"], "kind": "escrow_change",
+                     "parent_outpoint": parent,
+                     "parent_sats": coins[parent],
+                     "executed": executed,
+                     "change_outpoint": change_outpoint,
+                     "change_sats": change_sats, "fee_sats": fee,
+                     "l1_height": height,
+                     "live_tip": self._live_tip_facts}
+            exits["log"].append(entry)
+            return {**entry,
+                    "pool_sats_remaining": exits["pool_sats"],
+                    "pool_claim_cents_remaining":
+                        exits["pool_claim_cents"],
+                    "emulation": "confirmed custody payout verified "
+                                 "in labelled emulation; tag scripts "
+                                 "are not Bitcoin Script, inputs are "
+                                 "unsigned, and moving escrow coins "
+                                 "still takes the guard threshold"}
         return self._atomic(apply)
