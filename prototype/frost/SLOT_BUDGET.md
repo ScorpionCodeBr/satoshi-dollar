@@ -252,3 +252,59 @@ The stress slot therefore stays one epoch by construction;
 coordinator failure late in it is silence and the next slot. Gossip's
 pinned window remains outside the 60 on top of this, and FROST
 signing CPU is still a hope with a number on it.
+
+## Closed since: the hostile frame, the memo, gossip priced (2026-12-18, later)
+
+The three terms named above, measured first on a shared contended
+machine (CPU time, pure-Python BIP340). One frame of 14 forged
+records cost 2.27 CPU seconds, all of it under the driver lock in
+the socket path. Worse, and not named before: a valid-but-capped
+record was verified before the evidence cap was checked and spent
+no budget at all -- 10 distinct capped records, 10 verifications,
+1.58 CPU seconds, counters unmoved, repeatable for all 256 frames
+of a slot. Eight forged signatures evicted an honest positive from
+a capacity-8 memo (256 at the real capacity). And the invalid
+budget raised mid-frame, so forged records presented first could
+abort the honest records behind them.
+
+Now a lock hold contains zero signature verifications: the reader
+receives and decodes under the lock, verifies outside it in chunks
+of seven, and commits between chunks -- the same 14 forged records
+measure 2.14 CPU seconds of frame CPU in 6 lock holds, the longest
+0.3 ms. Candidates are ordered fair by (kind, oracle) slot, capped
+and same-claim-larger-signature records are refused by comparison
+before BIP340 (the capped flood: 0 verifications, 0.00 CPU
+seconds), a verification that stores nothing spends a per-peer
+per-slot budget, and budgets are judged at the frame's end with the
+honest records already stored. Exact bounds: at most 28
+verifications a frame, 32 + 28 unproductive a peer a slot plus at
+most 28 that store, zero unproductive for an honest peer, and a
+forged-first frame still decides the honest root (counted in
+`tests/test_hostile_frame_ceiling.py`, real BIP340 for the honest
+equivalence). The CPU is still spent in the reader thread under one
+GIL -- bounded and off the lock, not free; a final judgment sharing
+the interpreter with an in-flight hostile frame is slower, and the
+allowance refusal stays the gate.
+
+The memo is partitioned: positives and refusals are separate pools
+with a per-pubkey cap in each, so forged records (the only kind a
+sender can mint under another key) can never evict a verified
+honest answer, and a flooding oracle evicts only its own quota. At
+the default 256: positives at most 256 (32 a pubkey), refusals at
+most 128 (16 a pubkey), the cross-key guarantee stated for at most
+eight pubkeys, which the seven-oracle roster satisfies.
+
+Gossip does not fit the stress reserve and now says so in code, as
+the second epoch does (`policy_fits_reserve(gossip_seconds=...)`,
+`phase_for_gossip`, `gossip_seconds_that_fit`): the derived
+defaults leave exactly zero slack, gossip shortens no worst case in
+the coordinator path so it is additive, and a named window is
+bought from the phase -- 7 s of gossip a 6-second phase, 14 s a
+5-second phase, 28 s a 3-second phase, 49 s refused by arithmetic
+-- against the one measurement that bears on short phases (a
+2-second handshake deadline established three oracles of seven).
+Gossip's window is pinned per deployment with no default, so no
+window is invented here to price; the honest choices are an early
+start, the normal window, or a shorter phase chosen knowingly.
+Still unmeasured and named: FROST signing CPU inside the 11-second
+allowance, fsyncs, wide area, independent machines and clocks.

@@ -206,14 +206,26 @@ class VerifiedSignatures:
     (``SLOT_BUDGET.md``).  With the node's own memo the judgment
     re-checks structure and arithmetic only.
 
-    Bounded and least-recently-used: a flood of distinct signatures
-    evicts, it does not grow, and eviction costs time, never
-    correctness -- a forgotten signature is simply verified again.
-    Refusals are remembered too, so exact retransmissions of a
-    forged record are one verification; a caller that wants no
-    memo at all (an independent re-verification) passes none to the
-    single-record functions, and the set judgments then use a memo
-    that lives only for that call.
+    Bounded and least-recently-used, in partitions a flood cannot
+    cross (2026-12-18; one shared LRU let eight forged signatures
+    evict an honest positive from a capacity-8 memo, measured, and
+    256 did the same at the real capacity).  Positives and refusals
+    are separate pools, so forged records -- the only kind a sender
+    can mint under another oracle's key -- can never evict a verified
+    honest answer.  Each pool also caps one pubkey at an eighth of
+    the capacity: only a key's holder can produce its positives, so
+    a flooding oracle evicts its own answers, and seven roster keys
+    at that cap cannot fill the pool between them.  Exact bound: at
+    the default 256, positives <= 256 (<= 32 a pubkey), refusals
+    <= 128 (<= 16 a pubkey); the cross-key guarantee is stated for
+    at most eight pubkeys, which the seven-oracle roster satisfies
+    and a call-local judgment memo also sees.  Eviction still costs
+    time, never correctness.  Refusals are remembered, so exact
+    retransmissions of a forged record are one verification; a
+    caller that wants no memo at all (an independent
+    re-verification) passes none to the single-record functions,
+    and the set judgments then use a memo that lives only for that
+    call.
     """
 
     def __init__(self, capacity=256):
@@ -223,28 +235,39 @@ class VerifiedSignatures:
                 "an unbounded memo of third-party signatures is a "
                 "memory budget the sender chooses")
         self._capacity = capacity
-        self._answers = OrderedDict()
+        # (pool, pool cap, per-pubkey cap); refusals get half.
+        self._pools = {
+            True: (OrderedDict(), capacity, max(1, capacity // 8)),
+            False: (OrderedDict(), max(1, capacity // 2),
+                    max(1, capacity // 16))}
         self._lock = threading.Lock()
 
     def __len__(self):
         with self._lock:
-            return len(self._answers)
+            return sum(len(pool) for pool, _, _ in self._pools.values())
 
     def verify(self, pubkey, digest, signature):
         key = (bytes(pubkey), bytes(digest), bytes(signature))
         with self._lock:
-            if key in self._answers:
-                self._answers.move_to_end(key)
-                return self._answers[key]
+            for answer, (pool, _, _) in self._pools.items():
+                if key in pool:
+                    pool.move_to_end(key)
+                    return answer
         # Outside the lock: verification is the slow step and two
         # threads verifying the same new signature is wasted work,
         # not a wrong answer.
         answer = bool(bip340.schnorr_verify(*key))
         with self._lock:
-            self._answers[key] = answer
-            self._answers.move_to_end(key)
-            while len(self._answers) > self._capacity:
-                self._answers.popitem(last=False)
+            pool, cap, per_pubkey = self._pools[answer]
+            pool[key] = answer
+            pool.move_to_end(key)
+            # This pubkey's oldest first: a flood spends its own
+            # quota before it can touch anyone else's answers.
+            mine = [k for k in pool if k[0] == key[0]]
+            for stale in mine[:max(0, len(mine) - per_pubkey)]:
+                del pool[stale]
+            while len(pool) > cap:
+                pool.popitem(last=False)
         return answer
 
 

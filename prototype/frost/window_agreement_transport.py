@@ -85,6 +85,7 @@ from __future__ import annotations
 import json
 import sys
 import time
+from contextlib import nullcontext
 from dataclasses import dataclass, field
 from pathlib import Path
 
@@ -104,6 +105,8 @@ __all__ = [
     "decode_records_message", "WIRE_TAG", "MAX_WIRE_BYTES",
     "MAX_FRAMES_PER_PEER", "MAX_MALFORMED_PER_PEER",
     "MAX_INVALID_RECORDS_PER_PEER", "STRESS_BUDGET_SECONDS",
+    "MAX_UNPRODUCTIVE_VERIFICATIONS_PER_PEER",
+    "VERIFICATIONS_PER_CHUNK", "MAX_VERIFICATIONS_PER_FRAME",
 ]
 
 WIRE_TAG = "SATD-WINDOW-AGREEMENT/v1"
@@ -117,6 +120,26 @@ _MAX_PER_KIND = len(_ORACLE_IDS) * _MAX_PER_ORACLE
 MAX_FRAMES_PER_PEER = 256
 MAX_MALFORMED_PER_PEER = 8
 MAX_INVALID_RECORDS_PER_PEER = 32
+# The hostile-frame ceiling (2026-12-18, measured first in
+# SLOT_BUDGET.md).  A frame holds at most 28 records, so 28 new
+# verifications is its structural ceiling; they run outside the
+# driver lock, in chunks of seven committed between chunks, so a
+# lock hold contains zero BIP340 verifications.  A verification
+# that stores nothing (invalid, or valid but not stored) spends a
+# per-peer per-slot budget -- before, a valid-but-capped record was
+# verified before the cap was checked and spent no budget at all,
+# so 256 frames of distinct capped records were CPU the sender
+# chose.  Capped and same-claim-larger-signature records are now
+# refused by comparison before any signature work.  Budgets are
+# judged at the end of a frame, never mid-frame, so forged records
+# presented first cannot abort the honest records behind them; the
+# exact per-peer bound is therefore the budget plus one frame
+# (32 + 28 unproductive verifications a slot, plus at most 28 that
+# store), and an honest peer spends zero: it sends only its
+# verified capped store.
+MAX_VERIFICATIONS_PER_FRAME = 2 * _MAX_PER_KIND
+VERIFICATIONS_PER_CHUNK = len(_ORACLE_IDS)
+MAX_UNPRODUCTIVE_VERIFICATIONS_PER_PEER = 32
 #: 900s slot opens +60s, latest start +120s: fetch+agreement+Round 0.
 STRESS_BUDGET_SECONDS = 60
 _FIELDS = {"wire", "version", "type", "agreement_id",
@@ -131,6 +154,10 @@ class WindowTransportError(ValueError):
         super().__init__(f"{reason}: {detail}" if detail else reason)
         self.reason = reason
         self.detail = detail
+        #: A budget judged at a frame's end may still have stored
+        #: the honest records in it; the driver must count that
+        #: change even while dropping the sender.
+        self.store_changed = False
 
 
 def _is_int(value):
@@ -322,6 +349,7 @@ class WindowAgreementNode:
         # not refund a flood budget (measured in gossip).
         self._budgets.setdefault(peer, {"frames": 0, "malformed": 0,
                                         "invalid_records": 0,
+                                        "unproductive_verifications": 0,
                                         "stored": 0})
         return channel
 
@@ -371,29 +399,69 @@ class WindowAgreementNode:
         return [dict(r) for records in self._store[kind].values()
                 for r in records]
 
-    def _add(self, kind, record):
-        """``stored`` / ``duplicate`` / ``invalid`` / ``capped``."""
-        if isinstance(record, dict) and any(
-                record == held for held in self.records(kind)):
+    def _classify(self, kind, record):
+        """Cheap refusal by comparison, or None: verify this record.
+
+        Everything the store could not accept even if the signature
+        were good is named here, before BIP340: an exact duplicate,
+        a same-claim signature no smaller than the held one (it
+        could not replace it), and a new claim for an oracle already
+        at the evidence cap.  Before, the cap was checked only after
+        verification, so distinct valid-but-capped records cost a
+        verification each and spent no budget -- measured 10 of 10,
+        repeatable for every frame of the slot.  A malformed record
+        for a capped oracle is ``capped`` here rather than
+        ``invalid``; the stored set, and every root over it, is the
+        same either way, and no signature is checked to learn it.
+        """
+        if not isinstance(record, dict):
+            return None           # the verifier refuses it cheaply
+        if any(record == held for held in self.records(kind)):
             return "duplicate"   # verified once; see gossip._add
-        if not self._verify(kind, record):
+        oracle = record.get("oracle_id")
+        if not _is_int(oracle) or oracle not in self._pubkeys:
+            return None
+        records = self._store[kind].get(oracle, [])
+        unsigned = {k: v for k, v in record.items() if k != "signature"}
+        for held in records:
+            if {k: v for k, v in held.items()
+                    if k != "signature"} == unsigned:
+                signature = record.get("signature")
+                if isinstance(signature, str) \
+                        and signature >= held["signature"]:
+                    return "duplicate"
+                return None       # smaller: only if it verifies
+        if len(records) >= _MAX_PER_ORACLE:
+            return "capped"       # the evidence is already complete
+        return None
+
+    def _add_verified(self, kind, record, verified_ok):
+        """Commit one already-verified record; store may have moved."""
+        skipped = self._classify(kind, record)
+        if skipped is not None:
+            return skipped
+        if not verified_ok:
             return "invalid"
         records = self._store[kind].setdefault(record["oracle_id"], [])
         unsigned = {k: v for k, v in record.items() if k != "signature"}
         for index, held in enumerate(records):
             if {k: v for k, v in held.items()
                     if k != "signature"} == unsigned:
-                if record["signature"] < held["signature"]:
-                    # Same claim, smaller signature: converge byte-
-                    # identical everywhere; the decision root commits
-                    # to signature bytes.
-                    records[index] = dict(record)
-                    return "stored"
-                return "duplicate"
-        if len(records) >= _MAX_PER_ORACLE:
-            return "capped"       # the evidence is already complete
+                # Same claim, smaller signature (_classify let only
+                # that through): converge byte-identical everywhere;
+                # the decision root commits to signature bytes.
+                records[index] = dict(record)
+                return "stored"
         records.append(dict(record))
         return "stored"
+
+    def _add(self, kind, record):
+        """``stored`` / ``duplicate`` / ``invalid`` / ``capped``."""
+        skipped = self._classify(kind, record)
+        if skipped is not None:
+            return skipped
+        return self._add_verified(kind, record,
+                                  self._verify(kind, record))
 
     def observe(self, closes_cents):
         """Sign this oracle's observation from its grid; store it."""
@@ -428,45 +496,125 @@ class WindowAgreementNode:
                 f"budget ({cap}) for this slot; dropped, counters "
                 "kept so reconnecting refunds nothing")
 
-    def handle_frame(self, peer_id, frame):
-        """Merge one frame; True iff the store changed.  Fail-closed."""
-        channel = self._channels.get(peer_id)
-        if channel is None:
-            raise WindowTransportError("no_channel",
-                                       f"no live channel to {peer_id}")
-        self._spend(peer_id, "frames", MAX_FRAMES_PER_PEER,
-                    "frame_budget_exhausted")
-        try:
-            wire = channel.receive(frame)
-        except auth.FrameRejected as exc:
-            self._spend(peer_id, "malformed", MAX_MALFORMED_PER_PEER,
-                        "malformed_budget_exhausted")
-            raise WindowTransportError(
-                "replayed_or_tampered_frame",
-                "the channel refused the frame (replay, duplication, "
-                f"reordering or tampering): {exc}") from exc
-        try:
-            message = decode_records_message(wire)
-            if message["agreement_id"] != self.agreement_id:
-                raise WindowTransportError(
-                    "wrong_agreement",
-                    "records for another slot, vault or set; refused "
-                    "by identity, not by a clock")
-        except WindowTransportError:
-            self._spend(peer_id, "malformed", MAX_MALFORMED_PER_PEER,
-                        "malformed_budget_exhausted")
-            raise
-        changed = False
-        for kind in ("observations", "acceptances"):
+    def _ordered(self, message):
+        """Candidates fair by slot, never starved by sender order.
+
+        One candidate per empty (kind, oracle) slot first, then the
+        next candidate for each, observations before acceptances,
+        records for slots already held and malformed records last.
+        A forged record presented first can be its slot's first
+        candidate, but it cannot push every honest oracle behind a
+        flood: each slot's honest record is at most one round later.
+        """
+        groups, ordered = {}, []
+        for kind_rank, kind in enumerate(("observations",
+                                          "acceptances")):
             for record in message[kind]:
-                result = self._add(kind, record)
-                if result == "stored":
-                    changed = True
-                    self._budgets[peer_id]["stored"] += 1
-                elif result == "invalid":
-                    self._spend(peer_id, "invalid_records",
-                                MAX_INVALID_RECORDS_PER_PEER,
-                                "invalid_budget_exhausted")
+                oracle = record.get("oracle_id") \
+                    if isinstance(record, dict) else None
+                known = _is_int(oracle) and oracle in self._pubkeys
+                key = (kind, oracle if known else None)
+                position = groups.get(key, 0)
+                groups[key] = position + 1
+                held = bool(known and self._store[kind].get(oracle))
+                ordered.append(((not known, held, position, kind_rank),
+                                kind, record))
+        ordered.sort(key=lambda item: item[0])   # stable within ties
+        return [(kind, record) for _, kind, record in ordered]
+
+    def handle_frame(self, peer_id, frame, lock=None):
+        """Merge one frame; True iff the store changed.  Fail-closed.
+
+        ``lock``, when the socket driver passes its own, is held only
+        to receive/decode, to classify a chunk and to commit it --
+        never across a signature verification.  Before, the reader
+        held the driver lock for the whole frame: 14 forged records
+        measured 2.27 CPU seconds of lock hold (28, about 4.2),
+        delaying the driver's return past its allowance even though
+        the late outcome was refused.  Now a lock hold contains zero
+        BIP340 verifications, chunks are seven, a frame is at most
+        28, and budgets are judged when the frame ends so forged
+        records first cannot abort honest ones behind them.  The
+        CPU itself is still spent in the reader thread under one
+        GIL -- bounded per peer per slot by the unproductive budget,
+        not made free.
+        """
+        lock = nullcontext() if lock is None else lock
+        with lock:
+            channel = self._channels.get(peer_id)
+            if channel is None:
+                raise WindowTransportError(
+                    "no_channel", f"no live channel to {peer_id}")
+            self._spend(peer_id, "frames", MAX_FRAMES_PER_PEER,
+                        "frame_budget_exhausted")
+            try:
+                wire = channel.receive(frame)
+            except auth.FrameRejected as exc:
+                self._spend(peer_id, "malformed",
+                            MAX_MALFORMED_PER_PEER,
+                            "malformed_budget_exhausted")
+                raise WindowTransportError(
+                    "replayed_or_tampered_frame",
+                    "the channel refused the frame (replay, "
+                    f"duplication, reordering or tampering): {exc}") \
+                    from exc
+            try:
+                message = decode_records_message(wire)
+                if message["agreement_id"] != self.agreement_id:
+                    raise WindowTransportError(
+                        "wrong_agreement",
+                        "records for another slot, vault or set; "
+                        "refused by identity, not by a clock")
+            except WindowTransportError:
+                self._spend(peer_id, "malformed",
+                            MAX_MALFORMED_PER_PEER,
+                            "malformed_budget_exhausted")
+                raise
+            candidates = self._ordered(message)
+        changed = False
+        for start in range(0, len(candidates), VERIFICATIONS_PER_CHUNK):
+            chunk = candidates[start:start + VERIFICATIONS_PER_CHUNK]
+            with lock:
+                plans = [(kind, record, self._classify(kind, record))
+                         for kind, record in chunk]
+            # Outside the lock: the only expensive step.
+            answers = [None if skipped is not None
+                       else self._verify(kind, record)
+                       for kind, record, skipped in plans]
+            with lock:
+                for (kind, record, skipped), ok in zip(plans, answers):
+                    if skipped is not None:
+                        continue
+                    result = self._add_verified(kind, record, ok)
+                    if result == "stored":
+                        changed = True
+                        self._budgets[peer_id]["stored"] += 1
+                    else:
+                        # Verified, stored nothing: invalid, or the
+                        # store filled under it.  Either way the
+                        # sender chose this CPU, so it is budgeted.
+                        self._budgets[peer_id][
+                            "unproductive_verifications"] += 1
+                        if result == "invalid":
+                            self._budgets[peer_id][
+                                "invalid_records"] += 1
+        with lock:
+            for counter, cap, reason in (
+                    ("invalid_records", MAX_INVALID_RECORDS_PER_PEER,
+                     "invalid_budget_exhausted"),
+                    ("unproductive_verifications",
+                     MAX_UNPRODUCTIVE_VERIFICATIONS_PER_PEER,
+                     "verification_budget_exhausted")):
+                if self._budgets[peer_id][counter] > cap:
+                    self.drop_peer(peer_id)
+                    error = WindowTransportError(
+                        reason, f"oracle {peer_id} exhausted its "
+                        f"{counter} budget ({cap}) for this slot; "
+                        "dropped at the frame's end, its honest "
+                        "records already stored, counters kept so "
+                        "reconnecting refunds nothing")
+                    error.store_changed = changed
+                    raise error
         return changed
 
     # --- decide, accept, certify ----------------------------------------
