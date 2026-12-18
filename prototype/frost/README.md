@@ -1429,3 +1429,44 @@ coordinator that omits loses the epoch instead of being forced;
 window, quiet and cap numbers are policy, and an equivocation
 arriving after the quiet burn can still cost that window. Signet/
 test design only: no mainnet, no real funds.
+
+## Acceptance gossip (2026-12-18)
+
+The "acceptances are still collected by the coordinator" residue
+above is closed for evidence a node can reach, as labelled local
+emulation. Measured before it was built: with seven acceptances in
+existence, a coordinator hiding oracle 7's rival-root acceptance
+got its signing offer accepted (the certificate check refuses that
+set only with the record in hand), and one presenting 4 of 7 left
+an oracle unable to tell a quorum existed
+(`no_quorum_certificate: 4 acceptances of this root, need 5`).
+Now version 2 judging happens inside the gossip window, the first
+time the proposal set is complete and quiet; the burned acceptance
+enters the store and the same window, connections intact, runs on
+until a threshold of verified acceptances of the burned root is in
+hand and quiet, or it ends. Learned records are persisted beside
+the burn (claims only grow; the store refuses a shrinking list),
+re-served after a restart, and the coordinator's offer is judged
+against the union of held and presented records -- so a hidden
+double acceptance refuses the offer and suppressed records still
+count. Two defects measured under shared-CPU load were fixed with
+it: a channel closed by its reader mid-mint crashed the window
+with a `TypeError`, and one timed-out framed read cut a link
+permanently because the dialler had returned; plain socket loss
+now redials inside the window, counters and bans intact. Proof:
+`tests/test_round0_acceptance_gossip.py` -- five oracles on a real
+loopback TCP path converge a threshold of acceptances with no
+coordinator (root recomputed and signatures checked with bip340 in
+the test), both measured coordinator attacks replayed and refused
+or healed, forged/off-session/oversized batches keep nothing,
+replay is idempotent, evidence survives restart, invalid
+acceptances spend the sender's budget and reconnecting refunds
+nothing. Honest residue: loopback on one machine, no NAT, DNS,
+wide-area latency or independent machines; gossip proves a quorum
+in hand, never that no double acceptance exists anywhere; a set
+complete but never quiet is judged after the window with its
+acceptance reaching no peer; the proposal store is still in-memory
+per session; a coordinator withholding the offer entirely still
+loses the epoch, because the FROST session itself needs one;
+window, quiet and cap numbers are policy. Signet/test design only:
+no mainnet, no real funds.

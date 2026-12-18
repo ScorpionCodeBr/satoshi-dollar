@@ -335,8 +335,8 @@ class NodeProcessFixture(SocketFixture):
                       "burn_anchor": str(home / "anchor.json"),
                       "key_file": str(keys),
                       "supervisor_state": str(home / "state.json")},
-            "policy": {"io_timeout_ms": 15000,
-                       "phase_deadline_ms": 120000,
+            "policy": {"io_timeout_ms": 60000,
+                       "phase_deadline_ms": 600000,
                        "retry_wait_ms": 3000,
                        "max_retransmissions": 3,
                        "max_rejected_frames": 8}}
@@ -346,8 +346,11 @@ class NodeProcessFixture(SocketFixture):
                 "peers": {str(j): ["127.0.0.1", self.gossip_ports[j]]
                           for j in (oracle_id - 1, oracle_id + 1)
                           if 1 <= j <= 7},
-                "window_ms": 120000, "quiet_ms": 4000,
-                "interval_ms": 500}
+                # Generous: acceptance convergence shares the
+                # window, and shared-CPU load measured a node
+                # missing a 240s coordinator deadline.
+                "window_ms": 180000, "quiet_ms": 5000,
+                "interval_ms": 1000}
         return record
 
     def write(self, oracle_id, record):
@@ -444,7 +447,7 @@ class TestNodeWiring(NodeProcessFixture):
         server = rs.SocketRound0Coordinator(
             self.coordinator(), self.round0_listener, POLICY)
         self._closers.append(server.close)
-        self.assertEqual(server.accept_oracles(7, deadline=240),
+        self.assertEqual(server.accept_oracles(7, deadline=900),
                          tuple(range(1, 8)))
         outcome = server.collect_proposals()
         self.assertEqual(sorted(outcome.delivered), list(range(1, 8)),
@@ -475,7 +478,7 @@ class TestNodeWiring(NodeProcessFixture):
         server.send_result(attestation, range(1, 8),
                            breaker_active=False, now=NOW)
         for i, sup in supervisors.items():
-            self.assertEqual(sup.wait(timeout=240), 0, self.logs()[i])
+            self.assertEqual(sup.wait(timeout=900), 0, self.logs()[i])
         # Every process completed gossip on the path before the
         # coordinator, and the attestation is the full set's.
         for i, log in self.logs().items():
@@ -505,7 +508,7 @@ class TestNodeWiring(NodeProcessFixture):
         server = rs.SocketRound0Coordinator(
             self.coordinator(), self.round0_listener, POLICY)
         self._closers.append(server.close)
-        self.assertEqual(server.accept_oracles(7, deadline=240),
+        self.assertEqual(server.accept_oracles(7, deadline=900),
                          tuple(range(1, 8)))
         outcome = server.collect_proposals()
         self.assertEqual(sorted(outcome.delivered), list(range(1, 8)),
@@ -519,7 +522,7 @@ class TestNodeWiring(NodeProcessFixture):
                 rt.encode_round0_message(envelope(
                     self.session, "proposal_set", proposals=omitted))))
         for i, sup in supervisors.items():
-            self.assertEqual(sup.wait(timeout=240), 2, self.logs()[i])
+            self.assertEqual(sup.wait(timeout=900), 2, self.logs()[i])
             reported = json.loads(
                 (self.dir / f"node-{i}" / "result.json").read_text())
             self.assertFalse(reported["ok"])

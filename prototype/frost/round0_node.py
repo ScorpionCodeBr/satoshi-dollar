@@ -96,16 +96,31 @@ coordinator path proceeds exactly as version 1 -- a silent oracle
 costs completeness, not the session, and the missing ids are logged,
 never silent.  A restarted node that already burned still serves
 its proposal and acceptance to peers, and never re-judges.
+Acceptances converge in that same window: judging happens the
+first time the set is complete and quiet, the burned acceptance
+enters the store, and the window runs on until a threshold of
+verified acceptances of the burned root is in hand and quiet, or
+it ends.  What was learned is persisted beside the burn and the
+coordinator's offer is judged against the union -- measured
+before this, a coordinator hiding one oracle's rival-root
+acceptance got its offer accepted, and one presenting 4 of 7
+existing acceptances left an oracle unable to tell a quorum
+existed; neither edit works on records a node already holds.
 
 Honest limits.  Loopback only, by construction: this is labelled
 local emulation, not a live network -- no discovery (pinned roster,
 by design), no NAT, no DNS, no independent machines, and a non-loopback endpoint
 is refused rather than half-supported.  Gossip peers must configure
-each other (an unconfigured pinned oracle is refused inbound), the
-store is in-memory per session, acceptances are still collected by
-the coordinator rather than converged here, and gossip cannot relay
-evidence into a coordinator: one that omits a proposal every oracle
-holds loses the epoch instead of being forced.  Addresses are static
+each other (an unconfigured pinned oracle is refused inbound), the proposal store is in-memory per
+session (acceptances learned from peers are persisted beside the
+burn; proposals only this node had seen are not), a set complete
+but never quiet is judged after the window with its acceptance
+reaching no peer, gossip proves a quorum in hand, never that no
+double acceptance exists anywhere, and gossip cannot relay
+evidence into a coordinator: one that omits a proposal every
+oracle holds, or withholds the offer entirely, loses the epoch
+instead of being forced -- the FROST session itself still needs a
+coordinator.  Addresses are static
 configuration; how operators agree on them, distribute the pinned
 digest, or learn a standby moved is deployment work nothing here
 answers.  The high-water file's checksum is unkeyed, so rolling
@@ -705,18 +720,45 @@ def _run_gossip(config, session, oracle, closes, sources):
     node.add_proposal(oracle.proposal)
     if oracle.acceptance is not None:
         node.add_acceptance(oracle.acceptance)
+    for record in oracle.peer_acceptances:
+        node.add_acceptance(record)   # a restart re-serves evidence
+
+    def judge(store):
+        if oracle.acceptance is None:
+            oracle.judge_proposal_set(list(store.proposals))
+        store.add_acceptance(oracle.acceptance)
+
+    def quorum_in_hand(store):
+        burned = oracle.consensus
+        return burned is not None and len(store.acceptors_of(
+            burned.evidence_root, burned.price_usd_cents)) \
+            >= session.threshold
+
     driver = rgs.SocketGossipNode(node, pinned.listen, config.policy,
                                   interval=pinned.interval,
-                                  quiet=pinned.quiet)
+                                  quiet=pinned.quiet, judge=judge,
+                                  acceptance_target=quorum_in_hand)
     outcome = driver.run(pinned.peers, pinned.window)
+    # Verified evidence is kept durably whatever the window did:
+    # the offer is later judged against the union, so a coordinator
+    # hiding a double acceptance or suppressing records this node
+    # holds edits nothing.
+    oracle.note_peer_acceptances(node.acceptances)
     print(f"gossip: complete={outcome.complete} "
           f"missing={list(outcome.missing)} "
           f"connected={list(outcome.connected)} "
           f"banned={list(outcome.banned)} "
           f"equivocators="
           f"{[p.oracle_id for p in node.equivocation_proofs()]} "
+          f"judged={outcome.judged} "
+          f"acceptances={list(outcome.acceptance_oracle_ids)} "
+          f"double={list(node.double_acceptance_oracle_ids())} "
           f"errors={list(outcome.errors)}", file=sys.stderr)
     if outcome.complete and oracle.acceptance is None:
+        # Complete but never quiet inside the window: judged and
+        # burned exactly as before, but this acceptance reached no
+        # peer -- the coordinator path collects it, and the log
+        # above says judged=False rather than hiding that.
         oracle.judge_proposal_set(list(node.proposals))
     return outcome
 

@@ -53,6 +53,19 @@ The policy, named so it can be disagreed with:
   equivocation that arrives after the burn is met by the burned
   root refusing a different set, and that window may be lost.
   Safety never depends on the quiet number; liveness does.
+- **Acceptances converge in the same window, not after it.**  The
+  caller may hand the driver a judge callback and an acceptance
+  target: the first time the proposal set is complete and quiet,
+  the callback runs once (under the lock, so the store it judges
+  is the store that was quiet) -- ``round0_node.py`` burns its
+  acceptance there and puts it in the store -- and the window then
+  keeps exchanging until the target (a threshold of verified
+  acceptances of the burned root) is in hand and quiet again, or
+  the window ends.  One window, one set of connections, no second
+  handshake round; without the callback the driver is exactly the
+  proposal-only one it was.  A callback that refuses (a complete
+  set with no coherent quorum) propagates: the session ends, it
+  does not gossip on.
 - **Nothing is judged here.**  The outcome names completeness, who
   is missing, who connected, who was banned and what failed; the
   caller decides what a complete or incomplete store means
@@ -134,6 +147,8 @@ class GossipOutcome:
     errors: tuple                # recorded refusals and losses
     inventories_sent: int
     elapsed_seconds: float
+    judged: bool = False         # the judge callback ran in-window
+    acceptance_oracle_ids: tuple = ()  # verified acceptances in hand
 
 
 class SocketGossipNode:
@@ -145,7 +160,20 @@ class SocketGossipNode:
     """
 
     def __init__(self, node, listen_address, policy=rs.SocketPolicy(),
-                 *, interval=0.25, quiet=2.0):
+                 *, interval=0.25, quiet=2.0, judge=None,
+                 acceptance_target=None):
+        if (judge is None) != (acceptance_target is None) \
+                or judge is not None and not (callable(judge)
+                                              and callable(
+                                                  acceptance_target)):
+            raise GossipSocketError(
+                "judge and acceptance_target come together or not "
+                "at all: judging in-window with no target would "
+                "stop before acceptances could arrive, and a target "
+                "with no judge could never be met by this node")
+        self._judge = judge
+        self._acceptance_target = acceptance_target
+        self._judged = False
         for name, value in (("interval", interval), ("quiet", quiet)):
             if isinstance(value, bool) \
                     or not isinstance(value, (int, float)) or value <= 0:
@@ -273,7 +301,22 @@ class SocketGossipNode:
                 self._stop.wait(self._interval)
                 continue
             if self._admit(sock, channel):
-                return
+                # A plain socket loss inside the window is not a
+                # ban, so it must not be the end of the link either:
+                # measured under shared-CPU load, one timed-out
+                # framed read left a path permanently cut because
+                # the dialler had already returned.  Wait for the
+                # connection to end, then dial again -- counters and
+                # bans are session facts and survive, so this refunds
+                # no budget.
+                while not self._stop.is_set():
+                    with self._lock:
+                        if peer_id in self._banned:
+                            return
+                        if peer_id not in self._conns:
+                            break
+                    self._stop.wait(self._interval)
+                continue
             self._stop.wait(self._interval)
 
     def _accept_one(self, sock):
@@ -339,7 +382,12 @@ class SocketGossipNode:
                 continue
             try:
                 frame = conn.receive_frame()
-            except (st.SocketTransportError, OSError) as exc:
+            except (st.SocketTransportError, OSError,
+                    auth.AuthTransportError, TypeError) as exc:
+                # TypeError/AuthTransportError: the channel was
+                # closed (keys dropped) by another thread while this
+                # read was decrypting -- a lost connection, not a
+                # crash of the window.
                 with self._lock:
                     if self._conns.get(peer_id, (None, None))[1] is conn:
                         self._drop(peer_id, f"socket: {exc}")
@@ -409,8 +457,27 @@ class SocketGossipNode:
             while True:
                 with self._lock:
                     self._note_change()
-                    settled = self.node.proposal_set_complete and \
-                        time.monotonic() - self._last_change >= self._quiet
+                    quiet = time.monotonic() - self._last_change \
+                        >= self._quiet
+                    if self._judge is not None and not self._judged \
+                            and self.node.proposal_set_complete \
+                            and quiet:
+                        # Once, under the lock: the set judged is the
+                        # set that was quiet, and the acceptance it
+                        # burns enters the store before any reader
+                        # can move it.  Pure-Python judging holds the
+                        # lock for its seconds; socket buffers and
+                        # the io timeout absorb that, and a refusal
+                        # propagates out of the window.
+                        self._judged = True
+                        self._judge(self.node)
+                        self._note_change()
+                        quiet = False
+                    settled = quiet and (
+                        self._acceptance_target(self.node)
+                        if self._judged else
+                        self._judge is None
+                        and self.node.proposal_set_complete)
                     if not settled:
                         for peer in sorted(self._conns):
                             channel = self.node.channel_for(peer)
@@ -421,8 +488,17 @@ class SocketGossipNode:
                                 # the peer is not banned for it.
                                 self._drop(peer, "channel closed")
                                 continue
-                            self._send(peer, [self.node
-                                              .inventory_frame(peer)])
+                            try:
+                                frame = self.node.inventory_frame(peer)
+                            except (gossip.GossipError,
+                                    auth.AuthTransportError,
+                                    TypeError):
+                                # Closed by its reader between the
+                                # check and the mint (keys dropped
+                                # mid-send, measured under load).
+                                self._drop(peer, "channel closed")
+                                continue
+                            self._send(peer, [frame])
                             self._inventories += 1
                 if settled or time.monotonic() >= deadline:
                     break
@@ -438,7 +514,10 @@ class SocketGossipNode:
                 banned=tuple(sorted(self._banned)),
                 errors=tuple(self._errors),
                 inventories_sent=self._inventories,
-                elapsed_seconds=time.monotonic() - started)
+                elapsed_seconds=time.monotonic() - started,
+                judged=self._judged,
+                acceptance_oracle_ids=tuple(sorted(
+                    {r["oracle_id"] for r in self.node.acceptances})))
 
     def close(self):
         self._stop.set()

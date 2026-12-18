@@ -754,6 +754,7 @@ class Round0Oracle(auth._EndpointClaimedAdapter):
         self._selected = None
         self._participant = None
         self._minted = False
+        self._peer_acceptances = []
         self._restore()
 
     def _persist(self, **fields):
@@ -778,8 +779,21 @@ class Round0Oracle(auth._EndpointClaimedAdapter):
             "resume a session whose released records cannot be proved")
         if not isinstance(state, dict) or not set(state) <= {
                 "epoch", "proposal", "judged_proposals", "acceptance",
-                "unsigned", "selected", "participant_minted"}:
+                "unsigned", "selected", "participant_minted",
+                "peer_acceptances"}:
             raise bad
+        if "peer_acceptances" in state:
+            held = state["peer_acceptances"]
+            if not isinstance(held, list) \
+                    or len(held) > len(_ORACLE_IDS) \
+                    * _MAX_RECORDS_PER_ORACLE \
+                    or not all(pc.verify_acceptance(
+                        r, session_id=self._session.session_id,
+                        identity_pubkeys=self._session.identity_pubkeys)
+                        for r in held) \
+                    or self._bounded_acceptances(held) != held:
+                raise bad
+            self._peer_acceptances = [dict(r) for r in held]
         if "epoch" in state:
             self._succession.id_at(state["epoch"])   # in the order, or raise
             self._epoch = state["epoch"]
@@ -874,6 +888,88 @@ class Round0Oracle(auth._EndpointClaimedAdapter):
     def acceptance(self):
         return None if self._acceptance is None \
             else dict(self._acceptance)
+
+    @property
+    def peer_acceptances(self):
+        return tuple(dict(r) for r in self._peer_acceptances)
+
+    @staticmethod
+    def _bounded_acceptances(records):
+        """At most two claims per oracle, smallest signature each.
+
+        Two different claims are complete double-acceptance
+        evidence; a third is storage.  Deterministic order, so a
+        restored store can be checked byte for byte.
+        """
+        claims = {}
+        for record in records:
+            key = (record["oracle_id"], record["evidence_root"],
+                   record["price_usd_cents"])
+            held = claims.get(key)
+            if held is None or record["signature"] < held["signature"]:
+                claims[key] = dict(record)
+        out = []
+        for oracle_id in _ORACLE_IDS:
+            mine = sorted((r for r in claims.values()
+                           if r["oracle_id"] == oracle_id),
+                          key=lambda r: (r["evidence_root"],
+                                         r["price_usd_cents"]))
+            out.extend(mine[:_MAX_RECORDS_PER_ORACLE])
+        return out
+
+    def note_peer_acceptances(self, records):
+        """Keep verified acceptances learned from peers, durably.
+
+        Measured before this existed (2026-12-18): with acceptances
+        collected only by the coordinator, one that hid oracle 7's
+        second, rival-root acceptance got its offer accepted --
+        the certificate check refuses that set only with the record
+        in hand -- and one that presented 4 of 7 existing
+        acceptances left the oracle unable to tell a quorum existed
+        at all.  Records noted here are signature-checked under the
+        pinned keys for this session (a forged or off-session one
+        refuses the whole batch, nothing is kept), bounded, and
+        persisted beside the burn, so a restart does not un-learn
+        them; ``receive_signing_offer_frame`` judges the union of
+        these and whatever the coordinator presents.  A coordinator
+        can still withhold an offer entirely -- liveness, the next
+        pinned epoch -- but it cannot edit the evidence this oracle
+        already holds.  Returns the records now held.
+        """
+        records = list(records)
+        if len(records) > len(_ORACLE_IDS) * _MAX_RECORDS_PER_ORACLE \
+                or not all(pc.verify_acceptance(
+                    r, session_id=self._session.session_id,
+                    identity_pubkeys=self._session.identity_pubkeys)
+                    for r in records):
+            raise Round0TransportError(
+                "peer acceptances must be a bounded list of records "
+                "that verify for this session under the pinned keys; "
+                "nothing unverified is kept, and no batch is half-kept")
+        # Evidence only grows: claims already held are never
+        # displaced by later ones, and an oracle at two claims
+        # gains no third -- the burn store refuses a shrinking
+        # list outright, this keeps the honest path inside it.
+        held_claims = {(r["oracle_id"], r["evidence_root"],
+                        r["price_usd_cents"])
+                       for r in self._peer_acceptances}
+        counts = {i: sum(1 for c in held_claims if c[0] == i)
+                  for i in _ORACLE_IDS}
+        fresh = []
+        for record in self._bounded_acceptances(records):
+            claim = (record["oracle_id"], record["evidence_root"],
+                     record["price_usd_cents"])
+            if claim in held_claims:
+                fresh.append(record)
+            elif counts[record["oracle_id"]] < _MAX_RECORDS_PER_ORACLE:
+                counts[record["oracle_id"]] += 1
+                fresh.append(record)
+        merged = self._bounded_acceptances(
+            self._peer_acceptances + fresh)
+        if merged != self._peer_acceptances:
+            self._persist(peer_acceptances=merged)
+            self._peer_acceptances = merged
+        return self.peer_acceptances
 
     def begin_handshake(self, epoch=None, context_id=None,
                         ephemeral_secret=None):
@@ -1078,6 +1174,14 @@ class Round0Oracle(auth._EndpointClaimedAdapter):
         if not isinstance(acceptances, list) \
                 or len(acceptances) > len(_ORACLE_IDS) * _MAX_RECORDS_PER_ORACLE:
             raise Round0TransportError("acceptances are not a bounded list")
+        # The union, never the coordinator's edit of it: a record
+        # this oracle verified from a peer -- a double acceptance
+        # above all -- is judged here whether or not the offer
+        # presents it, and acceptances the coordinator suppresses
+        # still count from the store.  Unverified offered records
+        # are ignored by the certificate check exactly as before.
+        acceptances = acceptances + [r for r in self._peer_acceptances
+                                     if r not in acceptances]
         acceptors = pc.verify_quorum_certificate(
             acceptances, result=self._consensus,
             identity_pubkeys=self._session.identity_pubkeys,

@@ -464,6 +464,21 @@ class GossipNode:
                     proofs.append(proof)
         return tuple(proofs)
 
+    def acceptors_of(self, evidence_root, price_usd_cents):
+        """Oracles whose verified acceptance of this root is in hand.
+
+        Cheap on purpose: records were signature-checked at ingest,
+        so this is a store lookup the socket driver may poll each
+        inventory round, never a re-verification.  It is not a
+        quorum certificate -- that judgment, double acceptance
+        included, stays ``price_consensus.verify_quorum_certificate``.
+        """
+        return tuple(i for i, records in
+                     sorted(self._store["acceptance"].items())
+                     if any(r["evidence_root"] == evidence_root
+                            and r["price_usd_cents"] == price_usd_cents
+                            for r in records))
+
     def double_acceptance_oracle_ids(self):
         return tuple(
             i for i, records in sorted(self._store["acceptance"].items())
