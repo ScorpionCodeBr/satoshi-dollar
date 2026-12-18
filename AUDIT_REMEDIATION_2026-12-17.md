@@ -683,6 +683,69 @@ rollup/L2 and wrapped-BTC direction, and who decides a roster successor
 plus any recovery rule below five signing keys. Nothing deployed, no
 real funds, no mainnet.
 
+**Update 2026-12-18 (twelfth parallel round).** (1) Multi-coin escrow
+payout (`prototype/bridge/MULTICOIN_PAYOUT_DECISION.md`): version 2
+names the exact set of two or more pooled coins, the confirmed
+transaction spends exactly those, whole, in outpoint order, outputs
+exactly the outstanding instructions it executes plus at most one
+change output committed to the set, parents = executed + change + fee
+re-proved on every load, a theft books nothing. Measured before: the
+pool's aggregate pro-rata could instruct 1,498,500 satoshis against
+coins of 1,000,000 each and no one-coin record could pay it, and a fee
+inside the cap but paid out of another holder's outstanding instruction
+booked whole, drove the pool to -600 satoshis and bricked the store on
+its next load; the fee cap now does not scale with the input count and
+the fee may only come from satoshis no instruction has claimed (bridge
+139 by loader). Residues named: guard threshold custody, execution
+censorship, fee bumping, child-pays-for-parent and an external fee
+input -- a pool instructed to the last satoshi cannot pay its own fee
+from these coins -- and a policy fee cap a real deployment must
+re-derive from weight. (2) Durable proposal store (`prototype/frost/`):
+verified proposals persisted beside the burn in the same store file, at
+most two claims per oracle, claims only growing, a forged, foreign or
+oversize record refusing its whole batch, every inventory change
+persisted as it lands, restore re-verifying under the pinned keys, one
+seeding path re-announcing a complete but never-quiet set whole after
+restart, and the single verifier capping a proposal at 4,096 canonical
+bytes. Measured before: a node holding all seven proposals plus an
+equivocating second record restarted with exactly its own, the
+equivocation proof gone (frost 538 by loader). Residues named: loopback
+on one machine, nothing restarts a node on its own, a driver without
+the persist callback still keeps evidence in memory only, the frame in
+flight at a crash is lost, gossip proves a quorum in hand and never
+that no double acceptance exists anywhere, a coordinator withholding
+the offer still loses the epoch. (3) Birth certificate v4: verified
+tribunal bonds are a genesis ledger regime. A ledger declaring
+`require_verified_stake_coverage` refuses pinned registration, attested
+top-up and withdrawal; every mint or roll re-derives units, outpoints,
+tip and satoshi bonds from fresh tribunal evidence in the same atomic
+booking, the signed bond-set commitment is re-derived at verify, and
+divergence or v3 refuses whole. Measured before: typed shard bonds of
+1,000,000,000 satoshis per judge minted 1,000,000 cents under v3
+(engine 259, funding 115 by loader). Limits exact: the attested regime
+remains named with `verified_bonds: None` and the bridge caller still
+declares it, the tribunal chain is labelled emulation, not a contract
+state proof, no oracle keys here, no L2 or finality rule chosen,
+seizure on a theft proof unmodelled. (4) A suite-coverage front re-ran
+the base tree without code changes: engine and funding files green
+whole, bridge green through the live-redeem file and interrupted under
+shared-CPU load during rotation, so no full-bridge claim is made.
+Verification at integration, stated rather than assumed: the new and
+directly affected test files green on the integrated tree (escrow
+multicoin 7, escrow change 4, proposal store 8, birth verified bonds 7,
+birth coverage/oracle 12, birth proof 12, verified bonds 10, stake
+coverage 15, funding birth certificate 19, mint wiring 20) and
+`check_docs` run; the full bridge, frost, engine and funding suites,
+cargo and regtest were not rerun on the integrated tree under shared-CPU
+load -- counts above are by loader. Denominator unchanged: **0 of 8
+closed without qualification**, 8 partial with smaller named
+remainders; items 9-11 honest external limits, never a denominator. No
+new percentage is claimed; "100%" remains only the declared v1.0 scope
+(design plus prototypes), never a deployable stablecoin. The author's
+open decisions are unchanged: rollup/L2 and wrapped-BTC direction, and
+who decides a roster successor plus any recovery rule below five
+signing keys. Nothing deployed, no real funds, no mainnet.
+
 1. **Stability buffer and HP-leg escrow: transaction half built and
    regtest-proved (2026-12-17); wiring remains.** Rust
    `satd-vault/src/buffered.rs`: 2C + buffer in one joint UTXO, five
