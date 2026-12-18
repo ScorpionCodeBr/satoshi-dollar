@@ -938,6 +938,14 @@ class _State:
         self._pin_hashes = {}
         self._shard_cache = {}
         self._bypass_pins = False
+        # The pinned-file count of the last manifest this process
+        # audited or committed, with that manifest's identity.  A
+        # head signed per act (head_custody.py) needs the count
+        # without re-auditing the whole store per act; the count is
+        # trusted only while generation and pins are exactly the
+        # ones it was counted under, and any other manifest -- a
+        # second process, a journal replay -- is re-audited whole.
+        self._known_manifest = None   # (generation, pins, files)
 
     def __init__(self, path, guard_id, external_head=None):
         # ``external_head`` arrives signature-verified against the
@@ -975,6 +983,7 @@ class _State:
             # pin, before this guard signs anything.  Acts after it
             # verify only what they touch.
             pinned = self._verify_pins(self._store, pins, counts)
+            self._known_manifest = (generation, dict(pins), len(pinned))
             if external_head is not None:
                 self._check_external_head(external_head, generation,
                                           head, counts, pins,
@@ -1018,7 +1027,24 @@ class _State:
         with self._locked():
             generation, head, counts, pins = self._open()
             pinned = self._verify_pins(self._store, pins, counts)
+            self._known_manifest = (generation, dict(pins), len(pinned))
             return generation, head, counts, pins, len(pinned)
+
+    def _pinned_files(self, generation, counts, pins):
+        """Pinned-file count for this manifest; audit if not known.
+
+        The cheap path is exact, not cached trust: the count was
+        taken by a whole-store audit or carried through this
+        process's own commits, and it is reused only under the
+        identical generation and pin hashes.
+        """
+        known = self._known_manifest
+        if known is not None and known[0] == generation \
+                and known[1] == pins:
+            return known[2]
+        files = len(self._verify_pins(self._store, pins, counts))
+        self._known_manifest = (generation, dict(pins), files)
+        return files
 
     # -- files ----------------------------------------------------------
     def _locked(self):
@@ -1344,17 +1370,21 @@ class _State:
 
         ``deltas`` maps a store-relative path to its new bytes'
         hash, or None where the act removes the file.  Only touched
-        shards are read or rewritten.
+        shards are read or rewritten.  The third value is the exact
+        pinned-file count change, judged against the shards
+        themselves, so a per-act head never guesses the count.
         """
-        touched, resulting = {}, dict(pin_hashes)
+        touched, resulting, moved = {}, dict(pin_hashes), 0
         for shard in {_pin_shard(rel) for rel in deltas}:
             files = dict(self._shard_files(self._store, shard, pin_hashes))
             for relative, digest in deltas.items():
                 if _pin_shard(relative) != shard:
                     continue
                 if digest is None:
+                    moved -= relative in files
                     files.pop(relative, None)
                 else:
+                    moved += relative not in files
                     files[relative] = digest
             touched[shard] = files or None
             if files:
@@ -1366,7 +1396,7 @@ class _State:
                 resulting[shard] = hashlib.sha256(blob).hexdigest()
             else:
                 resulting.pop(shard, None)
-        return touched, resulting
+        return touched, resulting, moved
 
     def _watermark_path(self):
         return self._path.with_name(self._path.name + ".watermark.json")
@@ -1898,7 +1928,8 @@ class _State:
         for sub in touched:
             self._fsync_dir(root / sub)
 
-    def _commit(self, generation, payload, prev_head, counts, pins):
+    def _commit(self, generation, payload, prev_head, counts, pins,
+                files=None):
         changed = payload["vaults"].changed()
         # Claims deduped and judged against each other, not only the
         # disk: two vaults changed in one act claiming one bundle
@@ -1973,7 +2004,7 @@ class _State:
                 f"guard act would pass {MAX_STORE_FILES} store "
                 "files, the declared ceiling; refusing to write "
                 "memory its own open would refuse")
-        pin_shards, pins = self._updated_pins(pins, deltas)
+        pin_shards, pins, moved = self._updated_pins(pins, deltas)
         changes = {"format": "satd-guard-journal", "version": 4,
                    "guard_id": self._guard_id, "generation": generation,
                    "vaults": changed,
@@ -2009,6 +2040,16 @@ class _State:
                 "guard refusal ledger past its own ceilings; "
                 "refusing to write it")
         self._journal(changes, blob)
+        if files is None:
+            return None
+        # The manifest this commit itself wrote, for a head signed
+        # without re-reading the store: the pins are hashes, so a
+        # file corrupted behind them is still named by the next
+        # audit, and what is signed is never what the disk claims
+        # after the fact.
+        files += moved
+        self._known_manifest = (generation, dict(pins), files)
+        return generation, changes["head"], counts, pins, files
 
     def _journal(self, changes, blob=None):
         """Journal, apply, manifest, watermark: one whole act."""
@@ -2034,6 +2075,24 @@ class _State:
             if dirty:
                 self._commit(generation + 1, payload, head, counts, pins)
             return result
+
+    def transact_with_manifest(self, work):
+        """One act, and the exact manifest it committed (or None).
+
+        The head-custody path: the caller signs and witnesses this
+        manifest before the act's result -- signature included --
+        is released, so the count is settled under the same lock,
+        from the known manifest or one whole audit, never after.
+        """
+        with self._locked():
+            generation, head, counts, pins = self._open()
+            payload = _Payload(self)
+            result, dirty = work(payload)
+            if not dirty:
+                return result, None
+            files = self._pinned_files(generation, counts, pins)
+            return result, self._commit(generation + 1, payload, head,
+                                        counts, pins, files)
 
     # -- snapshot: the one reader of everything, by name -----------------
     def _entries(self, sub):
@@ -2160,7 +2219,8 @@ class _State:
                     if segment <= ledger["absorbed_through"]:
                         deltas[f"refusals/{name}"] = None
                         absorbed += 1
-                pin_shards, pins = self._updated_pins(pins, deltas)
+                pin_shards, pins, _moved = self._updated_pins(pins, deltas)
+                self._known_manifest = None   # pins moved, same generation
                 self._journal(
                     {"format": "satd-guard-journal", "version": 4,
                      "guard_id": self._guard_id,
@@ -2509,7 +2569,8 @@ class GuardNode:
 
     def __init__(self, guard_id, secret, state_path, *, guard_xonly,
                  tier_pubkeys, chain_observer_xonly,
-                 burn_observer_xonly, external_head=None):
+                 burn_observer_xonly, external_head=None,
+                 head_custodian=None):
         if guard_id not in range(1, GUARD_COUNT + 1):
             raise GuardError("guard_id must be 1..7")
         self.guard_id = guard_id
@@ -2545,6 +2606,42 @@ class GuardNode:
             verify_external_head(external_head, self.pubkey, guard_id)
             if isinstance(external_head, dict) else
             load_external_head(external_head, self.pubkey, guard_id))
+        # Head custody (head_custody.py): an off-store witness that
+        # must accept every act's signed head before that act's
+        # result is released.  Its latest head is the pin this
+        # guard opens against -- a store rolled back, advanced or
+        # rewritten behind it refuses at construction, exactly as
+        # a pinned file would, and a second pin that disagrees is
+        # a named conflict, never a choice made in silence.
+        self._custodian = head_custodian
+        self._pending_head = None
+        self.head_receipt = None
+        if head_custodian is not None:
+            if head_custodian.guard_id != guard_id \
+                    or bytes(head_custodian.guard_xonly) != self.pubkey:
+                raise GuardError(
+                    "head custodian witnesses another guard; refusing "
+                    "custody that could never accept this guard's head")
+            state = Path(state_path)
+            store = state.with_name(state.name + ".store").resolve()
+            custody = Path(head_custodian.path).resolve()
+            if custody == store or store in custody.parents \
+                    or custody == state.resolve():
+                raise GuardError(
+                    "head custodian stands inside the guard store it "
+                    "witnesses; a witness whoever holds the disk can "
+                    "also rewrite closes nothing")
+            latest = head_custodian.latest_statement()
+            if latest is not None:
+                latest = verify_external_head(latest, self.pubkey,
+                                              guard_id)
+                if self.external_head is not None \
+                        and self.external_head != latest:
+                    raise GuardError(
+                        "the pinned external head and the custodian's "
+                        "latest head disagree; refusing to pick one")
+                self.external_head = latest
+                self.head_receipt = head_custodian.latest_receipt()
         self._state = _State(state_path, guard_id,
                              external_head=self.external_head)
 
@@ -2556,12 +2653,116 @@ class GuardNode:
         return self._state.snapshot()
 
     def compact(self):
-        """Bounded-ledger compaction and full audit; see _State.compact."""
+        """Bounded-ledger compaction and full audit; see _State.compact.
+
+        Refused under head custody: compaction moves pins at the
+        same generation, which is exactly the shape a forked head
+        has, and a custodian that accepted it could not refuse the
+        fork.  Compact before enrolling; the modern ledger is
+        bounded without it.
+        """
+        if self._custodian is not None \
+                and self._custodian.latest_statement() is not None:
+            raise GuardError(
+                "compaction under head custody is refused: it moves "
+                "pins at the same generation, the shape of a forked "
+                "head -- compact before enrolling, never ask the "
+                "witness to bless a same-generation rewrite")
         return self._state.compact()
 
     def backup(self, destination):
         """One consistent, pin-verified backup; see _State.backup."""
         return self._state.backup(destination)
+
+    def _sign_head(self, manifest):
+        generation, head, counts, pins, files = manifest
+        body = {"format": "satd-guard-external-head", "version": 1,
+                "guard_id": self.guard_id,
+                "guard_xonly": self.pubkey.hex(),
+                "generation": generation, "head": head,
+                "counts": counts, "files": files,
+                "manifest_digest": _manifest_digest(
+                    self.guard_id, generation, head, counts, pins)}
+        return {**body, "signature": bip340.schnorr_sign(
+            self._secret,
+            _digest("SATD-GUARD-EXTERNAL-HEAD-v1", body)).hex()}
+
+    def enroll_head_custody(self, *, now):
+        """The deliberate first witness; never automatic, never twice.
+
+        An empty custodian has seen nothing, so the head it accepts
+        first is trusted on the operator's word that this store is
+        the guard's real memory -- which is why enrolling is a
+        named act, not a constructor side effect.  A custodian
+        that already holds a head refuses re-enrollment whole:
+        blessing an advanced or rewritten store by enrolling again
+        is exactly the rollback custody exists to refuse.  Recovery
+        from a halted guard is a fresh custodian and this act,
+        taken by the operator with the halt in front of them.
+        """
+        if self._custodian is None:
+            raise GuardError("no head custodian is attached")
+        if self._custodian.latest_statement() is not None:
+            raise GuardError(
+                "head custody is already enrolled; re-enrolling "
+                "would bless whatever the store now claims -- "
+                "refused, never a repair")
+        statement = self._sign_head(self._state.audited_manifest())
+        self.head_receipt = self._custodian.witness(statement, now=now)
+        self.external_head = statement
+        return self.head_receipt
+
+    def _witnessed_transact(self, transact, now):
+        """Commit one act; release its result only once witnessed.
+
+        Without a custodian this is the plain transact, declared.
+        With one, the cadence is not a clock interval but every
+        act: the signed head of the manifest the commit itself
+        wrote must be accepted off-store -- exactly one generation
+        past the last witnessed head -- before the result, act
+        signature included, leaves this process.  A head exported
+        on a timer still leaves every signature since the last
+        export forgettable by rollback (reproduced 2026-12-18:
+        five signatures past a pinned head, the disk rolled back
+        whole, the same statement signed again); witnessing before
+        release leaves none.  Staleness is therefore measured in
+        generations, not seconds: an idle guard's old head over an
+        unchanged store witnesses everything, and one unwitnessed
+        generation witnesses nothing.  If the witness fails, the
+        act stays committed and its signature is withheld; the
+        pending head is retried before any later act, and a crash
+        in that window halts the guard at the next open (store past
+        the custodian's head), fail-closed, with no signature for
+        the halted act ever released.
+        """
+        if self._custodian is None:
+            return self._state.transact(transact)
+        if self._custodian.latest_statement() is None:
+            raise GuardError(
+                "head custodian attached but never enrolled; "
+                "refusing to sign unwitnessed -- enroll deliberately "
+                "(enroll_head_custody) or detach it")
+        if self._pending_head is not None:
+            self.head_receipt = self._custodian.witness(
+                self._pending_head, now=now)
+            self.external_head, self._pending_head = \
+                self._pending_head, None
+        result, manifest = self._state.transact_with_manifest(transact)
+        if manifest is None:
+            return result
+        statement = self._sign_head(manifest)
+        try:
+            self.head_receipt = self._custodian.witness(statement,
+                                                        now=now)
+        except Exception as exc:
+            self._pending_head = statement
+            raise GuardError(
+                f"act committed at generation {statement['generation']} "
+                f"but its head was not witnessed ({exc}); the act's "
+                "signature is withheld and no later act runs until "
+                "the witness accepts this head") from exc
+        self.external_head = statement
+        return result
 
     def export_external_head(self, path=None):
         """Sign the audited manifest whole; optionally write it off-store.
@@ -2575,18 +2776,7 @@ class GuardNode:
         and where the operator then keeps it is custody this
         emulation does not run.
         """
-        generation, head, counts, pins, files = \
-            self._state.audited_manifest()
-        body = {"format": "satd-guard-external-head", "version": 1,
-                "guard_id": self.guard_id,
-                "guard_xonly": self.pubkey.hex(),
-                "generation": generation, "head": head,
-                "counts": counts, "files": files,
-                "manifest_digest": _manifest_digest(
-                    self.guard_id, generation, head, counts, pins)}
-        statement = {**body, "signature": bip340.schnorr_sign(
-            self._secret,
-            _digest("SATD-GUARD-EXTERNAL-HEAD-v1", body)).hex()}
+        statement = self._sign_head(self._state.audited_manifest())
         if path is not None:
             path = Path(path)
             store = self._state._store.resolve()
@@ -2643,7 +2833,7 @@ class GuardNode:
             return ({"signed": True, "guard_id": self.guard_id,
                      "act": act, "statement": statement,
                      "signature": signature.hex()}, True)
-        return self._state.transact(transact)
+        return self._witnessed_transact(transact, now)
 
     def _vault(self, payload, vault_id, form="unbuffered"):
         record = payload["vaults"].get(vault_id)
@@ -3096,7 +3286,7 @@ class GuardNode:
                 return ({"accepted": False, "guard_id": self.guard_id,
                          "reason": refusal.reason,
                          "detail": refusal.detail}, True)
-        return self._state.transact(transact)
+        return self._witnessed_transact(transact, now)
 
     def escrow_distribution(self, request, *, now):
         """Pay burns pro-rata in satoshis, each burn exactly once.

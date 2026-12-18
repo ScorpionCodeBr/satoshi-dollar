@@ -295,3 +295,44 @@ kind.  Hostile: a 5 MB head file refused unread in under 0.1 ms by
 the 4,096-byte ceiling; 2,000 planted files refused by count in
 ~0.9 ms with the ceiling lowered in the bench, against ~5.9 ms for
 the pin audit to name them under the real ceiling.
+
+## Head custody: witness before release (2026-12-18)
+
+The residue above -- "custody of the head file and the guard key,
+and export cadence, are external" -- reproduced first: a guard
+opened against its pinned head released five signatures past it,
+manifest, store and watermark were rolled back whole to the pinned
+state, the guard reopened believed and signed the same statement
+again.  A timer cannot close that; every signature since the last
+export stays forgettable.  `head_custody.py` makes the cadence
+every act: no result, signature included, is released until the
+off-store witness accepted the signed head of the exact manifest
+the commit itself wrote, exactly one generation past its last.
+Rollback, same-generation fork and unwitnessed gap are refused by
+name, the identical head is the idempotent retry, a failed witness
+withholds the signature, and the witness key -- never the guard's
+-- rotates inside the mechanism with chained, standalone-verifiable
+receipts.  The per-act head is signed from the commit's own pins
+and exact file-count delta, never a whole-store re-audit: the pins
+are hashes, so corruption behind them is still named by the next
+audit, and the cheap count is reused only under the identical
+generation and pin hashes, re-audited whole otherwise.
+
+Measured on this shared VM (medians; pure-Python BIP 340 alone is
+~528 ms a signature and ~801 ms a verification here, so crypto is
+the unit): 1,000 vaults, 1,000 pinned files -- act uncustodied
+~810 ms, act custodied ~2,305 ms, against ~2,598 ms for a custodied
+act on an empty store and ~1,776 ms for one whole-audit export at
+1,000 vaults.  Custody's price is therefore three BIP 340
+operations an act (head signature, witness verification, receipt
+signature) and no store-size term; the linear audit it avoids per
+act is the export number, growing with the store.  Custodied open
+~3,657 ms (whole audit plus pin, once per process), witness
+rotation ~1,107 ms (two signatures), custody file 1,407 bytes
+against its declared 131,072-byte ceiling.  Hostile: a 5 MB custody
+file refused unread in ~7 ms by the ceiling; truncated, deep,
+edited-head and mid-session rolled-back custody files refused by
+name in the tests.  Honest price: in this emulation custody roughly
+triples a signing act, all of it pure-Python crypto a real
+implementation pays in microseconds -- and it is opt-in, so the
+uncustodied paths measure exactly as before.
