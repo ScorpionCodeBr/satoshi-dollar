@@ -32,6 +32,7 @@ from chains import canonical, encode_tx, item_id  # noqa: E402
 from engine_exits import (FUND_LEG_SCRIPT, HP_LEG_SCRIPT,  # noqa: E402
                           WiredExitsEngine, cet_split_sats,
                           fund_leg_commitment, hp_leg_commitment)
+import breaker_evidence  # noqa: E402
 from engine_wiring import WiringRefused  # noqa: E402
 from test_engine_exits import USER2, ExitWorld, check_pool, fee_for  # noqa: E402
 from test_engine_wiring import (MINT, PRICE, STEP, USER, buffer_for,  # noqa: E402
@@ -66,12 +67,19 @@ def oracle_outputs(vault, price):
 
 
 class LiveWorld(ExitWorld):
-    def prepare_settlement(self, vault=1, price=PRICE, mutate=None):
+    def prepare_settlement(self, vault=1, price=PRICE, mutate=None,
+                           tier="normal", reference_price=None,
+                           reference=None, signers=None):
         vault = vault_id(vault) if isinstance(vault, int) else vault
         birth = self.system.state()["registry"][vault]
         ts = self.l1.blocks[-1]["header"]["timestamp"] + STEP
         session, result, proposals, acceptances = \
-            self.settlement_evidence(vault, ts, price)
+            self.settlement_evidence(vault, ts, price, tier=tier,
+                                     signers=signers)
+        if reference is None:
+            reference = self.settlement_reference(
+                vault, ts, price if reference_price is None
+                else reference_price)
         outputs = oracle_outputs(vault, price)
         if mutate:
             outputs = mutate(copy.deepcopy(outputs))
@@ -85,14 +93,17 @@ class LiveWorld(ExitWorld):
                  "price_cents_per_btc": price, "session_id": session,
                  "evidence_root": result.evidence_root,
                  "twap_start": ts - 3600, "twap_end": ts,
-                 "proposals": proposals, "acceptances": acceptances}, tx)
+                 "proposals": proposals, "acceptances": acceptances,
+                 "tier": tier, "breaker_reference": reference,
+                 "breaker_root":
+                     breaker_evidence.evidence_digest(reference)}, tx)
 
     def redeem_live(self, settlements, who=USER, cents=50_000, seq=None,
                     nonce=None, claim=None):
         seq = self.system.next_seq if seq is None else seq
         claim = claim or self.claim("live_redeem", seq, who=who,
                                     cents=cents, nonce=nonce)
-        record = {"version": 1, "kind": "live_redeem", "seq": seq,
+        record = {"version": 2, "kind": "live_redeem", "seq": seq,
                    "claim": claim,
                    "settlements": [x for x, _ in settlements]}
         out = self.system.redeem_live(

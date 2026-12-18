@@ -22,13 +22,16 @@ Invariants, after every step, to the satoshi and the cent:
   equals state after, sequence and nullifiers included.
 
 Named here, not hidden: this is stress *exercise* of the wired
-emulation, not the stress window and tier.  The 900-second window
-and 6-of-7 booking rule stay unwired, and the reason is structural,
-not effort: a record carries no tier field and no evidence of the
-breaker state *at funding or settlement time*, so a verifier today
-cannot tell a crash roll that owed 6-of-7 from a calm one that owed
-5-of-7 without trusting the presenter's clock.  Wiring it needs
-breaker-at-time evidence in the record first.  Prices below are test
+emulation.  When it was written the 6-of-7 booking rule was
+unwired for a structural reason -- no tier in the record, no
+breaker-at-time evidence; that evidence and tier were wired later
+the same day (``breaker_evidence.py``,
+``test_breaker_evidence.py``), and the records below carry a calm
+reference hour at their own price, because this suite's crisis is
+the attested breaker, the loss and the run, not an hour-over-hour
+move measured against the previous hour.  The 900-second window
+stays unwired: its ``delta_intra`` endpoints are signed by nobody
+today.  Prices below are test
 numbers, the chain is 8-bit emulation, custody is still the guards,
 and no L2, wrapped-BTC design or roster-succession rule is chosen
 or presupposed.  No real money, no mainnet, no deploy, no token.

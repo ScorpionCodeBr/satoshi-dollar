@@ -199,15 +199,43 @@ fee claims (5,239 satoshis, 403 cents) and one cent more refuses.
 No defect was found; that is the result, not a proof none exists,
 and two scenarios are not a search.
 
+Breaker-at-time evidence and the 6-of-7 booking tier followed
+(2026-12-18, `breaker_evidence.py`, `tests/test_breaker_evidence.py`).
+The stress round had named the structural block — no tier in the
+record, no evidence of the breaker state at funding or settlement
+time — and the defect was reproduced before fixing it: a settlement
+at half the entry price booked at 5-of-7, because omission was the
+loophole. The breaker is a function of signed prices (`delta_hoh`,
+strict >20% hour over hour) and the record's own re-derived price is
+the current hour, so every priced record (version 2: mint, roll,
+escrow, compelled settlement) now carries the signed reference hour
+immediately before its window, bound to the pinned roster, the vault
+and the derived window, and the verifier computes the state nobody
+states. Active refuses a mint by the prices themselves and books a
+roll or settlement only at 6-of-7; inactive books only at 5-of-7, so
+the presenter never picks between two re-derived prices. A birth's
+evidence digest is inside the terms hash in the L1 lock commitment,
+so evidence swapped or assembled after funding does not match the
+lock; settlement evidence is bound by session and freshness, signing
+time unprovable, stated. Version 1 priced records are refused, not
+kept as the omission path. The 900-second window stays unwired on
+purpose: its trigger is `delta_intra` spot endpoints no oracle signs
+today (proposals carry a TWAP and a closes hash, and no endpoint
+aggregation rule exists), and gating it on breaker evidence would
+silently change the policy, since the breaker does not change which
+price is attested. A crash record therefore prices at the 1-hour
+TWAP under 6-of-7, lag and all; the exact remainder is signed
+endpoint evidence plus a council aggregation rule, then the
+180-second stress freshness. Also named there: no one-hour latch
+(the attested boolean remains the mint latch), boundary shopping
+within the freshness bound and coherence band near exactly 20%, and
+the booking rule's real limit — the normal grid remains spendable
+on L1 without covenants.
+
 What that does not close: the raw engine and the Phase 1 bridge keep
 their undeclared, attested regimes and are not covered paths;
 a set that cannot sign cannot rotate (above);
-the stress window and tier are not wired — structurally, not for
-effort: a record carries no tier field and no evidence of the
-breaker state at funding or settlement time, so no verifier can yet
-tell a crash roll that owed 6-of-7 and 900 seconds from a calm one
-that owed 5-of-7 without trusting the presenter's clock, and
-breaker-at-time evidence in the record has to come first; shard
+the 900-second stress window is not wired (below); shard
 bonds are pinned genesis numbers, not verified tribunal locks, and a
 judge consent proves liability was accepted, not that a bond is
 seizable anywhere; a sequence number in a Python object is not chain
