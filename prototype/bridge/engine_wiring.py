@@ -134,15 +134,17 @@ What a record must prove, all of it, fail-closed
    *operator's* bond-asset price attestation (pinned at
    construction like the clock, refused stale or future; the
    presenter types no price, so inflating the bond is not a field
-   edit).  The ledger's shard is then registered from the derived
-   numbers, or moved to them, before its coverage gate charges: a
-   seized, absent, immature or price-shrunk bond below what it
-   already answers for refuses the birth, and the certificate
-   (units, outpoints, prices, tip) is persisted in the registry.
-   The ledger's own top-up/withdrawal events record the deltas
-   this module derived, named by the tribunal tip; the raw ledger
-   door keeps its attested regime, labelled there, and nothing in
-   this path calls it with a caller's number.  What this is not: a
+   edit).  Since 2026-12-18 the ledger itself is in the verified
+   regime (``THEFT_WIRING_DECISION.md``): the shard is registered
+   by the engine from the evidence, the booking re-derives the
+   bonds from the same chain and must equal this module's reading,
+   and no attested top-up, withdrawal or bond number is an argument
+   anywhere in the path -- which is what lets a theft proof seize
+   here.  A seized, absent, immature or price-shrunk bond below
+   what it already answers for refuses the birth, and the
+   certificate (units, outpoints, prices, tip) is persisted in the
+   registry.  The raw ledger door keeps its attested regime,
+   labelled there.  What this is not: a
    contract state proof, a chosen L2, a bond price with Round 0's
    property, or a check between births -- price drift and seizure
    are seen at the next birth, not the instant they happen.
@@ -208,9 +210,14 @@ Limits, kept declared
   Two Byzantine oracles inside the band can still move the lower
   median inside the honest spread -- bounded, not zero, and the
   tests measure the bound instead of claiming immunity.
-- The breaker and theft verdict inputs remain attestations with the
-  asymmetry ``issuance_state.py`` states: they can stop births,
-  never move money.  Accounts are x-only keys named in the record;
+- The breaker and the attested theft halt remain attestations with
+  the asymmetry ``issuance_state.py`` states: they can stop births,
+  never move money.  A registered vault's theft proof is the other
+  door -- re-derived, seizing bonds and carrying claims -- with the
+  exact limits ``THEFT_WIRING_DECISION.md`` states: registration
+  not mandatory at birth, the authorized set judge-signed rather
+  than enumerated here, seizure prices caller attestations, no
+  custody of tribunal units.  Accounts are x-only keys named in the record;
   no user or hedge-provider signature is checked here (signed
   intents are a separate layer).  In-process Python privacy is not
   a security boundary.  Persistence rollback un-burns everything,
@@ -440,7 +447,7 @@ class WiredBridgeEngine:
                         "rejoin the blast radius")
                 seen_keys[key] = judge
         self._fingerprint = hashlib.sha256(
-            b"satd-wired-genesis-v2\x00" + canonical({
+            b"satd-wired-genesis-v3\x00" + canonical({
                 "tribunal_contract_id": self._contract_id,
                 "oracle_set_id": self.oracle_set_id,
                 "oracles": {str(i): k.hex()
@@ -461,7 +468,16 @@ class WiredBridgeEngine:
             return
         pin = f"wired-genesis:{self._fingerprint[:32]}"
         try:
-            self._ledger.require_stake_coverage(pin)
+            # The verified regime, not the attested one this path
+            # declared until 2026-12-18: the engine re-derives every
+            # bond from the same tribunal evidence this module
+            # checks, which is what makes a theft proof able to
+            # seize anything here at all (THEFT_WIRING_DECISION.md).
+            # The genesis fingerprint moved to v3 with it, so a store
+            # whose ledger took synced numbers is refused, never
+            # upgraded by loading it.
+            self._ledger.require_verified_stake_coverage(
+                self._contract_id, pin)
             self._ledger.declare_oracle_set(self.oracle_set_id, pin, 1)
             # No shard is registered here: the ledger first sees a
             # shard at its first birth, at the bond sizes that
@@ -526,6 +542,142 @@ class WiredBridgeEngine:
             raise WiringRefused(str(exc)) from exc
         self._save()
         return result
+
+    # -- theft: registration, proof, claims (THEFT_WIRING_DECISION.md) ------
+    #
+    # Unsequenced, like the attested stops above and for the same
+    # reason the contract's are: a theft proof is anyone's to
+    # present, and a sequencer that could order it could censor it.
+    # What this module adds over the engine's doors is exactly the
+    # bridge's own knowledge -- the canonical L1 chain this node
+    # follows (a privately mined fork seizes nothing here, whatever
+    # it descends from), the operator's pinned clock, and the spends
+    # these books already booked as legitimate.  Everything else is
+    # re-derived by the engine gate whole; no verdict, bond number
+    # or amount is typed here.
+
+    def _canonical_theft_chain(self, l1_blocks):
+        try:
+            return self._bridge._canonical_l1(l1_blocks)
+        except (BridgeError, ChainError) as exc:
+            raise WiringRefused(
+                f"not the canonical L1 chain this bridge follows: "
+                f"{exc}") from exc
+
+    def _booked_legitimate_spend(self, vault_id):
+        """Why this vault's outpoint spend is already in the books,
+        or None.  A UTXO spends once, so on the canonical chain a
+        booked spend is the only spend there can be; presenting it
+        as a theft is refused before the engine is asked.  The
+        exits subclass extends this with booked settlements."""
+        for entry in self._registry.values():
+            if entry["old_vault_id"] == vault_id:
+                return ("a booked roll successor spends this lock; "
+                        "the roll these books verified is not a theft")
+        return None
+
+    def theft_registration_terms(self, vault_id, authorized_txids,
+                                 beneficiaries_bps, l1_blocks):
+        """The terms every shard judge must sign, read-only.
+
+        The authorized set and the beneficiaries are the supplied
+        part, exactly as in the contract: this emulation's future
+        settlements are not presigned, so the bridge cannot
+        enumerate the set itself and does not pretend to
+        (THEFT_WIRING_DECISION.md, with numbers).  The judges'
+        signatures over the whole terms are the filter, and a spend
+        these books booked legitimate is refused at proof time
+        whatever the set forgot."""
+        blocks = self._canonical_theft_chain(l1_blocks)
+        try:
+            return self._ledger.theft_registration_terms(
+                vault_id, authorized_txids, beneficiaries_bps, blocks)
+        except TokenLedgerError as exc:
+            raise WiringRefused(str(exc)) from exc
+
+    def register_theft_vault(self, terms, signatures, l1_blocks):
+        blocks = self._canonical_theft_chain(l1_blocks)
+        backup = copy.deepcopy(self._ledger)
+        try:
+            booked = self._ledger.register_theft_tribunal_vault(
+                terms, signatures, blocks)
+            self._save()
+        except Exception as exc:
+            self._ledger = backup
+            if isinstance(exc, TokenLedgerError):
+                raise WiringRefused(str(exc)) from exc
+            raise
+        return booked
+
+    def present_theft_proof(self, vault_id, theft_txid, signatures,
+                            l1_blocks, tribunal_blocks, presenter,
+                            btc_price_cents, bond_price_cents,
+                            prices_attested_at):
+        """One confirmed unauthorized spend, seized and halted whole.
+
+        ``attested_now`` is the operator's pinned clock, never an
+        argument, and the canonical tip must be live against it at
+        the birth window: a stale node cannot tell a buried theft
+        from a reorg it never saw.  The two prices stay the dated
+        caller attestations the engine labels them -- they create
+        no unit and move only the pool-versus-reserve split and the
+        stated shortfall.  Seizure and the terminal halt are the
+        engine's one atomic step; this module persists it in the
+        same step or restores the ledger whole."""
+        booked = self._booked_legitimate_spend(vault_id)
+        if booked:
+            raise WiringRefused(booked)
+        blocks = self._canonical_theft_chain(l1_blocks)
+        now = self._clock()
+        if not _is_int(now):
+            raise WiringRefused("the operator clock did not say a time")
+        tip = blocks[-1]["header"]["timestamp"]
+        if abs(now - tip) > MAX_TIP_AGE_SECONDS:
+            raise WiringRefused(
+                f"canonical L1 tip at {tip}, operator at {now}: "
+                f"outside the {MAX_TIP_AGE_SECONDS}-second live "
+                "window, and a node that far from its chain "
+                "adjudicates nothing")
+        backup = copy.deepcopy(self._ledger)
+        try:
+            record = self._ledger.seize_bonds_on_theft_proof(
+                vault_id, theft_txid, signatures, blocks,
+                tribunal_blocks, presenter, now, btc_price_cents,
+                bond_price_cents, prices_attested_at,
+                self._ledger.issuance_state()["next_event_seq"])
+            self._save()
+        except Exception as exc:
+            self._ledger = backup
+            if isinstance(exc, TokenLedgerError):
+                raise WiringRefused(str(exc)) from exc
+            raise
+        return record
+
+    def _tribunal_claim(self, kind, vault_id, claimant, signature):
+        backup = copy.deepcopy(self._ledger)
+        try:
+            record = getattr(self._ledger,
+                             f"claim_tribunal_{kind}")(
+                vault_id, claimant, signature)
+            self._save()
+        except Exception as exc:
+            self._ledger = backup
+            if isinstance(exc, TokenLedgerError):
+                raise WiringRefused(str(exc)) from exc
+            raise
+        return record
+
+    def claim_tribunal_compensation(self, vault_id, claimant,
+                                    signature):
+        """A pinned beneficiary pulls their share; no amount rides
+        in, the gate re-derives it, and the terminal halt the
+        seizure itself caused blocks no victim."""
+        return self._tribunal_claim("compensation", vault_id,
+                                    claimant, signature)
+
+    def claim_tribunal_bounty(self, vault_id, claimant, signature):
+        return self._tribunal_claim("bounty", vault_id, claimant,
+                                    signature)
 
     # -- persistence --------------------------------------------------------
 
@@ -786,17 +938,17 @@ class WiredBridgeEngine:
                     "a forged, replayed or wrong-shard consent "
                     "guarantees nothing")
 
-    def _derive_bonds(self, record, live):
-        """Re-derive the shard's bonds at this birth, sync the ledger.
+    def _derive_bonds(self, record, live, verified):
+        """Re-derive the shard's bonds at this birth, fail-closed.
 
         Fail-closed on every side: the operator's bond price stale,
         future or malformed; a tribunal chain that does not validate
         whole, is stale at the birth instant, forks away from the
         last accepted tip, or holds no qualifying lock for a judge;
         a derived bond below what the judge already answers for.
-        Only then are the ledger's numbers moved to the derived
-        ones, so its coverage gate charges what stands now, never
-        what stood at genesis.  A refusal is rolled back with the
+        Only then is a first-seen shard registered by the engine
+        from the evidence; the booking re-derives what stands now,
+        never what stood at genesis.  A refusal is rolled back with the
         whole birth, and the next birth re-derives again -- the
         remembered number authorizes nothing by itself."""
         now = live["observed_at"]
@@ -848,12 +1000,22 @@ class WiredBridgeEngine:
                 "this contract, shard and liability at the birth "
                 "instant: seized, absent, immature or unburied, an "
                 "empty seat births nothing")
-        tip = f"tribunal:{state['tip_hash']}"
         standing = self._ledger.stake_coverage_state()["shards"]
         if shard_id not in standing:
-            self._ledger.register_coverage_shard(
-                shard_id, dict(bonds),
-                self._shards[shard_id]["threshold"], tip)
+            # First sight of the shard, registered by the engine
+            # from the evidence itself -- no bond number is an
+            # argument anywhere in this path any more.  Two clocks,
+            # stated in verified_bonds.py: the bitcoin price is
+            # fresh against the L1 tip, the tribunal chain and the
+            # bond price against the operator instant.
+            self._ledger.register_verified_coverage_shard(
+                shard_id, self._shards[shard_id]["threshold"],
+                dict(self._shards[shard_id]["judge_bond_keys"]),
+                blocks, verified["tip_timestamp"],
+                record["price_cents_per_btc"], price["price_cents"],
+                record["twap_end"], f"tribunal:{state['tip_hash']}",
+                bond_observed_at=now,
+                bond_price_attested_at=price["attested_at"])
         else:
             for judge, bond in sorted(bonds.items()):
                 committed = standing[shard_id]["committed_sats"][judge]
@@ -864,12 +1026,9 @@ class WiredBridgeEngine:
                         "committed: seized, shrunk or fallen in "
                         "price, it stops births instead of borrowing "
                         "credibility")
-                delta = bond - standing[shard_id]["bonds_sats"][judge]
-                if delta > 0:
-                    self._ledger.top_up_bond(shard_id, judge, delta, tip)
-                elif delta < 0:
-                    self._ledger.withdraw_bond(
-                        shard_id, judge, -delta, tip)
+            # No syncing deltas: the verified gate refuses attested
+            # top-up and withdrawal by name, and the booking below
+            # re-derives the standing bonds from this same chain.
         return {"contract_id": self._contract_id,
                 "units": state["units"],
                 "outpoints": state["outpoints"], "bonds_sats": bonds,
@@ -1001,7 +1160,13 @@ class WiredBridgeEngine:
                     f"{exposure}: underfunded is unbacked mint, "
                     "overfunded puts uncharged satoshis within a "
                     "stealing coalition's reach")
-            bonds = self._derive_bonds(record, live)
+            bonds = self._derive_bonds(record, live, verified)
+            bond_evidence = {
+                "tribunal_blocks": record["tribunal_blocks"],
+                "bond_price_cents": bonds["bond_price_cents"],
+                "bond_price_attested_at":
+                    bonds["bond_price_attested_at"],
+                "bond_observed_at": live["observed_at"]}
             coverage = {
                 "shard_id": record["shard_id"],
                 "price_cents_per_btc": record["price_cents_per_btc"],
@@ -1022,7 +1187,8 @@ class WiredBridgeEngine:
                     stability_buffer_cents=record[
                         "stability_buffer_cents"],
                     coverage=coverage,
-                    oracle_set_id=self.oracle_set_id)
+                    oracle_set_id=self.oracle_set_id,
+                    bond_evidence=bond_evidence)
             else:
                 old_id = record["old_vault_id"]
                 predecessor = self._registry.get(old_id)
@@ -1049,7 +1215,17 @@ class WiredBridgeEngine:
                     stability_buffer_cents=record[
                         "stability_buffer_cents"],
                     coverage=coverage,
-                    oracle_set_id=self.oracle_set_id)
+                    oracle_set_id=self.oracle_set_id,
+                    bond_evidence=bond_evidence)
+            derived = booked["stake_coverage"].get("verified_bonds")
+            if not derived or any(
+                    derived[k] != bonds[k] for k in (
+                        "units", "bonds_sats", "tip_height",
+                        "tip_hash")):
+                raise WiringRefused(
+                    "the engine's verified charge and this module's "
+                    "derivation disagree; two readings of one chain "
+                    "birth nothing")
             self._bridge.claim_lock_for_engine(
                 l1_blocks, proof, vout, record["vault_id"],
                 record["mint_cents"], record["recipient"],

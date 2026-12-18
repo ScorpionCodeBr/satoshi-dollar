@@ -1057,6 +1057,16 @@ class WiredExitsEngine(WiredBridgeEngine):
     def exit_state(self):
         return copy.deepcopy(self._exits)
 
+    def _booked_legitimate_spend(self, vault_id):
+        # A booked settlement is the one canonical spend of the
+        # lock there can be (THEFT_WIRING_DECISION.md): whatever
+        # the judge-signed authorized set forgot, the settlement
+        # these books verified whole is never seized as a theft.
+        if vault_id in self._exits["settled_vaults"]:
+            return ("a booked settlement spends this lock; the "
+                    "exit these books verified is not a theft")
+        return super()._booked_legitimate_spend(vault_id)
+
     def state(self):
         state = super().state()
         state["exits"] = self.exit_state()
