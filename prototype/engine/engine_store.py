@@ -13,9 +13,13 @@ deploys nothing, creates no token, and touches no real funds.
 On-disk format: one JSON envelope with exactly five keys --
 
 - ``format``: the string ``"satd-engine-store"``;
-- ``version``: the integer ``5`` (2026-12-17: the stake-coverage gate
-  changed the ledger shape again, after the supply cap's 4; older
-  files refuse, there is no production state to migrate);
+- ``version``: the integer ``6`` (2026-12-17: the pause / oracle
+  rotation / adjudicated-theft halt machine, issuance_state.py,
+  changed the ledger shape again, after stake coverage's 5 and the
+  supply cap's 4; older files refuse, there is no production state
+  to migrate).  The machine rides inside the ledger payload, so a
+  restart can never resurrect issuance a verdict halted or forget
+  a pending rotation's timelock;
 - ``generation``: a positive integer, incremented by exactly one on
   every persisted change (a fresh, never-persisted store is
   generation 0 and has no state file yet);
@@ -199,7 +203,7 @@ except ImportError:  # imported as part of a package
     from .vault_bridge import BridgeError, VaultBridge  # type: ignore
 
 FORMAT = "satd-engine-store"
-VERSION = 5
+VERSION = 6
 MAX_GENERATION = 2 ** 63 - 1
 
 _ENVELOPE_KEYS = frozenset(

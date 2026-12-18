@@ -72,10 +72,13 @@ target is reached"). A share that crosses the target from below is
 credited in full; the redirect applies from the next fee onward.
 
 There are no admin functions: no mint without a caller-attested
-funded-lock event, no balance editing, no pause switch. The section
-5.4 circuit breaker enters as an attested input event
-(``record_breaker``); while it is active, activation (minting) is
-rejected and redemption, transfers, rolls, and closes still work.
+funded-lock event, no balance editing, no pause switch. Pause,
+oracle rotation and the adjudicated-theft halt are one explicit
+state machine (``issuance_state.py``) driven by sequenced attested
+events: the section 5.4 breaker rejects minting only, a failed
+oracle set rejects mint and roll until a timelocked rotation
+completes, and an attested tribunal verdict halts issuance
+terminally -- no resume method, exits open in every state.
 
 Forced exit (spec section 9, ``force_exit(vault_id, proof)``) is the
 L1 escape if the sequencer censors: the vault's user records a
@@ -115,9 +118,11 @@ import copy
 try:
     from supply_cap import CAP_TIERS_CENTS, CLEAN_BLOCKS_REQUIRED, SupplyCap
     from stake_coverage import CoverageRefused, StakeCoverage
+    from issuance_state import IssuanceRefused, IssuanceState
 except ImportError:  # imported as part of a package
     from .supply_cap import CAP_TIERS_CENTS, CLEAN_BLOCKS_REQUIRED, SupplyCap  # type: ignore
     from .stake_coverage import CoverageRefused, StakeCoverage  # type: ignore
+    from .issuance_state import IssuanceRefused, IssuanceState  # type: ignore
 
 MINT_FEE_BPS = 10
 REDEEM_FEE_BPS = 10
@@ -245,7 +250,10 @@ class TokenLedger:
         self._satd = {a: 0 for a in sorted(RESERVED_ACCOUNTS)}
         self._bull2 = {}          # series (vault_id) -> {holder: units}
         self._vaults = {}         # vault_id -> record dict
-        self._breaker_active = False
+        # Pause / oracle rotation / adjudicated-theft halt, one
+        # explicit machine (issuance_state.py).  The section 5.4
+        # breaker is a state of it, not a boolean beside it.
+        self._issuance = IssuanceState()
         # Pending forced-exit requests: vault_id -> {vault_id,
         # requester, requested_at, deadline}. At most one per vault.
         self._force_exits = {}
@@ -267,7 +275,8 @@ class TokenLedger:
     def _atomic(self, fn):
         """Run fn(); on any rejection restore the exact prior state."""
         backup = (copy.deepcopy(self._satd), copy.deepcopy(self._bull2),
-                  copy.deepcopy(self._vaults), self._breaker_active,
+                  copy.deepcopy(self._vaults),
+                  copy.deepcopy(self._issuance),
                   copy.deepcopy(self._force_exits), self._clock,
                   copy.deepcopy(self._rem), copy.deepcopy(self._events),
                   copy.deepcopy(self._cap), copy.deepcopy(self._coverage))
@@ -275,7 +284,7 @@ class TokenLedger:
             return fn()
         except Exception:
             (self._satd, self._bull2, self._vaults,
-             self._breaker_active, self._force_exits, self._clock,
+             self._issuance, self._force_exits, self._clock,
              self._rem, self._events, self._cap,
              self._coverage) = backup
             raise
@@ -418,7 +427,7 @@ class TokenLedger:
                           mint_fee_bps, mint_fee_cents, lock_proof_id,
                           rolled_from=None, stability_bps_annual=300,
                           stability_cycle_days=7,
-                          stability_buffer_cents=0):
+                          stability_buffer_cents=0, oracle_set_id=None):
         return {
             "vault_id": vault_id,
             "user": user,
@@ -451,6 +460,10 @@ class TokenLedger:
             "escrow_obligation_cents": 0,
             "bull2_issued_units": mint_cents,
             "bull2_settlement_claims": None,
+            # The set this vault was created with; existing vaults
+            # keep it across rotations (spec section 5.1).  None is
+            # the undeclared regime, stated.
+            "oracle_set_id": oracle_set_id,
             "rolled_from": rolled_from,
             "rolled_to": None,
             "close_reason": None,
@@ -525,7 +538,14 @@ class TokenLedger:
 
     @property
     def breaker_active(self):
-        return self._breaker_active
+        return self._issuance.breaker_active
+
+    def issuance_state(self):
+        """The pause/rotation/halt machine, whole (issuance_state.py)."""
+        state = self._issuance.to_dict()
+        state["next_event_seq"] = self._issuance.last_event_seq + 1
+        state["breaker_active"] = self._issuance.breaker_active
+        return state
 
     def vault_record(self, vault_id):
         return copy.deepcopy(self._vault(vault_id))
@@ -580,7 +600,8 @@ class TokenLedger:
                        lock_proof_id, mint_fee_bps=MINT_FEE_BPS,
                        stability_bps_annual=STABILITY_FEE_BPS_ANNUAL,
                        stability_cycle_days=7,
-                       stability_buffer_cents=None, coverage=None):
+                       stability_buffer_cents=None, coverage=None,
+                       oracle_set_id=None):
         """Mint SATD + BULL2 against a caller-attested funded L1 lock.
 
         ``lock_proof_id`` is an opaque attestation id in this
@@ -594,10 +615,13 @@ class TokenLedger:
             _check_amount(mint_cents, "mint_cents")
             _check_id(lock_proof_id, "lock_proof_id")
             _check_bps(mint_fee_bps, "mint_fee_bps", high=9_999)
-            if self._breaker_active:
-                raise TokenLedgerError(
-                    "circuit breaker is active; minting is paused "
-                    "(spec section 5.4)")
+            if oracle_set_id is not None:
+                _check_id(oracle_set_id, "oracle_set_id")
+            try:
+                issuing_set = self._issuance.check_issuance(
+                    "mint", oracle_set_id)
+            except IssuanceRefused as exc:
+                raise TokenLedgerError(str(exc)) from exc
             if vault_id in self._vaults:
                 raise TokenLedgerError(
                     f"vault {vault_id!r} already exists; vault ids are "
@@ -649,7 +673,8 @@ class TokenLedger:
                 fee_cents, lock_proof_id,
                 stability_bps_annual=stability_bps_annual,
                 stability_cycle_days=stability_cycle_days,
-                stability_buffer_cents=buffer)
+                stability_buffer_cents=buffer,
+                oracle_set_id=issuing_set)
             self._vaults[vault_id] = vault
             self._credit_satd(user, mint_cents - fee_cents)
             to_fund, to_sink = self._charge_fee(
@@ -663,7 +688,8 @@ class TokenLedger:
                       stability_bps_annual=stability_bps_annual,
                       stability_cycle_days=stability_cycle_days,
                       stability_buffer_cents=stability_buffer_cents,
-                      coverage=copy.deepcopy(coverage))
+                      coverage=copy.deepcopy(coverage),
+                      oracle_set_id=oracle_set_id)
             record = copy.deepcopy(vault)
             record["stake_coverage"] = charged
             record["mint_fee_to_insurance_fund_cents"] = to_fund
@@ -841,7 +867,7 @@ class TokenLedger:
     def roll_vault(self, old_vault_id, new_vault_id, lock_proof_id,
                    new_hp_of_record=None, stability_bps_annual=None,
                    stability_cycle_days=None, stability_buffer_cents=None,
-                   coverage=None):
+                   coverage=None, oracle_set_id=None):
         """Roll an ACTIVE vault into a successor with the same ``M``.
 
         SATD is untouched (supply unchanged, balances unchanged) and
@@ -868,6 +894,17 @@ class TokenLedger:
                 raise TokenLedgerError(
                     f"vault {new_vault_id!r} already exists; vault ids "
                     "are single-use")
+            # The successor is a new vault: the breaker never blocks
+            # a roll (section 5.4 pauses minting only), a failed set
+            # and an adjudicated theft do, and the successor names
+            # the current set, never its predecessor's retired one.
+            if oracle_set_id is not None:
+                _check_id(oracle_set_id, "oracle_set_id")
+            try:
+                issuing_set = self._issuance.check_issuance(
+                    "roll", oracle_set_id)
+            except IssuanceRefused as exc:
+                raise TokenLedgerError(str(exc)) from exc
             claims = self._burn_bull2_series(old)
             self._release_buffer(old)
             old["state"] = VAULT_ROLLED
@@ -910,7 +947,8 @@ class TokenLedger:
                 lock_proof_id=lock_proof_id, rolled_from=old_vault_id,
                 stability_bps_annual=bps,
                 stability_cycle_days=cycle_days,
-                stability_buffer_cents=buffer)
+                stability_buffer_cents=buffer,
+                oracle_set_id=issuing_set)
             self._vaults[new_vault_id] = new
             self._bull2[new_vault_id] = {hp: old["mint_cents"]}
             pending = self._force_exits.pop(old_vault_id, None)
@@ -924,7 +962,8 @@ class TokenLedger:
                       stability_bps_annual=stability_bps_annual,
                       stability_cycle_days=stability_cycle_days,
                       stability_buffer_cents=stability_buffer_cents,
-                      coverage=copy.deepcopy(coverage))
+                      coverage=copy.deepcopy(coverage),
+                      oracle_set_id=oracle_set_id)
             return {
                 "old_vault_id": old_vault_id,
                 "stake_coverage": charged,
@@ -1475,25 +1514,178 @@ class TokenLedger:
                     "allocations": allocations}
         return self._atomic(op)
 
-    # -- circuit breaker (attested input, not an admin switch) ----------------
+    # -- pause, oracle rotation, incident halt (issuance_state.py) --------
+    #
+    # One explicit machine; these are its attested input events, in
+    # strict sequence order, exact replays idempotent.  There is
+    # deliberately no unauthenticated pause, no resume after an
+    # adjudicated theft, and no transition that touches a balance
+    # or blocks an exit.  Inputs are attestations, labelled: this
+    # engine verifies no oracle signature and no tribunal chain.
 
-    def record_breaker(self, active, attestation_id):
+    def _issuance_event(self, kind, apply, fields):
+        try:
+            applied = apply()
+        except IssuanceRefused as exc:
+            raise TokenLedgerError(str(exc)) from exc
+        if applied:
+            self._log(kind, **fields)
+        result = self.issuance_state()
+        result["applied"] = applied
+        result["idempotent_replay"] = not applied
+        return result
+
+    def record_breaker(self, active, attestation_id, event_seq=None):
         """Record a section 5.4 breaker state from an attestation.
 
         While active, activation (minting) rejects; redeem, transfer,
-        roll, and close keep working. There is deliberately no
-        unauthenticated pause: every change names its attestation id.
+        roll, and close keep working.  Resume is only this declared
+        transition, never a silent timeout on an attested clock
+        (issuance_state.py).  ``event_seq`` may be omitted by the
+        legacy callers that predate the machine; the machine then
+        assigns the next number, and that path cannot detect its own
+        replay -- sequenced callers get the full ordering rule.
         """
         def op():
             if not isinstance(active, bool):
                 raise TokenLedgerError(
                     f"active must be a bool, not {active!r}")
             _check_id(attestation_id, "attestation_id")
-            self._breaker_active = active
-            self._log("record_breaker", active=active,
-                      attestation_id=attestation_id)
-            return {"breaker_active": active,
-                    "attestation_id": attestation_id}
+            result = self._issuance_event(
+                "record_breaker",
+                lambda: self._issuance.record_breaker(
+                    active, attestation_id, event_seq),
+                {"active": active, "attestation_id": attestation_id,
+                 "event_seq": event_seq})
+            return {"breaker_active": self._issuance.breaker_active,
+                    "attestation_id": attestation_id,
+                    "issuance_state": result["state"],
+                    "applied": result["applied"],
+                    "idempotent_replay": result["idempotent_replay"]}
+        return self._atomic(op)
+
+    def declare_oracle_set(self, oracle_set_id, attestation_id, event_seq):
+        """Declare the genesis oracle set, before any vault exists.
+
+        Declared at genesis or not at all, like stake coverage: a
+        ledger that already minted naming no set cannot retro-name
+        one.  The Phase 1 bridge does not forward ``oracle_set_id``
+        yet, so the undeclared regime is stated, not hidden."""
+        def op():
+            _check_id(oracle_set_id, "oracle_set_id")
+            _check_id(attestation_id, "attestation_id")
+            return self._issuance_event(
+                "declare_oracle_set",
+                lambda: self._issuance.declare_oracle_set(
+                    oracle_set_id, attestation_id, event_seq,
+                    has_vaults=bool(self._vaults)),
+                {"oracle_set_id": oracle_set_id,
+                 "attestation_id": attestation_id,
+                 "event_seq": event_seq})
+        return self._atomic(op)
+
+    def record_oracle_set_failed(self, oracle_set_id, attestation_id,
+                                 event_seq):
+        """Section 5.4: a set that keeps conflicting is failed.
+
+        Mint and roll refuse (the section 5.5 fallback is settlement
+        only); exits stay open; a completed rotation is the only
+        way out."""
+        def op():
+            _check_id(oracle_set_id, "oracle_set_id")
+            _check_id(attestation_id, "attestation_id")
+            return self._issuance_event(
+                "record_oracle_set_failed",
+                lambda: self._issuance.record_oracle_set_failed(
+                    oracle_set_id, attestation_id, event_seq),
+                {"oracle_set_id": oracle_set_id,
+                 "attestation_id": attestation_id,
+                 "event_seq": event_seq})
+        return self._atomic(op)
+
+    def announce_oracle_rotation(self, new_oracle_set_id, audit_note_id,
+                                 announced_block, effective_block,
+                                 attestation_id, event_seq):
+        """Announce a timelocked rotation with its fresh audit note.
+
+        The audit note is named, not read, by this emulation; the
+        timelock length is a declared policy constant
+        (issuance_state.py), not a spec number."""
+        def op():
+            _check_id(new_oracle_set_id, "new_oracle_set_id")
+            _check_id(audit_note_id, "audit_note_id")
+            _check_id(attestation_id, "attestation_id")
+            return self._issuance_event(
+                "announce_oracle_rotation",
+                lambda: self._issuance.announce_rotation(
+                    new_oracle_set_id, audit_note_id, announced_block,
+                    effective_block, attestation_id, event_seq),
+                {"new_oracle_set_id": new_oracle_set_id,
+                 "audit_note_id": audit_note_id,
+                 "announced_block": announced_block,
+                 "effective_block": effective_block,
+                 "attestation_id": attestation_id,
+                 "event_seq": event_seq})
+        return self._atomic(op)
+
+    def cancel_oracle_rotation(self, new_oracle_set_id, block_height,
+                               attestation_id, event_seq):
+        """Cancel a pending rotation, only before it is effective."""
+        def op():
+            _check_id(new_oracle_set_id, "new_oracle_set_id")
+            _check_id(attestation_id, "attestation_id")
+            return self._issuance_event(
+                "cancel_oracle_rotation",
+                lambda: self._issuance.cancel_rotation(
+                    new_oracle_set_id, block_height, attestation_id,
+                    event_seq),
+                {"new_oracle_set_id": new_oracle_set_id,
+                 "block_height": block_height,
+                 "attestation_id": attestation_id,
+                 "event_seq": event_seq})
+        return self._atomic(op)
+
+    def activate_oracle_rotation(self, new_oracle_set_id, block_height,
+                                 attestation_id, event_seq):
+        """Switch the current set atomically, at or after the timelock.
+
+        New vaults only: existing vaults keep the set recorded on
+        them, and the retired set issues nothing from this line on."""
+        def op():
+            _check_id(new_oracle_set_id, "new_oracle_set_id")
+            _check_id(attestation_id, "attestation_id")
+            return self._issuance_event(
+                "activate_oracle_rotation",
+                lambda: self._issuance.activate_rotation(
+                    new_oracle_set_id, block_height, attestation_id,
+                    event_seq),
+                {"new_oracle_set_id": new_oracle_set_id,
+                 "block_height": block_height,
+                 "attestation_id": attestation_id,
+                 "event_seq": event_seq})
+        return self._atomic(op)
+
+    def record_adjudicated_theft(self, vault_id, verdict_id, theft_txid,
+                                 event_seq):
+        """An attested tribunal verdict halts issuance, terminally.
+
+        The vault must exist here and is judged once; a second
+        verdict on another vault still records.  Mint and roll are
+        refused forever, exits stay open, and there is no resume
+        method (SECURITY_PROFILE.md).  The verdict is an attestation
+        -- this engine verifies no tribunal chain -- and the
+        asymmetry that makes that acceptable, plus its limit, are
+        in issuance_state.py: the switch can only stop births."""
+        def op():
+            _check_id(verdict_id, "verdict_id")
+            _check_id(theft_txid, "theft_txid")
+            self._vault(vault_id)   # a verdict on nothing halts nothing
+            return self._issuance_event(
+                "record_adjudicated_theft",
+                lambda: self._issuance.record_adjudicated_theft(
+                    vault_id, verdict_id, theft_txid, event_seq),
+                {"vault_id": vault_id, "verdict_id": verdict_id,
+                 "theft_txid": theft_txid, "event_seq": event_seq})
         return self._atomic(op)
 
     # -- the autonomous supply cap (AUD-16) -----------------------------------
@@ -1669,7 +1861,8 @@ class TokenLedger:
                 for series, holders in sorted(self._bull2.items())
             },
             "vaults": copy.deepcopy(self._vaults),
-            "breaker_active": self._breaker_active,
+            "breaker_active": self._issuance.breaker_active,
+            "issuance": self._issuance.to_dict(),
             "force_exits": copy.deepcopy(self._force_exits),
             "clock": self._clock,
             "remediation": copy.deepcopy(self._rem),
@@ -1691,7 +1884,8 @@ class TokenLedger:
         """
         if not isinstance(data, dict) or set(data) != {
                 "satd_balances", "bull2_balances", "vaults",
-                "breaker_active", "force_exits", "clock", "remediation",
+                "breaker_active", "issuance", "force_exits", "clock",
+                "remediation",
                 "supply_cap", "stake_coverage", "events"}:
             raise TokenLedgerError("serialized ledger has wrong shape")
         if not isinstance(data["breaker_active"], bool):
@@ -1711,7 +1905,15 @@ class TokenLedger:
         ledger._satd = copy.deepcopy(data["satd_balances"])
         ledger._bull2 = copy.deepcopy(data["bull2_balances"])
         ledger._vaults = copy.deepcopy(data["vaults"])
-        ledger._breaker_active = data["breaker_active"]
+        try:
+            ledger._issuance = IssuanceState.from_dict(
+                copy.deepcopy(data["issuance"]))
+        except IssuanceRefused as exc:
+            raise TokenLedgerError(str(exc)) from exc
+        if data["breaker_active"] != ledger._issuance.breaker_active:
+            raise TokenLedgerError(
+                "breaker_active disagrees with the issuance state; "
+                "the machine is the record, the boolean is a view")
         ledger._force_exits = copy.deepcopy(data["force_exits"])
         ledger._clock = data["clock"]
         if not isinstance(data["remediation"], dict):
