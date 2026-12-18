@@ -150,7 +150,15 @@ instead of a 301-grid step.
    BIP-340 `SIGHASH_DEFAULT` pair per distinct transaction over its
    real tapscript sighash — 602 buffered, 601 unbuffered, the
    shared tails exact — leaving the Rust producer and the funding
-   envelope field/hook, named there.
+   envelope field/hook, named there. Announcement provenance
+   closed 2026-12-18 (`announcement_provenance.py`): seven
+   identity-signed canonical nonce lists (vault, v3 set, epoch,
+   `P0`, window bound), every point re-derived with the frost
+   module's own binding factors over the v3 message and wired into
+   the funding hook with no caller-injected points; real FROST
+   sessions as oracle, whole gate 251.6 s CPU in stdlib Python.
+   What remains of this item is the distributed producer/transport
+   and the Rust bundle builder with its signing time.
 3. A regtest rehearsal settling a CET from a non-designated subset
    (two operators offline) and a tail outcome under that subset.
    Run 2026-12-18 (`prototype/regtest/rehearse_subset_tail.py`,
