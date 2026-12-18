@@ -106,6 +106,84 @@ shorted a holder by 600. The payer's change pays for the next
 payout; a coin spent whole and change exactly at 546 book; a child
 spending the fee change before booking bricks nothing.
 
+## Consent is a signature, later the same day
+
+The paragraphs above describe version 3 as built; its earmark
+sentences are superseded by this section, which closes the residue
+they named. Measured before, on the version 3 code: a stranger's
+10,000-satoshi earmarked coin beside the two instructions above, a
+presenter holding no key and signing nothing, a fee of 1,000 — the
+whole pinned cap — booked whole, 9,000 back to a commitment nobody
+had proved they owned. The bounds worked exactly as designed and
+consent was still nobody's.
+
+- **The coin carries the key.** The fee script is version 2 and its
+  commitment is the payer's x-only BIP 340 key itself, read off the
+  canonical chain, not a hash of a plain id and never a key presented
+  beside the record. The one curve implementation in the repository
+  signs and verifies, as holder claims and judge consents already do;
+  no new cryptography and no new dependency.
+- **One coin, one payout, one ceiling.** The version 4 record carries
+  that key's signature over a domain-separated canonical body: the
+  pinned genesis fingerprint, the fee outpoint and its satoshis, the
+  payer key named again as the change destination, the pooled parents
+  with their satoshis, the executed instructions (nullifier, the
+  destination each holder signed, satoshis), the escrow change, and
+  the most fee authorised — 1 to 1,000 satoshis, the smaller of the
+  signed ceiling and the pinned cap winning. Parents and instructions
+  in their one order whatever order the signer listed. Deliberately
+  not the transaction id and not the booking sequence: a ceiling
+  consent can be signed before the transaction exists, the guards
+  choose the fee up to the ceiling when they broadcast, a replacement
+  inside the ceiling needs no second signature, a consent can even be
+  signed after confirmation because the body is history, and no
+  record booked first can kill it by taking a sequence number. What
+  the payer gives up against a SIGHASH_ALL input signature is the
+  exact fee inside the ceiling and the output order, and the books
+  pin the order themselves.
+- **Verified twice, from different evidence.** The producer verifies
+  only after the chain and the books have stated what the payout is,
+  never against the presenter's account of it, and refuses whole: no
+  partial booking, no sequence consumed. The log stores the consent
+  with its genesis, and the replay re-proves the signature from the
+  entry alone, pinned to the system's genesis on every load and
+  booking. A store edited to swap an instruction of the same
+  satoshis and destination — invisible to the books alone — hand the
+  coin to another key, or raise the fee past the ceiling has no
+  signature for the entry it now is. A fee raised *inside* the signed
+  ceiling replays, honestly: it is inside what the payer authorised,
+  the chain truth was the producer's check, and the replay never saw
+  the chain.
+- **Version 3 is refused, not amended and not kept readable.** The
+  repository's own precedent is the priced settlement: keeping the
+  old shape acceptable keeps the omission loophole, and here it would
+  keep it twice — a version 3 record at the producer, an unsigned
+  entry a hand-edited store could write at the replay. The cost was
+  measured before choosing: version 3 lived hours in labelled
+  emulation, no store, fixture or second test file in the repository
+  carries an external fee entry, and the one test file's fixtures now
+  sign legitimately instead of any check being loosened. A store
+  written by version 3 in those hours refuses to load rather than
+  replay unsigned; with real money that trade would need a migration,
+  and there is none here to migrate.
+
+Measured after: one confirmed payout, the payer's 10,000 coin at a
+500 fee, faces twenty-one consents that are not that key's signature
+over that payout — version 3 itself, none, extra fields in consent
+and record, ceilings of zero, 1,001 and a bool, a short and an
+uppercase signature, the presenter's own key over the right body, one
+nibble moved, the ECDSA malleation, a real signature one satoshi of
+ceiling short, and real signatures replayed from another instruction
+set, coin set, fee coin, system, escrow change, coin size, change
+destination and holder destination — and books nothing for any of
+them, sequence and pool unmoved. The honest consent then books the
+same transaction at a fee exactly at its ceiling, the signature also
+verified by hand in the test (the canonical body stated there, BIP
+340 direct), the replay re-proving it pinned to this genesis and
+refusing it in another. The spent coin's consent reused for its
+change's payout refuses; a fresh one books.
+
+
 ## Named residues, not hidden
 
 - **Fee bumping and child-pays-for-parent are only half here, the
@@ -127,25 +205,36 @@ spending the fee change before booking bricks nothing.
   fee-rate ceiling and the actual scripts — and then re-make the
   argument for capping a voluntary external fee at all, because a
   signed payer in a congestion spike may honestly need more than
-  any cap chosen in calm weather. Until the payer signs, the cap
-  stays.
-- **Consent is an earmark, not a signature.** Anyone can spend an
-  earmarked coin in this emulation, as anyone can spend anything;
-  what the rules bound is the damage the books will bless — at most
-  the capped fee, the remainder back to the payer's commitment.
-  Custody and censorship are unchanged: the guards still choose
-  which instructions execute and when, and an external fee removes
-  their fee excuse, not their discretion. The payer commitment is a
-  plain id, reused change links payouts to one payer, and a real
-  deployment owes fresh addresses and a fee-reserve policy — a coin
-  earmarked in advance, sized so its change is never dust.
+  any cap chosen in calm weather. The payer signs now, so the cap is
+  no longer protection; it is policy these books can judge, standing
+  above the signed ceiling until a real deployment decides the
+  ceiling alone should govern a payer's own money.
+- **The signature governs the books, not the chain.** Inputs in this
+  emulation are still unsigned: a spend of the fee coin — or of the
+  pool's coins — that nobody signed can still confirm on the emulated
+  L1, and what it cannot do is enter the accounting or move the
+  pool's records past the spent coins. In a real transaction the
+  payer's input signature is custody itself and the consent record is
+  the books' copy of it; here only the copy exists, and no custody is
+  claimed for it. Custody and censorship are unchanged: the guards
+  still choose which instructions execute and when, a consent has no
+  expiry while its coin and instructions live (spending the coin is
+  the payer's revocation), and an external fee removes the guards'
+  fee excuse, not their discretion. The change returns to the coin's
+  own key, so reused change links payouts to one payer; a real
+  deployment owes fresh keys per coin, a designated fresh change key
+  inside the signed body, and a fee-reserve policy — a coin set aside
+  in advance, sized so its change is never dust.
 - **Conformance is still ex ante.** A confirmed payout with dust fee
-  change, a mixed fee or a fee over the cap books nothing, however
+  change, a mixed fee, a fee over the cap or over the signed ceiling,
+  or a payer whose key is lost before signing, books nothing, however
   honest the intent, and the pool's records refuse until a
   conforming execution exists — the same edge the pool-only shapes
-  already had, now with one more way to build the transaction wrong.
-  The guards' wallet must construct version 3 exactly; these books
-  verify, they do not forgive.
+  already had, now with more ways to build the transaction wrong.
+  A late signature is the one repair the design allows, because the
+  body carries no sequence and no transaction id. The guards' wallet
+  must construct version 4 exactly; these books verify, they do not
+  forgive.
 - **No mixed fee, on purpose.** 400 un-claimed pool satoshis and a
   600 fee coin cannot make a 1,000 fee. The honest paths are a pool
   fee the un-claimed cover, or a coin that covers the fee alone;

@@ -237,9 +237,15 @@ Limits, kept declared
   market.  A pool instructed to the last satoshi still cannot pay
   its own fee from these coins, because the fee may only come from
   satoshis no instruction has claimed; what closed the same day
-  (``EXTERNAL_FEE_INPUT_DECISION.md``) is the one earmarked external
-  fee coin beside the pooled coins, each side conserving alone, the
-  payer's change back to the payer.  Replacement fee bumping and
+  (``EXTERNAL_FEE_INPUT_DECISION.md``) is the one external fee coin
+  beside the pooled coins, each side conserving alone, the payer's
+  change back to the payer -- and, later the same day, the payer's
+  BIP 340 consent over the exact payout, the fee ceiling and the
+  change destination, so an earmark alone books nothing and a
+  stranger's coin is no longer anyone's fee.  That consent governs
+  these books, not the emulated chain, whose inputs stay unsigned:
+  a spend nobody signed can still confirm there, and what it cannot
+  do is enter the accounting.  Replacement fee bumping and
   package relay are not emulated -- this chain has no sequence
   numbers, mempool fees or weight, and booking sees only the
   transaction that confirmed -- though a child may spend the payer's
@@ -288,8 +294,8 @@ Limits, kept declared
   in ``MULTICOIN_PAYOUT_DECISION.md``): one coin alone or two or
   more named whole, exactly the outstanding instructions the payout
   executes plus at most one committed change output, fee capped and
-  paid only from un-claimed pool satoshis or from one earmarked
-  external fee coin conserving alone
+  paid only from un-claimed pool satoshis or from one external
+  fee coin its payer signed for, conserving alone
   (``EXTERNAL_FEE_INPUT_DECISION.md``), re-books exactly the
   change that exists.  A theft, or any spend that is not exactly that,
   still books nothing and pool records keep refusing -- recovery is
@@ -393,22 +399,24 @@ MAX_ESCROW_COINS_PER_PAYOUT = 64
 # The external fee input (EXTERNAL_FEE_INPUT_DECISION.md).  A pool
 # instructed to the last satoshi cannot pay its own fee, and the fee
 # may never be taken from another holder's instruction, so a payout
-# may instead carry one earmarked fee coin beside the pooled coins.
-# Earmarked, not any foreign coin: inputs in this emulation are
-# unsigned, so the tag is what stands where the payer's signature
-# stands in a real transaction -- a coin somebody deliberately put
-# under this script, committed to one payer, which is exactly why a
-# vault lock, a hedge-provider or fund leg, another escrow coin or a
-# payout can never be swept in and called "external".  The same
-# pinned fee cap binds it: the cap is emulation policy, not a fee
-# market, and while the payer's consent is a tag and not a signature
-# an uncapped difference would burn an earmarked coin to miners at
-# the guards' discretion.  Fee change is either absent (the coin
-# spent to the satoshi) or at least the dust floor, the classic
-# 546-satoshi policy bound; tag scripts have no weight, so a real
-# deployment re-derives cap and dust alike from script and weight,
-# never copies either number.
-FEE_COIN_SCRIPT = "satd-fee-coin-v1"
+# may instead carry one fee coin beside the pooled coins.  The coin
+# sits under its own script committed to the payer's x-only BIP 340
+# key itself -- not a hash of a plain id, as version 3 had it -- which
+# is exactly why a vault lock, a hedge-provider or fund leg, another
+# escrow coin or a payout can never be swept in and called "external",
+# and why the key that must sign the consent is read off the chain,
+# never presented beside the record.  The script is version 2 for the
+# same reason the record is version 4: a version 1 coin's commitment
+# is a hash nobody can sign for, and redefining it in place would let
+# one encoding mean two things.  The same pinned fee cap binds the
+# coin above the payer's own signed ceiling: the cap is emulation
+# policy, not a fee market, and a signature does not make an uncapped
+# difference a number these books can judge.  Fee change is either
+# absent (the coin spent to the satoshi) or at least the dust floor,
+# the classic 546-satoshi policy bound; tag scripts have no weight,
+# so a real deployment re-derives cap and dust alike from script and
+# weight, never copies either number.
+FEE_COIN_SCRIPT = "satd-fee-coin-v2"
 FEE_CHANGE_DUST_SATS = 546
 _HEX = frozenset("0123456789abcdef")
 _ESCROW_FIELDS = {"version", "kind", "seq", "vault_id",
@@ -562,22 +570,125 @@ def escrow_multicoin_change_commitment(parent_outpoints):
             {"parent_outpoints": sorted(parent_outpoints)})).hexdigest()
 
 
-def fee_coin_commitment(payer):
-    """One earmarked fee coin, and whose money it is.
+def fee_consent_digest(genesis_fingerprint, fee_outpoint, fee_coin_sats,
+                       payer, parents, executed, escrow_change_sats,
+                       max_fee_sats):
+    """What the fee payer signs: one coin, one payout, one ceiling.
 
-    The payer is a plain id here, as a payout destination is; what
-    the books enforce is not the id but the round trip -- the coin a
-    payout spends and the change it returns carry this one
-    commitment under the fee script, read off the canonical chain,
-    so fee change can go back to the payer and nowhere else: never
-    to the pool, never to a beneficiary, never to the presenter.
-    In a real transaction the payer's input signature over the whole
-    transaction says this; the emulation's unsigned inputs cannot,
-    and the earmark plus the pinned cap are the labelled stand-in."""
-    _check_destination(payer)
+    The body is everything the books will later hold the payer to,
+    and nothing a presenter can choose afterwards: the pinned genesis
+    (a consent is for this system, not for any pool that happens to
+    name the same coins), the fee outpoint and its satoshis, the
+    payer's x-only key -- which is also the change destination, named
+    again as such so the remainder's home is signed, not implied --
+    the pooled parents with their satoshis, the executed instructions
+    (nullifier, the destination each holder signed, satoshis), the
+    escrow change, and the most fee the payer authorises.  Parents in
+    outpoint order and instructions in nullifier order, whatever order
+    the signer listed them in: one payout, one encoding.
+
+    Deliberately not the transaction id and not the booking sequence.
+    A ceiling consent can be signed before the transaction exists --
+    the guards choose the fee up to the ceiling when they broadcast,
+    and a replacement inside the ceiling needs no second signature --
+    while a sequence number would let any record booked first kill a
+    consent for a payout already confirmed.  What the payer gives up
+    against a SIGHASH_ALL input signature is the exact fee inside the
+    ceiling and the output order, and the books pin the order
+    themselves; what no one can do with the signature is spend the
+    coin on another instruction, another coin set, another system,
+    above the ceiling, or with the change going anywhere else.  The
+    coin is a nullifier once booked, so the consent pays once."""
+    body = {"genesis_fingerprint": genesis_fingerprint,
+            "fee_outpoint": fee_outpoint,
+            "fee_coin_sats": fee_coin_sats,
+            "payer": payer,
+            "parents": [{"outpoint": q["outpoint"], "sats": q["sats"]}
+                        for q in sorted(parents,
+                                        key=lambda q: q["outpoint"])],
+            "executed": [{"nullifier": q["nullifier"],
+                          "destination": q["destination"],
+                          "sats": q["sats"]}
+                         for q in sorted(executed,
+                                         key=lambda q: q["nullifier"])],
+            "escrow_change_sats": escrow_change_sats,
+            "max_fee_sats": max_fee_sats,
+            "change_commitment": payer}
     return hashlib.sha256(
-        b"satd-wired-fee-coin-v1\x00" + canonical(
-            {"payer": payer})).hexdigest()
+        b"satd-wired-fee-consent-v1\x00" + canonical(body)).digest()
+
+
+def sign_fee_consent(secret, genesis_fingerprint, fee_outpoint,
+                     fee_coin_sats, payer, parents, executed,
+                     escrow_change_sats, max_fee_sats):
+    """Payer-side helper (test keys in this repository): the consent a
+    version 4 record carries.  ``payer`` is the x-only key the fee
+    coin is committed to on the chain; a signature by any other key
+    over the same body is exactly the forgery the books refuse."""
+    return {"max_fee_sats": max_fee_sats,
+            "sig": _bip340.schnorr_sign(
+                secret,
+                fee_consent_digest(genesis_fingerprint, fee_outpoint,
+                                   fee_coin_sats, payer, parents, executed,
+                                   escrow_change_sats, max_fee_sats),
+                aux_rand=b"\x00" * 32).hex()}
+
+
+def _check_fee_consent_shape(consent, stored=False):
+    """The consent's shape before anyone verifies a curve point: the
+    exact fields, a ceiling inside the pinned policy, one lowercase
+    BIP 340 signature.  Extra fields are refused, never ignored -- a
+    field the digest does not cover is a second story about what was
+    authorised -- and uppercase or short hex is not a signature in
+    another spelling, it is refused as written."""
+    fields = {"max_fee_sats", "sig"} | \
+        ({"genesis_fingerprint"} if stored else set())
+    if not isinstance(consent, dict) or set(consent) != fields or \
+            not _is_int(consent["max_fee_sats"]) or \
+            not 1 <= consent["max_fee_sats"] <= \
+            MAX_ESCROW_PAYOUT_FEE_SATS or \
+            not _is_hex(consent["sig"], 128) or \
+            (stored and not _is_hex(consent["genesis_fingerprint"], 64)):
+        raise WiringRefused(
+            "a fee consent is exactly a ceiling of 1.."
+            f"{MAX_ESCROW_PAYOUT_FEE_SATS} satoshis and one BIP 340 "
+            "signature, lowercase hex, no field more: a ceiling of "
+            "zero authorises nothing, one above the pinned cap asks "
+            "the books to honour a number their policy cannot judge, "
+            "and a field outside the digest is ambiguity about what "
+            "the payer signed")
+
+
+def _fee_consent_signed(consent, genesis_fingerprint, fee_outpoint,
+                        fee_coin_sats, payer, parents, executed,
+                        escrow_change_sats, fee_sats):
+    """The ceiling honoured and the payer's own key over this payout.
+
+    One check, called by the producer from the chain and the books and
+    by the replay from the log alone, so an entry the producer would
+    refuse cannot be hand-written into a store the load then blesses.
+    BIP 340 signatures are not malleable here -- the verifier refuses
+    r and s outside their fields -- and the shape check has already
+    refused every other spelling of the same bytes."""
+    if fee_sats > consent["max_fee_sats"]:
+        raise WiringRefused(
+            f"external fee {fee_sats} satoshis is above the "
+            f"{consent['max_fee_sats']} the payer signed for: the "
+            "pinned cap is the books' policy, the ceiling is the "
+            "payer's money, and the smaller number wins")
+    if not _bip340.schnorr_verify(
+            bytes.fromhex(payer),
+            fee_consent_digest(genesis_fingerprint, fee_outpoint,
+                               fee_coin_sats, payer, parents, executed,
+                               escrow_change_sats,
+                               consent["max_fee_sats"]),
+            bytes.fromhex(consent["sig"])):
+        raise WiringRefused(
+            "the fee coin's own key did not sign this payout: an "
+            "earmark is not consent, and a signature by another key, "
+            "over another coin, instruction set, coin set, system, "
+            "ceiling or change destination, or with one byte moved, "
+            "spends nobody's coin here")
 
 
 def exit_anchor_commitment(lock_id):
@@ -637,17 +748,22 @@ def _empty_exits():
             "paid_nullifiers": [], "nonces": {}, "locks": {}, "log": []}
 
 
-def replay_exit_log(log, locks):
+def replay_exit_log(log, locks, genesis_fingerprint=None):
     """Re-derive the exit books from the log alone.
 
     Every batch's payouts are recomputed from the pool snapshot the
     log says they were paid from; a hand-edited satoshi, fee or
-    order fails here.  Returns the derived books, or raises
-    :class:`WiringRefused` naming the disagreement."""
-    return _replay_exit_log(log, locks)[0]
+    order fails here.  An external fee entry must still carry the
+    payer's signed consent over the payout the entry itself states,
+    re-verified here from the log and nothing else; when the caller
+    pins ``genesis_fingerprint`` -- every load and booking in this
+    system does -- a consent signed for another system fails too.
+    Returns the derived books, or raises :class:`WiringRefused`
+    naming the disagreement."""
+    return _replay_exit_log(log, locks, genesis_fingerprint)[0]
 
 
-def _replay_exit_log(log, locks):
+def _replay_exit_log(log, locks, genesis_fingerprint=None):
     """The replay, plus the coin and instruction books it proves.
 
     ``coins`` is every pooled escrow outpoint with the satoshis the
@@ -808,7 +924,7 @@ def _replay_exit_log(log, locks):
                         set(external) != {"outpoint", "sats",
                                           "commitment", "fee_sats",
                                           "change_outpoint",
-                                          "change_sats"} or \
+                                          "change_sats", "consent"} or \
                         entry["fee_sats"] != 0 or \
                         not isinstance(external["outpoint"], str) or \
                         not (external["change_outpoint"] is None or
@@ -845,8 +961,34 @@ def _replay_exit_log(log, locks):
                         "own coin: a pool fee of zero, one unspent "
                         "coin the pool never held, a capped positive "
                         "fee plus change that is absent or above dust, "
-                        "and outpoints nobody has used, or the entry "
-                        "is refused")
+                        "the payer's signed consent beside it, and "
+                        "outpoints nobody has used, or the entry is "
+                        "refused -- an entry written before the "
+                        "signature existed included, because keeping "
+                        "the unsigned shape readable would keep the "
+                        "omission loophole a hand-edited store needs")
+                # The consent, re-proved from the log alone: the
+                # parents and instructions this entry states, its
+                # escrow change, the coin and the ceiling.  A store
+                # edited to spend a stranger's coin, raise the fee
+                # past the signed ceiling, swap an instruction of the
+                # same satoshis or move the change has no signature
+                # for the entry it now is; a fee inside the ceiling is
+                # inside what was authorised, and says so.
+                consent = external["consent"]
+                _check_fee_consent_shape(consent, stored=True)
+                if genesis_fingerprint is not None and \
+                        consent["genesis_fingerprint"] != \
+                        genesis_fingerprint:
+                    raise WiringRefused(
+                        "exit log fee consent was signed for another "
+                        "system's genesis; a payout transplanted "
+                        "between pools books nothing here")
+                _fee_consent_signed(
+                    consent, consent["genesis_fingerprint"],
+                    external["outpoint"], external["sats"],
+                    external["commitment"], parents, executed,
+                    entry["change_sats"], external["fee_sats"])
                 fee_spent.add(external["outpoint"])
                 if external["change_outpoint"]:
                     # Tied, not just named: a change coin that pays
@@ -906,6 +1048,11 @@ class WiredExitsEngine(WiredBridgeEngine):
         super().__init__(**kwargs)
 
     # -- views ------------------------------------------------------------
+
+    @property
+    def genesis_fingerprint(self):
+        """The pinned genesis a fee payer signs a consent for."""
+        return self._fingerprint
 
     def exit_state(self):
         return copy.deepcopy(self._exits)
@@ -975,7 +1122,8 @@ class WiredExitsEngine(WiredBridgeEngine):
             birth_seqs = [r["seq"] for r in self._registry.values()]
             exit_seqs = [e["seq"] for e in self._exits["log"]]
             derived = replay_exit_log(self._exits["log"],
-                                      self._exits["locks"])
+                                      self._exits["locks"],
+                                      self._fingerprint)
         except (KeyError, TypeError, BridgeError) as exc:
             raise WiringRefused(f"exit books do not re-derive: {exc}") \
                 from exc
@@ -1883,13 +2031,25 @@ class WiredExitsEngine(WiredBridgeEngine):
         these coins at all, and never by a quiet shorting of the
         instruction that happens to execute last.
 
-        Version 3 is that pool's honest path
+        Version 4 is that pool's honest path
         (EXTERNAL_FEE_INPUT_DECISION.md): the pooled coins -- one
-        or the exact set -- beside one earmarked fee coin, last,
-        read from the canonical chain under the fee script and one
-        payer commitment, so a vault lock, a hedge-provider or fund
-        leg, a pooled coin or a payout can never be swept in as
-        "external" while inputs are unsigned.  Each side conserves
+        or the exact set -- beside one fee coin, last, read from the
+        canonical chain under the fee script committed to the payer's
+        x-only key, so a vault lock, a hedge-provider or fund leg, a
+        pooled coin or a payout can never be swept in as "external",
+        and the record carries that key's BIP 340 consent over the
+        genesis, the coin, the parents, the executed instructions,
+        the escrow change, the fee ceiling and the change destination
+        (:func:`fee_consent_digest`).  Version 3 was the same shape
+        with consent an earmark and not a signature -- measured, a
+        stranger's 10,000-satoshi coin paid the whole 1,000-satoshi
+        cap for a payout nobody had signed anything for -- and it is
+        refused outright, record and log entry alike, because keeping
+        it acceptable would keep the omission loophole.  The signature
+        governs these books, not the emulated chain: its inputs are
+        still unsigned, a spend nobody signed can still confirm
+        there, and what it cannot do is enter the accounting or move
+        the pool's records past the spent coins.  Each side conserves
         alone to the satoshi: parents are the executed instructions
         plus the escrow change, the pool's fee zero, never shared
         or topped up; the fee coin is a positive fee under the same
@@ -1899,9 +2059,12 @@ class WiredExitsEngine(WiredBridgeEngine):
         booked and not required unspent, so a child spending it
         cannot brick the holders' books; the fee outpoint is a
         nullifier in the log, its change may pay for a later
-        payout, and no outpoint is ever both the pool's and a
-        payer's.  Replacement and package relay stay unemulated:
-        booking sees only what confirmed.
+        payout -- under a fresh consent for that payout, the spent
+        coin's signature being for another coin and another
+        instruction set -- and no outpoint is ever both the pool's and
+        a payer's.  Replacement and package relay stay unemulated:
+        booking sees only what confirmed, though a replacement inside
+        the signed ceiling needs no second signature.
 
         What re-books is exactly the change output that exists,
         unspent at the tip and clear of the operator's mempool,
@@ -1933,13 +2096,16 @@ class WiredExitsEngine(WiredBridgeEngine):
         """
         if not isinstance(record, dict) or \
                 not _is_int(record.get("version")) or \
-                record["version"] not in (1, 2, 3):
+                record["version"] not in (1, 2, 4):
             raise WiringRefused(
                 "an escrow_change record is version 1 (one pooled "
                 "coin), version 2 (the exact set of two or more) or "
-                "version 3 (pooled coins beside one external fee "
-                "coin)")
-        fee_outpoint = None
+                "version 4 (pooled coins beside one external fee "
+                "coin and its payer's signed consent); version 3 "
+                "spent an earmarked coin on nobody's signature, and "
+                "keeping it acceptable would keep the omission "
+                "loophole")
+        fee_outpoint = fee_consent = None
         if record["version"] == 1:
             self._check_seq(record, "escrow_change",
                             {"version", "kind", "seq",
@@ -1953,11 +2119,11 @@ class WiredExitsEngine(WiredBridgeEngine):
             self._check_seq(record, "escrow_change",
                             {"version", "kind", "seq",
                              "parent_outpoints"}
-                            | ({"fee_outpoint"} if version == 3
-                               else set()),
+                            | ({"fee_outpoint", "fee_consent"}
+                               if version == 4 else set()),
                             version=version)
             parents = record["parent_outpoints"]
-            # Version 3 is distinguished by the fee coin, not the
+            # Version 4 is distinguished by the fee coin, not the
             # coin count, so its pooled side may be one coin; a
             # payout with no fee coin keeps version 1 or 2 exactly.
             if not isinstance(parents, list) or \
@@ -1969,22 +2135,25 @@ class WiredExitsEngine(WiredBridgeEngine):
                     "parent_outpoints are distinct pooled coins, "
                     "bounded, in outpoint order -- two or more for "
                     "version 2, one or more beside the fee coin for "
-                    "version 3: one coin with no fee coin keeps the "
+                    "version 4: one coin with no fee coin keeps the "
                     "version 1 record, and a set "
                     "nobody can order is refused, never sorted for "
                     "the presenter")
-            if version == 3:
+            if version == 4:
                 fee_outpoint = record["fee_outpoint"]
                 if not isinstance(fee_outpoint, str) or \
                         fee_outpoint in parents:
                     raise WiringRefused(
                         "fee_outpoint is one external coin, never a "
                         "pooled parent wearing a second name")
+                fee_consent = record["fee_consent"]
+                _check_fee_consent_shape(fee_consent)
         l1_blocks = self._canonical(l1_blocks, mempool)
 
         def apply():
             books, coins, outstanding, fee_spent = _replay_exit_log(
-                self._exits["log"], self._exits["locks"])
+                self._exits["log"], self._exits["locks"],
+                self._fingerprint)
             if any(o not in coins for o in parents):
                 raise WiringRefused(
                     "a parent is not a pooled escrow coin: never "
@@ -2014,7 +2183,7 @@ class WiredExitsEngine(WiredBridgeEngine):
                         fee_coin["script"] != FEE_COIN_SCRIPT or \
                         not _is_hex(fee_coin["commitment"], 64):
                     raise WiringRefused(
-                        "the fee coin is not an earmarked external "
+                        "the fee coin is not a signed-for external "
                         "coin on the canonical chain, unspent in these "
                     "books (a reorg that resurrects a fee coin an "
                     "earlier payout already spent does not resurrect "
@@ -2022,10 +2191,11 @@ class WiredExitsEngine(WiredBridgeEngine):
                     "replay on the next load): a pooled coin, "
                         "a vault lock, a hedge-provider or fund leg, "
                         "a payout or an uncommitted stranger swept "
-                        "in as 'external' books nothing, because "
-                        "unsigned inputs prove nobody's consent and "
-                        "the earmark is the only consent this "
-                        "emulation has")
+                        "in as 'external' books nothing: the coin "
+                        "must carry the payer's own x-only key, read "
+                        "off the chain, because that key is who must "
+                        "have signed the consent and a presenter does "
+                        "not get to name it")
             outputs = tx["outputs"]
             if len(outputs) > MAX_CLAIMS_PER_BATCH + \
                     (2 if fee_coin else 1):
@@ -2144,10 +2314,11 @@ class WiredExitsEngine(WiredBridgeEngine):
                         "outside the pinned "
                         f"1..{MAX_ESCROW_PAYOUT_FEE_SATS} policy: a "
                         "fee coin that pays nothing is a version 1 "
-                        "or 2 payout in costume, and while consent "
-                        "is an earmark and not a signature an "
-                        "uncapped difference burns the payer's coin "
-                        "to miners at the guards' discretion")
+                        "or 2 payout in costume, and the pinned cap "
+                        "stands above even a signed ceiling: policy "
+                        "these books can judge, re-derived from "
+                        "weight in a real deployment, never waived "
+                        "by a signature")
                 if 0 < fee_change_sats < FEE_CHANGE_DUST_SATS:
                     raise WiringRefused(
                         f"fee change of {fee_change_sats} satoshis "
@@ -2155,6 +2326,18 @@ class WiredExitsEngine(WiredBridgeEngine):
                         "satoshi policy floor: fold it into a fee "
                         "still under the cap, spend the coin whole, "
                         "or bring a coin that leaves a real remainder")
+                # The payer's own key, over this payout and no
+                # other, checked only now that the chain and the
+                # books have stated what the payout is -- a consent
+                # is never verified against the presenter's account
+                # of it.  Refusal is whole, as every check here is:
+                # no partial booking, no sequence consumed.
+                _fee_consent_signed(
+                    fee_consent, self._fingerprint, fee_outpoint,
+                    fee_coin["sats"], fee_coin["commitment"],
+                    [{"outpoint": o, "sats": coins[o]}
+                     for o in parents],
+                    executed, change_sats, external_fee)
                 # The payer's change is deliberately not required
                 # unspent or mempool-clear: it is not booked, the
                 # payer may already have spent it -- a child paying
@@ -2168,7 +2351,15 @@ class WiredExitsEngine(WiredBridgeEngine):
                             "change_outpoint":
                                 f"{txid}:{len(outputs) - 1}"
                                 if fee_change else None,
-                            "change_sats": fee_change_sats}
+                            "change_sats": fee_change_sats,
+                            # Stored whole, genesis included, so the
+                            # replay re-proves the signature from the
+                            # log alone and a hand-edited entry has
+                            # no consent for what it now says.
+                            "consent": {
+                                "genesis_fingerprint":
+                                    self._fingerprint,
+                                **fee_consent}}
             change_outpoint = None
             if change:
                 index = len(outputs) - len(suffix)
@@ -2209,7 +2400,9 @@ class WiredExitsEngine(WiredBridgeEngine):
                         exits["pool_claim_cents"],
                     "emulation": "confirmed custody payout verified "
                                  "in labelled emulation; tag scripts "
-                                 "are not Bitcoin Script, inputs are "
-                                 "unsigned, and moving escrow coins "
-                                 "still takes the guard threshold"}
+                                 "are not Bitcoin Script, chain inputs "
+                                 "are unsigned -- a fee payer's consent "
+                                 "governs these books, not the chain -- "
+                                 "and moving escrow coins still takes "
+                                 "the guard threshold"}
         return self._atomic(apply)
