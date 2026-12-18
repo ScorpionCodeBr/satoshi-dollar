@@ -33,10 +33,25 @@ funded" therefore runs as a state machine with no shortcut states:
    not reimplemented); unbuffered, 601 distinct CET txids; buffered,
    the 603 CET transactions byte for byte through
    `coverage/buffered_coverage.py`, 602 distinct, with the named
-   txids required to be exactly the verified set; at least one
-   distinct refund; every guard signature through an injected
-   cryptographic verifier. No verifier injected means refusal, not a
-   weaker check.
+   txids required to be exactly the verified set; every guard
+   adaptor signature through an injected cryptographic verifier. No
+   verifier injected means refusal, not a weaker check. Buffered,
+   before the guard loop, also the parties and the initial refund
+   whole (2026-12-18): the seven guard keys are committed in the
+   terms hash and the funded script must re-derive as their guarded
+   leaf; `coverage/party_signatures.py`, imported, verifies the
+   user and HP plain BIP-340 pair on every one of the 602 distinct
+   CETs (1,204 signatures over the real tapscript sighashes); and
+   the initial refund is re-derived byte for byte — Rust
+   `refund_tx_buffered` at `P0`, declared fee, slot 0 of the
+   decrementing schedule under seven daily updates (maturity + 14
+   days) — with all nine setup signatures (seven guards, user, HP)
+   required and any refund nonce reused from a CET signature
+   refused. The published digest commits the party set and the
+   refund bytes and signatures. Before this hook a buffered bundle
+   with no party signatures and a garbage refund txid funded: the
+   leaf needs both parties on every spend, so that vault settled
+   nothing.
 3. **Published** — the receipt must name the verified digest.
    Republishing the same bundle is idempotent; publishing a
    different one is not a state the machine has.
@@ -60,7 +75,9 @@ non-witness serialization, vault 22,222,222 sats at vout 0, anchor
 weight is claimed. Buffered, same
 terms plus the 6,393-sat canonical buffer: vault 22,228,615 sats at
 vout 0, user change alone shrunk by the buffer, 603 CETs verified
-602 distinct (shapes 2/4/5 outputs = 1/1/601) before funding.
+602 distinct (shapes 2/4/5 outputs = 1/1/601), 1,204 party
+signatures and the initial refund (11,111,111 / 11,109,871 / 5,115 /
+1,278 / 240 sats, the Rust peg vector, 9 signatures) before funding.
 
 ## What is not closed
 
@@ -69,15 +86,23 @@ vout 0, user change alone shrunk by the buffer, 603 CETs verified
   item 2. Tests inject labelled hash-tag doubles; they prove the gate
   rejects missing, swapped and forged blobs, not that a Schnorr
   signature was checked.
-- **Unbuffered CET and all refund contents are bound by txid, not
-  re-derived here.** Buffered CETs are re-derived whole; a refund is
-  a txid in both forms, its contents not in the bundle check. The
-  residual trust is exactly the item-2 verifier.
-- **The vault script is supplied, not derived.** It must be P2TR and
-  is committed in the signed terms hash, but proving it is the NUMS
-  + guard leaf is Rust `guarded.rs`. The same holds for the buffered
-  settlement scripts: pairwise-distinct P2TR, committed in the terms
-  hash with the declared CET fee, but escrow derivation is Rust's.
+- **The unbuffered form is txid-only, and labelled so.** No CET
+  bytes in that envelope and no Python unbuffered byte verifier yet,
+  so its party signatures and refund cannot be checked; presented
+  there they are refused rather than carried unchecked, and the
+  summary says `not_verified_unbuffered_txid_only` / `txid_only`.
+  That path proves the state machine in emulation, never that an
+  unbuffered vault is safe to fund. Closing it: the unbuffered CET
+  form re-derived in Python (Rust `cet_tx_v2`, escrow and HP scripts
+  in the terms), then this same hook.
+- **Refund updates and the roll are not setup objects here.** The
+  initial refund is whole; updates are live guard acts at attested
+  prices after funding, the cooperative roll is built at roll time,
+  and no producer signs any of this yet.
+- **The vault script is proved buffered, supplied unbuffered.**
+  Buffered, it must re-derive as the NUMS + guard leaf of the pinned
+  keys. The buffered settlement scripts are still pairwise-distinct
+  P2TR committed in the terms hash, escrow derivation being Rust's.
 - **Buffer wired, with an admissibility gate** (2026-12-17): the old
   `buffer_sats != 0` refusal is gone because
   `coverage/buffered_coverage.py` now checks the buffered bundle

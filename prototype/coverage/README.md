@@ -48,9 +48,10 @@ what remains unwired are in [DECISION.md](DECISION.md).
   uncommitted outputs) and reused signature nonces. Locked to
   Rust-printed sighashes and plain signatures in both forms and the
   BIP-340 vector 0; the whole 602 x 2 set is verified in the tests.
-  Still open, named in the module: the Rust producer, the funding
-  envelope field and hook (`prototype/funding`), the txid-only
-  unbuffered envelope, refund/roll signatures.
+  Wired 2026-12-18 into `prototype/funding`: a buffered vault does
+  not fund without this whole set and the signed initial refund.
+  Still open: the Rust producer, the txid-only unbuffered envelope,
+  refund updates and the roll.
 - `measure_guard_crypto.py` — one whole bundle of real signatures,
   built and verified, with measured times.
 - `measure_setup.py` — the setup numbers, enumerated.

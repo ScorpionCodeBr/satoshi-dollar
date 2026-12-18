@@ -4,7 +4,11 @@ The injected verifiers are LABELLED TEST DOUBLES: signatures here are
 hash tags, and the checkers recompute tags.  That proves the session
 gates reject missing, swapped and forged blobs and fail closed with
 no verifier at all.  It proves nothing about Schnorr; real guard
-adaptor verification is Rust's, still gap item 2.
+adaptor verification is Rust's, still gap item 2.  The buffered
+party (U+HP) and initial-refund signatures below are REAL BIP-340
+signatures over the real BIP-342 sighashes (test-only Jacobian
+signer; the equation itself is locked to Rust bytes in
+coverage/tests/test_party_signatures.py, never to this signer).
 """
 import hashlib, re, sys, tempfile, unittest
 from dataclasses import replace
@@ -13,8 +17,12 @@ from pathlib import Path
 HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE.parent))
 sys.path.insert(0, str(HERE.parent.parent / "coverage"))
+for _d in ("satd-oracle", "frost", "guard"):
+    sys.path.insert(0, str(HERE.parent.parent / _d))
 import buffered_coverage as bc, combined_coverage as cc
 import funding_v2 as fv, verify_funding as vf
+import guard_crypto as gc, party_signatures as ps
+import bip340, outcome_v2 as ec, taproot_scripts as ts
 
 def H(*parts):
     h = hashlib.sha256()
@@ -75,6 +83,10 @@ class HappyPath(unittest.TestCase):
         summary = s.verify_bundle(envelope(plan), sigs(plan))
         self.assertEqual((summary["entries"], summary["subsets"], summary["outcomes"]),
                          (12_663, 21, 603))
+        # Txid-only unbuffered: labelled, never a party-verified claim.
+        self.assertEqual(summary["party_signatures"],
+                         "not_verified_unbuffered_txid_only")
+        self.assertEqual(summary["refund_contents"], "txid_only")
         receipt = s.publish(lambda d, e: {"digest": d, "where": "emulated"})
         self.assertIs(s.publish(lambda d, e: self.fail("second publish")), receipt)
         out = s.fund(lambda raw: plan.txid_hex)
@@ -229,13 +241,49 @@ class MigrationAndConstants(unittest.TestCase):
 
 SCRIPTS = bc.SettlementScripts(P2TR("holder-escrow"), P2TR("hp-leg-escrow"),
                                P2TR("hp-fee"), P2TR("fund"))
+# Real keys for the buffered form: the party hook re-derives the
+# guarded leaf and vault script from the pinned keys, so hash-shaped
+# fake keys can no longer fund a buffered vault -- that is the point.
+_N, _G = bip340._N, bip340._G
+def _secret(name):
+    return int.from_bytes(H("funding-test-secret", name), "big") % (_N - 1) + 1
+def _pub(secret):
+    x, y = ec._jac_mul(secret, _G)
+    return (b"\x02" if y % 2 == 0 else b"\x03") + x.to_bytes(32, "big")
+def _signer(secret):
+    point = ec._jac_mul(secret, _G)
+    pub, d = point[0].to_bytes(32, "big"), secret if point[1] % 2 == 0 else _N - secret
+    def sign(msg):
+        t = int.from_bytes(bip340._tagged_hash("BIP0340/aux", bytes(32)), "big") ^ d
+        k = int.from_bytes(bip340._tagged_hash(
+            "BIP0340/nonce", t.to_bytes(32, "big") + pub + msg), "big") % _N
+        r_point = ec._jac_mul(k, _G)
+        k = k if r_point[1] % 2 == 0 else _N - k
+        r = r_point[0].to_bytes(32, "big")
+        e = int.from_bytes(bip340._tagged_hash(
+            "BIP0340/challenge", r + pub + msg), "big") % _N
+        return r + ((k + e * d) % _N).to_bytes(32, "big")
+    return sign
+GUARD_SECRETS = tuple(_secret(f"guard-{i}") for i in range(1, 8))
+GUARD_XONLY = tuple(_pub(s)[1:] for s in GUARD_SECRETS)
+PARTY_SECRETS = {"user": _secret("user"), "hp": _secret("hp")}
+REAL_USER, REAL_HP = _pub(PARTY_SECRETS["user"]), _pub(PARTY_SECRETS["hp"])
+REAL_VAULT = ts.vault_script(GUARD_XONLY, REAL_USER, REAL_HP)
+REAL_LEAF = ts.guarded_leaf(GUARD_XONLY, REAL_USER, REAL_HP)
+SIGN = {k: _signer(v) for k, v in PARTY_SECRETS.items()}
+GUARD_SIGN = tuple(_signer(s) for s in GUARD_SECRETS)
+
 def buffered_terms(**kw):
-    base = dict(buffer_sats=6_393, settlement_scripts=SCRIPTS, cet_fee_sats=1_000)
+    base = dict(buffer_sats=6_393, settlement_scripts=SCRIPTS, cet_fee_sats=1_000,
+                user_pubkey=REAL_USER, hp_pubkey=REAL_HP,
+                vault_script=REAL_VAULT, guard_xonly=GUARD_XONLY)
     base.update(kw); return make_terms(**base)
-def buffered_envelope(plan, **kw):
+def buffered_envelope(plan, signed=False, **kw):
     # CET bytes from buffered_coverage: the FORM is locked to the Rust
     # vectors in coverage/tests; what is tested here is the wiring --
-    # terms, amounts, order, and that tampering is refused.
+    # terms, amounts, order, and that tampering is refused.  Unsigned
+    # by default so form attacks fail at the form gate without paying
+    # for 1,204 signatures; the honest path passes signed=True.
     t = plan.terms
     cets = bc.expected_cets(bc.BufferedTerms(t.p0_cents, t.mint_cents,
                                              t.buffer_sats),
@@ -243,7 +291,36 @@ def buffered_envelope(plan, **kw):
                             plan.txid_hex, 0)
     base = dict(cet_txs=tuple((c.outcome_index, c.raw) for c in cets),
                 cet_txids_hex=tuple(sorted({c.txid_hex for c in cets})))
+    if signed:
+        base.update(_signed_parts(plan, cets, base["cet_txs"]))
     base.update(kw); return envelope(plan, **base)
+
+_SIGNED = {}
+def _signed_parts(plan, cets, cet_txs):
+    key = (plan.txid_hex, plan.terms.terms_hash)
+    if key in _SIGNED: return dict(_SIGNED[key])
+    t = plan.terms
+    sighashes = gc.sighashes_for_cets(cet_txs, t.vault_sats,
+                                      t.vault_script, REAL_LEAF)
+    by_txid = {}
+    for c in cets: by_txid.setdefault(c.txid_hex, c.outcome_index)
+    party = ps.PartySignatureBundle(
+        "buffered",
+        ps.party_context_digest("buffered", cet_txs, t.vault_sats,
+                                t.vault_script, REAL_LEAF),
+        tuple(ps.PartyCetSignatures(txid, SIGN["user"](sighashes[i]),
+                                    SIGN["hp"](sighashes[i]))
+              for txid, i in by_txid.items()))
+    raw = fv.expected_initial_refund(t, plan.txid_hex, 0)
+    sighash = gc.tapscript_sighash(raw, [(t.vault_sats, t.vault_script)],
+                                   0, REAL_LEAF)
+    refund = fv.InitialRefund(raw, SIGN["user"](sighash), SIGN["hp"](sighash),
+                              tuple(g(sighash) for g in GUARD_SIGN))
+    parts = {"party_signatures": party, "initial_refund": refund,
+             "refund_txids_hex": (hashlib.sha256(
+                 hashlib.sha256(raw).digest()).digest()[::-1].hex(),)}
+    _SIGNED[key] = parts
+    return dict(parts)
 
 class Buffered(unittest.TestCase):
     def test_terms_gate(self):
@@ -262,6 +339,16 @@ class Buffered(unittest.TestCase):
         self.assertNotEqual(t.terms_hash,
                             buffered_terms(settlement_scripts=other).terms_hash)
         self.assertNotEqual(t.terms_hash, make_terms().terms_hash)
+        # The seven guard keys are committed too, and mandatory.
+        other_guards = (_pub(_secret("guard-8"))[1:],) + GUARD_XONLY[1:]
+        self.assertNotEqual(t.terms_hash,
+                            buffered_terms(guard_xonly=other_guards).terms_hash)
+        with self.assertRaisesRegex(fv.FundingError, "guard"):
+            buffered_terms(guard_xonly=GUARD_XONLY[:6])
+        with self.assertRaisesRegex(fv.FundingError, "guard"):
+            buffered_terms(guard_xonly=GUARD_XONLY[:6] + GUARD_XONLY[:1])
+        with self.assertRaisesRegex(fv.FundingError, "without a buffer"):
+            make_terms(guard_xonly=GUARD_XONLY)
     def test_whole_order_buffered(self):
         plan = make_plan(terms=buffered_terms())
         tx = vf.parse_tx(plan.raw)
@@ -270,13 +357,50 @@ class Buffered(unittest.TestCase):
         self.assertEqual(tx["outputs"][1][0], 500_000 - 1_121 - 6_393)
         self.assertEqual(tx["outputs"][2][0], 400_000 - 1_120)
         s = session(plan)
-        env = buffered_envelope(plan)
+        env = buffered_envelope(plan, signed=True)
         summary = s.verify_bundle(env, sigs(plan))
         self.assertEqual((summary["entries"], summary["cet_outcomes"],
                           summary["distinct_cet_transactions"],
                           summary["cet_transactions"], summary["vault_sats"]),
                          (12_663, 603, 602, 602, 22_228_615))
         self.assertEqual(summary["output_shapes"], {2: 1, 4: 1, 5: 601})
+        # The parties and the initial refund, whole and real: 602
+        # distinct CETs x 2, plus 7 guards + U + HP on the refund.
+        self.assertEqual((summary["party_signatures_verified"],
+                          summary["party_distinct_cet_transactions"],
+                          summary["refund_signatures_verified"],
+                          summary["refunds"]), (1_204, 602, 9, 1))
+        self.assertEqual(summary["party_signatures_digest"],
+                         ps.party_signatures_digest(env.party_signatures).hex())
+        # Refund oracle, not the builder grading itself: amounts are
+        # the Rust buffered.rs peg vector (9_000_000, 11_111_111,
+        # 11_109_871, 5_115, 1_278) at fee+anchor 1,240, read back
+        # from the submitted bytes by the independent parser.
+        rust = (HERE.parent.parent / "satd-vault" / "src" /
+                "buffered.rs").read_text()
+        self.assertIn("(9_000_000, 11_111_111, 11_109_871, 5_115, 1_278, 0)", rust)
+        refund = vf.parse_tx(env.initial_refund.raw)
+        self.assertEqual([v for v, _ in refund["outputs"]],
+                         [11_111_111, 11_109_871, 5_115, 1_278, 240])
+        self.assertEqual([sc for _, sc in refund["outputs"]],
+                         list(SCRIPTS.ordered()) + [bytes.fromhex("51024e73")])
+        self.assertEqual(sum(v for v, _ in refund["outputs"]) + 1_000,
+                         22_228_615)
+        # Slot 0 unlocks last: maturity + 7d + 7 daily updates.
+        self.assertEqual(refund["locktime"],
+                         plan.terms.maturity + 14 * 86_400)
+        self.assertEqual(summary["refund_locktime"], refund["locktime"])
+        self.assertEqual(refund["inputs"], [{"txid": plan.txid_hex, "vout": 0,
+                         "script_sig": b"", "sequence": 0xFFFFFFFE}])
+        # The published digest commits the party set and the refund.
+        one = env.party_signatures.signatures[0]
+        flipped = replace(env.party_signatures, signatures=(
+            replace(one, user_signature=one.user_signature[:63] +
+                    bytes([one.user_signature[63] ^ 1])),)
+            + env.party_signatures.signatures[1:])
+        self.assertNotEqual(env.digest, replace(env, party_signatures=flipped).digest)
+        self.assertNotEqual(env.digest, replace(env, initial_refund=replace(
+            env.initial_refund, user_signature=H("x") + H("y"))).digest)
         s.publish(lambda d, e: {"digest": d})
         out = s.fund(lambda raw: plan.txid_hex)
         self.assertEqual(out["vault_sats"], 22_228_615)
@@ -323,5 +447,113 @@ class Buffered(unittest.TestCase):
     def test_user_inputs_must_cover_the_buffer(self):
         with self.assertRaisesRegex(fv.FundingError, "buffer 6393"):
             make_plan(terms=buffered_terms(), extra_user=1_121 + 6_392)
+
+class PartyAndRefundHook(unittest.TestCase):
+    """Items 2/4 remainder: no buffered funding without U+HP + refund.
+
+    Before this hook the honest buffered envelope below funded with
+    ``party_signatures=None`` and a garbage refund txid (the defect:
+    the leaf needs both parties on every CET, so that vault settles
+    nothing).  Attacks that reach the Schnorr equations mutate the
+    first sorted txid, the verifier's stated order, so they fail fast.
+    """
+    def setUp(self):
+        self.plan = make_plan(terms=buffered_terms())
+        self.env = buffered_envelope(self.plan, signed=True)
+    def refuse(self, env, pattern):
+        s = session(self.plan)
+        with self.assertRaisesRegex(fv.FundingError, pattern):
+            s.verify_bundle(env, sigs(self.plan))
+        self.assertEqual(s.state, "frozen")   # nothing published, nothing funded
+    def test_party_less_and_refund_less_buffered_bundles_refused(self):
+        self.refuse(replace(self.env, party_signatures=None), "party")
+        self.refuse(replace(self.env, initial_refund=None), "refund")
+        # A garbage refund txid beside honest bytes, and a second
+        # refund at funding (updates are live acts, not setup), too.
+        self.refuse(replace(self.env, refund_txids_hex=(H("refund").hex(),)),
+                    "refund txid")
+        self.refuse(replace(self.env, refund_txids_hex=
+                            self.env.refund_txids_hex + (H("more").hex(),)),
+                    "exactly one")
+    def test_party_set_missing_spliced_or_forged(self):
+        party = self.env.party_signatures
+        self.refuse(replace(self.env, party_signatures=replace(
+            party, signatures=party.signatures[1:])), "missing")
+        self.refuse(replace(self.env, party_signatures=replace(
+            party, context_digest=H("another-vault"))), "another CET set")
+        first = min(e.txid_hex for e in party.signatures)
+        forged = tuple(replace(e, user_signature=e.hp_signature)
+                       if e.txid_hex == first else e
+                       for e in party.signatures)
+        self.refuse(replace(self.env, party_signatures=replace(
+            party, signatures=forged)), "user")
+    def test_vault_script_not_the_pinned_leaf_refused(self):
+        # Same terms shape, another guard set committed: the funded
+        # script is not that leaf's output, whatever the CETs say.
+        plan = make_plan(terms=buffered_terms(
+            guard_xonly=(_pub(_secret("guard-8"))[1:],) + GUARD_XONLY[1:]))
+        # Signed for the real leaf; binding it to this plan must fail
+        # at the leaf pin, before any equation is believed.
+        env = replace(buffered_envelope(plan),
+                      party_signatures=self.env.party_signatures,
+                      initial_refund=self.env.initial_refund,
+                      refund_txids_hex=self.env.refund_txids_hex)
+        s = session(plan)
+        with self.assertRaisesRegex(fv.FundingError, "guarded leaf"):
+            s.verify_bundle(env, sigs(plan))
+        self.assertEqual(s.state, "frozen")
+    def test_refund_contents_re_derived_not_txid_trusted(self):
+        raw = self.env.initial_refund.raw
+        cases = []
+        b = bytearray(raw); b[4 + 1 + 41 + 1] ^= 1; cases.append(bytes(b))  # 1 sat
+        b = bytearray(raw)                                                    # earlier
+        b[-4:] = (self.plan.terms.maturity + 7 * 86_400).to_bytes(4, "little")
+        cases.append(bytes(b))
+        b = bytearray(raw); b[-5] ^= 1; cases.append(bytes(b))               # anchor
+        cases.append(raw + b"\x00")                                           # trailing
+        # A CET wearing the refund label (locktime 0, peg split alike).
+        cases.append(dict(self.env.cet_txs)[151])
+        for bad in cases:
+            txid = hashlib.sha256(hashlib.sha256(bad).digest()).digest()[::-1].hex()
+            self.refuse(replace(
+                self.env, refund_txids_hex=(txid,),
+                initial_refund=replace(self.env.initial_refund, raw=bad)),
+                "refund")
+    def test_refund_signatures_whole_and_nonce_disjoint(self):
+        refund = self.env.initial_refund
+        self.refuse(replace(self.env, initial_refund=replace(
+            refund, guard_signatures=refund.guard_signatures[:6])), "seven")
+        bad = bytearray(refund.guard_signatures[3]); bad[63] ^= 1
+        self.refuse(replace(self.env, initial_refund=replace(
+            refund, guard_signatures=refund.guard_signatures[:3]
+            + (bytes(bad),) + refund.guard_signatures[4:])), "guard 4")
+        # The user's refund nonce reused from a CET would publish the
+        # user's secret; refused by name before the equation.
+        cet_sig = self.env.party_signatures.signatures[0].user_signature
+        self.refuse(replace(self.env, initial_refund=replace(
+            refund, user_signature=cet_sig)), "nonce")
+        # A guard's refund nonce taken from its CET adaptor nonce, too.
+        adaptor = self.env.entries[0].guard_signatures[0]  # guard 1, 65 bytes
+        self.refuse(replace(self.env, initial_refund=replace(
+            refund, guard_signatures=(adaptor[1:33] + H("s"),)
+            + refund.guard_signatures[1:])), "nonce")
+    def test_unbuffered_cannot_carry_unchecked_party_or_refund(self):
+        plain = make_plan()
+        for kw in ({"party_signatures": self.env.party_signatures},
+                   {"initial_refund": self.env.initial_refund}):
+            s = session(plain)
+            with self.assertRaisesRegex(fv.FundingError, "txid"):
+                s.verify_bundle(envelope(plain, **kw), sigs(plain))
+            self.assertEqual(s.state, "frozen")
+    def test_refund_schedule_pinned_to_policy_and_rust(self):
+        policy = (HERE.parent.parent / "guard" / "guard_policy.py").read_text()
+        self.assertIn("REFUND_UPDATES = 7", policy)
+        guarded = (HERE.parent.parent / "satd-vault" / "src" /
+                   "guarded.rs").read_text()
+        self.assertIn("maturity + 7 * day + (updates - i) as u64 * day", guarded)
+        self.assertEqual(fv.REFUND_UPDATES, 7)
+        self.assertEqual(fv.initial_refund_locktime(self.plan.terms),
+                         self.plan.terms.maturity + 14 * 86_400)
+
 
 if __name__ == "__main__": unittest.main()
