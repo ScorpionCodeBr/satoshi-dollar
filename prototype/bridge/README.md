@@ -288,6 +288,28 @@ at the next birth rather than the instant it happens, the raw
 ledger's attested door, and pre-change stores refused by fingerprint
 rather than migrated (no live system exists).
 
+The exits gained the birth wall clock on 2026-12-18
+(`EXIT_CLOCK_DECISION.md`, `tests/test_exit_clock.py`). Measured
+before: with the operator's clock thirty days past the tip and the
+escrow spent in withheld blocks, a burn destroyed 10,000 cents for a
+99,900-satoshi instruction against coins that were not there, an
+exit lock locked 10,000 cents with no cancel behind that spent
+escrow, and a compelled redeem pooled 500,500 phantom satoshis --
+the clock was never read, and a clock returning the string "live"
+paid whole. Every exit rests on an absence a stale tip cannot prove,
+so the one `_canonical` choke point now checks the adopted tip
+against the pinned operator clock, the birth constants themselves,
+7,200 seconds either way: escrow, burn, exit lock, forced exit,
+compelled redeem and roster rotation alike. The no-trap asymmetry
+survives because freshness binds the tip, never the evidence, and no
+exit expires -- an old settlement still books under a current tip,
+the forced-exit window is a minimum with no maximum, and a refusal
+consumes no sequence, nonce, nullifier or balance. The one
+indefinite pause is an L1 with no block for two hours, on which the
+escrow coins could not move anyway. Named residues: mempool absence
+on exits, clock and node wrong together, the un-wired Phase 1 and
+raw engine doors, censorship unchanged.
+
 ## Run
 
 ```
@@ -318,8 +340,11 @@ implementation.
 - **Deep reorgs are Bitcoin's limit.** A reorganisation deeper than
   6 confirmations can un-back a mint. The nullifier still prevents a
   second mint; nothing here pretends finality is absolute.
-- **Live-vault forced settlement is not demonstrated.** Exits pay
-  from funded escrow; an exit with no escrow behind it stays a claim.
+- **Live-vault compulsion is verification, not force.** A compelled
+  redeem verifies an exactly re-derived settlement already on the
+  emulated L1; it cannot make guards sign or broadcast one, which in
+  the real design is the pre-signed CET's work, and tag scripts are
+  not Bitcoin Script.
 - **The verifier is a full node** of both emulated chains.
   Light-client verification depends on the real L2's proofs.
 - **Mint and roll are wired; the rest is not.** `engine_wiring.py`

@@ -144,6 +144,28 @@ it.  Only escrow booking prices anything, with evidence that was
 fresh when L1 settled, because a real settlement could not have
 happened without that attestation either.
 
+One gate does bind every exit, and it is not a stop
+(``EXIT_CLOCK_DECISION.md``, 2026-12-18): the canonical tip must be
+live against the operator's pinned clock, the birth policy's 7,200
+seconds either way, checked at the single ``_canonical`` choke
+point so escrow, burn, exit lock, forced exit, compelled redeem
+and roster rotation all pass it.  Every exit rests on an absence
+read from the known chain -- escrow still unspent above all -- and
+a stale tip proves no absence: measured before the gate, thirty
+days past the tip with the escrow spent in withheld blocks, a burn
+destroyed 10,000 cents for a 99,900-satoshi instruction against
+coins that were not there and an exit lock locked 10,000 cents,
+with no cancel, behind that same spent escrow.  The asymmetry
+above survives because no exit here expires: a settlement stays
+bookable however old it is (only the tip must be current), the
+forced-exit window is a minimum with no maximum, and a refusal
+consumes no sequence, nonce, nullifier or balance, so freshness
+delays a record until the node syncs and can never forfeit one.
+Crystallised rights are not re-priced or re-proved; only the
+absence the record is about to rely on must be current.  The one
+state paused indefinitely is an L1 with no block for two hours,
+on which the escrow coins could not move anyway.
+
 A refused record consumes no sequence number, no nonce and no
 nullifier, and moves no balance: canonical-chain adoption happens
 first, as a node would, and everything after it is all-or-nothing
@@ -208,6 +230,21 @@ Limits, kept declared
   loss pool and the sats pool are two views of one shortfall and
   are never both deducted from one payout: cents book the loss,
   satoshis pay what is there.
+- **The clock is the operator's, the timestamps the miners'.**
+  The wall-clock gate catches a node behind, eclipsed or replayed
+  at, and a clock that is broken or a claim; it cannot catch an
+  operator whose clock and node are wrong together, and header
+  times here are miner-claimed with no median-time-past rule, so a
+  miner who timestamps fresh blocks old can pause exits until an
+  honest header lands -- delay, never forfeiture, and the same
+  boundary births already state.  A mempool spend of the escrow is
+  also invisible to exits (births take a snapshot; exits read
+  confirmed absence only), so a payout instruction can still race
+  an unconfirmed guard spend inside the freshness window; custody
+  was already the guard threshold's, and that race is named, not
+  solved.  The Phase 1 ``Bridge`` in ``bridge.py`` has no clock at
+  all -- its mint, escrow and payouts are the un-wired door, kept
+  empty by the wired path and named with the raw engine door.
 - Emulation is not a rollup and not Bitcoin: eight-bit proof of
   work, tag scripts, unsigned inputs, miner-claimed timestamps, no
   data availability, no validity or fraud proof, no sequencer, no
@@ -527,6 +564,7 @@ class WiredExitsEngine(WiredBridgeEngine):
 
     def __init__(self, **kwargs):
         self._exits = _empty_exits()
+        self._live_tip_facts = None
         super().__init__(**kwargs)
 
     # -- views ------------------------------------------------------------
@@ -656,10 +694,84 @@ class WiredExitsEngine(WiredBridgeEngine):
     def _canonical(self, l1_blocks):
         # The bridge is the L1 node; same-package private, on purpose,
         # so exits and births can never follow different chains.
+        # Adoption first, as a node would -- a heavier chain is kept
+        # even when the record riding it is refused below -- then the
+        # wall-clock gate, here and nowhere else, so every record
+        # this class or a subclass applies (escrow, burn, exit lock,
+        # forced exit, compelled redeem, roster rotation) acts only
+        # on a tip the operator's clock calls live.  One choke point
+        # a future exit cannot forget to call.
         try:
-            return self._bridge._canonical_l1(l1_blocks)
+            blocks = self._bridge._canonical_l1(l1_blocks)
         except (BridgeError, ChainError) as exc:
             raise WiringRefused(f"L1 chain refused: {exc}") from exc
+        self._live_tip_facts = self._check_live_tip(blocks)
+        return blocks
+
+    def _check_live_tip(self, blocks):
+        """The tip is live against the operator's clock, or nothing.
+
+        EXIT_CLOCK_DECISION.md carries the measurement and the
+        trade-off; the short form: every exit rests on an ABSENCE
+        read from the known chain -- escrow still unspent, a lock
+        still the vault's to settle -- and a stale tip proves no
+        absence at all, because the spend that empties the escrow
+        sits in exactly the blocks the operator has not seen.
+        Before this gate, with the clock 30 days past the tip and
+        the escrow already spent in withheld blocks, a burn
+        destroyed 10,000 cents for a 99,900-satoshi instruction
+        against coins that were not there, an exit lock locked
+        10,000 cents with no cancel behind a spent escrow, and a
+        compelled redeem paid 499,500 satoshis and pooled 500,500
+        phantom ones.  The clock was never even read: a clock
+        returning the string "live" paid out whole.
+
+        Same published policy as births, from the same constants
+        (``engine_wiring.MAX_TIP_AGE_SECONDS`` and its future twin,
+        7,200 seconds each), same pinned operator clock, wall clock
+        by default.  What makes the gate safe on the exit side --
+        where a stop must never trap money -- is that no exit here
+        expires: a settlement already on L1 stays bookable, a
+        locked exit's window is a minimum with no maximum, a claim
+        keeps its nonce, and a refusal consumes no sequence, no
+        nonce, no nullifier and no balance.  Freshness can only
+        delay a record until the operator's node and clock agree
+        with the chain again; it cannot forfeit one.  The one state
+        it pauses indefinitely is an L1 that has produced no block
+        for two hours, and on a halted L1 the escrow coins a payout
+        instructs cannot move either.  Crystallised rights are
+        therefore never re-priced or re-proved here -- only the
+        absence each record is about to rely on must be current.
+        """
+        observed_at = self._clock()
+        if not _is_int(observed_at) or observed_at < 1:
+            raise WiringRefused(
+                "the operator clock did not return an integer time; "
+                "a record with no trustworthy now is refused whole, "
+                "and nothing it carried is consumed")
+        tip = blocks[-1]["header"]
+        age = observed_at - tip["timestamp"]
+        if age > engine_wiring.MAX_TIP_AGE_SECONDS:
+            raise WiringRefused(
+                f"verified tip is {age} seconds old against the "
+                f"operator's clock, past the "
+                f"{engine_wiring.MAX_TIP_AGE_SECONDS}-second policy: "
+                "an unspent escrow on a stale chain is an absence "
+                "nobody has checked, and no SATD burns, locks or "
+                "books against it; the claim, nonce and sequence "
+                "stay exactly as they were for a synced node")
+        if -age > engine_wiring.MAX_TIP_FUTURE_SECONDS:
+            raise WiringRefused(
+                f"verified tip claims to be {-age} seconds in the "
+                "future, past the consensus slack the policy allows; "
+                "a clock that far off exits nothing")
+        return {"observed_at": observed_at,
+                "tip_height": tip["height"],
+                "tip_timestamp": tip["timestamp"],
+                "tip_age_seconds": age,
+                "label": "tip live against the operator clock in "
+                         "labelled emulation; operator clock and "
+                         "node, no mainnet, no real funds"}
 
     def _escrow_still_there(self, l1_blocks):
         utxos = L1Chain.utxo_set(l1_blocks)
@@ -916,7 +1028,8 @@ class WiredExitsEngine(WiredBridgeEngine):
                      "breaker_active": breaker["active"],
                      "breaker_reference_price_cents_per_btc":
                          breaker["reference_price_cents_per_btc"],
-                     "l1_height": height}
+                     "l1_height": height,
+                     "live_tip": self._live_tip_facts}
             exits["log"].append(entry)
             return {**entry, "engine": booked, "breaker": breaker,
                     "oracle_ids": list(price.oracle_ids),
@@ -965,12 +1078,14 @@ class WiredExitsEngine(WiredBridgeEngine):
             for p in payouts:
                 self._exits["nonces"][p["account"]] = p["nonce"] + 1
             self._exits["log"].append(
-                {"seq": record["seq"], "kind": "burn", "payouts": payouts})
+                {"seq": record["seq"], "kind": "burn", "payouts": payouts,
+                 "live_tip": self._live_tip_facts})
             return {"kind": "burn", "seq": record["seq"],
                     "payouts": payouts,
                     "pool_sats_remaining": self._exits["pool_sats"],
                     "pool_claim_cents_remaining":
                         self._exits["pool_claim_cents"],
+                    "live_tip": self._live_tip_facts,
                     "emulation": "verified instructions in labelled "
                                  "emulation; custody still the guards"}
         return self._atomic(apply)
@@ -1015,10 +1130,12 @@ class WiredExitsEngine(WiredBridgeEngine):
                 {"seq": record["seq"], "kind": "exit_lock",
                  "lock_id": lock_id, "account": record["account"],
                  "nonce": record["nonce"], "cents": record["cents"],
-                 "nullifier": nullifier})
+                 "nullifier": nullifier,
+                 "live_tip": self._live_tip_facts})
             return {"kind": "exit_lock", "seq": record["seq"],
                     "lock_id": lock_id, "cents": record["cents"],
-                    "window_blocks": FORCED_EXIT_WINDOW_BLOCKS}
+                    "window_blocks": FORCED_EXIT_WINDOW_BLOCKS,
+                    "live_tip": self._live_tip_facts}
         return self._atomic(apply)
 
     def execute_forced_exit(self, record, l1_blocks, anchor_proof,
@@ -1073,10 +1190,12 @@ class WiredExitsEngine(WiredBridgeEngine):
             self._exits["log"].append(
                 {"seq": record["seq"], "kind": "forced_exit",
                  "lock_id": record["lock_id"], "payouts": payouts,
-                 "request_height": request_height, "waited_blocks": waited})
+                 "request_height": request_height, "waited_blocks": waited,
+                 "live_tip": self._live_tip_facts})
             return {"kind": "forced_exit", "seq": record["seq"],
                     "lock_id": record["lock_id"], "payout": payouts[0],
                     "waited_blocks": waited,
+                    "live_tip": self._live_tip_facts,
                     "emulation": "verified instruction in labelled "
                                  "emulation; custody still the guards"}
         return self._atomic(apply)
@@ -1279,7 +1398,8 @@ class WiredExitsEngine(WiredBridgeEngine):
             self._exits["nonces"][claim["account"]] = claim["nonce"] + 1
             entry = {"seq": record["seq"], "kind": "live_redeem",
                      "shortfall_cents": shortfall,
-                     "settlements": booked, "payouts": payouts}
+                     "settlements": booked, "payouts": payouts,
+                     "live_tip": self._live_tip_facts}
             self._exits["log"].append(entry)
             return {**entry,
                     "pool_sats_remaining": self._exits["pool_sats"],
