@@ -96,16 +96,17 @@ carrying a verified proposal from every pinned oracle is one no
 coordinator omission can have shopped, and an incomplete set names
 exactly who is missing.  When to stop waiting for the missing --
 the liveness policy against a silent oracle -- is not decided
-here; this module makes the choice visible instead of silent, and
-accepting an incomplete set remains possible and is the caller's
-recorded decision.
+here; this module makes the choice visible instead of silent.
+The node caller decided it (``round0_node.py``): only a complete
+set is judged and burned from gossip, an incomplete one burns
+nothing and the coordinator path proceeds exactly as before.
 
-Honest limits.  Labelled local emulation: in-memory authenticated
-channels in the tests, no sockets for gossip yet (the socket layer
-drives coordinator phases; wiring gossip endpoints into
-``round0_node.py``'s pinned configuration is the named next slice),
-no NAT, DNS, wide-area latency or independent machines, and the
-budget numbers are policy.  The store is in-memory per session: a
+Honest limits.  Labelled local emulation: this module is the
+protocol over authenticated channels; ``round0_gossip_socket.py``
+drives it over real loopback TCP and ``round0_node.py`` version 2
+wires it into the pinned node configuration, with the limits named
+there -- no NAT, DNS, wide-area latency or independent machines,
+and the budget numbers are policy.  The store is in-memory per session: a
 restarted node re-converges by inventory and its own proposal and
 acceptance survive in the burn store, but evidence only it had
 seen is gone until a peer re-sends it.  Gossip cannot make a
@@ -318,8 +319,15 @@ class GossipNode:
             channel.close()
             raise GossipError(f"oracle {peer} already has a live channel")
         self._channels[peer] = channel
-        self._budgets[peer] = {"frames": 0, "malformed": 0,
-                               "invalid_records": 0, "stored": 0}
+        # Budgets are per peer per session, never per connection:
+        # measured before the socket driver existed, a peer that had
+        # spent 6 frames reconnected to counters of 0, so disconnect
+        # and re-handshake would have made every flood budget
+        # infinite.  A peer that already exhausted one is dropped
+        # again by its first frame on the new channel.
+        self._budgets.setdefault(
+            peer, {"frames": 0, "malformed": 0,
+                   "invalid_records": 0, "stored": 0})
         return channel
 
     def begin_handshake(self, peer_id, **kw):
@@ -366,6 +374,14 @@ class GossipNode:
 
     def _add(self, kind, record):
         """``stored`` / ``duplicate`` / ``invalid`` / ``capped``."""
+        if isinstance(record, dict) and any(
+                record == held for held in self._records(kind)):
+            # Byte-identical to a record already verified into the
+            # store: re-verifying it is the expensive part of
+            # anti-entropy (pure-Python signatures, records frames
+            # crossing in flight) and can only reach the same
+            # verdict.  Anything one byte different verifies in full.
+            return "duplicate"
         if not self._verify(kind, record):
             return "invalid"
         records = self._store[kind].setdefault(record["oracle_id"], [])
