@@ -177,10 +177,37 @@ price of no admin key, with any recovery rule still the author's
 decision. Seven fresh keys prove seven keys, not seven independent
 organisations, and shard rosters do not rotate here.
 
+The combined stress tier followed (2026-12-18,
+`tests/test_engine_stress.py`): the failures the other suites prove
+one at a time, run as one crisis and one bank run, the books checked
+after every step against an oracle kept in the test from what went
+in and what was paid out — pool satoshis, claim cents and supply
+exact, one nullifier per payout, every share within one satoshi of
+the exact rational share. Breaker, a halved price booked at 80% of
+par (20,000 cents of real loss), a forced-exit reservation, a
+concurrent run at the unreserved remainder, a refusal barrage that
+moves nothing at all, set failure under the breaker, exits inside
+the 1,008-block rotation window, the lock taken under the dead set
+paid under its successor, FIFO compulsion still crashed, a successor
+birth, a restart replaying none of it: 3,600,000 satoshis in,
+2,380,122 paid in five payouts, 1,219,878 left against 62,361 claim
+cents. The bank run pays the same four claims in two orders and
+groupings against an impaired, theft-halted pool and the totals are
+identical to the satoshi (2,049,047), the rate left behind never
+falling; drained to exhaustion, the residual is exactly the pooled
+fee claims (5,239 satoshis, 403 cents) and one cent more refuses.
+No defect was found; that is the result, not a proof none exists,
+and two scenarios are not a search.
+
 What that does not close: the raw engine and the Phase 1 bridge keep
 their undeclared, attested regimes and are not covered paths;
 a set that cannot sign cannot rotate (above);
-the stress window and tier are not wired; shard
+the stress window and tier are not wired — structurally, not for
+effort: a record carries no tier field and no evidence of the
+breaker state at funding or settlement time, so no verifier can yet
+tell a crash roll that owed 6-of-7 and 900 seconds from a calm one
+that owed 5-of-7 without trusting the presenter's clock, and
+breaker-at-time evidence in the record has to come first; shard
 bonds are pinned genesis numbers, not verified tribunal locks, and a
 judge consent proves liability was accepted, not that a bond is
 seizable anywhere; a sequence number in a Python object is not chain
