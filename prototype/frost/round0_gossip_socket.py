@@ -85,8 +85,11 @@ TCP on one machine is not a live oracle network -- no NAT, no DNS,
 no wide-area latency, loss or independent machines or clocks, and
 the window, quiet and cap numbers are policy, not measurements of
 any deployment.  Static configured addresses only; how operators
-agree on them is deployment work nothing here answers.  The store
-stays in-memory per session, a partition that never heals inside
+agree on them is deployment work nothing here answers.  A
+``persist`` callback makes each verified change durable before
+quiet counts it and a failure ends the window, but a driver built
+without one keeps its evidence in memory only, and a crash still
+loses the frame in flight.  A partition that never heals inside
 the window still costs completeness, and gossip still cannot relay
 evidence *into* a coordinator (its own-channel rule stands): a
 coordinator that omits a proposal every oracle holds gets refusals,
@@ -161,7 +164,13 @@ class SocketGossipNode:
 
     def __init__(self, node, listen_address, policy=rs.SocketPolicy(),
                  *, interval=0.25, quiet=2.0, judge=None,
-                 acceptance_target=None):
+                 acceptance_target=None, persist=None):
+        if persist is not None and not callable(persist):
+            raise GossipSocketError(
+                "persist must be a callable taking the store, or "
+                "None for a window whose evidence dies with it")
+        self._persist = persist
+        self._persist_error = None
         if (judge is None) != (acceptance_target is None) \
                 or judge is not None and not (callable(judge)
                                               and callable(
@@ -218,7 +227,31 @@ class SocketGossipNode:
         inventory = tuple(self.node.inventory())
         if inventory != self._snapshot:
             self._snapshot = inventory
+            if self._persist is not None \
+                    and self._persist_error is None:
+                # Durable before quiet starts counting, under the
+                # lock, so the store persisted is the store that
+                # changed: a crash mid-window loses at most the
+                # frame in flight, never the evidence already
+                # verified.  A failure is kept, not swallowed in a
+                # reader thread -- the run loop ends the window with
+                # it, because gossiping on in the belief that
+                # evidence is durable is the silent version of the
+                # hole this closes.
+                try:
+                    self._persist(self.node)
+                except Exception as exc:    # noqa: BLE001 - re-raised
+                    self._persist_error = exc
             self._last_change = time.monotonic()
+
+    def _require_persisted(self):
+        if self._persist_error is not None:
+            raise GossipSocketError(
+                "verified gossip evidence could not be made durable "
+                f"({type(self._persist_error).__name__}: "
+                f"{self._persist_error}); the window ends here rather "
+                "than gossip on in the belief that it was kept") \
+                from self._persist_error
 
     def _drop(self, peer_id, why, *, ban=False):
         entry = self._conns.pop(peer_id, None)
@@ -457,6 +490,7 @@ class SocketGossipNode:
             while True:
                 with self._lock:
                     self._note_change()
+                    self._require_persisted()
                     quiet = time.monotonic() - self._last_change \
                         >= self._quiet
                     if self._judge is not None and not self._judged \
@@ -500,6 +534,7 @@ class SocketGossipNode:
                                 continue
                             self._send(peer, [frame])
                             self._inventories += 1
+                    self._require_persisted()
                 if settled or time.monotonic() >= deadline:
                     break
                 self._stop.wait(min(self._interval,

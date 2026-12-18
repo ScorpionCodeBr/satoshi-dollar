@@ -112,6 +112,7 @@ import bip340  # noqa: E402
 __all__ = [
     "ConsensusError",
     "ConsensusRefusal",
+    "MAX_PROPOSAL_BYTES",
     "EquivocationProof",
     "ConsensusResult",
     "COHERENCE_BAND_BPS",
@@ -134,6 +135,16 @@ __all__ = [
 #: Default coherence band: selected proposals must span at most this
 #: many basis points of their lower median.  Policy, not measurement.
 COHERENCE_BAND_BPS = 10
+
+#: Canonical bytes one proposal may occupy, anywhere.  ``sources``
+#: was the one unbounded field: a signed record could be as large
+#: as the wire that carried it and then sit in a durable evidence
+#: store forever.  An honest proposal measured 472 canonical bytes
+#: (2026-12-18), so this is generous headroom, stated as policy --
+#: and it is checked here, in the one verifier, so gossip ingest,
+#: judging and disk restore can never disagree about which records
+#: exist.
+MAX_PROPOSAL_BYTES = 4096
 
 _PROPOSAL_FIELDS = frozenset({
     "version", "kind", "session_id", "oracle_id", "price_usd_cents",
@@ -383,6 +394,8 @@ def verify_proposal(proposal, *, session_id, twap_start, twap_end,
             or sources != sorted(set(sources)) \
             or not all(isinstance(s, str) and s for s in sources):
         return False
+    if len(_canonical(proposal)) > MAX_PROPOSAL_BYTES:
+        return False          # storage wearing a signature
     return _signature_ok(proposal, identity_pubkeys[oracle_id])
 
 

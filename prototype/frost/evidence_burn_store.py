@@ -72,7 +72,8 @@ _V1_NAMESPACES = _NAMESPACES[:3]
 _ROUND0_IMMUTABLE = ("proposal", "judged_proposals", "acceptance",
                      "unsigned")
 _ROUND0_FIELDS = frozenset(_ROUND0_IMMUTABLE) | {
-    "epoch", "selected", "participant_minted", "peer_acceptances"}
+    "epoch", "selected", "participant_minted", "peer_acceptances",
+    "peer_proposals"}
 
 
 class BurnStoreError(ValueError):
@@ -297,6 +298,29 @@ class EvidenceBurnStore:
                 if new is None or old is None or not old <= new:
                     raise BurnRefusal(
                         "peer acceptances shrink or are malformed; "
+                        "learned evidence is not un-learned")
+            if "peer_proposals" in fields:
+                # The same monotonicity for proposals, by unsigned
+                # claim: an equivocation proof only this node had
+                # seen is exactly the record a shrinking save would
+                # quietly lose.  Re-signatures may converge to a
+                # smaller signature; claims may not disappear.
+                def proposal_claims(records):
+                    if not isinstance(records, list) or not all(
+                            isinstance(r, dict) for r in records):
+                        return None
+                    try:
+                        return {_canonical(
+                            {k: v for k, v in r.items()
+                             if k != "signature"})
+                            for r in records}
+                    except (TypeError, ValueError):
+                        return None
+                new = proposal_claims(fields["peer_proposals"])
+                old = proposal_claims(state.get("peer_proposals", []))
+                if new is None or old is None or not old <= new:
+                    raise BurnRefusal(
+                        "peer proposals shrink or are malformed; "
                         "learned evidence is not un-learned")
             if state.get("participant_minted"):
                 if "selected" in fields \
