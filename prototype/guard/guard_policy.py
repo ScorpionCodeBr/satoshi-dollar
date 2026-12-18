@@ -394,9 +394,21 @@ def bundle_digest(vault_id, entries):
 # every vault are markers keyed by hash, never scans: a bundle's
 # unbound content digest, a funding outpoint, and a burn nullifier
 # each name the one vault that holds them.  Replay is the decision
-# file itself.  Refusals are append-only segments no act reads back,
-# so refusal volume can no longer price or stop signing; there is
-# still no refusal rate limit and no compaction, named in SPEED.md.
+# file itself.  Refusals were one segment file per refusing act,
+# which no act read back -- volume could not price an act, but disk
+# and inodes grew without a ceiling (measured: 340 bytes and one
+# file per refusal, forever), so a flood's endgame was a full disk
+# stopping every guard.  They are now one bounded ledger (below):
+# exact counts and a digest chain per act/reason, the first and last
+# few refusals of each kept verbatim, a declared ceiling on keys,
+# entries and detail -- a flood changes counters, never the size of
+# the store, and can evict no decision, claim or other reason's
+# evidence, because those live in their own files and buckets.
+# ``compact()`` absorbs legacy segments and crash temporaries,
+# crash-safe; decisions, vaults and markers are not compactable
+# (replay and claims are forever, and no superseded copy of any of
+# them exists -- one file per digest, overwritten vaults, a journal
+# deleted per act), so compaction audits them and touches none.
 #
 # Atomicity the single file gave for free is kept with a write-ahead
 # journal: one checksummed journal carrying the whole act is fsynced
@@ -407,10 +419,16 @@ def bundle_digest(vault_id, entries):
 # ids, so a caller-stated vault id is never a path.  Corruption is
 # contained and named: a truncated or edited vault file refuses
 # that vault's acts with a GuardError and no other vault's.  What
-# per-file checksums cannot see is deletion or rollback of a whole
-# file by whoever holds the disk -- the same named limit the single
-# file had (a rolled-back valid file), now per file; an external
-# monotonic witness is what would close it, not this emulation.
+# per-file checksums cannot see is rollback of a whole file by
+# whoever holds the disk.  The v3 manifest now pins the file counts
+# and a digest chain over acts, so deletion, planting and a
+# rolled-back manifest beside newer files are named at audit
+# (snapshot/compact) instead of invisible; what stays open, named
+# in SPEED.md, is a same-count rollback of one file between audits
+# and rollback of manifest and store together -- per-file pins
+# would price every act by the whole store or need a sharded tree
+# of their own, and the whole-store case needs an external
+# monotonic witness, not this emulation.
 _MAX_ID_CHARS = 256
 #: A journal carries at most one act: two vault records at the
 #: per-file ceiling, its decisions, refusals and markers.
@@ -467,6 +485,138 @@ def _record_indexes(vault_id, record):
             raise GuardError("malformed burn nullifiers in vault record")
         indexes.extend(("nullifier", n, vault_id) for n in nullifiers)
     return indexes
+
+
+# -- the bounded refusal ledger ---------------------------------------
+# A refusal is audit, not security state: no act reads one back to
+# decide anything, and the burn-first property that matters is the
+# decision's.  So refusals get a declared ceiling instead of
+# forever.  Per (act, reason) bucket: the exact count, first and
+# last time, a digest chain over every refusal of the bucket
+# (retained or not, so the sequence is pinned even where the text
+# is not kept), and the first four and last four refusals verbatim
+# -- a flood of one reason cannot evict another reason's evidence,
+# and the first occurrences, which are the ones an auditor asks
+# about, are never the ones dropped.  Keys are capped too (the
+# policy reaches well under the cap; the store does not trust that),
+# past which one overflow bucket counts the rest.  Worst case by
+# construction: 257 buckets x 8 entries of capped detail, one file.
+MAX_REFUSAL_KEYS = 256
+REFUSAL_EXACT_PER_KEY = 8
+MAX_REFUSAL_DETAIL_CHARS = 512
+
+
+def _refusal_entry(raw):
+    """One refusal in the ledger's shape, whatever the caller made."""
+    raw = raw if isinstance(raw, dict) else {}
+    def name(value):
+        return value if isinstance(value, str) and 1 <= len(value) <= 64 \
+            else "<malformed>"
+    detail = raw.get("detail")
+    if not isinstance(detail, str):
+        detail = "<non-text detail>"
+    elif len(detail) > MAX_REFUSAL_DETAIL_CHARS:
+        detail = (detail[:256] + f"\u2026[{len(detail)} chars sha256="
+                  + hashlib.sha256(detail.encode()).hexdigest() + "]")
+    at = raw.get("at")
+    return {"act": name(raw.get("act")), "at": at if _is_int(at) else None,
+            "reason": name(raw.get("reason")), "detail": detail}
+
+
+def _ledger_new(guard_id, absorbed_through=0):
+    return {"format": "satd-guard-refusal-ledger", "version": 1,
+            "guard_id": guard_id, "absorbed_through": absorbed_through,
+            "total": 0, "buckets": {}, "overflow": None}
+
+
+def _ledger_add(ledger, raw):
+    entry = _refusal_entry(raw)
+    key = entry["act"] + "\x00" + entry["reason"]
+    bucket = ledger["buckets"].get(key)
+    if bucket is None and len(ledger["buckets"]) < MAX_REFUSAL_KEYS:
+        bucket = ledger["buckets"][key] = {
+            "act": entry["act"], "reason": entry["reason"], "count": 0,
+            "first_at": entry["at"], "last_at": entry["at"],
+            "chain": "0" * 64, "exact": []}
+    if bucket is None:
+        bucket = ledger["overflow"] or {
+            "act": None, "reason": None, "count": 0,
+            "first_at": entry["at"], "last_at": entry["at"],
+            "chain": "0" * 64, "exact": []}
+        ledger["overflow"] = bucket
+    seq = ledger["total"]
+    bucket["chain"] = hashlib.sha256(
+        b"SATD-GUARD-REFUSAL-CHAIN-v1\x00" + bucket["chain"].encode()
+        + _canonical({"seq": seq, **entry})).hexdigest()
+    bucket["count"] += 1
+    bucket["last_at"] = entry["at"]
+    exact = bucket["exact"] + [{"seq": seq, **entry}]
+    if len(exact) > REFUSAL_EXACT_PER_KEY:
+        half = REFUSAL_EXACT_PER_KEY // 2
+        exact = exact[:half] + exact[-half:]
+    bucket["exact"] = exact
+    ledger["total"] = seq + 1
+
+
+def _ledger_exact(ledger):
+    kept = [e for b in list(ledger["buckets"].values())
+            + ([ledger["overflow"]] if ledger["overflow"] else [])
+            for e in b["exact"]]
+    return [{k: e[k] for k in ("act", "at", "reason", "detail")}
+            for e in sorted(kept, key=lambda e: e["seq"])]
+
+
+def _ledger_summary(ledger):
+    def view(bucket):
+        return None if bucket is None else {
+            **{k: bucket[k] for k in ("act", "reason", "count",
+                                      "first_at", "last_at", "chain")},
+            "exact_retained": len(bucket["exact"])}
+    return {"total": ledger["total"],
+            "buckets": [view(ledger["buckets"][k])
+                        for k in sorted(ledger["buckets"])],
+            "overflow": view(ledger["overflow"]),
+            "ceilings": {"keys": MAX_REFUSAL_KEYS,
+                         "exact_per_key": REFUSAL_EXACT_PER_KEY,
+                         "detail_chars": MAX_REFUSAL_DETAIL_CHARS}}
+
+
+def _validate_ledger(ledger):
+    """The ledger's own shape, or a named refusal; checksum is not shape."""
+    def bad():
+        raise GuardError("malformed guard refusal ledger")
+    if not _is_int(ledger["total"]) or ledger["total"] < 0 \
+            or not _is_int(ledger["absorbed_through"]) \
+            or ledger["absorbed_through"] < 0 \
+            or not isinstance(ledger["buckets"], dict) \
+            or len(ledger["buckets"]) > MAX_REFUSAL_KEYS:
+        bad()
+    buckets = list(ledger["buckets"].values()) + \
+        ([ledger["overflow"]] if ledger["overflow"] is not None else [])
+    counted = 0
+    for bucket in buckets:
+        if not isinstance(bucket, dict) or set(bucket) != {
+                "act", "reason", "count", "first_at", "last_at",
+                "chain", "exact"} \
+                or not _is_int(bucket["count"]) or bucket["count"] < 1 \
+                or not isinstance(bucket["chain"], str) \
+                or len(bucket["chain"]) != 64 \
+                or not isinstance(bucket["exact"], list) \
+                or len(bucket["exact"]) > REFUSAL_EXACT_PER_KEY \
+                or not all(isinstance(e, dict) and set(e) == {
+                    "seq", "act", "at", "reason", "detail"}
+                    and _is_int(e["seq"]) and e["seq"] >= 0
+                    and all(isinstance(e[k], str) and len(e[k]) <= 64
+                            for k in ("act", "reason"))
+                    and (e["at"] is None or _is_int(e["at"]))
+                    and isinstance(e["detail"], str)
+                    and len(e["detail"]) <= MAX_REFUSAL_DETAIL_CHARS + 90
+                    for e in bucket["exact"]):
+            bad()
+        counted += bucket["count"]
+    if counted != ledger["total"]:
+        bad()
+    return ledger
 
 
 class _LazyVaults:
@@ -543,7 +693,7 @@ class _LazyDecisions:
 
 
 class _NewRefusals:
-    """Refusals of this act only; past segments are never read back."""
+    """Refusals of this act only; the ledger is read at commit, if any."""
 
     def __init__(self):
         self.new = []
@@ -595,7 +745,9 @@ class _State:
                         f"guard store {self._store} exists with no "
                         "manifest; refusing to guess whose memory it is")
                 self._make_dirs(self._store)
-                self._write_manifest(0)
+                self._write_manifest(0, self._genesis_head(),
+                                     {"vaults": 0, "decisions": 0,
+                                      "index": 0})
             self._open()
 
     # -- files ----------------------------------------------------------
@@ -697,23 +849,59 @@ class _State:
         return body
 
     # -- manifest, journal, migration ------------------------------------
-    def _write_manifest(self, generation):
+    def _genesis_head(self):
+        return hashlib.sha256(
+            f"SATD-GUARD-HEAD-v1\x00{self._guard_id}\x00genesis"
+            .encode()).hexdigest()
+
+    @staticmethod
+    def _valid_counts(counts):
+        return isinstance(counts, dict) and set(counts) == {
+            "vaults", "decisions", "index"} and all(
+            _is_int(n) and n >= 0 for n in counts.values())
+
+    def _counts_on_disk(self, root=None):
+        root = root or self._store
+        return {sub: len([n for n in os.listdir(root / sub)
+                          if n.endswith(".json") and not n.startswith(".")])
+                for sub in ("vaults", "decisions", "index")}
+
+    def _write_manifest(self, generation, head, counts):
         self._write_file(self._path, self._blob(
-            {"format": self._FORMAT, "version": 2,
-             "guard_id": self._guard_id, "generation": generation}))
+            {"format": self._FORMAT, "version": 3,
+             "guard_id": self._guard_id, "generation": generation,
+             "head": head, "counts": counts}))
         self._fsync_dir(self._path.parent)
 
     def _open(self):
-        """Manifest generation, journal re-applied, v1 migrated."""
+        """(generation, head, counts); journal re-applied, v1/v2 upgraded.
+
+        A v2 manifest (per-vault, before counts and the act chain)
+        upgrades trust-on-first-use, named: its counts are what is on
+        disk at that open, because nothing earlier pinned them, and
+        its head hashes that fact -- every later act is chained and
+        counted, so the window is the upgrade, not the future.
+        """
         body = self._read_file(self._path, "guard state")
         if body is None:
             raise GuardError("guard state manifest is gone")
         if body.get("version") == 1:
             self._migrate(body)
             body = self._read_file(self._path, "guard state")
-        self._envelope(body, "guard state",
-                       {"format", "version", "guard_id", "generation"},
-                       format=self._FORMAT, version=2)
+        if body.get("version") == 2:
+            self._envelope(body, "guard state",
+                           {"format", "version", "guard_id", "generation"},
+                           format=self._FORMAT, version=2)
+            head = counts = None
+        else:
+            self._envelope(body, "guard state",
+                           {"format", "version", "guard_id", "generation",
+                            "head", "counts"},
+                           format=self._FORMAT, version=3)
+            head, counts = body["head"], body["counts"]
+            if not isinstance(head, str) or len(head) != 64 \
+                    or not self._valid_counts(counts):
+                raise GuardError("malformed guard state head or counts")
         if not _is_int(body["generation"]) or body["generation"] < 0:
             raise GuardError("malformed guard state generation")
         if not self._store.is_dir() or self._store.is_symlink():
@@ -724,27 +912,60 @@ class _State:
         journal = self._read_file(self._store / "journal.json",
                                   "guard journal", MAX_JOURNAL_BYTES)
         if journal is not None:
-            self._envelope(journal, "guard journal",
-                           {"format", "version", "guard_id", "generation",
-                            "vaults", "decisions", "refusals", "index"},
-                           format="satd-guard-journal", version=2)
+            if journal.get("version") == 2:
+                if head is not None:
+                    raise GuardError(
+                        "a v2 journal beside a v3 manifest; refusing "
+                        "a downgrade no act of this guard wrote")
+                self._envelope(journal, "guard journal",
+                               {"format", "version", "guard_id",
+                                "generation", "vaults", "decisions",
+                                "refusals", "index"},
+                               format="satd-guard-journal", version=2)
+            else:
+                self._envelope(journal, "guard journal",
+                               {"format", "version", "guard_id",
+                                "generation", "vaults", "decisions",
+                                "refusal_ledger", "index", "head",
+                                "counts"},
+                               format="satd-guard-journal", version=3)
+                if not isinstance(journal["head"], str) \
+                        or len(journal["head"]) != 64 \
+                        or not self._valid_counts(journal["counts"]):
+                    raise GuardError("malformed guard journal head")
             if journal["generation"] not in (body["generation"],
                                              body["generation"] + 1):
                 raise GuardError(
                     "guard journal generation does not meet the "
                     "manifest; refusing to guess which act it was")
             self._apply(journal, self._store)
-            self._write_manifest(journal["generation"])
+            if journal["version"] == 3:
+                head, counts = journal["head"], journal["counts"]
+            generation = journal["generation"]
+            if head is None:
+                head, counts = self._upgraded(generation)
+            self._write_manifest(generation, head, counts)
             os.unlink(self._store / "journal.json")
             self._fsync_dir(self._store)
-            return journal["generation"]
-        return body["generation"]
+            return generation, head, counts
+        if head is None:
+            head, counts = self._upgraded(body["generation"])
+            self._write_manifest(body["generation"], head, counts)
+        return body["generation"], head, counts
+
+    def _upgraded(self, generation):
+        counts = self._counts_on_disk()
+        return hashlib.sha256(
+            b"SATD-GUARD-HEAD-v1\x00upgraded\x00"
+            + _canonical({"guard_id": self._guard_id,
+                          "generation": generation,
+                          "counts": counts})).hexdigest(), counts
 
     def _migrate(self, body):
         """v1 single file to per-vault store, whole or not at all.
 
         Built beside the store and renamed in, the v1 file untouched
-        until the v2 manifest replaces it last; a crash between the
+        until the v3 manifest replaces it last; a crash between the
         rename and the manifest is finished on the next open when the
         store's marker hashes to the v1 file still on disk, and is a
         named refusal, v1 intact, when it does not.
@@ -761,6 +982,17 @@ class _State:
                 or not _is_int(body["generation"]) or body["generation"] < 0:
             raise GuardError("malformed guard state envelope")
         source = hashlib.sha256(_canonical(body)).hexdigest()
+        head = hashlib.sha256(
+            b"SATD-GUARD-HEAD-v1\x00migrated\x00"
+            + source.encode()).hexdigest()
+        index = [list(entry)
+                 for vault_id, record in payload["vaults"].items()
+                 for entry in _record_indexes(vault_id, record)] \
+            if all(isinstance(r, dict)
+                   for r in payload["vaults"].values()) else []
+        counts = {"vaults": len(payload["vaults"]),
+                  "decisions": len(payload["decisions"]),
+                  "index": len({(k, v) for k, v, _ in index})}
         if self._store.exists():
             marker = self._read_file(self._store / "migrated.json",
                                      "guard migration marker")
@@ -771,7 +1003,7 @@ class _State:
                     "state it did not migrate; the v1 file is intact "
                     "and nothing was merged -- move the store aside "
                     "to migrate")
-            self._write_manifest(body["generation"])
+            self._write_manifest(body["generation"], head, counts)
             return
         for vault_id, record in payload["vaults"].items():
             if not 1 <= len(vault_id) <= _MAX_ID_CHARS \
@@ -784,13 +1016,14 @@ class _State:
             raise GuardError(
                 "v1 decision outside the store's shape; not migrated, "
                 "the v1 file is intact")
+        ledger = _ledger_new(self._guard_id)
+        for refusal in payload["refusals"]:
+            _ledger_add(ledger, refusal)
         changes = {"generation": body["generation"],
                    "vaults": payload["vaults"],
                    "decisions": payload["decisions"],
-                   "refusals": payload["refusals"],
-                   "index": [list(entry)
-                             for vault_id, record in payload["vaults"].items()
-                             for entry in _record_indexes(vault_id, record)]}
+                   "refusal_ledger": ledger if ledger["total"] else None,
+                   "index": index}
         staging = self._store.with_name(
             f"{self._store.name}.migrating.{os.getpid()}")
         if staging.exists() or staging.is_symlink():
@@ -811,7 +1044,7 @@ class _State:
                 os.rmdir(directory)
             raise
         self._fsync_dir(self._path.parent)
-        self._write_manifest(body["generation"])
+        self._write_manifest(body["generation"], head, counts)
 
     # -- records ----------------------------------------------------------
     def _read_vault(self, vault_id, root=None):
@@ -846,6 +1079,77 @@ class _State:
             {"format", "version", "guard_id", "kind", "key", "vault_id"},
             format="satd-guard-index", version=2, kind=kind, key=key)
         return None if body is None else body["vault_id"]
+
+    # -- refusal ledger, legacy segments ----------------------------------
+    def _segments(self, root):
+        """Legacy refusal segments by generation; ledger is not one."""
+        found = []
+        for name in sorted(os.listdir(root / "refusals")):
+            if name.startswith(".") or name == "ledger.json":
+                continue
+            stem = name[:-5] if name.endswith(".json") else ""
+            if not stem.isdigit() or name != f"{int(stem):020d}.json":
+                raise GuardError(
+                    f"unexpected file in guard refusals: {name}")
+            found.append((int(stem), name))
+        return found
+
+    def _load_ledger(self, root=None):
+        """The ledger, legacy segments absorbed in memory if need be.
+
+        No ledger and segments present is a pre-ledger store: the
+        segments are counted into a ledger whose ``absorbed_through``
+        names the last of them, and whoever writes that ledger may
+        then delete them -- a crash between the write and the
+        deletions, or inside them, leaves segments the ledger
+        already names, ignored and removed next time, never counted
+        twice.  A segment *past* ``absorbed_through`` beside a ledger
+        is no act of this guard (new refusals go to the ledger), so
+        it is a named refusal, not a merge.
+        """
+        root = root or self._store
+        ledger = self._envelope(
+            self._read_file(root / "refusals" / "ledger.json",
+                            "guard refusal ledger"),
+            "guard refusal ledger",
+            {"format", "version", "guard_id", "absorbed_through",
+             "total", "buckets", "overflow"},
+            format="satd-guard-refusal-ledger", version=1)
+        segments = self._segments(root)
+        if ledger is not None:
+            _validate_ledger(ledger)
+            past = [n for g, n in segments
+                    if g > ledger["absorbed_through"]]
+            if past:
+                raise GuardError(
+                    f"refusal segment {past[0]} stands past the "
+                    "ledger that replaced segments; refusing to "
+                    "guess which memory is the guard's")
+            return ledger
+        ledger = _ledger_new(
+            self._guard_id, max((g for g, _ in segments), default=0))
+        for generation, name in segments:
+            body = self._envelope(
+                self._read_file(root / "refusals" / name,
+                                "guard refusal segment"),
+                "guard refusal segment",
+                {"format", "version", "guard_id", "generation",
+                 "refusals"},
+                format="satd-guard-refusals", version=2,
+                generation=generation)
+            if not isinstance(body["refusals"], list):
+                raise GuardError("a refusal segment stands out of order")
+            for refusal in body["refusals"]:
+                _ledger_add(ledger, refusal)
+        return ledger
+
+    def _remove_absorbed_segments(self, root, through):
+        removed = 0
+        for generation, name in self._segments(root):
+            if generation <= through:
+                os.unlink(root / "refusals" / name)
+                removed += 1
+        return removed
 
     def _apply(self, changes, root):
         """Idempotent: the same journal applied twice is one act."""
@@ -892,7 +1196,18 @@ class _State:
                             "guard_id": self._guard_id, "kind": kind,
                             "key": key, "vault_id": vault_id}))
             touched.add("index")
-        if changes["refusals"]:
+        if changes.get("refusal_ledger") is not None:
+            # The whole resulting ledger, so applying twice is one
+            # act; segments it names as absorbed go only after it is
+            # durably in place.
+            ledger = _validate_ledger(changes["refusal_ledger"])
+            self._write_file(root / "refusals" / "ledger.json",
+                             self._blob(ledger))
+            self._fsync_dir(root / "refusals")
+            self._remove_absorbed_segments(
+                root, ledger["absorbed_through"])
+            touched.add("refusals")
+        if changes.get("refusals"):    # a v2 journal, replayed as written
             name = f"{changes['generation']:020d}.json"
             blob = self._blob({"format": "satd-guard-refusals", "version": 2,
                                "guard_id": self._guard_id,
@@ -913,19 +1228,66 @@ class _State:
         for sub in touched:
             self._fsync_dir(root / sub)
 
-    def _commit(self, generation, payload):
+    def _commit(self, generation, payload, prev_head, counts):
         changed = payload["vaults"].changed()
-        changes = {"format": "satd-guard-journal", "version": 2,
+        # Claims deduped and judged against each other, not only the
+        # disk: two vaults changed in one act claiming one bundle
+        # used to pass the disk check (neither marker existed yet),
+        # reach the journal, and refuse in _apply -- a journal every
+        # later open re-refused, the store unopenable for good.
+        index, claimed = [], {}
+        for vault_id, record in changed.items():
+            for kind, key, owner in _record_indexes(vault_id, record):
+                if (kind, key) in claimed:
+                    if claimed[(kind, key)] != owner:
+                        raise GuardError(
+                            f"guard {kind} claim made by two vaults "
+                            "in one act; refusing to store it twice")
+                    continue
+                claimed[(kind, key)] = owner
+                index.append([kind, key, owner])
+        # The ledger is read only by an act that refused: a corrupt
+        # ledger stops refusal bookkeeping by name, never signing.
+        ledger = None
+        if payload["refusals"].new:
+            ledger = self._load_ledger()
+            for refusal in payload["refusals"].new:
+                _ledger_add(ledger, refusal)
+        new_index = 0
+        for kind, key, vault_id in index:
+            owner = self._read_index(kind, key)
+            if owner is not None and owner != vault_id:
+                raise GuardError(
+                    f"guard {kind} claim already held by another "
+                    "vault; refusing to store it twice")
+            new_index += owner is None
+        for digest in payload["decisions"].new:
+            if self._read_decision(digest) is not None:
+                raise GuardError("a burned decision was restated")
+        counts = {"vaults": counts["vaults"] + sum(
+                      not (self._store / "vaults"
+                           / _store_name("vault", v)).exists()
+                      for v in changed),
+                  "decisions": counts["decisions"]
+                  + len(payload["decisions"].new),
+                  "index": counts["index"] + new_index}
+        changes = {"format": "satd-guard-journal", "version": 3,
                    "guard_id": self._guard_id, "generation": generation,
                    "vaults": changed,
                    "decisions": payload["decisions"].new,
-                   "refusals": payload["refusals"].new,
-                   "index": [list(entry)
-                             for vault_id, record in changed.items()
-                             for entry in _record_indexes(vault_id, record)]}
+                   "refusal_ledger": ledger, "index": index,
+                   "counts": counts}
+        # The chain pins this act to every act before it: a manifest
+        # rolled back beside newer files meets counts that no longer
+        # match, and two histories never share a head by accident.
+        changes["head"] = hashlib.sha256(
+            b"SATD-GUARD-HEAD-v1\x00" + prev_head.encode() + b"\x00"
+            + _canonical(changes)).hexdigest()
         blob = self._blob(changes)
         # Every ceiling judged before the first byte moves, so a
         # refused commit leaves the last readable memory on disk.
+        # Conflicts too, above: a journal that cannot apply must
+        # never be written.
         if len(blob) > MAX_JOURNAL_BYTES:
             raise GuardError(
                 f"guard act would exceed {MAX_JOURNAL_BYTES} journal "
@@ -940,28 +1302,15 @@ class _State:
                     f"guard vault state would exceed {MAX_STATE_BYTES} "
                     "bytes; refusing to write memory no loader would "
                     "read back")
-        if changes["refusals"] and len(self._blob(
-                {"format": "satd-guard-refusals", "version": 2,
-                 "guard_id": self._guard_id, "generation": generation,
-                 "refusals": changes["refusals"]})) > MAX_STATE_BYTES:
+        if ledger is not None \
+                and len(self._blob(ledger)) > MAX_STATE_BYTES:
             raise GuardError(
-                f"guard refusal segment would exceed {MAX_STATE_BYTES} "
-                "bytes; refusing to write it")
-        # Conflicts too: a journal that cannot apply must never be
-        # written, or every later open would re-refuse the same act.
-        for kind, key, vault_id in changes["index"]:
-            owner = self._read_index(kind, key)
-            if owner is not None and owner != vault_id:
-                raise GuardError(
-                    f"guard {kind} claim already held by another "
-                    "vault; refusing to store it twice")
-        for digest in changes["decisions"]:
-            if self._read_decision(digest) is not None:
-                raise GuardError("a burned decision was restated")
+                "guard refusal ledger past its own ceilings; "
+                "refusing to write it")
         self._write_file(self._store / "journal.json", blob)
         self._fsync_dir(self._store)
         self._apply(changes, self._store)
-        self._write_manifest(generation)
+        self._write_manifest(generation, changes["head"], counts)
         # No fsync after the unlink: a journal a crash resurrects
         # re-applies idempotently at the same generation.
         os.unlink(self._store / "journal.json")
@@ -969,11 +1318,11 @@ class _State:
     def transact(self, work):
         """Open under lock, let ``work`` touch its vaults, commit whole."""
         with self._locked():
-            generation = self._open()
+            generation, head, counts = self._open()
             payload = _Payload(self)
             result, dirty = work(payload)
             if dirty:
-                self._commit(generation + 1, payload)
+                self._commit(generation + 1, payload, head, counts)
             return result
 
     # -- snapshot: the one reader of everything, by name -----------------
@@ -1005,37 +1354,122 @@ class _State:
             vaults[body["vault_id"]] = body["record"]
         return vaults
 
+    def _audit_counts(self, counts):
+        disk = self._counts_on_disk()
+        if disk != counts:
+            raise GuardError(
+                f"guard store holds {disk} files where the manifest "
+                f"pins {counts}; a file was deleted or planted, or "
+                "the manifest was rolled back beside newer files -- "
+                "named at audit, never merged or signed over")
+
+    def _all_decisions(self):
+        decisions = {}
+        for name in self._entries("decisions"):
+            body = self._envelope(
+                self._read_file(self._store / "decisions" / name,
+                                "guard decision"),
+                "guard decision",
+                {"format", "version", "guard_id", "digest", "decision"},
+                format="satd-guard-decision", version=2)
+            if name != _store_name("decision", body["digest"]):
+                raise GuardError("a decision stands under another name")
+            decisions[body["digest"]] = body["decision"]
+        return decisions
+
     def snapshot(self):
+        """Everything, audited against the manifest's counts.
+
+        ``refusals`` is the verbatim refusals the bounded ledger
+        keeps (first and last of each reason); ``refusal_summary``
+        is the exact account -- totals, counts, chains, ceilings.
+        ``head`` is the act chain an operator can pin outside the
+        disk, which is the only thing that closes whole-store
+        rollback.
+        """
         with self._locked():
-            generation = self._open()
+            generation, head, counts = self._open()
+            self._audit_counts(counts)
+            ledger = self._load_ledger()
+            return {"generation": generation, "head": head,
+                    "vaults": self._all_vaults(),
+                    "decisions": self._all_decisions(),
+                    "refusals": _ledger_exact(ledger),
+                    "refusal_summary": _ledger_summary(ledger)}
+
+    def compact(self):
+        """Absorb legacy segments and crash temporaries; audit the rest.
+
+        Logical state is unchanged -- same generation, head, vaults,
+        decisions, markers and refusal account -- and a crash at any
+        point leaves the old segments, the new ledger naming them as
+        absorbed, or the ledger alone, never a mixture counted
+        twice.  Decisions, vaults and markers are audited (counts
+        against the manifest, markers against what the records
+        claim) and never rewritten, merged or dropped: there is no
+        superseded copy of any of them to compact, and an orphan
+        marker may be the only evidence a claim was made, so
+        inconsistency is a named refusal, not a repair.
+        """
+        with self._locked():
+            generation, head, counts = self._open()
+            self._audit_counts(counts)
             vaults = self._all_vaults()
-            decisions = {}
-            for name in self._entries("decisions"):
+            decisions = self._all_decisions()
+            markers = set()
+            for name in self._entries("index"):
                 body = self._envelope(
-                    self._read_file(self._store / "decisions" / name,
-                                    "guard decision"),
-                    "guard decision",
-                    {"format", "version", "guard_id", "digest", "decision"},
-                    format="satd-guard-decision", version=2)
-                if name != _store_name("decision", body["digest"]):
-                    raise GuardError("a decision stands under another name")
-                decisions[body["digest"]] = body["decision"]
-            refusals = []
-            for name in self._entries("refusals"):
-                body = self._envelope(
-                    self._read_file(self._store / "refusals" / name,
-                                    "guard refusal segment"),
-                    "guard refusal segment",
-                    {"format", "version", "guard_id", "generation",
-                     "refusals"},
-                    format="satd-guard-refusals", version=2)
-                if not _is_int(body["generation"]) \
-                        or name != f"{body['generation']:020d}.json" \
-                        or not isinstance(body["refusals"], list):
-                    raise GuardError("a refusal segment stands out of order")
-                refusals.extend(body["refusals"])
-        return {"generation": generation, "vaults": vaults,
-                "decisions": decisions, "refusals": refusals}
+                    self._read_file(self._store / "index" / name,
+                                    "guard index marker"),
+                    "guard index marker",
+                    {"format", "version", "guard_id", "kind", "key",
+                     "vault_id"}, format="satd-guard-index", version=2)
+                if name != _store_name(f"index:{body['kind']}",
+                                       body["key"]):
+                    raise GuardError("a marker stands under another name")
+                markers.add((body["kind"], body["key"], body["vault_id"]))
+            claimed = {entry for vault_id, record in vaults.items()
+                       for entry in _record_indexes(vault_id, record)}
+            if markers != claimed:
+                raise GuardError(
+                    f"guard markers and vault records disagree "
+                    f"({len(markers - claimed)} markers no record "
+                    f"claims, {len(claimed - markers)} claims with "
+                    "no marker); compaction repairs nothing it "
+                    "cannot prove -- a rolled-back record looks "
+                    "exactly like this")
+            def store_bytes():
+                return sum(f.stat().st_size for f in self._store.rglob("*")
+                           if f.is_file() and not f.is_symlink())
+            before = store_bytes()
+            segments = self._segments(self._store)
+            ledger = self._load_ledger()
+            absorbed = 0
+            if segments or (ledger["total"] and not (
+                    self._store / "refusals" / "ledger.json").exists()):
+                self._write_file(self._store / "refusals" / "ledger.json",
+                                 self._blob(ledger))
+                self._fsync_dir(self._store / "refusals")
+                absorbed = self._remove_absorbed_segments(
+                    self._store, ledger["absorbed_through"])
+                self._fsync_dir(self._store / "refusals")
+            temporaries = 0
+            # Atomic writes' temporaries, under the lock that every
+            # writer holds, so none of them is a write in flight.
+            for directory in [self._store] + [self._store / sub
+                                              for sub in self._SUBDIRS]:
+                for name in os.listdir(directory):
+                    if name.startswith(".") and ".tmp." in name:
+                        os.unlink(directory / name)
+                        temporaries += 1
+            return {"generation": generation, "head": head,
+                    "vaults": len(vaults), "decisions": len(decisions),
+                    "index": len(markers),
+                    "refusals_total": ledger["total"],
+                    "refusals_exact": len(_ledger_exact(ledger)),
+                    "segments_absorbed": absorbed,
+                    "temporaries_removed": temporaries,
+                    "bytes_before": before, "bytes_after": store_bytes()}
 
 
 # ----------------------------------------------------------------- guard
@@ -1109,6 +1543,10 @@ class GuardNode:
 
     def snapshot(self):
         return self._state.snapshot()
+
+    def compact(self):
+        """Bounded-ledger compaction and full audit; see _State.compact."""
+        return self._state.compact()
 
     # -- decision plumbing ---------------------------------------------
     def _run(self, act, now, work):
