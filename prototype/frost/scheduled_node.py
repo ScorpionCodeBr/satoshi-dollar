@@ -192,8 +192,29 @@ def _checked_series(slot, fetch, now):
     return closes, kept
 
 
-def build_roll_check_job(slot, *, clock, fetch=None):
-    """The one job for ``slot``, derived; or ``JobRefusal``.  See header."""
+def build_roll_check_job(slot, *, clock, fetch=None, agreed=None):
+    """The one job for ``slot``, derived; or ``JobRefusal``.  See header.
+
+    ``agreed`` is a ``window_agreement.WindowDecision`` whose quorum
+    certificate the caller verified: window and breaker then come
+    from the agreement instead of this node's series alone, which is
+    the whole point near a 20% boundary.  It must name this slot and
+    a published, tier-coherent decision, and timing is judged exactly
+    as without it -- a late agreement is a declared failure, never a
+    fall back to the long window.  Closes and sources remain this
+    node's fetched series; Round 0 judges those.
+    """
+    if agreed is not None and (
+            getattr(agreed, "vault_id", None) != slot.vault_id
+            or getattr(agreed, "twap_end", None) != slot.twap_end
+            or getattr(agreed, "window_seconds", None) not in (
+                tp.NORMAL_WINDOW_SECONDS, tp.STRESS_WINDOW_SECONDS)
+            or not isinstance(getattr(agreed, "breaker_active", None), bool)
+            or getattr(agreed, "tier", None) != (
+                "stress" if agreed.breaker_active else "normal")):
+        raise JobRefusal(
+            "the agreed decision does not name this slot with a "
+            "published, tier-coherent window; refused, not reinterpreted")
     fetch = fetch or oracle.fetch_minute_medians
     end = slot.twap_end
     try:
@@ -216,7 +237,9 @@ def build_roll_check_job(slot, *, clock, fetch=None):
                 quarter_start, end),
             previous_hour_twap_cents=pc.twap_cents_from_closes(
                 previous, end - 2 * _HOUR, end - _HOUR))
-        start = end - selection.window_seconds
+        window = agreed.window_seconds if agreed else selection.window_seconds
+        breaker = agreed.breaker_active if agreed else selection.breaker_active
+        start = end - window
         now = clock()                # the fetch took real time
         sch.validate_job_window(slot.vault_id, "roll_check",
                                 start, end, now)
@@ -234,13 +257,13 @@ def build_roll_check_job(slot, *, clock, fetch=None):
             "or discarded for part of the window")
     return {
         "format": node.JOB_FORMAT, "version": 1,
-        "tier": "stress" if selection.breaker_active else "normal",
+        "tier": "stress" if breaker else "normal",
         "vault_id": slot.vault_id, "attestation_type": "roll_check",
         "twap_start": start, "twap_end": end,
         "closes_cents": {str(t): closes[t]
                          for t in range(start, end, 60)},
         "sources": sorted(sources),
-        "breaker_active": selection.breaker_active, "now": now}
+        "breaker_active": breaker, "now": now}
 
 
 def _validate_existing(record, slot, now):
