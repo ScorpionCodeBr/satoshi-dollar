@@ -142,8 +142,10 @@ instead of a 301-grid step.
    this item is the producer and the provenance: FROST v3
    announcements to pin the points from, the Rust bundle builder
    signing 63,315 signatures (its time still to measure then, not
-   extrapolated now), and the unbuffered envelope, which carries
-   txids only. The parties' plain CET signatures closed 2026-12-18
+   extrapolated now). The unbuffered funding form was refused by
+   council decision 2026-12-18 (`funding/UNBUFFERED_DECISION.md`),
+   so no txid-only envelope remains to wire. The parties' plain CET
+   signatures closed 2026-12-18
    (`party_signatures.py`): format and whole-set verification, one
    BIP-340 `SIGHASH_DEFAULT` pair per distinct transaction over its
    real tapscript sighash — 602 buffered, 601 unbuffered, the

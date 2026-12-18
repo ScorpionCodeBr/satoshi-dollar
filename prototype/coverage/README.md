@@ -31,9 +31,10 @@ what remains unwired are in [DECISION.md](DECISION.md).
   locked to bytes printed by the Rust
   (`satd-vault/examples/guard_crypto_vector.rs`), and adapted
   signatures pass the repo's BIP-340 verifier. Still open, named in
-  the module: announced-point provenance (the FROST v3 wiring), the
-  unbuffered envelope (txids only, so nobody can verify its
-  signatures from it), refunds. The parties' CET signatures closed
+  the module: announced-point provenance (the FROST v3 wiring) and
+  refund updates. The unbuffered funding form was refused by council
+  decision (`funding/UNBUFFERED_DECISION.md`), not left txid-only.
+  The parties' CET signatures closed
   2026-12-18, below.
 - `party_signatures.py` — the user and HP plain CET signatures
   (2026-12-18, items 2/4): format and real verification. Plain
@@ -50,8 +51,9 @@ what remains unwired are in [DECISION.md](DECISION.md).
   BIP-340 vector 0; the whole 602 x 2 set is verified in the tests.
   Wired 2026-12-18 into `prototype/funding`: a buffered vault does
   not fund without this whole set and the signed initial refund.
-  Still open: the Rust producer, the txid-only unbuffered envelope,
-  refund updates and the roll.
+  Still open: the Rust producer, refund updates and the roll. The
+  unbuffered shape is a proof artifact since the funding refusal
+  (`funding/UNBUFFERED_DECISION.md`).
 - `measure_guard_crypto.py` — one whole bundle of real signatures,
   built and verified, with measured times.
 - `measure_setup.py` — the setup numbers, enumerated.

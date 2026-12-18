@@ -64,16 +64,19 @@ minutes; a test locks the tables to the plain multiplication, and
 the honest label stays: this is a stdlib reference verifier, not
 constant-time, and the Rust gate is the production shape.
 
-Honest limits, named: the unbuffered funding envelope carries CET
-txids only and refuses CET bytes, so its guard signatures cannot be
-verified by anyone from that envelope -- the generic verifier below
-works for either form *given the CET bytes*, and the buffered form,
-which carries them, is wired whole (``verify_buffered_bundle_crypto``
+Honest limits, named: the unbuffered funding form is refused by
+council decision (``funding/UNBUFFERED_DECISION.md``, 2026-12-18 --
+it funded on txids nobody could check, and no other subsystem
+accepts that vault), so there is no envelope left whose guard
+signatures nobody can verify; the generic verifier below still works
+for either form *given the CET bytes*, and the buffered form, the
+only fundable one, is wired whole (``verify_buffered_bundle_crypto``
 and a funding-hook factory).  The parties' plain CET signatures
 were not in the bundle format at all (``BundleEntry`` carries
 guards only); ``party_signatures.py`` beside this file closed that
 half 2026-12-18, leaving its Rust producer and funding hook.
-Refunds are still txid-only, and announced-point provenance
+The initial refund is re-derived and signature-checked in funding;
+refund updates are live guard acts, and announced-point provenance
 is the FROST wiring above.  None of those is papered over here.
 
 Signet/test design only: no mainnet, no real funds, no token.

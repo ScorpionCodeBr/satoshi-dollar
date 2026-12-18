@@ -15,8 +15,9 @@ funded" therefore runs as a state machine with no shortcut states:
 
 1. **Frozen** — the unsigned joint transaction is built canonically
    (user inputs, then hedge-provider inputs, each sorted by outpoint;
-   vault at vout 0 paying exactly `2C`, or `2C + buffer` in one UTXO
-   for a buffered vault — the issuer pre-funds the buffer with the
+   vault at vout 0 paying exactly `2C + buffer` in one UTXO, the
+   buffer the exact policy amount for the collateral (below) — the
+   issuer pre-funds the buffer with the
    lock, so the user side owes `C + buffer`; change per side, omitted only
    when exactly zero and refused when dust; a 240-sat P2A anchor
    last). SegWit inputs only, so witnesses cannot move the txid.
@@ -28,15 +29,14 @@ funded" therefore runs as a state machine with no shortcut states:
    (user pays the odd satoshi), so both parties re-derive the same
    bytes whatever order they listed inputs in.
 2. **Bundle verified** — bound to that txid, vout 0 and the terms
-   hash both parties signed; all 21 subsets x 603 outcomes through
-   `prototype/coverage/combined_coverage.verify_bundle` (imported,
-   not reimplemented); unbuffered, 601 distinct CET txids; buffered,
-   the 603 CET transactions byte for byte through
-   `coverage/buffered_coverage.py`, 602 distinct, with the named
-   txids required to be exactly the verified set; every guard
-   adaptor signature through an injected cryptographic verifier. No
-   verifier injected means refusal, not a weaker check. Buffered,
-   before the guard loop, also the parties and the initial refund
+   hash both parties signed; all 21 subsets x 603 outcomes and the
+   603 CET transactions byte for byte through
+   `coverage/buffered_coverage.py` (imported, not reimplemented),
+   602 distinct, with the named txids required to be exactly the
+   verified set; every guard adaptor signature through an injected
+   cryptographic verifier. No verifier injected means refusal, not a
+   weaker check. Before the guard loop, also the parties and the
+   initial refund
    whole (2026-12-18): the seven guard keys are committed in the
    terms hash and the funded script must re-derive as their guarded
    leaf; `coverage/party_signatures.py`, imported, verifies the
@@ -69,11 +69,8 @@ vault id. The v1 cooperative spend itself is the bilateral
 prototype's transaction; it is not built here.
 
 Measured by running the code (canonical terms, `C = 11,111,111` sats
-per side, two inputs, both changes, 2,001-sat fee): 234 bytes of
-non-witness serialization, vault 22,222,222 sats at vout 0, anchor
-240 sats last. That is not a vsize — no witness is built here, so no
-weight is claimed. Buffered, same
-terms plus the 6,393-sat canonical buffer: vault 22,228,615 sats at
+per side, the 6,393-sat policy buffer, two inputs, both changes,
+2,001-sat fee): vault 22,228,615 sats at
 vout 0, user change alone shrunk by the buffer, 603 CETs verified
 602 distinct (shapes 2/4/5 outputs = 1/1/601), 1,204 party
 signatures and the initial refund (11,111,111 / 11,109,871 / 5,115 /
@@ -86,21 +83,25 @@ signatures and the initial refund (11,111,111 / 11,109,871 / 5,115 /
   item 2. Tests inject labelled hash-tag doubles; they prove the gate
   rejects missing, swapped and forged blobs, not that a Schnorr
   signature was checked.
-- **The unbuffered form is txid-only, and labelled so.** No CET
-  bytes in that envelope and no Python unbuffered byte verifier yet,
-  so its party signatures and refund cannot be checked; presented
-  there they are refused rather than carried unchecked, and the
-  summary says `not_verified_unbuffered_txid_only` / `txid_only`.
-  That path proves the state machine in emulation, never that an
-  unbuffered vault is safe to fund. Closing it: the unbuffered CET
-  form re-derived in Python (Rust `cet_tx_v2`, escrow and HP scripts
-  in the terms), then this same hook.
+- **The unbuffered form is refused, by council decision**
+  (2026-12-18, `UNBUFFERED_DECISION.md`, with the numbers). It funded
+  on 601 garbage txids under an honest label; verifying it whole
+  would build a second transaction form the guards will not sign
+  (exact policy buffer only), the engine will not mint against
+  (underfunded cycle refused), and that pays the hedge provider and
+  the fund exactly zero. The terms gate requires the buffer to equal
+  the policy amount (300 bps/yr, seven days, ceiling): zero refused,
+  and so is the shrunken 1,653-sat canonical buffer — 25.9% of
+  policy, still 602 distinct transactions, accepted before the gate
+  — or an inflated one. The independent verifier refuses the same
+  declarations by its own arithmetic. The unbuffered Rust form and
+  guard policy remain proof artifacts; nothing here funds them.
 - **Refund updates and the roll are not setup objects here.** The
   initial refund is whole; updates are live guard acts at attested
   prices after funding, the cooperative roll is built at roll time,
   and no producer signs any of this yet.
-- **The vault script is proved buffered, supplied unbuffered.**
-  Buffered, it must re-derive as the NUMS + guard leaf of the pinned
+- **The vault script is proved, never supplied.** It must re-derive
+  as the NUMS + guard leaf of the pinned
   keys. The buffered settlement scripts are still pairwise-distinct
   P2TR committed in the terms hash, escrow derivation being Rust's.
 - **Buffer wired, with an admissibility gate** (2026-12-17): the old

@@ -13,10 +13,17 @@ vout 0, a satoshi of vault value or change wrong, a swapped vault or
 change script, a missing or resized anchor, or a fee that is not
 exactly the declared one.
 
-A buffered declaration (``buffer_sats`` above zero) is restated here
-too, not imported: vout 0 pays ``2C + buffer`` in one UTXO, the user
-side owes the buffer on top of its collateral (the issuer pre-funds
-it with the lock), the hedge provider owes collateral alone, and
+The buffer is restated here too, not imported, and it is not a free
+declaration: since the council decision in ``UNBUFFERED_DECISION.md``
+the buffered form is the only fundable one, so ``buffer_sats`` must
+equal the policy amount this module recomputes itself (300 bps/yr
+for the seven-day cycle, ceiling, on the re-derived collateral) --
+zero, shrunken and inflated buffers are refused by name even when
+the bytes are internally consistent, because a builder bug or a
+swapped declaration must not be the thing that reopens the
+downgrade.  Vout 0 pays ``2C + buffer`` in one UTXO, the user side
+owes the buffer on top of its collateral (the issuer pre-funds it
+with the lock), the hedge provider owes collateral alone, and
 ``2C + buffer`` stays inside the money supply.  Checking the 603
 buffered CETs that spend that output is
 ``coverage/buffered_coverage.py``, before funding, not this module.
@@ -41,6 +48,8 @@ ANCHOR_SATS = 240
 ANCHOR_SCRIPT = bytes.fromhex("51024e73")
 DUST_SATS = 330
 MIN_COLLATERAL_SATS = 2648
+STABILITY_FEE_BPS_ANNUAL = 300   # guard policy; pinned by test
+BUFFER_DAYS = 7                  # one 604,800-second vault life
 
 
 class FundingTxError(ValueError):
@@ -114,6 +123,16 @@ def verify_funding_tx(raw, declaration):
         raise FundingTxError("buffer_sats must be a non-negative integer")
     if 2 * collateral + buffer > 21_000_000 * 100_000_000:
         raise FundingTxError("2C + buffer exceeds the 21M BTC money supply")
+    # The policy buffer, ceiling arithmetic restated: the unbuffered
+    # form and its shrunken neighbours do not fund, whatever the
+    # bytes say (UNBUFFERED_DECISION.md).
+    policy = -(-(collateral * STABILITY_FEE_BPS_ANNUAL * BUFFER_DAYS)
+               // (10_000 * 365))
+    if buffer != policy:
+        raise FundingTxError(
+            f"declared buffer {buffer} sats is not the policy buffer "
+            f"{policy} sats for this collateral; unbuffered, shrunken "
+            "and inflated forms are refused, not verified smaller")
     fee = int(d["fee_sats"])
     if fee < 1:
         raise FundingTxError("fee must be positive")
@@ -160,8 +179,7 @@ def verify_funding_tx(raw, declaration):
         if change < 0:
             raise FundingTxError(f"{owner} inputs do not cover collateral "
                                  "plus fee/anchor share"
-                                 + (" plus buffer" if buffer and owner == "user"
-                                    else ""))
+                                 + (" plus buffer" if owner == "user" else ""))
         if 0 < change <= DUST_SATS:
             raise FundingTxError(f"{owner} change is dust")
         if change:

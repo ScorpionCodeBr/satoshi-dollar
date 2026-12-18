@@ -91,10 +91,11 @@ producer (the Rust bundle builder signing 2 x 602, and its
 transport, remain).  The funding hook was wired 2026-12-18:
 ``prototype/funding`` carries this set in its envelope, commits its
 digest, and refuses a buffered bundle without it, beside the signed
-initial refund it re-derives there.  The unbuffered envelope still
-carries txids only, so nobody can verify party (or guard) signatures
-from that envelope; the generic verifier below covers either form
-*given the CET bytes*.  CETs only here: refund updates and the
+initial refund it re-derives there.  The unbuffered funding form was
+refused by council decision the same day
+(``funding/UNBUFFERED_DECISION.md``), so its shape here is a proof
+artifact the generic verifier still covers *given the CET bytes*,
+not a fundable envelope.  CETs only here: refund updates and the
 cooperative roll are not in this format.  The
 parties' signatures over the funding terms hash are a different
 object again and prove nothing about any CET.
