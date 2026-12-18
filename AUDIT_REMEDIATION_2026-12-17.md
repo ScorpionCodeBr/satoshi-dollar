@@ -1863,6 +1863,101 @@ decisions are unchanged: rollup/L2 and wrapped-BTC direction, and
 who decides a roster successor plus any recovery rule below five
 signing keys. Nothing deployed, no real funds, no mainnet.
 
+**Update 2026-12-18 (twenty-third parallel round).** Recovery books
+observed coins, judgment CPU is charged to the slot, the guard head
+gets custody, and the TWAP price channel meets execution delay.
+(1) Recovery buffer (items 1/7, partial; `bridge/RECOVERY_BUFFER_DECISION.md`):
+which satoshis of one unsegregated lock were the buffer is
+unobservable, so `fund_escrow` now books the verified observation
+whole -- funded buffer satoshis, three observed destinations,
+attested price, attributed to nobody -- and creates no claim from it.
+Measured before on the canonical vault: a no-loss spend with no
+hedge-provider output invented 47 claimable hedge-provider cents and
+an 11-cent fund claim; three accrued days then that spend merged 24
+earned cents with 34 invented, all claimable from a lock that no
+longer exists. Now claims created 0, prior accrual frozen exact as
+unresolved (canonical 20/4, unattributed 34), an amount claimed
+before the spend stays distributed, a prior haircut guess is reversed
+by name, presigned-and-recovered at once refuses, and a hand-edited
+recovery satoshi fails the load. Unresolved is not resolved: releasing
+a frozen claim needs a recovery/tribunal rule naming its coins, beside
+the presigned fund claim's missing sweep; the engine still verifies no
+chain (bridge 219 by loader).
+(2) FROST CPU budget (item 3, partial; `frost/SLOT_BUDGET.md`): the
+judgment overrun measured (store cap about 2.20+2.15 CPU seconds, 28
+distinct forged signatures 4.20, clock checked only after the work),
+with two dedup defects inside it -- the certificate never deduped, and
+a forged record carrying an honest oracle's copied signature, presented
+first, could turn the honest record into a retransmission, order
+deciding quorum. Records are verified at ingest and the deterministic
+signature answer memoised for exactly (key, record digest, signature),
+bounded, structure and arithmetic re-checked every judgment; decide and
+certificate under a millisecond of CPU each after, same root and
+refusals as unmemoised, the forged-copy case deciding the honest root
+in any order. A 2-second judgment allowance is charged (stress fetch
+10 s a venue, 2x(10+1)+35+2+1=60), pushes bounded by the slot end, a
+late outcome refused as `judgment_overran_slot`. A second coordinator
+epoch is priced in code and does not fit the stress reserve: two
+worst-case epochs 109 s against 60, so the stress slot stays one epoch
+by construction. Still named: one in-flight hostile frame can hold the
+driver lock for its own verifications, memo eviction by flood, gossip's
+window outside the 60, FROST signing CPU, wide area (frost 644 by loader).
+(3) Guard head custody (item 5, partial; `guard/head_custody.py`):
+five signatures released past a pinned head survived a whole rollback
+and the same statement signed again, so cadence is every act, not a
+timer. A custodied guard releases no result, signature included, until
+the off-store witness accepted the signed head of the exact manifest
+that act committed, exactly one generation past its last; rollback,
+same-generation fork and unwitnessed gap refused by name, the identical
+head the one idempotent replay, a failed witness withholding the
+signature, a crash in that window halting fail-closed. The witness key,
+never the guard's, rotates inside the mechanism with chained receipts
+verifiable standalone (epochs bounded at 64). Price measured: three
+pure-Python BIP 340 operations an act, no store-size term, custody
+roughly tripling a signing act in this emulation and opt-in. Guard-set
+rotation of the guard's own key is designed nowhere here yet; the
+custodian really running off-disk under another operator, enrollment
+and halted-guard recovery stay external (guard 119 by loader).
+(4) TWAP price channel with execution delay (item 8, partial): all 25
+locked minute months, crash and calm never pooled, delays declared
+hypotheses, decomposition exact (staleness times the real spot move
+after the window). Attested staleness was single digits conditional on
+attesting (crash worst instant leg 0.9497; the 50 refused hours ran
+0.8800 to 1.1039 as a labelled diagnostic; the stress window attested
+on zero clock hours, so its benefit is not in these numbers, and a
+sustained -30% hour remains a model, not refuted). Past the freshness
+bounds the delay is unhedged exposure and dwarfs the TWAP: crash worst
+0.8287 at 1h, 0.5272 at 24h, in-delay worst 0.7730 at 1h; calm 0.9138
+at 24h. Liquidity sized, not invented: every manifest close-only,
+cross-venue dispersion median about 13 bps crash against 4 calm, no
+book, no volume, no real delay distribution. No constant moved; the
+measured money argues for bounding the execution gap, not touching the
+TWAP window on this evidence (backtest 162 by loader).
+Next named residues: releasing unresolved accrued claims and the fund
+sweep; gossip inside the reserve and a ceiling on hostile-frame
+verifications; guard-set rotation; liquidity with a book and a fourth
+source; one transaction format across bridge, funding, regtest vault
+and FROST; and the full suites on an uncontended tree.
+Integration verification on the merged tree (2026-12-18, shared
+contended CPU, four branches disjoint by module except the engine the
+bridge front touched, merged sequentially with no conflict, directed
+tests between merges): recovery buffer 11/11, plus the buffer-satoshis
+ReplayAndWorldTests the front had not run, 2/2; frost agreement CPU
+budget 10/10 and slot files 19/19; guard head custody 8/8; TWAP price
+channel 11/11; `check_docs` loader counts bridge 219, frost 644, guard
+119, backtest 162, engine 275. The full bridge, frost, engine, funding
+and backtest suites, cargo and regtest were NOT rerun whole here -- the
+fronts' own evidence stands as theirs (the guard area 119/119 on its
+front among it), and the sample above is not those suites. Denominator
+unchanged: **0 of 8 closed without qualification**, 8 partial with
+smaller named remainders; items 9-11 honest external limits, never a
+denominator. No new percentage is claimed, and "100%" remains only the
+declared v1.0 scope (design plus prototypes), never a deployable
+stablecoin. The author's open decisions are unchanged: rollup/L2 and
+wrapped-BTC direction, and who decides a roster successor plus any
+recovery rule below five signing keys. Nothing deployed, no real funds,
+no mainnet.
+
 1. **Stability buffer and HP-leg escrow: transaction half built and
    regtest-proved (2026-12-17); wiring remains.** Rust
    `satd-vault/src/buffered.rs`: 2C + buffer in one joint UTXO, five

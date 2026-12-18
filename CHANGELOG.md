@@ -6,6 +6,41 @@ contract exists, and no real funds have ever been involved. Dates
 are commit dates; details live in the linked documents and in git
 history.
 
+## 2026-12-18 — Recovery books observed coins, judgment CPU charged, guard head custody, TWAP price channel
+
+- **Recovery books the observed coins, no claim invented** (gaps 1/7,
+  partial): the buffer inside one unsegregated lock is unobservable,
+  so the verified observation is booked whole and attributed to
+  nobody; claims created 0 where the old inference invented 47
+  claimable cents, prior accrual frozen exact as unresolved, haircut
+  guesses reversed by name. Releasing a frozen claim and the fund
+  sweep remain named. Merged-tree verification: recovery buffer 11/11
+  plus ReplayAndWorldTests 2/2, frost CPU budget 10/10 and slot files
+  19/19, guard head custody 8/8, TWAP price channel 11/11, loader
+  counts bridge 219, frost 644, guard 119, backtest 162; full suites,
+  cargo and regtest not rerun whole under CPU contention, claimed as
+  nothing more.
+- **Judgment CPU charged to the slot, second epoch priced** (gap 3,
+  partial): verified-at-ingest memo, two dedup defects fixed (a forged
+  copy could decide quorum by order), 2-second allowance inside the
+  60, late outcomes refused by name; two worst-case epochs are 109 s
+  and do not fit the stress reserve. Hostile-frame lock time, gossip
+  and FROST signing CPU stay named.
+- **Guard head custody, witness before release** (gap 5, partial):
+  cadence is every act; no signature released until the off-store
+  witness accepted exactly the next generation, rollback, fork and
+  gap refused, witness key rotatable with chained receipts. Guard-set
+  rotation still undesigned; real off-disk custody external.
+- **TWAP price channel with execution delay** (gap 8, partial): 25
+  locked minute months; attested staleness single digits conditional
+  on attesting, stress window never attested on a clock hour, delay
+  past freshness unhedged exposure dwarfing the TWAP (crash worst
+  0.8287 at 1h, 0.5272 at 24h). Liquidity sized as dispersion, still
+  no book or volume; no constant moved.
+- Code-only queue items 1-8: 0 of 8 closed without qualification,
+  8 partial; limits 9-11 unchanged. Nothing deployed, no real
+  funds, no mainnet.
+
 ## 2026-12-18 — Buffer satoshis decide, parallel fetch, signed guard head, TWAP time stacked
 
 - **The buffer satoshis decide, not the sign of the loss** (gaps
