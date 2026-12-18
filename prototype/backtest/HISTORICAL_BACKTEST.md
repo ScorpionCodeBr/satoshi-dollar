@@ -1,14 +1,16 @@
 # Historical backtest — the vault cycle replayed on 2020–2026
 
-**Status: measured 2026-12-17, at 4h closes on one venue, under the
-idealizations named below. This closes the data half of item 8 in
+**Status: measured 2026-12-17 at 4h closes on one venue, with the
+intra-bar extremes of the same bars measured 2026-12-18 (UTC), under
+the idealizations named below. This closes the data half of item 8 in
 [AUDIT_REMEDIATION_2026-12-17.md](../../AUDIT_REMEDIATION_2026-12-17.md)
 ("No historical backtest"); it does not prove a future peg, a live
 market, or a hedge provider who shows up. Not deployed, no token, no
 real funds.**
 
 Reproduce everything: `python3 prototype/backtest/historical_backtest.py`
-(no network; it reads the committed snapshot) and
+and `python3 prototype/backtest/intrabar_backtest.py` (no network; they
+read the committed snapshots) and
 `python3 -m unittest discover -s prototype/backtest/tests`, which pins
 the series hash and every headline number, so a changed series, engine,
 or module fails loudly instead of drifting.
@@ -35,8 +37,9 @@ gate a backtest must pass.
 
 What the series is **not**, attached to every number below: it is one
 venue and USDT-quoted, not the design's four-source median of BTC/USD;
-closes only, so no TWAP and **no intra-bar extremes** — a floor breached
-inside a 4h bar and recovered by the close does not exist here; and the
+closes only, so no TWAP and no intra-bar extremes in the replay itself
+— a floor breached inside a 4h bar and recovered by the close does not
+exist in it (the bars are opened up in their own section below); and the
 engine (`simulate_price_path`, imported unchanged) checks the 30%
 trigger at each 4h close, rolls instantly and cooperatively at that
 close with a hedge provider (HP) always present, charges the 3%/yr
@@ -61,9 +64,9 @@ floor is far away. Every rolling window between existing closes:
 9,054.68 → 4,800.00); inside 7-day windows the worst close was
 **0.5274x**, i.e. 5.20% of further fall from the floor, in a week whose
 worst single 4h bar fell 20.50% close-to-close. Closes that close to the
-floor cannot certify the floor was never touched inside a bar; this
-series is structurally unable to say, and no document may upgrade
-"never at a close" into "never". Missed maturities break it outright
+floor cannot certify the floor was never touched inside a bar; that
+question is answered with the OHLC twin below, and the answer depends
+entirely on whether the trigger fired. Missed maturities break it outright
 even at closes: 14 days worst 0.5213x (0 of 15,170 below), **21 days
 2 of 15,128 below 0.5x** (worst 0.4653x), 28 days 3 below and 22 above
 2.0x (worst 0.4692x, best 2.3395x). Liveness is not a convenience:
@@ -128,14 +131,94 @@ v2 $44.89/yr at 5 sats/vB (0.45% of a $10,000 vault), $179.55/yr at 20
 pre-funded); the economic minimum vaults in the remediation record are
 the consequence, and this replay does not soften them.
 
+## Inside the bars: the floor was gone through, and the trigger is the whole story
+
+The OHLC twin of the same series (`data/PROVENANCE_OHLC.json`,
+`collect_ohlc.py`): same source, pair, interval and collection rule,
+range bounded to exactly the pinned snapshot's bars, collected
+2026-12-18 UTC, sha256
+`94e94e9d53a444a38ca234678db2e7eca78b0f9da95f410967af5f6004273488`.
+The write was refused unless the open-time set was identical and every
+one of the 15,255 closes numerically identical to the pinned close
+(Decimal, bar by bar — 0 divergences); the single declared missing
+bar is still missing, so that 4h low is unknown and 42 of the
+every-entry legs below span it. The engine and the replay are
+unchanged: `intrabar_backtest.py` only looks inside the bars of the
+legs and windows the close replay already produced, never the anchor
+bar itself, whose low happened before the entry price existed.
+
+**With the trigger checked at 4h closes, the floor was never touched
+on this path — by one bar.** Full chain: 0 of 365 legs, worst low
+**0.5565x** (bar opening 2020-03-12 20:00 UTC, low 4,410.00 against
+entry 7,924.78; that leg closed 0.6057x on the trigger). The 312
+weekly-anchored chains agree (0 of 16,306 legs) but share one weekly
+phase modulo 7 days until a trigger shifts them, so they cannot rule
+out phase luck; every possible 4h entry can: **0 of 15,213 legs**
+touched 0.5x, worst **0.5249x** (entered 2020-03-08 16:00 UTC at
+8,400.83, low 4,410.00 in the same 2020-03-12 20:00 bar, 4.75% of
+further fall from the floor), and no other year came that close with
+the trigger (2021 0.5511x, 2022 0.6636x, 2023 0.8502x, 2024 0.7042x,
+2025 0.7935x, 2026 0.6670x). Read the hinge, not the zero: that bar
+closed at 4,800.00, the trigger fired at that close, and the very
+next bar traded at 3,782.13 — 0.4773x of the full chain's entry,
+0.4502x of the worst entry's. Survival in this replay is the trigger
+being observed no later than that close, at about that price, with a
+successor present. The design does not check 4h closes: it checks an
+hourly, TWAP-windowed, four-source-median attestation, and a TWAP
+lags a falling spot. Whether the design's own trigger would have
+fired in time in 2020-03 is exactly what 4h bars from one venue
+cannot say, and this zero must never be quoted as if it could.
+
+**Keeper dead, the floor was gone through, and closes never saw it.**
+Maturity only, full chain: 1 leg, 1 bar, **0.4773x** (the same entry,
+the 2020-03-13 00:00 UTC bar), in a leg that closed the week at
+0.6807x. Every possible 4h entry: **38 of 15,213 legs** at or below
+0.5x intra-bar, 50 bars strictly below, worst **0.4142x** (entry
+9,131.88, low 3,782.13; the worst close inside that leg was 0.5256x).
+Every touch is one episode and two bars — entries 2020-03-06 to
+2020-03-12, lows in the bars opening 2020-03-12 20:00 and 2020-03-13
+00:00 UTC. The keeper-dead windows, bars opened up (overlapping, not
+independent): 7 days, 38 of 15,212 touched intra-bar against **0**
+below 0.5x at any close inside and 0 at the end close, worst 0.4142x;
+14 days 80 touched (2 at a close inside, 0 at the end), worst 0.4133x;
+21 days 122 (34 inside, 2 at the end), worst 0.3806x; 28 days 163 (77
+inside, 3 at the end, cap touched in 41), worst 0.3656x. Cadence
+blindness is also counted, not asserted: in 176 of the 15,213
+trigger legs the +-30% band was gone through inside a bar before the
+exit bar, and in 115 legs it was gone through intra-bar and the leg
+never triggered at a close at all.
+
+**What a touched low proves, and what it does not.** The DLC does not
+settle on a tick. It settles on an oracle attestation — a four-source
+median, TWAP-windowed (1h, 15 minutes in stress hours in the Phase 2
+decision), checked hourly — so a 4h low, one venue's worst USDT trade
+with no duration and no size, is not a measured holder loss: the
+keeper-dead leg above would have settled at its maturity attestation,
+near a 0.6807x close, not at 0.4773x. The hypothetical shortfalls
+($452.18 for that leg, $1,714.26 on $10,000 at the worst dead entry's
+0.4142x, after the cycle buffer, before any fund) are what settlement
+AT the low would have meant, labelled hypothetical wherever they
+appear. What the touch does prove is narrower and real: at that
+instant, on that venue, the collateral marked below the dollar it
+owed and the hedge leg marked at zero, while every defence that reads
+closes or TWAPs was still working from a price the market had already
+gone through — and a sustained crash does not stay a wick; the TWAP
+follows it down. The converse holds too: 0 touches in 4h lows on one
+venue says nothing about the four-source median, the TWAP's own lag,
+a successor showing up at 4,800.00, or the future.
+
 ## What item 8 still owes
 
 Closed: a real series in the repository with enforced provenance, the
 existing engine replayed on it with declared denominators, tails,
 keeper-dead and missed-maturity windows, anchor sensitivity, the fund
-in BTC, and L1 as labelled sensitivity. Still open, named: **intra-bar
-extremes** (an OHLC series could show the floor touched in 2020-03; this
-one cannot, and the 5.20% margin says the question is live); the
+in BTC, L1 as labelled sensitivity, and **intra-bar extremes at 4h on
+one venue** (the floor gone through keeper-dead in 2020-03, never
+touched with the trigger checked at 4h closes, by one bar). Still
+open, named: finer bars and the other three sources (a 4h low has no
+duration, and whether the design's hourly TWAP trigger would have
+fired before the floor in 2020-03 needs minute-level multi-source
+data this snapshot does not hold); the
 design's actual price (four-source median, TWAP, hourly trigger check)
 instead of one venue's 4h USDT closes; roll-execution lag, slippage and
 liquidity; a cleared stability rate instead of the 3% reference; real

@@ -1,0 +1,35 @@
+{
+  "closes_verified_against": {
+    "bars_compared": 15255,
+    "divergences": 0,
+    "file": "btcusdt_spot_4h_close.csv",
+    "sha256": "185c9295329d9a617dcb6e4048d6fb83e5ac08f42dc03e23cde0881b0b2a5cbe"
+  },
+  "collect_code": "../collect_ohlc.py",
+  "collected_utc": "2026-12-18",
+  "collection_rule": "paginated public market-data klines, complete bars only (bar close time before the fetch instant), deduplicated by open time, no filling, no interpolation; range bounded to exactly the pinned close snapshot's first and last open times; write refused unless the open-time set is identical to the pinned series and every close is numerically identical to the pinned close (Decimal comparison, bar by bar); prices stored as the exact strings the source returned",
+  "columns": [
+    "open_time_ms",
+    "open_usdt",
+    "high_usdt",
+    "low_usdt",
+    "close_usdt"
+  ],
+  "declared_missing_open_ms": [
+    1582113600000
+  ],
+  "endpoint_constant": "SOURCE_A_KLINES_ENDPOINT in ../historical_backtest.py",
+  "fetch_instant_utc": "2026-12-18T01:49:01Z",
+  "field": "open,high,low,close",
+  "file": "btcusdt_spot_4h_ohlc.csv",
+  "first_open_ms": 1577836800000,
+  "interval": "4h",
+  "last_open_ms": 1797508800000,
+  "market": "spot",
+  "notes": "One venue, USDT-quoted, 4h OHLC: the intra-bar twin of the pinned close snapshot, not the four-source median, not a TWAP, not BTC/USD. A 4h low is one venue's worst trade in the bar; it carries no duration, no size, and no promise the other three sources printed it. The single missing bar (2020-02-19 12:00 UTC open) was absent from the source response again; it is declared here, never filled.",
+  "pair": "BTCUSDT",
+  "rows": 15255,
+  "sha256": "94e94e9d53a444a38ca234678db2e7eca78b0f9da95f410967af5f6004273488",
+  "source_label": "Source A",
+  "step_ms": 14400000
+}
