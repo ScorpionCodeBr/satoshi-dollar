@@ -430,7 +430,8 @@ class WiredRotationEngine(WiredExitsEngine):
             exit_seqs = [e["seq"] for e in self._exits["log"]]
             rotation_seqs = [e["seq"] for e in stored["log"]]
             exits = replay_exit_log(self._exits["log"],
-                                    self._exits["locks"])
+                                    self._exits["locks"],
+                                    self._fingerprint)
         except (KeyError, TypeError, BridgeError) as exc:
             raise WiringRefused(f"books do not re-derive: {exc}") from exc
         pending = issuance["pending_rotation"]

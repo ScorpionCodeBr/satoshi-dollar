@@ -358,11 +358,15 @@ come from satoshis no instruction has claimed. The external fee
 input followed (`EXTERNAL_FEE_INPUT_DECISION.md`,
 `tests/test_escrow_fee_input.py`), because a pool instructed to the
 last satoshi -- the ordinary end of every pool that pays everyone --
-cannot pay its own fee from these coins: one earmarked fee coin
-beside the pooled coins, read from the chain under its own script
-and payer commitment, each side conserving alone (the pool's fee
+cannot pay its own fee from these coins: one fee coin beside the
+pooled coins, read from the chain under its own script committed to
+the payer's x-only key, each side conserving alone (the pool's fee
 zero, never mixed; the coin its capped fee plus change above dust,
-back to the payer), the fee outpoint a nullifier in the log. Named
+back to the payer), the fee outpoint a nullifier in the log, and the
+payer's BIP 340 consent over the exact payout, the fee ceiling and
+the change destination verified at booking and again on every replay
+-- an earmark alone books nothing, though the signature governs the
+books and not the emulated chain's unsigned inputs. Named
 residues: custody is still the guards (tag scripts, unsigned inputs;
 a stolen pool stays frozen until tribunal recovery exists as a
 path), execution censorship, replacement fee bumping and package
