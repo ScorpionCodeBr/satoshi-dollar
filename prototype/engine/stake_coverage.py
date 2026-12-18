@@ -70,7 +70,14 @@ and roll in ``prototype/bridge/engine_wiring.py``, where the records
 carry shard, Round 0 price and oracle set and the regime has no flag.
 This engine raw, and the Phase 1 bridge, keep the declared-or-absent
 shape above and are not covered paths; shard bonds remain pinned
-numbers, not verified tribunal locks.
+numbers, not verified tribunal locks.  The verified door now exists
+beside this one (``verified_bonds.py``, 2026-12-18): a gate that
+refuses pinned registration outright and re-derives every bond from a
+fresh, judge-signed, maturity-bound tribunal chain in labelled
+emulation at each birth.  Until the wired bridge records carry that
+evidence, the covered path itself still registers pinned numbers --
+that wiring, a real contract state proof and a bond-asset price
+source are what remains, stated in that module.
 """
 
 SATS_PER_BTC = 100_000_000
