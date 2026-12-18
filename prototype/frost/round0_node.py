@@ -748,15 +748,14 @@ def _run_gossip(config, session, oracle, closes, sources):
     driver = rgs.SocketGossipNode(
         node, pinned.listen, config.policy,
         interval=pinned.interval, quiet=pinned.quiet, judge=judge,
-        acceptance_target=quorum_in_hand,
-        persist=lambda store: gossip.persist_node_store(oracle, store))
+        acceptance_target=quorum_in_hand, oracle=oracle)
     outcome = driver.run(pinned.peers, pinned.window)
-    # The window persisted every change as it landed; this is the
-    # backstop for a store that never changed in it.  The offer is
-    # later judged against the union, so a coordinator hiding a
-    # double acceptance or suppressing records this node holds
-    # edits nothing.
-    gossip.persist_node_store(oracle, node)
+    # No backstop call: the driver holds the oracle itself, made
+    # the seeded store durable before binding and every change as
+    # it landed, and a write failure would have ended the window
+    # above.  The offer is later judged against the union, so a
+    # coordinator hiding a double acceptance or suppressing records
+    # this node holds edits nothing.
     print(f"gossip: complete={outcome.complete} "
           f"missing={list(outcome.missing)} "
           f"connected={list(outcome.connected)} "

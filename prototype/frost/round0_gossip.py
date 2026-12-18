@@ -112,8 +112,11 @@ node does it -- every verified proposal and acceptance persisted
 beside the burn on each change, re-verified on restore, and
 re-seeded by ``node_for_oracle`` -- because measured before that,
 a node holding all seven proposals plus an equivocation proof
-restarted with one proposal and no proof.  A caller that skips
-``persist_node_store`` still loses its window with the process.
+restarted with one proposal and no proof.  The socket driver now
+takes the durable oracle itself and refuses to exist without it,
+so no driven window can skip that wiring; a bare ``GossipNode``
+driven by hand over in-memory channels is still only a working
+set, which is what the protocol checks use it as.
 Gossip cannot make a
 silent oracle propose, cannot distinguish crashed from partitioned,
 and a partition that never heals inside the freshness window still

@@ -1522,3 +1522,41 @@ store's recorded limit; gossip proves a quorum in hand, never that
 no double acceptance exists anywhere; a coordinator withholding the
 offer entirely still loses the epoch; window, quiet and cap numbers
 are policy. Signet/test design only: no mainnet, no real funds.
+
+## Mandatory durable gossip driver (2026-12-18)
+
+The "a driver built without the persist callback still keeps
+evidence in memory only" residue above is closed by removing the
+callback, not by documenting it harder. Measured before: a driver
+built without the optional `persist` callback held three proposals
+and an equivocation proof, ran its window with no error, and
+restarted with one proposal and no proof; a no-op callback was
+accepted just as silently. Now `SocketGossipNode` takes the node's
+own `Round0Oracle` as a required keyword -- whose burn store was
+already mandatory -- and persists through it itself: a missing,
+impostor, other-oracle or foreign-session oracle is refused by name
+at construction, the seeded store is made durable before the
+listener binds, records added between construction and the window
+are a change to persist rather than a trusted starting snapshot,
+and every verified change is durable before quiet counts it or any
+frame carrying it is sent. A store failure ends the window with the
+evidence unannounced; there is no volatile mode to opt into. One
+old check was measured vacuous on the way: its 30-second window at
+a 0.05-second interval refused at the inventory-budget check before
+the broken callback could matter, so it now breaks a real burn
+store inside a window the budget allows. Proof:
+`tests/test_round0_proposal_store.py` -- refusal by name for every
+impostor, seeded evidence on disk at construction (the store file
+parsed in the test, signatures checked with bip340) and re-served
+with its proof after restart, a broken store refusing construction
+and refusing the window before the configured peer even connects.
+Honest residue: a bare `GossipNode` driven by hand over in-memory
+channels is still the protocol's working set, which is what the
+protocol checks use it as; nothing restarts a node on its own --
+process supervision is deployment work, and a session whose
+freshness has passed is not healed by remembering it; the frame in
+flight at a crash is lost until a peer re-gossips it in a later
+window; rolling back store and anchor together still un-learns;
+loopback on one machine, no NAT, DNS, wide-area latency or
+independent machines; window, quiet and cap numbers are policy.
+Signet/test design only: no mainnet, no real funds.

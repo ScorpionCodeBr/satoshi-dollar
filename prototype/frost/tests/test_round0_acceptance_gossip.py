@@ -93,7 +93,7 @@ class TestAcceptanceGossip(GossipSocketFixture):
                                 retry_wait=2.0, max_retransmissions=3,
                                 max_rejected_frames=8),
                 interval=1.0, quiet=5.0, judge=judge,
-                acceptance_target=target)
+                acceptance_target=target, oracle=oracle)
             self._closers.append(drivers[i].close)
         outcomes = self.run_drivers(
             drivers, [(i, i + 1) for i in range(1, 5)], window=240.0)

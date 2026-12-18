@@ -50,12 +50,26 @@ class GossipSocketFixture(SocketFixture):
                                            self.identities[i],
                                            self.roster)
                       for i in range(1, 8)}
+        self._oracles = {}
+
+    def oracle(self, oracle_id, session=None, burn=True):
+        # One durable oracle per node, as in the wired node: the
+        # driver persists through it, so a test's oracle and its
+        # driver's oracle must be the same object, not two
+        # instances over one burn store.  A restart is built
+        # explicitly where a check means one.
+        if session is None and burn:
+            if oracle_id not in self._oracles:
+                self._oracles[oracle_id] = super().oracle(oracle_id)
+            return self._oracles[oracle_id]
+        return super().oracle(oracle_id, session=session, burn=burn)
 
     def driver(self, oracle_id, **over):
         # Pure-Python signatures pace this: one handshake is about
         # two CPU seconds and one record verification about half,
         # all on one GIL in the thread checks.
-        fields = dict(interval=0.3, quiet=4.0)
+        fields = dict(interval=0.3, quiet=4.0,
+                      oracle=self.oracle(oracle_id))
         fields.update(over)
         driver = rgs.SocketGossipNode(self.nodes[oracle_id],
                                       ("127.0.0.1", 0), POLICY, **fields)
