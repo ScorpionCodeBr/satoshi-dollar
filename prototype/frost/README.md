@@ -1211,10 +1211,25 @@ New modules, each carrying its own honest limits in the docstring:
   offer re-derived and compared field for field, the distributed
   FROST session bound to the v3 message hash and Round 0 session
   id, the result verified whole. No v2 mode; downgrade refused,
-  not negotiated. Labelled local emulation: in-memory endpoints,
-  one process in the tests, those sessions not exercised over TCP,
-  no live oracle set or coordinator replacement, and the 10 bps
-  band remains policy, not measured venue behaviour.
+  not negotiated. Labelled local emulation: no live oracle set or
+  coordinator replacement, and the 10 bps band remains policy, not
+  measured venue behaviour.
+- `round0_socket.py` — those v3 sessions over real TCP sockets
+  (2026-12-17), reusing `socket_transport.py` framing, deadlines,
+  junk budgets and exact last-frame retransmission: proposals, set,
+  acceptances, offer, the FROST signing session and the result on
+  loopback connections, phase deadlines that drop a silent, slow,
+  junky or disconnecting peer without stalling the quorum, and
+  retry as identical-frame retransmission only (never re-signing,
+  never re-burning). Tampered, duplicated, truncated,
+  cross-session and v2-downgrade bytes are refused on the wire.
+  Still labelled local emulation: loopback, roles in threads of one
+  process in the tests, no discovery or wide-area network, deadline
+  numbers are policy not measurements, retry does not recover a
+  tampered coordinator-to-oracle frame, and coordinator replacement
+  is not built (one pinned coordinator identity; an oracle adapter
+  cannot yet re-handshake or re-frame its identical signed records
+  on a fresh channel).
 - CET step selection is direct in cents in both Python copies
   (AUD-12): minimise `|price*10000 - P0*(5000+50k)|` exactly,
   midpoint ties to the even step -- checked identical to the Rust
