@@ -34,6 +34,7 @@ import copy
 import hashlib
 import json
 import os
+from dataclasses import dataclass
 
 EMULATION_BITS = 8            # leading zero bits; a test parameter
 MAX_SATS = 21_000_000 * 100_000_000
@@ -181,6 +182,18 @@ def sha256d(data: bytes) -> bytes:
 
 
 def item_id(item: bytes) -> str:
+    """The bridge emulation's stored id: double-SHA256 hex in
+    INTERNAL byte order, never a Bitcoin txid.
+
+    Deliberately not flipped to display order
+    (ID_ORDER_DECISION.md): this text is embedded in transaction
+    inputs, judge-signed authorized sets, outpoint nullifiers and
+    checkpoints, so flipping it invalidates every existing chain
+    and signature -- and canonical JSON is not wire bytes, so the
+    flipped text would still name no Bitcoin transaction.  Code
+    crossing toward Bitcoin text goes through the typed, labelled
+    boundary below (BridgeItemId / DisplayOrderId), never a bare
+    string copy."""
     return sha256d(item).hex()
 
 
@@ -257,6 +270,112 @@ def check_id(value, name):
     return value
 
 
+# ------------------------------------------------- id byte-order boundary
+# txformat D11: the same double-SHA256, opposite byte order from
+# every Bitcoin txid text in the repository, so a future
+# bridge-to-wire translation copying an id across would name the
+# wrong transaction silently.  The stored id does not flip (see
+# item_id); instead the boundary is typed and labelled, conversion
+# is explicit, and a reversal is refused by name.  This does NOT
+# unify bridge JSON with wire bytes: that design decision is stated
+# in prototype/txformat/TX_FORMAT.md and not taken here.  A
+# display-order bridge id is still the name of a JSON item printed
+# the other way, not of any Bitcoin transaction.
+
+BRIDGE_ID_ORDER = "bridge-internal"
+DISPLAY_ID_ORDER = "bitcoin-display"
+
+
+def _reversed_hex(value: str) -> str:
+    return bytes.fromhex(value)[::-1].hex()
+
+
+@dataclass(frozen=True)
+class BridgeItemId:
+    """A bridge item id in stored (internal) byte order."""
+    hex: str
+
+    def __post_init__(self):
+        check_hex(self.hex, "bridge item id")
+
+    def to_display_order(self) -> "DisplayOrderId":
+        return DisplayOrderId(_reversed_hex(self.hex))
+
+    def labelled(self) -> dict:
+        return {"id": self.hex, "order": BRIDGE_ID_ORDER}
+
+
+@dataclass(frozen=True)
+class DisplayOrderId:
+    """The same hash printed as Bitcoin text prints txids.  A
+    distinct type on purpose: it never equals, hashes as, or
+    silently substitutes for a BridgeItemId or a bare string."""
+    hex: str
+
+    def __post_init__(self):
+        check_hex(self.hex, "display-order id")
+
+    def to_bridge_item_id(self) -> BridgeItemId:
+        return BridgeItemId(_reversed_hex(self.hex))
+
+    def labelled(self) -> dict:
+        return {"id": self.hex, "order": DISPLAY_ID_ORDER}
+
+
+def bridge_item_id(item) -> BridgeItemId:
+    """Typed id of one item, refused past the declared item ceiling
+    by length alone, before any hashing."""
+    if not isinstance(item, (bytes, bytearray)):
+        raise ChainError("item is not bytes")
+    if len(item) > MAX_ITEM_BYTES:
+        raise ChainError(
+            f"item past the declared {MAX_ITEM_BYTES}-byte ceiling; "
+            "refused before hashing")
+    return BridgeItemId(item_id(bytes(item)))
+
+
+def parse_labelled_id(obj):
+    """The only door for an id arriving as data: exactly
+    {"id": ..., "order": ...}.  A bare string carries no order and
+    is refused, however plausible its hex."""
+    if not isinstance(obj, dict) or set(obj) != {"id", "order"}:
+        raise ChainError(
+            "an id crossing a boundary must be labelled "
+            '{"id", "order"}; a bare string does not say which '
+            "byte order it is in")
+    if obj["order"] == BRIDGE_ID_ORDER:
+        return BridgeItemId(obj["id"])
+    if obj["order"] == DISPLAY_ID_ORDER:
+        return DisplayOrderId(obj["id"])
+    raise ChainError(
+        f"unknown id byte order; expected {BRIDGE_ID_ORDER!r} or "
+        f"{DISPLAY_ID_ORDER!r}")
+
+
+def require_bridge_item(item, claimed) -> BridgeItemId:
+    """Check a claimed id against the item bytes themselves.
+
+    A display-order copy -- typed or smuggled into a bridge field --
+    is a named byte-order mismatch, never an unknown transaction."""
+    actual = bridge_item_id(item)
+    if isinstance(claimed, DisplayOrderId):
+        raise ChainError(
+            "display-order id where a bridge item id belongs; "
+            "convert explicitly with to_bridge_item_id(), never "
+            "copy id text across the byte-order boundary")
+    if not isinstance(claimed, BridgeItemId):
+        raise ChainError(
+            "a bare string does not say which byte order it is in; "
+            "use BridgeItemId or parse_labelled_id()")
+    if claimed == actual:
+        return actual
+    if claimed.hex == _reversed_hex(actual.hex):
+        raise ChainError(
+            "byte order mismatch: the claimed id is this item "
+            "printed in Bitcoin display order, not its bridge id")
+    raise ChainError("the claimed id does not name this item")
+
+
 # ---------------------------------------------------------------- chain
 
 class EmulatedChain:
@@ -331,17 +450,44 @@ class EmulatedChain:
             raise ChainError("cannot fork below genesis")
         return other
 
-    def proof_for(self, wanted_id: str):
+    def proof_for(self, wanted_id):
         """Inclusion proof for an item, or None. The proof is data a
-        presenter could forge; ``verify_inclusion`` is the check."""
+        presenter could forge; ``verify_inclusion`` is the check.
+
+        Accepts a BridgeItemId or the stored internal-order string
+        this chain's own callers already hold.  A display-order id
+        is refused by name, and so is a string that turns out to be
+        an item here printed reversed: before ID_ORDER_DECISION.md
+        that copy came back None, indistinguishable from an absent
+        transaction (txformat D11).  The reversal check rides the
+        same scan -- one hash per item, no second pass."""
+        if isinstance(wanted_id, DisplayOrderId):
+            raise ChainError(
+                "display-order id where a bridge item id belongs; "
+                "convert explicitly with to_bridge_item_id()")
+        if isinstance(wanted_id, BridgeItemId):
+            wanted_id = wanted_id.hex
+        check_hex(wanted_id, "bridge item id")
+        reversed_seen = False
+        reversed_wanted = _reversed_hex(wanted_id)
         for block in self.blocks:
+            check_block_items(block["items"])
             items = [bytes.fromhex(i) for i in block["items"]]
             for index, item in enumerate(items):
-                if item_id(item) == wanted_id:
+                found = item_id(item)
+                if found == wanted_id:
                     return {"item": item.hex(),
                             "height": block["header"]["height"],
                             "index": index,
                             "branch": merkle_branch(items, index)}
+                if found == reversed_wanted:
+                    reversed_seen = True
+        if reversed_seen:
+            raise ChainError(
+                "byte order mismatch: that id is an item in this "
+                "chain printed in Bitcoin display order, not its "
+                "bridge id; convert explicitly, never copy id "
+                "text across the boundary")
         return None
 
     # -- verification (never trusts the presenter) --
