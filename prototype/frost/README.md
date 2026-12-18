@@ -1716,3 +1716,38 @@ not survive its own death beyond the state file; the checksum is
 unkeyed, the burn store's recorded limit; session duration on a real
 network is unmeasured, so the reserve is policy. Signet/test design
 only: no mainnet, no real funds.
+
+## Scheduler wired to the supervisor (2026-12-18)
+
+The "job builder remains the caller's" residue above is closed
+(`scheduled_node.py`): a slot becomes a job by derivation only --
+two exact hours of closed 1-minute median closes from the existing
+venue fetcher (close-instant stamps converted to candle opens, gaps,
+contests, duplicates and thin minutes refused in the reference hour
+as much as the attested one), window and breaker from
+`stress_twap.select_attested_price` alone, tier following the breaker
+(a shortened window is not the stress tier), sources kept in every
+attested minute, and the clock re-read after the fetch so a slot
+whose data selects the 900-second window too late is a declared
+failure, never a silent fall back to 3600 seconds. One slot, one
+durable job, published without overwriting and reused verbatim on a
+retry after whole re-validation: rebuilding after a death could
+select a different window or tier from revised candles, a second
+session for one slot against a possibly burned proposal, so a
+malformed or forged existing job refuses the slot unrepaired.
+Supervision then runs that job unchanged; a builder refusal is a
+declared outcome and the cadence continues. Measured on shared CPU:
+job build about 0.64 ms with an injected series, a 1,040,000-row
+fetcher answer refused by length in about 0.007 ms, a 32 MiB job
+refused by size in about 0.02 ms (the node's strict JSON reader read
+it whole first, about 22 ms -- fixed to stat first). Proof:
+`tests/test_scheduled_node.py`, 13 tests, jobs recomputed
+independently from the raw series and one real supervisor restarting
+a killed scripted child on the derived job, which the node's own
+loader accepts. Honest residue: nodes fetch independently, so near
+a 20% boundary honest nodes can select different windows or tiers
+and find no quorum in either session -- agreeing the window before
+proposing is named, not solved, and the failure direction is
+silence; no live venue fetch is exercised by the tests; one vault
+per scheduler, unkeyed local files and the scheduler's own death are
+inherited. Signet/test design only: no mainnet, no real funds.
