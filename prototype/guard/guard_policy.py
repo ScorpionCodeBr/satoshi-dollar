@@ -2591,14 +2591,9 @@ class GuardNode:
             if len(key) != 32 or bip340._lift_x(
                     int.from_bytes(key, "big")) is None:
                 raise GuardError(f"{what} key is not a curve point")
-        h = hashlib.sha256(b"SATD-GUARD-POLICY-SET-v1\x00")
-        for key in self._guards:
-            h.update(key)
-        for tier in attestation_v3.TIER_ORDER_V3:
-            h.update(self._tiers[tier])
-        h.update(self._chain_observer)
-        h.update(self._burn_observer)
-        self.policy_set_id = h.hexdigest()
+        self.policy_set_id = self._base_policy_set_id(self._guards)
+        self._prior_guard_sets = ()
+        self._prior_policy_ids = None
         # A pinned head is signature-verified against the pinned
         # set before the store is touched; no head is the declared
         # unkeyed behaviour, never a silent claim of this one.
@@ -2631,10 +2626,24 @@ class GuardNode:
                     "head custodian stands inside the guard store it "
                     "witnesses; a witness whoever holds the disk can "
                     "also rewrite closes nothing")
+            history = head_custodian.guard_set_history()
+            if history:
+                # A witnessed rotation chain (guard_set_rotation.py):
+                # this node must pin the set the witness stands at,
+                # and its decision memory is bridged over every
+                # earlier set in _run.
+                if history[-1] != self._guards:
+                    raise GuardError(
+                        "the pinned guard set is not the set the "
+                        "head witness stands at; refusing to sign "
+                        "at an epoch custody never moved to")
+                self._prior_guard_sets = tuple(history[:-1])
             latest = head_custodian.latest_statement()
             if latest is not None:
-                latest = verify_external_head(latest, self.pubkey,
-                                              guard_id)
+                # The boundary head may be the retiring key's; the
+                # custodian verifies it under the key that owned
+                # its generation.
+                latest = head_custodian.verified_latest_statement()
                 if self.external_head is not None \
                         and self.external_head != latest:
                     raise GuardError(
@@ -2648,6 +2657,26 @@ class GuardNode:
     @property
     def pubkey(self):
         return self._guards[self.guard_id - 1]
+
+    def _base_policy_set_id(self, guards):
+        h = hashlib.sha256(b"SATD-GUARD-POLICY-SET-v1\x00")
+        for key in guards:
+            h.update(key)
+        for tier in attestation_v3.TIER_ORDER_V3:
+            h.update(self._tiers[tier])
+        h.update(self._chain_observer)
+        h.update(self._burn_observer)
+        return h.hexdigest()
+
+    def _policy_set_id_for(self, guards):
+        """This form's policy set id over another epoch's guards.
+
+        The buffered form folds in more (fund script, Rust set id)
+        and overrides this, so the decision-memory bridge in
+        ``_run`` derives earlier digests exactly as the earlier
+        node derived them, never approximately.
+        """
+        return self._base_policy_set_id(guards)
 
     def snapshot(self):
         return self._state.snapshot()
@@ -2742,6 +2771,18 @@ class GuardNode:
                 "head custodian attached but never enrolled; "
                 "refusing to sign unwitnessed -- enroll deliberately "
                 "(enroll_head_custody) or detach it")
+        if bytes(self._custodian.guard_xonly) != self.pubkey:
+            # Rotated out (guard_set_rotation.py): refuse before the
+            # commit, so a retiring process that can see the witness
+            # move does not even advance the store its successor
+            # inherits.  One that cannot -- another process, a stale
+            # custodian object -- commits, gets no head witnessed,
+            # releases no signature and halts the guard fail-closed
+            # at the next open; quiescing the old process is the
+            # operational half, named there.
+            raise GuardError(
+                "the head witness stands at a successor key for "
+                "this guard; a retired key signs nothing new")
         if self._pending_head is not None:
             self.head_receipt = self._custodian.witness(
                 self._pending_head, now=now)
@@ -2817,10 +2858,26 @@ class GuardNode:
             statement = {"act": act, "policy_set_id": self.policy_set_id,
                          "body": body}
             digest = statement_digest(statement).hex()
-            if digest in payload["decisions"]:
+            if self._prior_policy_ids is None:
+                self._prior_policy_ids = tuple(
+                    self._policy_set_id_for(guards)
+                    for guards in self._prior_guard_sets)
+            # The digest folds in the policy set id, so without this
+            # a successor over the inherited store signed the
+            # identical act and body a second time (reproduced
+            # 2026-12-18): the same statement under every earlier
+            # witnessed set is the same decision.  At most 32
+            # epochs of hashing and dict lookups, no cryptography.
+            replayed = digest if digest in payload["decisions"] else \
+                next((earlier for earlier in (
+                    statement_digest({**statement,
+                                      "policy_set_id": prior}).hex()
+                    for prior in self._prior_policy_ids)
+                    if earlier in payload["decisions"]), None)
+            if replayed is not None:
                 payload["refusals"].append(
                     {"act": act, "at": now, "reason": "replay_refused",
-                     "detail": digest})
+                     "detail": replayed})
                 return ({"signed": False, "guard_id": self.guard_id,
                          "act": act, "reason": "replay_refused",
                          "detail": "this exact statement was already "

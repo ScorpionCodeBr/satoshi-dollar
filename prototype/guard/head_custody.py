@@ -31,8 +31,14 @@ trusted to say otherwise; receipt times are recorded, never judged.
 
 Keys, exactly.  The head itself is signed by the guard's own key,
 because only the guard can state its memory; rotating *that* key
-is guard-set rotation (scripts, pinned set, vaults), designed
-nowhere in this tree yet and not faked here.  What this module adds
+is guard-set rotation: the pinned-set half now stands in
+``guard_set_rotation.py`` and meets the witness here -- a custodian
+created with the genesis set pinned applies a threshold-authorized
+certificate only at the exact generation it last witnessed,
+countersigns the rotation into the same receipt chain, and verifies
+heads under the successor key only from then on.  Scripts and
+vaults still pin the old set on chain; that tail is named there,
+not faked here.  What this module adds
 is the second key custody actually needs: the witness key, held by
 the custodian, refused if it is the guard's key, countersigning a
 chained receipt for every accepted head.  Whoever holds the guard
@@ -73,9 +79,11 @@ from pathlib import Path
 
 import guard_policy as gp   # puts satd-oracle on the path
 import bip340
+import guard_set_rotation as gsr
 
 __all__ = ["HeadCustodian", "verify_head_receipt", "witness_keys",
-           "MAX_CUSTODY_BYTES", "MAX_WITNESS_EPOCHS"]
+           "verify_rotation_receipt", "MAX_CUSTODY_BYTES",
+           "MAX_WITNESS_EPOCHS"]
 
 #: Rotations a custody file may carry: a witness key rotated
 #: monthly outlives any vault here by years, and a number instead
@@ -97,6 +105,14 @@ _STATE_FIELDS = {
     "format", "version", "guard_id", "guard_xonly",
     "genesis_witness_xonly", "rotations", "sequence", "latest",
     "receipt"}
+_STATE_V2_FIELDS = _STATE_FIELDS | {
+    "genesis_set", "set_rotations", "set_rotation_receipts",
+    "chain_tip"}
+_ROTATION_RECEIPT_FIELDS = {
+    "format", "version", "guard_id", "set_epoch",
+    "certificate_digest", "sequence", "generation",
+    "prev_chain_digest", "witness_epoch", "witness_xonly", "at",
+    "signature"}
 _NO_PREV = "00" * 32
 
 
@@ -206,6 +222,50 @@ def verify_head_receipt(receipt, statement, genesis_xonly, rotations):
     return receipt
 
 
+def verify_rotation_receipt(receipt, certificate, genesis_xonly,
+                            rotations):
+    """One rotation receipt against its certificate, standalone.
+
+    The witness countersignature over the exact certificate digest,
+    the epoch it installed and the chain digest it stood on: a
+    stranger holding the genesis witness key and the genesis guard
+    set can judge that this witness, not merely five guards, moved
+    the line -- and where in the receipt chain it moved.
+    """
+    if not isinstance(receipt, dict) \
+            or set(receipt) != _ROTATION_RECEIPT_FIELDS \
+            or receipt.get("format") != "satd-guard-set-rotation-receipt" \
+            or receipt.get("version") != 1 \
+            or not gp._is_int(receipt.get("sequence")) \
+            or receipt["sequence"] < 1 \
+            or not gp._is_int(receipt.get("generation")) \
+            or receipt["generation"] < 0 \
+            or not gp._is_int(receipt.get("at")) or receipt["at"] < 0 \
+            or not gp._is_hex64(receipt.get("prev_chain_digest")) \
+            or not _is_signature(receipt.get("signature")):
+        raise gp.GuardError("malformed set rotation receipt")
+    keys = witness_keys(genesis_xonly, rotations, receipt["guard_id"]) \
+        if gp._is_int(receipt.get("guard_id")) else []
+    epoch = receipt.get("witness_epoch")
+    if receipt.get("set_epoch") != certificate.get("epoch") \
+            or receipt.get("certificate_digest") \
+            != gsr.certificate_digest(certificate) \
+            or not gp._is_int(epoch) or not 0 <= epoch < len(keys) \
+            or receipt.get("witness_xonly") != keys[epoch]:
+        raise gp.GuardError(
+            "set rotation receipt does not meet its certificate or "
+            "its epoch's witness key; refusing it whole")
+    if not bip340.schnorr_verify(
+            bytes.fromhex(keys[epoch]),
+            gp._digest("SATD-GUARD-SET-ROTATION-RECEIPT-v1",
+                       _body(receipt)),
+            bytes.fromhex(receipt["signature"])):
+        raise gp.GuardError(
+            "set rotation receipt signature does not verify under "
+            "its epoch's witness key")
+    return receipt
+
+
 class HeadCustodian:
     """The off-store witness: one guard, monotonic, rotatable.
 
@@ -215,21 +275,29 @@ class HeadCustodian:
     guard store the caller names through the node -- the node
     refuses a custodian for another guard, and where the operator
     really keeps this file is the named external half.
+    ``guard_set`` pins the genesis set at creation and is what lets
+    this witness judge a guard-set rotation itself
+    (``guard_set_rotation.py``); without it the custodian is the
+    earlier form, one guard key for life, declared.  On reopen
+    ``guard_xonly`` is the guard's *current* key.
     """
 
-    def __init__(self, path, guard_id, guard_xonly, witness_secret):
+    def __init__(self, path, guard_id, guard_xonly, witness_secret,
+                 guard_set=None):
         self._path = Path(path)
         self.guard_id = guard_id
-        self.guard_xonly = bytes(guard_xonly)
+        self._guard_xonly = bytes(guard_xonly)
+        self._cached_sets = None
         if guard_id not in range(1, gp.GUARD_COUNT + 1) \
-                or not _is_xonly(self.guard_xonly.hex()):
+                or not _is_xonly(self._guard_xonly.hex()):
             raise gp.GuardError("custodian names no real guard key")
+        genesis = None if guard_set is None else gsr._valid_set(guard_set)
         self._secret = bytes(witness_secret)
         try:
             mine = bip340.pubkey_from_secret(self._secret).hex()
         except ValueError as exc:
             raise gp.GuardError(f"witness secret refused: {exc}") from exc
-        if mine == self.guard_xonly.hex():
+        if mine == self._guard_xonly.hex():
             raise gp.GuardError(
                 "the witness key is the guard's own key; a signer who "
                 "witnesses itself closes nothing")
@@ -240,11 +308,19 @@ class HeadCustodian:
             if self._path.exists():
                 self._state, self._file_digest = self._load()
                 if self._state["guard_id"] != guard_id \
-                        or self._state["guard_xonly"] \
-                        != self.guard_xonly.hex():
+                        or self.guard_xonly != self._guard_xonly:
                     raise gp.GuardError(
-                        "custody file witnesses another guard; "
-                        "refusing to adopt it")
+                        "custody file witnesses another guard, or "
+                        "this guard at another set epoch; refusing "
+                        "to adopt it")
+                if genesis is not None and (
+                        self._cached_sets is None
+                        or genesis != self._state["genesis_set"]):
+                    raise gp.GuardError(
+                        "custody file was created without this "
+                        "genesis set pinned; a set is pinned at "
+                        "creation or not at all, never adopted "
+                        "over heads already witnessed")
                 self._cached_keys = witness_keys(
                     self._state["genesis_witness_xonly"],
                     self._state["rotations"], guard_id)
@@ -253,12 +329,25 @@ class HeadCustodian:
                         "witness secret is not the current epoch's "
                         "key; a retired key witnesses nothing new")
             else:
+                if genesis is not None and (
+                        genesis[guard_id - 1] != self._guard_xonly.hex()
+                        or mine in genesis):
+                    raise gp.GuardError(
+                        "the pinned genesis set does not seat this "
+                        "guard key, or seats the witness; a witness "
+                        "inside the set it judges closes nothing")
                 self._state = {
-                    "format": "satd-guard-head-custody", "version": 1,
+                    "format": "satd-guard-head-custody",
+                    "version": 1 if genesis is None else 2,
                     "guard_id": guard_id,
-                    "guard_xonly": self.guard_xonly.hex(),
+                    "guard_xonly": self._guard_xonly.hex(),
                     "genesis_witness_xonly": mine, "rotations": [],
                     "sequence": 0, "latest": None, "receipt": None}
+                if genesis is not None:
+                    self._state.update(
+                        genesis_set=genesis, set_rotations=[],
+                        set_rotation_receipts=[], chain_tip=_NO_PREV)
+                    self._cached_sets = [genesis]
                 self._cached_keys = [mine]
                 self._write()
 
@@ -272,6 +361,53 @@ class HeadCustodian:
     @property
     def path(self):
         return self._path
+
+    @property
+    def guard_xonly(self):
+        """The guard's current key: the successor's after a rotation."""
+        if self._cached_sets is None:
+            return bytes.fromhex(self._state["guard_xonly"])
+        return bytes.fromhex(
+            self._cached_sets[-1][self.guard_id - 1])
+
+    @property
+    def set_epoch(self):
+        return 0 if self._cached_sets is None \
+            else len(self._cached_sets) - 1
+
+    def guard_set_history(self):
+        """Verified sets, genesis first, as key tuples; [] unpinned."""
+        return [tuple(bytes.fromhex(k) for k in keys)
+                for keys in self._cached_sets or []]
+
+    def set_rotations(self):
+        return copy.deepcopy(self._state.get("set_rotations", []))
+
+    def set_rotation_receipts(self):
+        return copy.deepcopy(
+            self._state.get("set_rotation_receipts", []))
+
+    def _head_key(self, generation):
+        if self._cached_sets is None:
+            return self._state["guard_xonly"]
+        return gsr.guard_key_at_generation(
+            self._cached_sets, self._state["set_rotations"],
+            self.guard_id, generation)
+
+    def verified_latest_statement(self):
+        """The latest head under the key that owned its generation.
+
+        After a rotation the latest head may still be the retiring
+        key's boundary head; the successor opens its inherited
+        store against exactly that, verified, not against a head
+        re-signed to look current.
+        """
+        latest = self.latest_statement()
+        if latest is None:
+            return None
+        return gp.verify_external_head(
+            latest, bytes.fromhex(self._head_key(latest["generation"])),
+            self.guard_id)
 
     @property
     def witness_xonly(self):
@@ -306,9 +442,10 @@ class HeadCustodian:
             state = json.loads(raw, object_pairs_hook=gp._no_duplicate_keys)
         except (ValueError, RecursionError) as exc:
             raise gp.GuardError(f"unreadable head custody: {exc}") from exc
-        if not isinstance(state, dict) or set(state) != _STATE_FIELDS \
+        if not isinstance(state, dict) \
+                or (set(state), state.get("version")) not in (
+                    (_STATE_FIELDS, 1), (_STATE_V2_FIELDS, 2)) \
                 or state.get("format") != "satd-guard-head-custody" \
-                or state.get("version") != 1 \
                 or not gp._is_int(state.get("sequence")) \
                 or state["sequence"] < 0 \
                 or (state["latest"] is None) != (state["receipt"] is None) \
@@ -322,10 +459,18 @@ class HeadCustodian:
                 for rotation in state["rotations"]):
             raise gp.GuardError(
                 "head custody rotations stand past its sequence")
+        self._cached_sets = self._load_sets(state, keys)
         if state["latest"] is not None:
+            head_key = state["guard_xonly"] \
+                if self._cached_sets is None or not isinstance(
+                    state["latest"], dict) or not gp._is_int(
+                        state["latest"].get("generation")) else \
+                gsr.guard_key_at_generation(
+                    self._cached_sets, state["set_rotations"],
+                    state["guard_id"], state["latest"]["generation"])
             gp.verify_external_head(state["latest"],
-                                    bytes.fromhex(state["guard_xonly"])
-                                    if _is_xonly(state.get("guard_xonly"))
+                                    bytes.fromhex(head_key)
+                                    if _is_xonly(head_key)
                                     else b"", state["guard_id"])
             verify_head_receipt(state["receipt"], state["latest"],
                                 state["genesis_witness_xonly"],
@@ -333,7 +478,62 @@ class HeadCustodian:
             if state["receipt"]["sequence"] != state["sequence"]:
                 raise gp.GuardError(
                     "head custody sequence does not meet its receipt")
+        if self._cached_sets is not None:
+            receipts = state["set_rotation_receipts"]
+            tip = _NO_PREV if state["receipt"] is None else hashlib.sha256(
+                gp._canonical(receipts[-1] if receipts and receipts[-1][
+                    "sequence"] == state["sequence"]
+                    else state["receipt"])).hexdigest()
+            if state["chain_tip"] != tip:
+                raise gp.GuardError(
+                    "head custody chain tip does not meet its last "
+                    "receipt; refusing a history edited between "
+                    "its links")
         return state, hashlib.sha256(raw).hexdigest()
+
+    @staticmethod
+    def _load_sets(state, witness):
+        """The pinned set chain whole, or None for the unpinned form.
+
+        Certificates verified from genesis, every rotation receipt
+        against its certificate and the witness chain, boundaries
+        for this guard never past the head actually witnessed: a
+        custody file cannot claim a rotation its own latest head
+        contradicts.
+        """
+        if state["version"] == 1:
+            return None
+        receipts = state["set_rotation_receipts"]
+        if not isinstance(receipts, list) \
+                or not isinstance(state["set_rotations"], list) \
+                or len(receipts) != len(state["set_rotations"]) \
+                or not gp._is_hex64(state.get("chain_tip")):
+            raise gp.GuardError("malformed set rotation history, whole")
+        sets = gsr.verify_rotation_chain(state["genesis_set"],
+                                         state["set_rotations"])
+        if sets[0][state["guard_id"] - 1] != state["guard_xonly"] \
+                or any(k in witness for keys in sets for k in keys):
+            raise gp.GuardError(
+                "pinned sets do not seat this guard, or seat a "
+                "witness key; refusing the custody file whole")
+        for certificate, receipt in zip(state["set_rotations"], receipts):
+            verify_rotation_receipt(receipt, certificate,
+                                    state["genesis_witness_xonly"],
+                                    state["rotations"])
+            boundary = certificate["boundaries"].get(
+                str(state["guard_id"]))
+            latest = state["latest"]
+            if receipt["guard_id"] != state["guard_id"] \
+                    or receipt["sequence"] > state["sequence"] \
+                    or (boundary is not None
+                        and boundary != receipt["generation"]) \
+                    or not isinstance(latest, dict) \
+                    or not gp._is_int(latest.get("generation")) \
+                    or receipt["generation"] > latest["generation"]:
+                raise gp.GuardError(
+                    "set rotation receipt stands past, or beside, "
+                    "the head this witness actually saw")
+        return sets
 
     # -- writing ---------------------------------------------------------
     def _locked(self):
@@ -446,7 +646,12 @@ class HeadCustodian:
                         f"past the witnessed {latest['generation']}; "
                         "acts were committed unwitnessed and this "
                         "witness will not bless the gap")
-            prev = _NO_PREV if self._state["receipt"] is None else \
+            # Pinned-set custody chains head and rotation receipts
+            # through one tip, so the successor's first head stands
+            # on the rotation receipt, not beside it.
+            prev = self._state["chain_tip"] \
+                if self._cached_sets is not None else \
+                _NO_PREV if self._state["receipt"] is None else \
                 hashlib.sha256(gp._canonical(
                     self._state["receipt"])).hexdigest()
             body = {"format": "satd-guard-head-receipt", "version": 1,
@@ -462,10 +667,14 @@ class HeadCustodian:
             receipt = {**body, "signature": bip340.schnorr_sign(
                 self._secret,
                 gp._digest("SATD-GUARD-HEAD-RECEIPT-v1", body)).hex()}
-            before = {k: self._state[k]
-                      for k in ("sequence", "latest", "receipt")}
+            before = {k: self._state[k] for k in (
+                "sequence", "latest", "receipt", "chain_tip")
+                if k in self._state}
             self._state.update(sequence=body["sequence"],
                                latest=statement, receipt=receipt)
+            if self._cached_sets is not None:
+                self._state["chain_tip"] = hashlib.sha256(
+                    gp._canonical(receipt)).hexdigest()
             try:
                 self._write()
             except Exception:
@@ -500,7 +709,9 @@ class HeadCustodian:
                     f"witness epochs at the declared ceiling "
                     f"{MAX_WITNESS_EPOCHS}; a fresh custodian is the "
                     "operator's deliberate act")
-            if new_xonly == self.guard_xonly.hex() or new_xonly in keys:
+            if new_xonly == self.guard_xonly.hex() or new_xonly in keys \
+                    or any(new_xonly in earlier
+                           for earlier in self._cached_sets or []):
                 raise gp.GuardError(
                     "successor is the guard's key or an earlier "
                     "witness key; rotation to either closes nothing")
@@ -530,3 +741,89 @@ class HeadCustodian:
             self._secret = new_secret
             self._cached_keys.append(new_xonly)
             return copy.deepcopy(rotation)
+
+    def rotate_guard_set(self, certificate, *, now):
+        """Apply one authorized set rotation at the witnessed line.
+
+        Who chose the successor was settled elsewhere and is the
+        author's open decision (``guard_set_rotation.py``); this
+        witness judges only what it can verify.  The certificate
+        must be the exact next epoch over the current set, signed by
+        the threshold of current guards, fresh keys proved held --
+        replay, fork, rollback and below-quorum refused by name in
+        the chain verifier, replay named here first.  For this
+        guard the boundary must equal the last generation witnessed,
+        exactly: behind it the old key already signed past the line,
+        ahead of it acts could stand unwitnessed under the old key,
+        and either way the certificate must be re-authorized over
+        the head that actually stands.  The rotation receipt joins
+        the head receipts' digest chain, and heads verify under the
+        successor key only from here on -- an old-key process still
+        running gets no head witnessed and therefore no signature
+        released.
+        """
+        now = self._now(now)
+        if self._cached_sets is None:
+            raise gp.GuardError(
+                "this custodian was created with no genesis set "
+                "pinned; it cannot judge a set rotation and will "
+                "not adopt one -- a fresh custodian, deliberately")
+        certificate = copy.deepcopy(certificate)
+        with self._locked():
+            self._unchanged()
+            latest = self._state["latest"]
+            if latest is None:
+                raise gp.GuardError(
+                    "head custody never enrolled; with no witnessed "
+                    "generation there is no boundary to rotate at")
+            if isinstance(certificate, dict) and any(
+                    gsr.certificate_digest(certificate)
+                    == gsr.certificate_digest(earlier)
+                    for earlier in self._state["set_rotations"]):
+                raise gp.GuardError(
+                    "this rotation certificate was already applied; "
+                    "a replay moves no line twice")
+            new = gsr.verify_next_rotation(
+                self._cached_sets, self._state["set_rotations"],
+                certificate)
+            boundary = certificate["boundaries"].get(str(self.guard_id))
+            if boundary is not None and boundary != latest["generation"]:
+                side = "behind" if boundary < latest["generation"] \
+                    else "ahead of"
+                raise gp.GuardError(
+                    f"boundary generation {boundary} stands {side} "
+                    f"the witnessed head at {latest['generation']}; "
+                    "the old key signed past the line, or could "
+                    "still sign unwitnessed under it -- quiesce the "
+                    "guard and re-authorize over the head that stands")
+            if any(key in self._keys() for key in new):
+                raise gp.GuardError(
+                    "the successor set seats a witness key; a "
+                    "witness inside the set it judges closes nothing")
+            body = {"format": "satd-guard-set-rotation-receipt",
+                    "version": 1, "guard_id": self.guard_id,
+                    "set_epoch": certificate["epoch"],
+                    "certificate_digest":
+                        gsr.certificate_digest(certificate),
+                    "sequence": self._state["sequence"],
+                    "generation": latest["generation"],
+                    "prev_chain_digest": self._state["chain_tip"],
+                    "witness_epoch": self.epoch,
+                    "witness_xonly": self._keys()[-1], "at": now}
+            receipt = {**body, "signature": bip340.schnorr_sign(
+                self._secret, gp._digest(
+                    "SATD-GUARD-SET-ROTATION-RECEIPT-v1", body)).hex()}
+            tip = self._state["chain_tip"]
+            self._state["set_rotations"].append(certificate)
+            self._state["set_rotation_receipts"].append(receipt)
+            self._state["chain_tip"] = hashlib.sha256(
+                gp._canonical(receipt)).hexdigest()
+            try:
+                self._write()
+            except Exception:
+                self._state["set_rotations"].pop()
+                self._state["set_rotation_receipts"].pop()
+                self._state["chain_tip"] = tip
+                raise
+            self._cached_sets.append(new)
+            return copy.deepcopy(receipt)

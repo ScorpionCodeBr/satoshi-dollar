@@ -384,7 +384,8 @@ alternatives that lost:
   window halts the guard at the next open, fail-closed, nothing
   released.  Enrollment is a deliberate named act, never twice.
   The head is still signed by the guard's own key -- rotating that
-  key is guard-set rotation, designed nowhere here yet -- and the
+  key is guard-set rotation, whose pinned-set mechanism now stands
+  below -- and the
   witness countersigns chained receipts under a second key,
   refused if it is the guard's, rotatable inside the mechanism
   (retiring key signs the successor at the last witnessed sequence,
@@ -403,6 +404,49 @@ alternatives that lost:
   file per act, and `compact()` absorbs legacy segments through
   the journal while auditing, never rewriting, decisions, vaults
   and markers (`SPEED.md`).
+- **Guard-set rotation is a mechanism, never a succession
+  decision** (`guard_set_rotation.py`, 2026-12-18).  Who chooses a
+  successor is the author's open decision and no code here chooses
+  one: the mechanism starts where a successor set already stands
+  authorized, meaning at least 5 of the 7 current guards signed the
+  certificate installing it -- so one lost guard can be replaced by
+  five of the other six, and below quorum rotation is refused by
+  name, recovery from there staying the author's decision rather
+  than becoming a flag.  Epochs are sequential from a pinned
+  genesis, each certificate names the digest of the set it retires,
+  the whole successor set, and a boundary generation per changed
+  guard (the retiring key's last head; the successor's first is
+  boundary + 1, every generation exactly one owner); changed keys
+  prove possession and must be fresh, never in any earlier set at
+  any seat, so rollback to an old set, a recycled key and a seat
+  swap are refused by construction, and replay or fork meets a set
+  it does not name.  The witness makes the line real: a custodian
+  created with the genesis set pinned applies a certificate only
+  when its guard's boundary equals the last generation witnessed,
+  exactly, countersigns the rotation receipt into the same digest
+  chain as the head receipts, and verifies heads under the
+  successor only from then on -- the successor cannot sign before
+  the line, a retiring process that can see the witness move is
+  refused before it commits, and one that cannot gets no head
+  witnessed, releases no signature and halts the guard fail-closed.
+  Reproduced before the slice, a successor over the identical store
+  signed the identical act and body a second time, the statement
+  digest having moved with the policy set id; the node now bridges
+  its decision memory over every earlier witnessed set (the buffered
+  form with that epoch's Rust set id too) and refuses the replay by
+  name, bodies carrying set-dependent bytes honestly excepted.
+  Named limits: existing vault scripts pin the old 5-of-7 on chain,
+  so rotating service keys moves no coins and cannot stop an old
+  key signing what an old script allows -- vault migration and the
+  old keys' on-chain tail are designed nowhere yet, and rotating
+  while old vaults live keeps the old keys necessary; five colluding
+  current guards can rotate to their own set, which is the threshold
+  itself; a changed guard must be quiesced at its boundary; seven
+  custodians apply a certificate separately, so mixed epochs are
+  possible and visible by policy set id, never countable together;
+  uncustodied guards get none of this, no witness being able to prove
+  their boundary.  At most 32 epochs, counts refused before
+  cryptography (`SPEED.md`).
 - **Breaker and clock are inputs.** Deriving the breaker from the
   hour-over-hour TWAP is keeper work this emulation does not run.
 - Pure-Python crypto, not constant-time, not audited. No keeper or

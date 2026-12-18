@@ -336,3 +336,44 @@ name in the tests.  Honest price: in this emulation custody roughly
 triples a signing act, all of it pure-Python crypto a real
 implementation pays in microseconds -- and it is opt-in, so the
 uncustodied paths measure exactly as before.
+
+## Guard-set rotation: threshold certificate at the witnessed line (2026-12-18)
+
+The residue named above -- rotating the guard's own key designed
+nowhere -- reproduced first as a defect, not an absence: a successor
+key over the identical store signed the identical act and body a
+second time, because the statement digest folds in the policy set
+id and the set had moved.  `guard_set_rotation.py` is the mechanism
+only (who chooses a successor, and recovery below quorum, stay the
+author's open decisions; below quorum is refused by name): a
+certificate signed by 5 of the 7 current guards over the exact
+current set digest, fresh successor keys proved held, one boundary
+generation per changed guard, applied by the head witness only at
+the exact generation it last saw and countersigned into the same
+receipt chain.  The decision memory is bridged over every earlier
+witnessed set, so the reproduced double-signing is a named replay.
+
+Measured on this shared, contended VM, so process CPU is the honest
+unit (wall ran roughly 5-10x CPU under neighbouring fronts; one
+pure-Python BIP 340 verification ~190 ms CPU here): building a
+certificate, six signatures, ~461 ms; verifying one epoch whole,
+six verifications, ~910 ms; the custodian applying it -- chain
+verification, boundary, receipt signature, durable write -- ~1,013
+ms; reopening custody with one rotation, whole chain and receipts
+verified, ~1,484 ms; the successor's first custodied act ~404 ms,
+the same three-crypto-operation shape as any custodied act, because
+the decision bridge is hashing only (32 epochs of earlier digests
+under 1 ms, no cryptography, cached policy set ids).  Certificate
+1,637 bytes, custody file 4,186 bytes after one rotation against
+the declared 131,072; at most 32 epochs, which with 64 witness
+rotations stays far inside that ceiling.  Hostile: a 33-certificate
+chain and a certificate carrying 10,000 authorizations refused
+together in ~4 ms CPU, counts and shape before any cryptography;
+huge integers, duplicate seats and edited custody refused by name
+in the tests.  Honest price: custody load re-verifies the whole set
+chain once per process, about 0.9 s CPU per epoch in this
+pure-Python emulation -- a 32-epoch custody file is therefore slow
+to open here, by design rather than by cache, since a cached chain
+is a chain whoever edited the file chose; a real implementation
+pays microseconds a verification.  Per-act cost does not grow with
+epochs beyond the sub-millisecond bridge.
