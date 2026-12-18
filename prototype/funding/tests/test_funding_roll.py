@@ -582,5 +582,23 @@ class CoveredRoll(Base):
         self.assertTrue(ledger.audit())
 
 
+class RollEvidenceCaps(Base):
+    def test_the_roll_tracker_refuses_a_dump_whole(self):
+        tracker = self.tracker()
+        dump = [t.raw_tx([(t.H("junk", i).hex(), 0)]) for i in range(129)]
+        with self.assertRaisesRegex(ct.TrackingError,
+                                    "nothing here truncates"):
+            tracker.observe(self.mint_chain().evidence(),
+                            ct.MempoolEvidence(tuple(dump)),
+                            observed_at=OBS)
+        self.assertEqual(tracker.history, [])
+        # At the cap, the ordinary verdict, unchanged.
+        v = tracker.observe(self.chain_with([self.roll.txid_hex])
+                            .evidence([self.roll.raw]),
+                            ct.MempoolEvidence(tuple(dump[:128])),
+                            observed_at=OBS)
+        self.assertEqual(v["state"], "live")
+
+
 if __name__ == "__main__":
     unittest.main()
