@@ -275,7 +275,15 @@ def _canonical(value):
 
 def _strict_json(path, what):
     try:
+        # Size before a byte is read (measured 2026-12-18: a 32 MiB
+        # job was read whole, about 22 ms, only to be refused);
+        # the length is re-checked after, for a file that grew.
+        if Path(path).stat().st_size > _MAX_FILE:
+            raise NodeConfigError(
+                f"{what} is larger than {_MAX_FILE} bytes")
         blob = Path(path).read_bytes()
+    except NodeConfigError:
+        raise
     except OSError as exc:
         raise NodeConfigError(f"unreadable {what}: {exc}") from exc
     if len(blob) > _MAX_FILE:
