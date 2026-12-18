@@ -141,10 +141,46 @@ holds for vaults this system compels, not for every coin in escrow.
 Fee accounts' sats stay pooled, and a payout is still an instruction
 the guard threshold must move.
 
+Rotation to a new pinned roster followed (2026-12-18,
+`engine_rotation.py`, a subclass again). The engine's transitions
+run on heights read from the verified canonical L1, never typed,
+and the successor arrives whole under a certificate anyone can
+re-verify: genesis fingerprint, outgoing set, epoch, successor tier
+and identity keys (set id derived, keys fresh against every roster
+ever pinned and every judge key), the fresh audit note by hash, and
+the effective block. The authorisation rule is pinned at genesis or
+absent -- the one rule built, quorum continuity, takes 5 of the
+outgoing 7 identity keys plus an acceptance from every successor
+key, adding no trusted party the price quorum does not already
+have; which rule a deployment should pin, and whether
+pre-committed successors, a holder vote or bonded electors should
+exist instead, is the author's open decision, not adopted here, and
+the audit note is a hash, unread. Announcement changes nothing that
+issues: a healthy set issues until the atomic switch, a failed one
+issues nothing while it waits and never births again, a pending or
+retired set issues nothing ever, and the 1,008 verified blocks are a
+window in which a holder who distrusts the successor can exit
+first. Cancellation takes the same quorum before the effective
+block and burns the certificate; activation is permissionless; a
+theft halt drops a pending rotation for good. Vaults keep their
+birth roster (spec section 5.1): escrow and compelled redeem
+re-derive an old vault's settlement price under the roster recorded
+at its birth, and the current roster's evidence for it refuses.
+Balances, escrow, reservations, nonces, nullifiers and coverage
+charges cross the switch untouched and are summed across it in the
+tests; one sequence, one atomic store (version 4; versions 1 to 3
+load as one genesis roster), the rotation log replayed on load,
+signatures included. What that is not: a set with fewer than five
+keys able to sign cannot rotate under this rule, so births stay
+stopped and only the price-free exits are guaranteed -- the honest
+price of no admin key, with any recovery rule still the author's
+decision. Seven fresh keys prove seven keys, not seven independent
+organisations, and shard rosters do not rotate here.
+
 What that does not close: the raw engine and the Phase 1 bridge keep
 their undeclared, attested regimes and are not covered paths;
-rotation to a new pinned roster is not built, so a failed
-set stops births here; the stress window and tier are not wired; shard
+a set that cannot sign cannot rotate (above);
+the stress window and tier are not wired; shard
 bonds are pinned genesis numbers, not verified tribunal locks, and a
 judge consent proves liability was accepted, not that a bond is
 seizable anywhere; a sequence number in a Python object is not chain
@@ -187,9 +223,10 @@ implementation.
   Light-client verification depends on the real L2's proofs.
 - **Mint and roll are wired; the rest is not.** `engine_wiring.py`
   above replaces the attested proof id with this verifier for births
-  in emulation. Escrow, burns and forced exit against engine
-  balances, oracle rotation to a new pinned roster, and a real
-  rollup testnet exit are what remain of gap 7.
+  in emulation, and `engine_exits.py` and `engine_rotation.py` add
+  escrow, burns, forced exit, live FIFO redeem and roster rotation
+  in the same emulation. A real rollup testnet exit is what remains
+  of gap 7, and it waits on a direction nobody has decided.
 - **Persistence rollback.** One checksummed atomic file; restoring an
   older copy un-burns nullifiers. No external monotonic witness,
   same declared limit as the evidence burn store.
