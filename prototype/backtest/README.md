@@ -13,6 +13,10 @@ regimes, the fund, and every limit attached to the numbers — is
 - `collect_ohlc.py` — the one-shot, gated collection of the OHLC twin
   (the only file that touches the network; it refuses to write unless
   every close is identical to the pinned snapshot).
+- `stress_boundaries_backtest.py` and
+  `stress_false_positives_backtest.py` — where the 20% stress line
+  sits against the crash months, calm-day false positives, calm-month
+  4h bounds, and the manipulation shape; no constant changed.
 - `data/` — the committed snapshots and their manifests
   (`PROVENANCE.json`, `PROVENANCE_OHLC.json`), which the loaders
   enforce (source, collection date, hash, declared gaps).
