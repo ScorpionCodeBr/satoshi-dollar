@@ -98,6 +98,7 @@ __all__ = [
     "commitment_list_digest",
     "new_session_id",
     "WIRE_VERSION",
+    "MAX_WIRE_SIGNERS",
     "STATE_COLLECTING_COMMITMENTS",
     "STATE_COLLECTING_PARTIALS",
     "STATE_COMPLETE",
@@ -106,6 +107,14 @@ __all__ = [
 ]
 
 WIRE_VERSION = 1
+
+#: Every tier is t-of-7 (``frost.ORACLE_COUNT``), so no wire list
+#: here can honestly carry more signers than the oracle set has.
+#: Without the cap a frame at the socket's 1 MiB plaintext limit
+#: carried 4,000 commitment entries through full validation
+#: (44 ms of CPU, measured 2026-12-18) for a list the participant
+#: then refused by comparison; the count is refused first now.
+MAX_WIRE_SIGNERS = frost.ORACLE_COUNT
 
 STATE_COLLECTING_COMMITMENTS = "collecting_commitments"
 STATE_COLLECTING_PARTIALS = "collecting_partials"
@@ -268,8 +277,11 @@ def _validate_message(message):
         _check_hex(payload["value"], 32, "partial value")
     elif message_type == _TYPE_ROUND2_REQUEST:
         commitments = payload["commitments"]
-        if not isinstance(commitments, list) or not commitments:
-            raise WireError("round2_request commitments must be a non-empty list")
+        if not isinstance(commitments, list) or not commitments \
+                or len(commitments) > MAX_WIRE_SIGNERS:
+            raise WireError(
+                "round2_request commitments must be a non-empty list "
+                f"of at most {MAX_WIRE_SIGNERS} signers, the oracle set")
         for index, entry in enumerate(commitments):
             _validate_commitment_entry(entry, f"commitments[{index}]")
         ids = [entry["signer_id"] for entry in commitments]
@@ -282,8 +294,11 @@ def _validate_message(message):
         )
     elif message_type == _TYPE_RESULT:
         signer_ids = payload["signer_ids"]
-        if not isinstance(signer_ids, list) or not signer_ids:
-            raise WireError("result signer_ids must be a non-empty list")
+        if not isinstance(signer_ids, list) or not signer_ids \
+                or len(signer_ids) > MAX_WIRE_SIGNERS:
+            raise WireError(
+                "result signer_ids must be a non-empty list of at "
+                f"most {MAX_WIRE_SIGNERS} signers, the oracle set")
         for signer_id in signer_ids:
             _check_signer_id(signer_id, "result signer_id")
         if signer_ids != sorted(signer_ids) or len(set(signer_ids)) != len(
@@ -345,7 +360,11 @@ def decode_message(wire):
         message, end = decoder.raw_decode(text)
     except WireError:
         raise
-    except (json.JSONDecodeError, RecursionError) as exc:
+    except (json.JSONDecodeError, RecursionError, ValueError) as exc:
+        # ValueError beyond JSONDecodeError: an integer past the
+        # interpreter's digit limit (100,000 digits measured
+        # escaping as a plain ValueError, a type no caller here was
+        # told to expect).  The promised refusal is WireError.
         raise WireError(f"malformed wire message: {exc}") from exc
     if end != len(text):
         raise WireError("trailing data after wire message")
