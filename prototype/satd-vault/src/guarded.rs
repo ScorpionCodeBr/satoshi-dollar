@@ -88,10 +88,10 @@ pub const MIN_COLLATERAL_V2_SATS: u64 = 8 * (P2TR_DUST_SATS + 1);
 /// before the vault's creation time (B-03).
 pub const P0_MAX_AGE_SECONDS: u64 = 600;
 
-fn err(s: impl Into<String>) -> TxError {
+pub(crate) fn err(s: impl Into<String>) -> TxError {
     TxError::InvalidTransaction(s.into())
 }
-fn kerr(s: impl Into<String>) -> TxError {
+pub(crate) fn kerr(s: impl Into<String>) -> TxError {
     TxError::InvalidKeys(s.into())
 }
 
@@ -408,6 +408,34 @@ pub fn escrow_output(
     set: &GuardSet,
     fallback_locktime: u32,
 ) -> Result<(GuardedOutput, GuardedOutput), TxError> {
+    escrow_with_fallback(set, &terms.user_pubkey, fallback_locktime)
+}
+
+/// Settlement escrow for the HP leg (item 1 wiring, 2026-12-17):
+/// BULL2 is a single-cycle claim, so a pre-signed CET cannot pay the
+/// hedge provider of record personally -- the leg belongs to the
+/// BULL2 holders of record at settlement, who are paid from this
+/// escrow by five guards against burn evidence. Same shape and same
+/// honest label as the holder escrow (threshold custody of proceeds);
+/// the CLTV fallback is the hedge provider of record, so dead guards
+/// cannot burn the leg forever, and live guards must distribute well
+/// before the fallback. The stability-fee entitlement is NOT in this
+/// escrow: the engine keeps it with the hedge provider of record even
+/// when BULL2 trades, so the wired CET pays it as its own output
+/// (`crate::buffered`).
+pub fn hp_leg_escrow_output(
+    terms: &VaultTerms,
+    set: &GuardSet,
+    fallback_locktime: u32,
+) -> Result<(GuardedOutput, GuardedOutput), TxError> {
+    escrow_with_fallback(set, &terms.hp_pubkey, fallback_locktime)
+}
+
+fn escrow_with_fallback(
+    set: &GuardSet,
+    fallback_pubkey: &[u8; 33],
+    fallback_locktime: u32,
+) -> Result<(GuardedOutput, GuardedOutput), TxError> {
     set.validate()?;
     let guard_leaf = guard_fragment(Builder::new(), set)?
         .push_opcode(OP_PUSHNUM_1)
@@ -416,7 +444,7 @@ pub fn escrow_output(
         .push_int(fallback_locktime as i64)
         .push_opcode(OP_CLTV)
         .push_opcode(OP_DROP)
-        .push_x_only_key(&party_xonly(&terms.user_pubkey)?)
+        .push_x_only_key(&party_xonly(fallback_pubkey)?)
         .push_opcode(OP_CHECKSIG)
         .into_script();
     let leaves = vec![(1, guard_leaf), (1, fallback)];
@@ -464,7 +492,7 @@ fn split_outputs(
     Ok(out)
 }
 
-fn spend_tx(
+pub(crate) fn spend_tx(
     outpoint: OutPoint,
     prevout: &TxOut,
     expected: &ScriptBuf,
