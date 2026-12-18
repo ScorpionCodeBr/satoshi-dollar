@@ -18,8 +18,9 @@ is adapted here and named: it has no sats pool (its escrow books are
 cents), no holder signatures, no per-account nonces, and no
 reservation for a locked exit, so those books live in this module,
 persisted in the same atomic store as bridge, engine, sequence and
-registry (store version 2; a version 1 births-only store loads and
-gains empty exit books, because that is what it honestly had).
+registry (store version 3; a version 1 births-only store loads and
+gains empty exit books, and a version 2 funded-escrow store loads
+as it was, because that is what each honestly had).
 Exit records take the SAME sequence as births -- one order for the
 whole system, not a second stream a presenter could interleave at
 will -- which is why the load cross-checks here re-derive the
@@ -33,8 +34,8 @@ carrier is still a sequence number and the emulated L1; choosing a
 real L2 replaces the carrier and the finality rule, and must not
 replace these checks.
 
-The three exits, fail-closed
------------------------------
+The four exits, fail-closed
+----------------------------
 1. **Escrow, only from the vault's own lock.** A sequenced escrow
    record presents an L1 transaction whose single input is the
    vault's verified lock outpoint -- settlement spends the vault, it
@@ -103,6 +104,33 @@ The three exits, fail-closed
    that predates the lock: refused.  There is no cancel in this
    slice; a lock is a decision, stated below.
 
+4. **Direct redeem against live vaults, strict FIFO**
+   (2026-12-18, the funded-escrow-only limit below it replaced).
+   One holder-signed claim, paid from unreserved escrow first; live
+   vaults are compelled only for the shortfall, exactly the FIFO
+   head by birth sequence (a roll successor is as young as its own
+   birth, as the engine already treats it), whole vaults because
+   the lock is one outpoint, stopping as soon as the shortfall is
+   covered.  A skipped, extra, repeated or younger vault is a queue
+   jump and refuses the record whole.  Each compelled settlement
+   spends that vault's verified lock alone and must carry EXACTLY
+   the outputs re-derived from the books -- mint, entry price,
+   locked total re-checked against ``exposure_sats``, the buffer as
+   the locked residual over 2C, the fixed pre-signed 212-satoshi
+   CET fee, holder first at ``floor(M/P1)`` under the re-derived
+   Round 0 settlement price, buffer subordinated, 20% of the paid
+   buffer to the fund tag, the rest to the hedge-provider tag -- so
+   the presenter types no leg, no fee and no obligation, and one
+   satoshi moved is refused.  What the claim does not consume stays
+   pooled for the holders behind it; settlements and payout are one
+   sequence number, all-or-nothing, and the log replay re-derives
+   the payout from the pool the settlements made.  The voluntary
+   escrow booking of exit 1 stays BOUNDED on purpose: it is the
+   recovery path for a settlement that already happened badly, and
+   refusing holders the remainder because guards stole part would
+   punish the wrong people; the compelled path, which this system
+   itself orders, is exact or nothing.
+
 Exits stay open under every stop.  Nothing here reads the issuance
 machine except to report it: the section 5.4 breaker, a failed
 oracle set and the terminal adjudicated-theft halt all stop births
@@ -127,23 +155,34 @@ the stored ones, or the store is refused, never repaired.
 
 Limits, kept declared
 ---------------------
-- **Funded escrow only.** Exits pay from settlements that happened
-  on L1.  A direct redeem against a live vault, compelling L1
-  settlement of a live vault, and the engine's FIFO forced
-  redemption against live vaults are NOT wired here: an exit with no
-  escrow behind it stays a claim, not money, and a holder whose
-  vaults never settle has, in this emulation, no exit yet.  Signed
-  transfers between holders are likewise not wired (signed intents
-  are a separate layer); accounts here are mint recipients.
-- **The settlement split is bounded, not re-derived.** Tag scripts
-  cannot enforce a CET: this module requires the lock spent whole,
-  the holder leg at or below par at the re-derived price, one
-  hedge-provider leg and exact conservation, but an escrow smaller
-  than the design's split -- guards who settled badly or stole part
-  -- books at what is actually there, with the shortfall in the
-  loss pool, rather than refusing holders the remainder.  The
-  guarded vault's pre-signed outcomes are proved in regtest
-  elsewhere; the buffer's own split is not enforced here.
+- **Compulsion is verification, not force.** A live redeem verifies
+  a settlement transaction that is on the emulated L1 with exactly
+  the re-derived split; it cannot make guards sign or broadcast
+  one.  In the real design the pre-signed CET is what removes that
+  cooperation, and tag scripts are not Bitcoin Script: no adaptor
+  signature, no grid quantisation (the continuous waterfall at the
+  attested price, not the regtest vault's 603 pre-signed outcomes),
+  no fee bumping or child-pays-for-parent behind the fixed
+  212-satoshi fee, and no dust rule beyond zero legs omitted.  A
+  small shortfall can settle a large vault whole, because the lock
+  is one outpoint and a partial redeem with a change lock is not
+  designed here; the remainder stays pooled and the hedge provider
+  receives its exact leg, but the vault's cycle ends early and that
+  griefing cost is real.  One claim per record, at most 64 vaults;
+  the sequence is the request order, so whoever presents records
+  still chooses which claim is offered first (censorship, below).
+  The engine's own attested FIFO forced-redemption queue is not
+  this path and stays uncovered.  Signed transfers between holders
+  are likewise not wired (signed intents are a separate layer);
+  accounts here are mint recipients.
+- **The recovery split is bounded, the compelled split exact.**
+  Exit 1 books a settlement that already happened at what is
+  actually there, holder leg at or below par, shortfall in the loss
+  pool, rather than refusing holders the remainder of a theft.
+  That asymmetry is deliberate and is also a surface: a settlement
+  presented through recovery instead of compulsion is only bounded,
+  so the exactness guarantee holds for vaults this system compels,
+  not for every coin that reaches escrow.
 - **Custody is open, unchanged.** A payout is a verified
   instruction; moving escrow coins still takes the guard threshold,
   and an escrow outpoint spent on L1 before payout refuses the
@@ -206,15 +245,25 @@ from bridge import (ESCROW_SCRIPT, FORCED_EXIT_WINDOW_BLOCKS,  # noqa: E402
                     escrow_commitment, exit_request_commitment)
 from chains import ChainError, L1Chain, canonical, decode_tx, item_id  # noqa: E402
 from engine_wiring import WiredBridgeEngine, WiringRefused  # noqa: E402
-from token_ledger import TokenLedger, TokenLedgerError  # noqa: E402
+from stake_coverage import exposure_sats  # noqa: E402
+from token_ledger import (FUND_SHARE_STABILITY_BPS, TokenLedger,  # noqa: E402
+                          TokenLedgerError)
 
 _spec = importlib.util.spec_from_file_location(
     "satd_bip340", os.path.join(_HERE, "..", "satd-oracle", "bip340.py"))
 _bip340 = importlib.util.module_from_spec(_spec)
 _spec.loader.exec_module(_bip340)
 
-VERSION = 2
+VERSION = 3
 HP_LEG_SCRIPT = "satd-hp-leg-v2"
+FUND_LEG_SCRIPT = "satd-fund-leg-v2"
+# The pre-signed CET fee of the design (212 vB at 1 sat/vB, the
+# simulate.py / ledger default).  Fixed, not presented: a fee the
+# presenter could raise is satoshis taken from the hedge provider in
+# the core and from the holder in the low tail.  Fee bumping and
+# child-pays-for-parent are not wired; named in the limits.
+CET_FEE_SATS = 212
+MAX_SETTLEMENTS_PER_REDEEM = 64
 EXIT_LOCK_ACCOUNT = "wired:exit-lock"
 SATS_PER_BTC = 100_000_000
 MAX_CLAIMS_PER_BATCH = 256
@@ -226,6 +275,8 @@ _ESCROW_FIELDS = {"version", "kind", "seq", "vault_id",
 _CLAIM_FIELDS = {"account", "nonce", "cents", "destination", "sig"}
 _LOCK_FIELDS = {"version", "kind", "seq", "account", "nonce", "cents",
                 "destination", "l1_tip_height", "l1_tip_hash", "sig"}
+_SETTLEMENT_FIELDS = _ESCROW_FIELDS - {"version", "kind", "seq",
+                                       "obligation_cents"}
 
 
 def _is_int(value):
@@ -249,6 +300,85 @@ def hp_leg_commitment(vault_id):
     return hashlib.sha256(
         b"satd-wired-hp-leg-v1\x00" + canonical(
             {"vault_id": vault_id})).hexdigest()
+
+
+def fund_leg_commitment(vault_id):
+    return hashlib.sha256(
+        b"satd-wired-fund-leg-v1\x00" + canonical(
+            {"vault_id": vault_id})).hexdigest()
+
+
+def cet_split_sats(mint_cents, p0_cents, total_sats, p1_cents):
+    """The settlement split, re-derived from terms and price alone.
+
+    The normative integer waterfall of ``simulate.py::cet_payout_sats``
+    (holder first at ``floor(M/P1)``, the pre-funded buffer
+    subordinated to the holder, 20% of the paid buffer to the fund,
+    the rest of the buffer and the residual to the hedge provider),
+    with one council decision recorded here because the wired lock
+    and the simulation round differently: the lock actually funded
+    is ``ceil((2M + buffer_cents) / P0)`` (``exposure_sats``, checked
+    to the satoshi at birth), while the simulation writes
+    ``2*floor(M/P0) + buffer_sats``.  The locked total is the
+    authority -- it is the coins that exist -- so the buffer in
+    satoshis is the residual ``total - 2*floor(M/P0)``, which is the
+    funded buffer plus at most the two ceiling satoshis, never less
+    than the buffer the terms promised.  Nothing here is read from
+    the presenter: mint, entry price and total come from the books,
+    the settlement price from re-derived Round 0 evidence, and the
+    network fee is the fixed pre-signed :data:`CET_FEE_SATS`.
+    Conservation is exact: holder + hedge provider + fund + fee is
+    the locked total, at every positive price, tails included.
+    This is the continuous waterfall at the attested price, not the
+    603-outcome pre-signed grid of the regtest vault; grid
+    quantisation stays with that front, named in the limits."""
+    if not all(_is_int(v) and v > 0 for v in
+               (mint_cents, p0_cents, total_sats, p1_cents)):
+        raise WiringRefused("CET terms and prices are positive integers")
+    per_side = mint_cents * SATS_PER_BTC // p0_cents
+    buffer_sats = total_sats - 2 * per_side
+    if buffer_sats < 0 or total_sats <= CET_FEE_SATS:
+        raise WiringRefused(
+            "locked total does not cover 2C and the pre-signed CET "
+            "fee; no split exists to re-derive")
+    net = total_sats - CET_FEE_SATS
+    owed = mint_cents * SATS_PER_BTC // p1_cents
+    holder = min(owed, net)
+    buffer_paid = min(buffer_sats, net - holder)
+    fund = buffer_paid * FUND_SHARE_STABILITY_BPS // 10_000
+    return {"collateral_sats_per_side": per_side,
+            "buffer_sats": buffer_sats, "total_sats": total_sats,
+            "holder_escrow_sats": holder,
+            "hp_leg_sats": net - holder - buffer_paid,
+            "hp_fee_sats": buffer_paid - fund, "fund_fee_sats": fund,
+            "network_fee_sats": CET_FEE_SATS,
+            "shortfall_sats": owed - holder,
+            "tail": ("low" if p1_cents * 2 < p0_cents else
+                     "high" if p1_cents > 2 * p0_cents else None)}
+
+
+def cet_outputs(vault_id, mint_cents, split):
+    """The only L1 outputs a compelled settlement may have.
+
+    Tag scripts and commitments in a fixed order, zero legs omitted
+    (the emulated chain refuses zero-satoshi outputs, as dust rules
+    would): holder escrow first, then the hedge provider's leg and
+    buffer fee as one output to one commitment, then the fund's
+    share.  A presenter who moves one satoshi, swaps a tag, adds a
+    fourth output or redirects a commitment presents a different
+    list, and a different list is refused whole."""
+    outputs = [{"sats": split["holder_escrow_sats"],
+                "script": ESCROW_SCRIPT,
+                "commitment": escrow_commitment(vault_id, mint_cents)}]
+    hp = split["hp_leg_sats"] + split["hp_fee_sats"]
+    if hp:
+        outputs.append({"sats": hp, "script": HP_LEG_SCRIPT,
+                        "commitment": hp_leg_commitment(vault_id)})
+    if split["fund_fee_sats"]:
+        outputs.append({"sats": split["fund_fee_sats"],
+                        "script": FUND_LEG_SCRIPT,
+                        "commitment": fund_leg_commitment(vault_id)})
+    return outputs
 
 
 def exit_anchor_commitment(lock_id):
@@ -295,38 +425,62 @@ def replay_exit_log(log, locks):
     :class:`WiringRefused` naming the disagreement."""
     pool_sats = pool_claims = 0
     outpoints, settled, paid, nonces = [], [], [], {}
+
+    def book(entry):
+        nonlocal pool_sats, pool_claims
+        if entry["outpoint"] in outpoints or \
+                entry["vault_id"] in settled:
+            raise WiringRefused("exit log books one escrow twice")
+        outpoints.append(entry["outpoint"])
+        settled.append(entry["vault_id"])
+        pool_sats += entry["sats"]
+        pool_claims += entry["obligation_cents"]
+
+    def pay(payouts, advance_nonces):
+        nonlocal pool_sats, pool_claims
+        shares = allocate_pro_rata(
+            pool_sats, pool_claims,
+            [(q["nullifier"], q["net_cents"]) for q in payouts]) \
+            if payouts else {}
+        for q in payouts:
+            if q["nullifier"] in paid:
+                raise WiringRefused("exit log pays one nullifier twice")
+            if shares.get(q["nullifier"]) != q["sats"] or \
+                    q["cents"] - q["fee_cents"] != q["net_cents"]:
+                raise WiringRefused(
+                    "exit log payout does not re-derive from the "
+                    "pool snapshot it was paid from")
+            paid.append(q["nullifier"])
+        pool_sats -= sum(q["sats"] for q in payouts)
+        pool_claims -= sum(q["net_cents"] for q in payouts)
+        if advance_nonces:
+            for q in payouts:
+                if nonces.get(q["account"], 0) != q["nonce"]:
+                    raise WiringRefused("exit log nonces skip or repeat")
+                nonces[q["account"]] = q["nonce"] + 1
+
     for entry in log:
         kind = entry["kind"]
         if kind == "escrow":
-            if entry["outpoint"] in outpoints or \
-                    entry["vault_id"] in settled:
-                raise WiringRefused("exit log books one escrow twice")
-            outpoints.append(entry["outpoint"])
-            settled.append(entry["vault_id"])
-            pool_sats += entry["sats"]
-            pool_claims += entry["obligation_cents"]
-        elif kind in ("burn", "forced_exit"):
-            payouts = entry["payouts"]
-            shares = allocate_pro_rata(
-                pool_sats, pool_claims,
-                [(p["nullifier"], p["net_cents"]) for p in payouts]) \
-                if payouts else {}
-            for p in payouts:
-                if p["nullifier"] in paid:
-                    raise WiringRefused("exit log pays one nullifier twice")
-                if shares.get(p["nullifier"]) != p["sats"] or \
-                        p["cents"] - p["fee_cents"] != p["net_cents"]:
+            book(entry)
+        elif kind == "live_redeem":
+            # Settlements first, then the claim they were compelled
+            # for: the same order the record applied, so the payout
+            # re-derives from the pool it was actually paid from and
+            # a hand-edited split satoshi breaks the payout too.
+            for settlement in entry["settlements"]:
+                split = settlement["split"]
+                if settlement["sats"] != split["holder_escrow_sats"] or \
+                        split["holder_escrow_sats"] + split["hp_leg_sats"] \
+                        + split["hp_fee_sats"] + split["fund_fee_sats"] \
+                        + split["network_fee_sats"] != split["total_sats"]:
                     raise WiringRefused(
-                        "exit log payout does not re-derive from the "
-                        "pool snapshot it was paid from")
-                paid.append(p["nullifier"])
-            pool_sats -= sum(p["sats"] for p in payouts)
-            pool_claims -= sum(p["net_cents"] for p in payouts)
-            if kind == "burn":
-                for p in payouts:
-                    if nonces.get(p["account"], 0) != p["nonce"]:
-                        raise WiringRefused("exit log nonces skip or repeat")
-                    nonces[p["account"]] = p["nonce"] + 1
+                        "exit log settlement split does not conserve "
+                        "the locked total")
+                book(settlement)
+            pay(entry["payouts"], True)
+        elif kind in ("burn", "forced_exit"):
+            pay(entry["payouts"], kind == "burn")
         elif kind == "exit_lock":
             if nonces.get(entry["account"], 0) != entry["nonce"]:
                 raise WiringRefused("exit log nonces skip or repeat")
@@ -392,7 +546,7 @@ class WiredExitsEngine(WiredBridgeEngine):
             envelope = json.loads(fh.read())
         if not isinstance(envelope, dict) or \
                 envelope.get("format") != engine_wiring.FORMAT or \
-                envelope.get("version") not in (1, VERSION):
+                envelope.get("version") not in (1, 2, VERSION):
             raise WiringRefused("not a wired bridge-engine store, or a "
                                 "version this code does not read")
         state = envelope["state"]
@@ -864,4 +1018,208 @@ class WiredExitsEngine(WiredBridgeEngine):
                     "waited_blocks": waited,
                     "emulation": "verified instruction in labelled "
                                  "emulation; custody still the guards"}
+        return self._atomic(apply)
+
+    # -- direct redeem against live vaults, strict FIFO ----------------------
+
+    def fifo_live_vaults(self):
+        """Live vaults in the declared redemption order.
+
+        Birth sequence in this path, then vault id (the sequence is
+        already unique; the id only makes the order total on paper).
+        Council decision, recorded: a roll successor is as young as
+        its own birth, exactly as the engine's ``activation_seq``
+        already treats it -- its lock, buffer and price are a new
+        cycle, and inheriting its predecessor's age would pin one
+        lineage at the head of the queue forever.  L1 height is not
+        the order: two locks can share a block, and the sequence is
+        the one order this system already refuses to reorder."""
+        live = []
+        for vault_id, birth in self._registry.items():
+            vault = self._ledger.vault_record(vault_id)
+            if vault["state"] in ("ACTIVE", "DEFAULTED") and \
+                    vault_id not in self._exits["settled_vaults"]:
+                live.append((birth["seq"], vault_id, vault))
+        return [(v, rec) for _, v, rec in sorted(live)]
+
+    def redeem_live(self, record, l1_blocks, proofs):
+        """Burn one signed claim, compelling the oldest live vaults.
+
+        The claim is paid from escrow first and live vaults are
+        compelled only for the shortfall against the UNRESERVED
+        obligation, so a locked forced exit's reservation is never
+        spent and no vault is settled to pay a claim the pool already
+        covers.  Exactly the FIFO head is compelled -- oldest first,
+        whole vaults, stopping as soon as the shortfall is covered,
+        no vault skipped, none extra, none presented out of order.
+        Each settlement must spend that vault's verified lock alone
+        and carry exactly the outputs :func:`cet_outputs` re-derives
+        from the books and the re-derived settlement price; the
+        presenter types no leg, no fee and no obligation.  Whole
+        vaults because the lock is one outpoint: what the claim does
+        not consume stays in the escrow pool for the holders behind
+        it, which is also why a small shortfall can settle a large
+        vault (named in the limits, not hidden).  One sequence
+        number for settlements and payout together, all-or-nothing:
+        a lying split on the second vault books nothing on the
+        first.  No issuance state is consulted, as with every exit.
+        """
+        self._check_seq(record, "live_redeem",
+                        {"version", "kind", "seq", "claim", "settlements"})
+        claim, settlements = record["claim"], record["settlements"]
+        if not isinstance(claim, dict) or set(claim) != _CLAIM_FIELDS or \
+                not isinstance(settlements, list) or not settlements or \
+                len(settlements) > MAX_SETTLEMENTS_PER_REDEEM or \
+                not isinstance(proofs, list) or \
+                len(proofs) != len(settlements) or any(
+                    not isinstance(x, dict) or set(x) != _SETTLEMENT_FIELDS
+                    for x in settlements):
+            raise WiringRefused(
+                "a live redeem is one signed claim and a bounded, "
+                "non-empty list of exactly shaped settlements, one "
+                "inclusion proof each")
+        for x in settlements:
+            if not all(_is_hex(x[f], 64) for f in
+                       ("vault_id", "session_id", "evidence_root")) or \
+                    not _is_int(x["price_cents_per_btc"]) or \
+                    x["price_cents_per_btc"] <= 0 or \
+                    not isinstance(x["proposals"], list) or \
+                    not isinstance(x["acceptances"], list) or \
+                    len(x["proposals"]) > 28 or len(x["acceptances"]) > 14:
+                raise WiringRefused("settlement evidence is an honest "
+                                    "roster's size, ids 64 lowercase hex")
+        l1_blocks = self._canonical(l1_blocks)
+
+        def apply():
+            self._escrow_still_there(l1_blocks)
+            nullifier = self._check_claim("live_redeem", record["seq"],
+                                          claim)
+            if self._ledger.satd_balance(
+                    self.account_for(claim["account"])) < claim["cents"]:
+                raise WiringRefused("live redeem above the engine "
+                                    "balance of the signing account")
+            obligation = self._ledger.remediation_state()[
+                "escrow_obligation_cents"]
+            shortfall = claim["cents"] - (
+                obligation - self._exits["reserved_cents"])
+            if shortfall <= 0:
+                raise WiringRefused(
+                    "unreserved escrow already covers this claim; "
+                    "burn against the pool -- no live vault is "
+                    "settled to pay money that is already there")
+            expected, covered = [], 0
+            for vault_id, vault in self.fifo_live_vaults():
+                if covered >= shortfall:
+                    break
+                remaining = vault["mint_cents"] - vault["redeemed_cents"]
+                if remaining <= 0:
+                    continue
+                expected.append((vault_id, vault, remaining))
+                covered += remaining
+            if covered < shortfall:
+                raise WiringRefused(
+                    f"live vaults exhausted: {covered} cents of live "
+                    f"notional against a {shortfall}-cent shortfall; "
+                    "the claim stays a claim, no partial invention")
+            if [x["vault_id"] for x in settlements] != \
+                    [v for v, _, _ in expected]:
+                raise WiringRefused(
+                    "settlements are not exactly the FIFO head, oldest "
+                    f"first ({[v[:8] for v, _, _ in expected]}): a "
+                    "skipped, extra, repeated or younger vault is a "
+                    "queue jump, refused whole")
+            booked = []
+            for (vault_id, vault, remaining), x, proof in zip(
+                    expected, settlements, proofs):
+                birth = self._registry[vault_id]
+                if vault["redeemed_cents"]:
+                    raise WiringRefused(
+                        "live vault partly redeemed in the engine has "
+                        "no whole lock to split; this path never "
+                        "creates one, and refuses to guess")
+                if birth["collateral_sats"] != exposure_sats(
+                        vault["mint_cents"],
+                        vault["stability_buffer_initial_cents"],
+                        birth["price_cents_per_btc"]):
+                    raise WiringRefused(
+                        "locked total does not re-derive from the "
+                        "vault's terms; the books disagree")
+                raw, height, _ = self._bridge.l1.verify_inclusion(
+                    l1_blocks, proof, L1_CONFIRMATIONS)
+                tx, txid = decode_tx(raw), item_id(raw)
+                outpoint = f"{txid}:0"
+                if x["outpoint"] != outpoint or \
+                        outpoint in self._exits["escrow_outpoints"]:
+                    raise WiringRefused("settlement outpoint is not the "
+                                        "verified one, or already booked")
+                if tx["kind"] != "escrow" or \
+                        [f"{t}:{v}" for t, v in tx["inputs"]] != \
+                        [birth["outpoint"]]:
+                    raise WiringRefused(
+                        "compelled settlement spends the vault's "
+                        "verified lock, whole and alone")
+                settled_at = l1_blocks[height]["header"]["timestamp"]
+                self._check_settlement_price(x, settled_at)
+                price = x["price_cents_per_btc"]
+                split = cet_split_sats(vault["mint_cents"],
+                                       birth["price_cents_per_btc"],
+                                       birth["collateral_sats"], price)
+                if tx["outputs"] != cet_outputs(vault_id,
+                                                vault["mint_cents"], split):
+                    raise WiringRefused(
+                        "settlement outputs are not the split the "
+                        "terms, tags and re-derived price dictate: "
+                        f"holder {split['holder_escrow_sats']}, hedge "
+                        f"provider "
+                        f"{split['hp_leg_sats'] + split['hp_fee_sats']}, "
+                        f"fund {split['fund_fee_sats']}, fee "
+                        f"{split['network_fee_sats']} satoshis.  One "
+                        "satoshi moved, one tag swapped or one output "
+                        "added is a lying split, refused whole")
+                if (txid, 0) not in L1Chain.utxo_set(l1_blocks):
+                    raise WiringRefused("escrow outpoint already spent "
+                                        "on L1")
+                sats = split["holder_escrow_sats"]
+                holder_leg_cents = min(
+                    remaining, sats * price // SATS_PER_BTC)
+                engine = self._ledger.record_l1_settlement_without_roll(
+                    vault_id, holder_leg_cents,
+                    (split["hp_leg_sats"] + split["hp_fee_sats"])
+                    * price // SATS_PER_BTC, outpoint)
+                exits = self._exits
+                exits["pool_sats"] += sats
+                exits["pool_claim_cents"] += remaining
+                exits["escrow_outpoints"] = sorted(
+                    exits["escrow_outpoints"] + [outpoint])
+                exits["settled_vaults"] = sorted(
+                    exits["settled_vaults"] + [vault_id])
+                booked.append({
+                    "vault_id": vault_id, "outpoint": outpoint,
+                    "sats": sats, "obligation_cents": remaining,
+                    "holder_leg_cents": holder_leg_cents,
+                    "global_loss_added_cents":
+                        engine["global_loss_added_cents"],
+                    "price_cents_per_btc": price,
+                    "evidence_root": x["evidence_root"],
+                    "l1_height": height, "split": split})
+            obligation = self._ledger.remediation_state()[
+                "escrow_obligation_cents"]
+            if claim["cents"] > obligation - self._exits["reserved_cents"]:
+                raise WiringRefused("claim still above the unreserved "
+                                    "obligation after settlement")
+            payouts = self._pay_pool(
+                [(nullifier, self.account_for(claim["account"]), claim)])
+            self._exits["nonces"][claim["account"]] = claim["nonce"] + 1
+            entry = {"seq": record["seq"], "kind": "live_redeem",
+                     "shortfall_cents": shortfall,
+                     "settlements": booked, "payouts": payouts}
+            self._exits["log"].append(entry)
+            return {**entry,
+                    "pool_sats_remaining": self._exits["pool_sats"],
+                    "pool_claim_cents_remaining":
+                        self._exits["pool_claim_cents"],
+                    "emulation": "compelled settlement verified in "
+                                 "labelled emulation; no rollup, no "
+                                 "Bitcoin, no token, and moving escrow "
+                                 "coins still takes the guard threshold"}
         return self._atomic(apply)
