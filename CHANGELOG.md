@@ -6,6 +6,22 @@ contract exists, and no real funds have ever been involved. Dates
 are commit dates; details live in the linked documents and in git
 history.
 
+## 2026-12-17 — The guard decides for itself (emulation, partial)
+
+- **Live guard policy, executable** (remediation gap 5, partial):
+  a guard node with its own key and durable burn-first state signs
+  or refuses setup, the whole coverage bundle, sequential daily
+  refund slots, a due cooperative roll and pro-rata escrow
+  distribution, re-deriving each act instead of trusting the
+  request; seven instances, real BIP 340 over re-derived
+  statements, five of seven counted, every executed attack refused
+  by every honest guard. Policy numbers the specification left
+  open are decided with reasons in the module. No transport, no
+  real operators, statement signatures are not Taproot sighashes,
+  adaptor crypto and buffer outputs remain Rust wiring, and burn
+  evidence is observer-signed until the bridge exists. Nothing
+  deployed, no real funds.
+
 ## 2026-12-17 — History replayed, coverage decided, v3 on the wire (emulation)
 
 - **Historical backtest** (remediation gap 8, data half): a real 4h
