@@ -633,6 +633,72 @@ hours priced. No constant was changed; source redundancy first
 still stands, because no line at any height attests a refused
 hour.
 
+## A real calm month at minutes: December 2022, the floor measured
+
+The section above named the exact calm-month minute rate as owed.
+`calm_months_backtest.py` closes it for one month, selected by a
+rule declared before collecting and recomputed by the code, not
+remembered: of the 83 complete months of the pinned 4h series,
+ranked by RMS adjacent 4h close log return, December 2022 is the
+calmest (0.00533, against 0.03231 for March 2020); the calm
+quartile is 20 months and its edge, January 2026, is named by the
+code as still owed at minutes. That limit rides on every number
+below: this is the quietest path the series offers, a floor
+measurement, not a calm-quartile rate, and a zero in one month is a
+zero in one month, never a probability. Collection was the crash
+collector unchanged -- same public endpoints, sources A, B and D,
+source C probed for the month and serving none of it (0 rows in
+month at both intervals, recorded in
+`data/PROVENANCE_TWAP_2022_12.json`), exact close text, no filling
+-- so three sources under the three-of-four minimum, never the
+four-source price. The snapshot is complete in a way no crash month
+was: 44,701 grid minutes, none missing from any source, none
+insufficient, none contested; and an independent cross-check ties
+the two collections together, all 186 pinned 4h closes of the month
+identical to the source A minute that ends each bar.
+
+**The oracle was never blind, and almost nothing fired.** 744 clock
+hours, 744 attested, 0 refused, 61 samples in every attested hour
+-- against 50 refused hours across the five crash months. Hour-TWAP
+lag: median 0.057%, p95 0.270%, p99 0.598%, max 1.324% (ending
+2022-12-13 10:00 UTC, that hour's endpoint move 1.54%); the largest
+endpoint move of the month was 2.72% and the widest intra-hour range
+3.02%, so calm by a 4h rank still contained a 3% hour, just not one
+that crossed a candidate. Exactly, at minutes, with the earlier
+round's definitions (false positive: fired hour whose lag was at
+most 1%; 741 no-material hours, 3 grey, 0 material): **published
+20% endpoint, 10/7.5/5/3% endpoint, lag over 2%, and the combined
+line all fired 0 of 744, false positives 0 (0.00% of 741). Only lag
+over 1% spoke: 3 firings (0.40%), all grey, 1 weak, 0 useless, 0
+refused quarters.** The 4h bounds for this same month had allowed
+at most 9 endpoint-3%, 37 lag-2% and 152 lag-1% hours on source A's
+path; the minutes measured 0, 0 and 3, which is how loose a bound
+that knows extremes and no duration is, now calibrated on a calm
+month as well as on crash months.
+
+**Choosability, not false positives, remains lag over 1%'s cost.**
+The earlier round's labelled selection-attack model, unchanged, on
+these 744 hours: the published and 5% endpoint lines have no
+feasible flip at all; endpoint 3% can be induced in 2 hours, lag
+over 2% and the combined line in 3 (best prize 1.219% of settling
+notional, a 0.774% push ending 2022-12-13 14:00 UTC); **lag over 1%
+can be induced in 740 of its 741 silent hours and suppressed in all
+3 natural ones**. A line at the discard tolerance is
+attacker-choosable in the calmest month on record, not only in
+volatile ones.
+
+Recommendation, with no constant moved: the false-positive fear is
+not supported for endpoint 5%, lag over 2% or the combined line at
+the calm floor, and lag over 1% stays disqualified by choosability;
+but a floor month cannot discriminate endpoint 5% from lag over 2%
+(both 0 of 744), so that choice still rests on the crash months,
+where lag covered the material hours endpoint missed. Before any
+constant moves, the quartile edge (January 2026) should be measured
+at minutes, because the floor is the easiest month a candidate will
+ever face; volume or order-book data for a dollar attack cost, the
+four-source price, and the interior calm months remain owed exactly
+as before.
+
 ## What item 8 still owes
 
 Closed: a real series in the repository with enforced provenance, the
@@ -662,10 +728,12 @@ stress line, whose measurement is closed above (one rolling hour in
 217,978 crossed it and was refused; lag, not endpoint move, is the
 variable that prices the loss) whose calm false positives and manipulation
 shape are measured above (calm days exact at minutes, calm months
-as 4h bounds, flips priced against the discard cap) but which
-still owes a calm month's minutes for the exact rate and any
-volume or order-book data for a dollar attack cost before any
-constant moves
+as 4h bounds, flips priced against the discard cap, and now the
+calmest month, December 2022, exact at minutes: 744 of 744 hours
+attested, every candidate but lag over 1% at 0 firings) but which
+still owes the calm quartile's edge month (January 2026) and its
+interior at minutes, and any volume or order-book data for a
+dollar attack cost, before any constant moves
 (the oracle bootstrap's open-time stamp for a candle close, named
 above, was fixed in the oracle on 2026-12-18 to this same close
 instant; no backtest number moved, because this replay already
