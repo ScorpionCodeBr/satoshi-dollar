@@ -404,18 +404,29 @@ class WindowAgreementSocketDriver:
             with self._lock:
                 if self._conns.get(peer_id, (None, None))[1] is not conn:
                     return
-                try:
-                    with self._timed():
-                        changed = self.node.handle_frame(peer_id, frame)
-                except wat.WindowTransportError as exc:
+            # Not under the lock: handle_frame takes it only to
+            # receive, classify and commit, never across a signature
+            # verification, so one hostile frame (28 forged records,
+            # about 4.2 CPU seconds measured) cannot hold the driver
+            # lock for its own CPU or delay the slot's return.
+            started = time.thread_time()
+            try:
+                changed = self.node.handle_frame(peer_id, frame,
+                                                 lock=self._lock)
+                refusal = None
+            except wat.WindowTransportError as exc:
+                changed, refusal = exc.store_changed, exc
+            with self._lock:
+                self._cpu += time.thread_time() - started
+                if changed:
+                    self._changed()   # even from a dropped sender
+                if refusal is not None:
                     if peer_id not in self.node.peers:
-                        self._drop(peer_id, f"budget: {exc}", ban=True)
+                        self._drop(peer_id, f"budget: {refusal}",
+                                   ban=True)
                         return
                     self._record(f"oracle {peer_id}: refused frame: "
-                                 f"{exc.reason}")
-                    continue
-                if changed:
-                    self._changed()
+                                 f"{refusal.reason}")
 
     # --- the slot ------------------------------------------------------
 

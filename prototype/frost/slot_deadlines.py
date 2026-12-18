@@ -58,16 +58,13 @@ stress start anyway whenever more than one term ran long.  Once
 the stress start has passed, only the normal window remains, its
 join window is 480 s, and the fetcher's unhurried 15 s returns:
 the tight timeout is never charged to a slot that no longer needs
-it.  Terms the code does not bound stay named, not absorbed: one
-in-flight hostile frame can hold the driver lock for its own
-verifications (a frame at the wire cap is 28 records; distinct
-forged signatures measured about 4.2 CPU seconds, exact repeats
-now one verification), so the driver's *return* can be delayed
-past the allowance even though the late outcome is refused; a
-memo evicted by a flood of distinct valid signatures makes the
-judgment pay BIP340 again and likely miss the allowance, again a
-named refusal, never a wrong window; and a node that wakes after
-the slot opens has less than the half.  The job build's
+it.  Terms since bounded (``SLOT_BUDGET.md``): a hostile frame's
+verifications run outside the driver lock in chunks (a lock hold
+contains none; 28 a frame at most, unproductive ones budgeted a
+peer a slot), and the signature memo is partitioned so a flood
+cannot evict an honest positive -- though the CPU still shares one
+GIL with the judgment.  A node that wakes after the slot opens has
+less than the half.  The job build's
 post-fetch clock check remains the gate -- late is a declared failure, never a long window.
 
 The reserve (60 s if the start was at the deadline).  One oracle
@@ -99,7 +96,8 @@ deadline bought a further full I/O timeout past it.  After: a
 phase deadline bounds the frame read itself, a handshake is one
 deadline, and the six phases plus their sends sum to 49 of the 60.
 What this does **not** close, stated plainly: gossip's pinned
-window runs before the coordinator path and is not in the 60;
+window runs before the coordinator path, fits no slack in the 60,
+and is priced below (``phase_for_gossip``);
 a second coordinator epoch is not in the 60 (priced below); a
 coordinator's
 accept phase at 8 s presumes oracles that start together, which
@@ -128,8 +126,9 @@ stress slot stays one epoch by construction and the second epoch
 is what an early start or the normal window buys, never a promise
 the deadlines make: coordinator failure late in a stress slot is
 silence and the next slot, which is the failure direction every
-other term here already chose.  Gossip's pinned window is still
-outside the 60 on top of this, unnamed by no one.
+other term here already chose.  Gossip's pinned window is priced in
+``phase_for_gossip``: zero slack at the defaults, any window
+bought from the phase.
 
 Venue absence: decided, unchanged, with numbers.  Three candle
 venues, ``MIN_SOURCES`` three, so one absent venue is silence.
@@ -183,7 +182,8 @@ __all__ = [
     "ORACLE_IO_OPERATIONS_PER_EPOCH", "RESERVE_CPU_ALLOWANCE_SECONDS",
     "DERIVED_PHASE_DEADLINE_SECONDS", "DERIVED_IO_TIMEOUT_SECONDS",
     "DERIVED_RETRY_WAIT_SECONDS", "policy_fits_reserve",
-    "deadline_arithmetic",
+    "deadline_arithmetic", "phase_for_gossip",
+    "gossip_seconds_that_fit",
 ]
 
 #: The window agreement's existing policy deadlines, unchanged,
@@ -310,26 +310,86 @@ def phase_for_epochs(epochs, *, reserve=None):
     return budget / units
 
 
-def policy_fits_reserve(policy, *, reserve=None, epochs=1):
+def _checked_gossip(gossip_seconds):
+    if isinstance(gossip_seconds, bool) \
+            or not isinstance(gossip_seconds, (int, float)) \
+            or not math.isfinite(gossip_seconds) or gossip_seconds < 0:
+        raise ValueError(
+            f"gossip window {gossip_seconds!r} is not a finite, "
+            "non-negative number of seconds; a window the budget "
+            "cannot read is refused, not treated as zero")
+    return float(gossip_seconds)
+
+
+def policy_fits_reserve(policy, *, reserve=None, epochs=1,
+                        gossip_seconds=0.0):
     """(fits, seconds the policy's own worst case spends).
 
     One oracle, ``epochs`` epochs, the header's count: every phase
     waited out, every I/O operation at its timeout, plus the
     unallocated CPU allowance once (local crypto is mostly the
     epoch that succeeds; a failed epoch's crypto is inside the
-    same stated allowance, not measured apart).  Gossip and a
-    coordinator's accept window are outside the sum, so fitting is
-    necessary, never sufficient -- which the caller is told by the
-    name of the second number, not left to guess.
+    same stated allowance, not measured apart), plus gossip's
+    pinned window when the caller names it.  Gossip runs before the
+    coordinator path and shortens no worst case in it -- a silent
+    coordinator still waits out every phase -- so it is additive,
+    and at the derived defaults the slack is exactly zero: any
+    positive gossip window is over the stress reserve, priced in
+    :func:`phase_for_gossip` rather than absorbed.  A coordinator's
+    accept window remains outside the sum, so fitting is necessary,
+    never sufficient.
     """
     epochs = _checked_epochs(epochs)
+    gossip_seconds = _checked_gossip(gossip_seconds)
     reserve = sch.SESSION_RESERVE_SECONDS if reserve is None else reserve
     handshake = max(policy.phase_deadline, policy.io_timeout)
     per_epoch = (2 * handshake
                  + (ORACLE_PHASES_PER_EPOCH - 2) * policy.phase_deadline
                  + ORACLE_IO_OPERATIONS_PER_EPOCH * policy.io_timeout)
-    spent = epochs * per_epoch + RESERVE_CPU_ALLOWANCE_SECONDS
+    spent = (epochs * per_epoch + RESERVE_CPU_ALLOWANCE_SECONDS
+             + gossip_seconds)
     return spent <= reserve, spent
+
+
+def gossip_seconds_that_fit(policy, *, reserve=None, epochs=1):
+    """Slack a gossip window may spend; zero at the derived defaults."""
+    reserve = sch.SESSION_RESERVE_SECONDS if reserve is None else reserve
+    _, spent = policy_fits_reserve(policy, reserve=reserve,
+                                   epochs=epochs)
+    return max(0.0, reserve - spent)
+
+
+def phase_for_gossip(gossip_seconds, *, reserve=None, epochs=1):
+    """The phase deadline charging gossip inside the reserve needs.
+
+    Arithmetic, not a recommendation, like :func:`phase_for_epochs`.
+    The derived 7-second phase leaves zero slack, so a gossip window
+    inside the 60 is bought from the phases: 7 s of gossip means a
+    6-second phase, 14 s a 5-second phase, 28 s a 3-second phase --
+    and the one measurement that bears on short phases is against
+    them (a 2-second handshake deadline established three oracles
+    of seven, the coordinator serialising seven handshakes' crypto
+    behind its lock).  Gossip's window and quiet are pinned per
+    deployment with no default, so this module invents no window to
+    price; it says what any named window costs, and refuses one
+    that leaves no phase at all.  In deployment the honest choices
+    are the ones the second epoch already had: an early start, the
+    normal window, or a shorter phase chosen with its measurement
+    against it -- never gossip silently outside the sum.  FROST
+    signing CPU stays unmeasured inside the 11-second allowance.
+    """
+    epochs = _checked_epochs(epochs)
+    gossip_seconds = _checked_gossip(gossip_seconds)
+    reserve = sch.SESSION_RESERVE_SECONDS if reserve is None else reserve
+    budget = reserve - RESERVE_CPU_ALLOWANCE_SECONDS - gossip_seconds
+    if budget <= 0:
+        raise ValueError(
+            f"a {gossip_seconds:g}-second gossip window leaves no "
+            "phase deadline in this reserve at all; refused by "
+            "arithmetic, not run as a negative phase")
+    units = epochs * (ORACLE_PHASES_PER_EPOCH
+                      + ORACLE_IO_OPERATIONS_PER_EPOCH * _IO_PER_PHASE)
+    return budget / units
 
 
 def deadline_arithmetic():
@@ -374,4 +434,14 @@ def deadline_arithmetic():
                  * DERIVED_IO_TIMEOUT_SECONDS)
             + RESERVE_CPU_ALLOWANCE_SECONDS),
         "phase_for_two_epochs_s": phase_for_epochs(2),
+        # Gossip, in the same arithmetic: the derived defaults
+        # leave it exactly nothing, and a named window is bought
+        # from the phase (phase_for_gossip), never absorbed.
+        "gossip_slack_at_derived_defaults_s": (
+            sch.SESSION_RESERVE_SECONDS
+            - (ORACLE_PHASES_PER_EPOCH * DERIVED_PHASE_DEADLINE_SECONDS
+               + ORACLE_IO_OPERATIONS_PER_EPOCH
+               * DERIVED_IO_TIMEOUT_SECONDS
+               + RESERVE_CPU_ALLOWANCE_SECONDS)),
+        "phase_with_14s_gossip_s": phase_for_gossip(14.0),
     }
