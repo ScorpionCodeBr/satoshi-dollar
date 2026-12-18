@@ -1,0 +1,71 @@
+{
+  "collect_code": "../collect_twap_crashes.py",
+  "collected_utc": "2026-12-18",
+  "collection_rule": "public one-minute candle closes for 2022-06 UTC plus the preceding hour and its boundary bar, paginated within each endpoint's page limit, deduplicated by open time with conflicting closes refused, no filling, no interpolation; closes stored as the exact strings or exact JSON number text the sources returned; a missing minute is an empty field declared by exact open time below, never a repaired price; the March 2020 collection rule with the month as a parameter",
+  "columns": [
+    "open_time_s",
+    "source_a_close_usdt",
+    "source_b_close_usd",
+    "source_d_close_usd"
+  ],
+  "declared_missing_open_s": {
+    "A": [],
+    "B": [],
+    "D": []
+  },
+  "endpoint_constants": {
+    "A": "SOURCE_A_ENDPOINT in ../collect_twap_2020_03.py",
+    "B": "SOURCE_B_ENDPOINT in ../collect_twap_2020_03.py",
+    "C": "SOURCE_C_ENDPOINT in ../collect_twap_2020_03.py",
+    "D": "SOURCE_D_ENDPOINT in ../collect_twap_2020_03.py"
+  },
+  "fetch_instant_utc": "2026-12-18T04:31:35Z",
+  "field": "close",
+  "file": "btc_1m_closes_2022_06.csv",
+  "first_open_s": 1654037940,
+  "interval": "1m",
+  "last_open_s": 1656633540,
+  "month": "2022-06",
+  "month_end_s": 1656633600,
+  "month_start_s": 1654041600,
+  "notes": "Three of the design's four sources: A is USDT-quoted, B and D are USD-quoted, exactly as the oracle prototype configures them. Source C's public candle endpoint answered a request for this month with only its most recent candles (source_c_probe), so this snapshot is not a four-source price and must never be quoted as one; three present sources meet the spec minimum, but one source more than 1% from the median then leaves fewer than three agreeing and the minute fails closed. A candle close is the last trade of its minute, not a spot sample taken at the boundary. Redistribution terms for these public endpoints have not been reviewed here.",
+  "pairs": {
+    "A": "BTCUSDT",
+    "B": "BTC-USD",
+    "C": "XBTUSD",
+    "D": "BTC/USD"
+  },
+  "requests": {
+    "A": 44,
+    "B": 145,
+    "D": 44
+  },
+  "rows": 43261,
+  "sha256": "6742fb074a00770e3b507ef34e5afda13797faa75f6017f2086c59fb68b4c58b",
+  "source_c_probe": [
+    {
+      "errors": [],
+      "first_open_s": 1797525060,
+      "interval_minutes": 1,
+      "last_open_s": 1797568260,
+      "requested_since_s": 1654041600,
+      "rows_in_month": 0,
+      "rows_returned": 721
+    },
+    {
+      "errors": [],
+      "first_open_s": 1794974400,
+      "interval_minutes": 60,
+      "last_open_s": 1797566400,
+      "requested_since_s": 1654041600,
+      "rows_in_month": 0,
+      "rows_returned": 721
+    }
+  ],
+  "source_labels": [
+    "A",
+    "B",
+    "D"
+  ],
+  "step_s": 60
+}

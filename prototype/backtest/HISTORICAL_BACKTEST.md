@@ -2,8 +2,9 @@
 
 **Status: measured 2026-12-17 at 4h closes on one venue, with the
 intra-bar extremes of the same bars measured 2026-12-18 (UTC), and
-March 2020 replayed at the design's hourly TWAP on three of its four
-sources (the fourth is not served for 2020; see that section), under
+March 2020 and the four later crash months named below replayed at
+the design's hourly TWAP on three of its four sources (the fourth is
+not served for any of them; see those sections), under
 the idealizations named below. This closes the data half of item 8 in
 [AUDIT_REMEDIATION_2026-12-17.md](../../AUDIT_REMEDIATION_2026-12-17.md)
 ("No historical backtest"); it does not prove a future peg, a live
@@ -11,8 +12,9 @@ market, or a hedge provider who shows up. Not deployed, no token, no
 real funds.**
 
 Reproduce everything: `python3 prototype/backtest/historical_backtest.py`,
-`python3 prototype/backtest/intrabar_backtest.py` and
-`python3 prototype/backtest/twap_backtest.py` (no network; they
+`python3 prototype/backtest/intrabar_backtest.py`,
+`python3 prototype/backtest/twap_backtest.py` and
+`python3 prototype/backtest/crash_months_backtest.py` (no network; they
 read the committed snapshots) and
 `python3 -m unittest discover -s prototype/backtest/tests`, which pins
 the series hash and every headline number, so a changed series, engine,
@@ -314,6 +316,96 @@ the four-source price, a live sampler's hours, tick-level lows (a minute
 median close has no intra-minute low), a successor at 5,049.03, or any
 future crash.
 
+## The crash months after March 2020: the floor was never attested, the blindness recurred, and the stress window never fired
+
+One month is one path, so the March engine was imported unchanged --
+same minute median, fail-closed minimum, density gate, stress window,
+breaker and leg rule, no rule adjusted to flatter a later month -- and
+run on four more months (`crash_months_backtest.py`,
+`collect_twap_crashes.py`, one-minute closes of sources A, B and D
+collected 2026-12-18, hashes and per-month source C probes in
+`data/PROVENANCE_TWAP_*.json`; source C serves none of these months
+either, so this is still a three-source price, never the four-source
+one). Selection was computed from the pinned 4h series, not
+remembered: worst close inside a 7-day window by entry month is
+2020-03 0.5256x, then 2022-06 0.6318x, 2021-05 0.6727x, 2026-12
+0.6904x, 2026-11 0.6991x, 2022-05 0.7122x, 2024-07 0.7379x, 2022-11
+0.7425x. Measured: May 2021, May 2022, June 2022 and November 2022
+(the last named in the queue, ranked below the other three). Not
+measured, named: December 2026 is a partial month in the pinned
+series (it ends 2026-12-17), and the November 2026 and July 2024
+worst windows cross the month boundary, which this replay truncates
+by construction (entries whose 7-day maturity falls inside the
+month, as in March). No minute was missing from any source in any of
+the four snapshots, and source A's minute close is the pinned 4h
+close at all 187/187/181/181 close instants, 0 divergences. Every
+March qualifier rides along: candle closes not boundary spot, at
+most 61 samples against a gate of 60, no fallback price, instant
+execution with a successor present, a minute median close is not a
+tick and an attested TWAP is not a candle low.
+
+**The 0.5x floor was never attested and never printed in a minute
+median -- in these four months, which were all shallower than
+March.** Trigger checked at every attestation: May 2021, 569 legs,
+26 trigger exits (23 before maturity), worst exit 0.6757x, worst
+minute median inside a leg **0.5503x** (2021-05-19 13:10 UTC, inside
+refused hours; keeper-dead 0.5351x, worst attestation 0.6592x);
+June 2022, 552 legs, 129 trigger exits (128 before maturity), worst
+exit 0.6698x, keeper-dead worst attestation 0.6231x; May 2022, 566
+legs, one trigger exit and it landed exactly at maturity, so the
+trigger bought no time at all, worst exit 0.6995x; November 2022,
+548 legs, the trigger never fired, worst attestation inside a leg
+0.7352x. Read the trigger counts, not just the zeros: in two of the
+four months the calendar, not the trigger, ended essentially every
+leg, and the worst holder mark at the window-end spot of an exit was
+0.9497 of $1 (May 2022, a maturity; May 2021 0.9580, June 2022
+0.9733, November 2022 0.9719; before buffer, fees and quantization)
+-- the TWAP lag costs percent even when nothing breaks.
+
+**The March blindness was not a March idiosyncrasy.** Three of the
+four months refused hours, all of them in the crash: May 2021 7 of
+744 (86 contested minutes, source B the lone outlier in 63, worst
+three-venue spread 7.69%, longest gap between attestations 4 hours);
+May 2022 10 of 744 (412 contested minutes, the USDT source the lone
+outlier in 358 with the two USD sources agreeing within 1% in those
+same 358, worst spread 5.73%, four consecutive hours on 2022-05-12
+with zero samples, an **8-hour gap** between attestations, 10
+maturities delayed, the worst by 7 hours); November 2022 4 of 720
+(73 contested, the USDT source alone in 68, 3-hour gap). June 2022
+is the control: a slow grind down, 1 contested minute, 720 of 720
+hours attested. The pattern is the one March named, now measured
+four times: disagreement arrives with the crash, three-present
+cannot discard an outlier and keep three, and whether a fourth
+source would have agreed remains unknown because its candles for
+these months are not in this record. A live sampler reading spot
+oftener than once a minute might keep some of these hours and lose
+others; that limit is unchanged.
+
+**The 15-minute stress window has still never fired.** No attested
+hour of the four months was a stress hour and the breaker never
+fired (unknown in 3 hours each of May 2021, May 2022 and November
+2022, whose predecessors were refused). The largest within-hour
+move that did attest was 7.74% (May 2021; May 2022 7.15%, June 2022
+5.66%, November 2022 5.06%), against a stress line of strictly over
+20%. Refused hours have no attested move, so this does not say the
+market never moved 20% in an hour; it says the defence built for
+crash hours has, across five measured crash months, never once been
+the price -- the hours violent enough to need it are the hours the
+gate refuses, and the hours that attest are nowhere near the line.
+Whether 20% is the right line is a design question these numbers
+now pose with evidence; this record does not move it.
+
+What this proves, narrowly: on the three sources obtainable, the
+attested floor held in four later, shallower crashes, the trigger
+did real work only where the fall was sustained (June 2022, partly
+May 2021), and oracle blindness in the crash recurred in three of
+four months, up to 8 hours. It does not prove the four-source
+price, a boundary-crossing or future crash, tick lows, a successor
+at any of these prices, or that March 2020 -- still the only month
+where minute medians went through the floor -- was the worst case
+the design will meet.
+
+
 ## What item 8 still owes
 
 Closed: a real series in the repository with enforced provenance, the
@@ -325,13 +417,21 @@ touched with the trigger checked at 4h closes, by one bar), and
 **March 2020 at the design's hourly TWAP on the three sources still
 obtainable** (floor never attested in 547 trigger legs, worst exit
 0.6248x, five legs under the floor in minute medians inside refused
-hours; 29 of 744 hours refused, the stress window never reached).
-Still open, named: the fourth source (source C's March 2020 candles
-are not served by the endpoint this repository uses, so the
+hours; 29 of 744 hours refused, the stress window never reached),
+and **May 2021, May 2022, June 2022 and November 2022 at the same
+price and engine** (floor never attested or printed in a minute
+median in 2,235 trigger legs; 21 of 2,928 hours refused, an 8-hour
+blind gap in May 2022; the stress window and breaker still never
+fired).
+Still open, named: the fourth source (source C's candles for any
+measured month are not served by the endpoint this repository uses, so the
 four-source price, and whether it would have carried the 608 minutes
 where the USD pair agreed, remain unmeasured), a live sampler's spot
-samples instead of candle closes, tick-level lows, and the TWAP price
-for any month but March 2020; the oracle bootstrap's open-time stamp
+samples instead of candle closes, tick-level lows, the TWAP price
+for the months not measured -- in particular the boundary-crossing
+windows (November 2026, July 2024) and partial December 2026, which
+a month-bounded replay truncates -- and whether the 20% stress line
+is the right line, now that five crash months never reached it; the oracle bootstrap's open-time stamp
 for a candle close, named above and not fixed from here;
 roll-execution lag, slippage and
 liquidity; a cleared stability rate instead of the 3% reference; real
