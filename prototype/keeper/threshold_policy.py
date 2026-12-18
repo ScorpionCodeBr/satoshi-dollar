@@ -182,7 +182,14 @@ class Verdict:
 
 def _is_int(value: object) -> bool:
     # bool is a subclass of int; True is not a price or a timestamp.
-    return isinstance(value, int) and not isinstance(value, bool)
+    # Magnitude ceiling: every sat, cent, timestamp and index here
+    # fits far inside 128 bits.  An unbounded caller integer is not
+    # a bigger refusal, it is a crash -- formatting 10**5000 into a
+    # refusal detail raised ValueError (the 4,300-digit conversion
+    # limit) instead of refusing by name, and arithmetic on
+    # million-bit values is caller-priced work.
+    return (isinstance(value, int) and not isinstance(value, bool)
+            and value.bit_length() <= 128)
 
 
 def _is_hex(value: object, length: int) -> bool:
@@ -298,6 +305,14 @@ def validate_attestation_v2(
     # v2 deliberately removes/refuses before the generic unknown check. ---
     if not isinstance(attestation, dict):
         return reject("malformed_attestation", "attestation must be a JSON object (dict).")
+    if len(attestation) > len(_V2_FIELDS) + 2:
+        # Count before any scan or sort: 300,000 fields cost ~0.7 s
+        # and the refusal detail formatted every caller name.  The
+        # +2 keeps the two named removed fields judged by name below
+        # at any plausible size; past it an unknown field is certain.
+        return reject("unknown_field",
+                      f"{len(attestation)} fields; strict schema "
+                      "(spec section 5.3).")
     if not all(isinstance(key, str) for key in attestation):
         # JSON object keys are strings; anything else is malformed.
         # Refuse before the sorted() unknown-field check below, which
@@ -324,7 +339,8 @@ def validate_attestation_v2(
     if unknown:
         return reject(
             "unknown_field",
-            f"unknown v2 field(s) {unknown}; strict schema (spec section 5.3).",
+            f"{len(unknown)} unknown v2 field(s); strict schema (spec "
+            "section 5.3). Caller names are never formatted back.",
         )
     missing = sorted(_V2_FIELDS - set(attestation))
     if missing:
@@ -406,9 +422,13 @@ def validate_attestation_v2(
         )
 
     sources = attestation["sources"]
-    if not isinstance(sources, list) or not all(
+    if not isinstance(sources, list) or len(sources) > 16 or not all(
         isinstance(source, str) for source in sources
     ):
+        # 16 is four times the known set: duplicates and unknowns
+        # at plausible sizes keep their named reasons below, and a
+        # 300,000-entry list is refused by count, not scanned,
+        # sorted and formatted.
         return reject(
             "malformed_sources", "sources must be a list of source names.", tier=tier
         )
@@ -420,7 +440,8 @@ def validate_attestation_v2(
     if unknown_sources:
         return reject(
             "unknown_source",
-            f"unknown source(s) {unknown_sources}; known sources are {sorted(KNOWN_SOURCES)}.",
+            f"{len(unknown_sources)} unknown source(s); known sources are "
+            f"{sorted(KNOWN_SOURCES)}.",
             tier=tier,
         )
     if len(sources) < 3:
@@ -631,17 +652,24 @@ def validate_attestation_v3(attestation, *, breaker_active, now):
         return reject("malformed_now")
     if not isinstance(breaker_active, bool):
         return reject("malformed_breaker_active")
-    if not isinstance(attestation, dict) \
-            or not all(isinstance(k, str) for k in attestation):
+    if not isinstance(attestation, dict):
         return reject("malformed_attestation")
     if attestation.get("threshold_tier") == "fallback":
         return reject(
             "fallback_tier_does_not_exist_in_v3",
             "v3 commits no 4-of-7 key and pre-signs no 4-of-7 grid; "
             "silence never lowers the threshold (AUD-04)")
+    if len(attestation) > len(_V3_FIELDS):
+        # Count before any scan (see v2): past the exact field count
+        # an unknown field is certain.  The fallback tier above is
+        # one dict lookup, so it keeps its name at any size.
+        return reject("unknown_field",
+                      f"{len(attestation)} fields; strict schema")
+    if not all(isinstance(k, str) for k in attestation):
+        return reject("malformed_attestation")
     unknown = sorted(set(attestation) - _V3_FIELDS)
     if unknown:
-        return reject("unknown_field", f"unknown v3 field(s) {unknown}")
+        return reject("unknown_field", f"{len(unknown)} unknown v3 field(s)")
     missing = sorted(_V3_FIELDS - set(attestation))
     if missing:
         return reject("missing_field", f"missing v3 field(s) {missing}")
@@ -654,10 +682,13 @@ def validate_attestation_v3(attestation, *, breaker_active, now):
                           "evidence is mandatory in v3, not an annex")
     kind = attestation["attestation_type"]
     tier = attestation["threshold_tier"]
-    if kind not in V3_ATTESTATION_TYPES:
-        return reject("unknown_attestation_type", repr(kind))
-    if tier not in V3_TIER_THRESHOLDS:
-        return reject("unknown_threshold_tier", repr(tier))
+    # Type before membership: an unhashable caller value (a list)
+    # crashed with TypeError, and repr() formatted caller data of
+    # any size into the verdict.
+    if not isinstance(kind, str) or kind not in V3_ATTESTATION_TYPES:
+        return reject("unknown_attestation_type")
+    if not isinstance(tier, str) or tier not in V3_TIER_THRESHOLDS:
+        return reject("unknown_threshold_tier")
     price = attestation["price_usd_cents"]
     if not _is_int(price) or price <= 0:
         return reject("malformed_price", tier=tier)
@@ -685,13 +716,14 @@ def validate_attestation_v3(attestation, *, breaker_active, now):
         return reject("stale_attestation",
                       f"TWAP ended {age}s ago; bound is {bound}s", tier=tier)
     sources = attestation["sources"]
-    if not isinstance(sources, list) \
+    if not isinstance(sources, list) or len(sources) > 16 \
             or not all(isinstance(s, str) for s in sources) \
             or len(set(sources)) != len(sources):
         return reject("malformed_sources", tier=tier)
     if set(sources) - KNOWN_SOURCES:
         return reject("unknown_source",
-                      f"{sorted(set(sources) - KNOWN_SOURCES)}", tier=tier)
+                      f"{len(set(sources) - KNOWN_SOURCES)} unknown "
+                      "source(s)", tier=tier)
     if len(sources) < 3:
         return reject("insufficient_sources",
                       "at least 3 venues common to the Round 0 quorum",

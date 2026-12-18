@@ -674,6 +674,9 @@ class BufferedGuardNode(gp.GuardNode):
                      "bundle_refused",
                      "that funding outpoint already funds another "
                      "vault in this guard's memory")
+        _require(len(cet_txs) <= 603, "bundle_refused",
+                 "more CETs than the 603-outcome grid; counted "
+                 "before any transaction is parsed")
         digest, content, summary = self._verify_bundle(
             payload, vault_id, entries)
         try:
