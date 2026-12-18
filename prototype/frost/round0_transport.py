@@ -79,12 +79,13 @@ envelope and signed record binds set, vault, type, tier and window,
 so a record from another session is refused even on a fresh channel
 with fresh sequence numbers.
 
-Honest limits.  This is labelled local emulation: in-memory
-endpoints and frames, one process playing every role in the tests.
-The same flights and frames are what ``socket_transport.py`` carries
-over TCP, but this module's sessions have not been exercised over
-sockets, and no live oracle set, discovery, retry/timeout policy or
-deployment exists.  Each phase (Round 0, FROST signing) runs on its
+Honest limits.  This is labelled local emulation.  This module's
+sessions are exercised over real loopback TCP by
+``round0_socket.py`` (phase deadlines, exact-frame retransmission,
+adversarial wire bytes), but loopback with roles in threads of one
+process is not a live oracle network: no live oracle set,
+discovery, wide-area latency or deployment exists, and the deadline
+numbers are policy, not measurements.  Each phase (Round 0, FROST signing) runs on its
 own in-memory endpoint under the same pinned identities; sequential
 reuse of one durable roster-state endpoint across phases, and
 rotation between them, is not exercised here.  The coordinator is a

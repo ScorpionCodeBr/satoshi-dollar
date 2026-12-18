@@ -1,0 +1,570 @@
+"""Round 0 / v3 sessions over real TCP sockets, with a named policy.
+
+``round0_transport.py`` defines what a v3 session says and refuses;
+``socket_transport.py`` already carries authenticated channels over
+TCP (length-prefixed framing, whole-frame deadlines, junk-frame
+budgets, exact last-frame retransmission).  This module is only the
+driver that runs one Round 0 session -- proposals, proposal set,
+acceptances, signing offer, the distributed FROST signing session,
+the attestation result -- over those real connections, and the
+timeout/retry policy for peers that are silent, slow, junky or gone.
+It adds no wire fields and no trust: every record is still judged by
+``round0_transport`` / ``coordinator`` exactly as in memory, and
+sender identity is still the handshake-derived ``channel.peer_id``.
+
+The policy, named so it can be disagreed with:
+
+- **Phase deadlines, per connection.**  Each collect phase (accept,
+  proposals, acceptances, commitments, partials) has one wall-clock
+  deadline and one thread per connection.  A peer that sends nothing,
+  drips bytes, disconnects mid-frame or violates the protocol is
+  dropped from the phase with the reason recorded; it never holds
+  the other connections hostage.  The round then proceeds if the
+  surviving records still make a quorum (``select_consensus`` /
+  the quorum certificate decide, not this driver) and fails with a
+  named error if they do not.  Silence lowers nobody's threshold.
+- **Retry is exact-frame retransmission, never re-signing.**  An
+  oracle waiting for the next coordinator message waits
+  ``retry_wait`` seconds for the socket to become readable
+  (``select``, so zero bytes are consumed -- a timed-out framed
+  read is terminal in ``socket_transport`` because the stream state
+  would be unknown) and then resends the *identical* last frame,
+  at most ``max_retransmissions`` times.  If the original was
+  tampered in transit, the coordinator's sequence never advanced
+  and the exact bytes are accepted; if the original arrived and the
+  reply was merely slow, the duplicate is a replay and is rejected
+  undisturbed.  Either way no proposal is re-signed (a second
+  different proposal would be equivocation) and no acceptance is
+  re-burned or re-signed: burn-first survives retry by construction,
+  because the bytes that travel again are the bytes burned first.
+- **Junk is budgeted, not fatal and not free.**  A frame that fails
+  MAC/sequence (tampered, replayed, another session's bytes) is
+  rejected with the stream still framed; the connection keeps
+  waiting inside the phase deadline until the consecutive-junk
+  budget (``max_rejected_frames``, enforced by
+  ``socket_transport``) closes it.  A frame that authenticates but
+  violates the Round 0 protocol (cross-session record, v2 envelope,
+  wrong sender, bad signature) drops that peer from the phase at
+  once: an authenticated peer speaking the wrong protocol is not a
+  transient network fault, and retrying it would only re-read the
+  same refusal.
+- **No resynchronization, no fallback.**  Truncation, EOF, an
+  oversized prefix or a whole-frame timeout closes the connection
+  (``socket_transport`` semantics).  There is no v2 mode, no
+  plaintext mode and no unauthenticated mode to fall back to.
+
+Honest limits.  This is labelled local emulation over real sockets:
+loopback TCP on one machine, roles in threads of one process in the
+tests, is not a live oracle network -- no discovery, no NAT, no
+wide-area latency or loss, no independent machines or clocks, and
+the deadline numbers are policy defaults, not measurements of any
+deployment.  Coordinator replacement is *not* built: the roster
+pins one coordinator identity (id 0), so a replacement holding that
+key is a restart of the same party, and even that needs adapter
+support that does not exist yet (an oracle adapter cannot
+re-handshake after its channel dies, nor re-frame its identical
+signed proposal/acceptance on a fresh channel).  A dead coordinator
+therefore still ends the session (liveness), while forging,
+altering, excluding silently or lowering the threshold remain
+refused (safety).  Each phase group (Round 0, FROST signing) still
+runs on its own connections under the same pinned identities, as in
+``round0_transport``.  Retry is also one-directional: it recovers a
+lost or tampered oracle-to-coordinator frame and a slow reply, but a
+tampered coordinator-to-oracle frame is refused and ends that
+oracle's session -- the coordinator has no signal to resend the set
+or the offer, and inventing an acknowledgement wire is a protocol
+change, not a driver detail.  Pure-Python crypto, not constant-time, not
+audited.
+
+Signet/test design only: no mainnet, no real funds, no token.
+"""
+
+from __future__ import annotations
+
+import select
+import sys
+import threading
+import time
+from dataclasses import dataclass
+from pathlib import Path
+
+_HERE = Path(__file__).resolve().parent
+for _path in (_HERE, _HERE.parent / "keeper", _HERE.parent / "satd-oracle"):
+    if str(_path) not in sys.path:
+        sys.path.insert(0, str(_path))
+
+import auth_transport as auth  # noqa: E402
+import coordinator as signing  # noqa: E402
+import round0_transport as rt  # noqa: E402
+import socket_transport as st  # noqa: E402
+
+__all__ = [
+    "SocketPolicy", "Round0SocketError", "PhaseOutcome",
+    "SocketRound0Coordinator", "SocketRound0Oracle",
+    "SocketSigningCoordinator", "SocketSigningParticipant",
+]
+
+#: Authenticated but protocol-violating: drop the peer from the phase.
+_PROTOCOL_ERRORS = (rt.Round0TransportError, signing.CoordinatorError,
+                    auth.AuthTransportError)
+
+
+class Round0SocketError(RuntimeError):
+    """A socket Round 0 session could not proceed; nothing was faked."""
+
+
+@dataclass(frozen=True)
+class SocketPolicy:
+    """Deadline/retry numbers for one session.  Policy, not measured.
+
+    ``io_timeout`` bounds one framed read/write (and each handshake
+    flight) as a whole; ``phase_deadline`` bounds one collect phase;
+    ``retry_wait`` is how long an oracle waits for the next message
+    before resending its identical last frame, at most
+    ``max_retransmissions`` times; ``max_rejected_frames`` is the
+    consecutive-junk budget per connection and must exceed the
+    retransmissions an honest peer can produce, or honesty would
+    exhaust the budget meant for junk.
+    """
+
+    io_timeout: float = 15.0
+    phase_deadline: float = 60.0
+    retry_wait: float = 5.0
+    max_retransmissions: int = 3
+    max_rejected_frames: int = 8
+
+    def __post_init__(self):
+        for name in ("io_timeout", "phase_deadline", "retry_wait"):
+            value = getattr(self, name)
+            if isinstance(value, bool) \
+                    or not isinstance(value, (int, float)) or value <= 0:
+                raise Round0SocketError(f"{name} must be positive seconds")
+        for name in ("max_retransmissions", "max_rejected_frames"):
+            value = getattr(self, name)
+            if isinstance(value, bool) or not isinstance(value, int) \
+                    or value < 0:
+                raise Round0SocketError(f"{name} must be a count >= 0")
+        if self.max_rejected_frames <= self.max_retransmissions:
+            raise Round0SocketError(
+                "junk budget must exceed honest retransmissions")
+
+
+@dataclass(frozen=True)
+class PhaseOutcome:
+    """Who delivered in one phase, and who was dropped and why."""
+
+    delivered: dict          # peer_id -> handler result
+    dropped: dict            # peer_id -> reason string
+
+
+class _Connection:
+    """A ``SocketConnection`` plus its raw socket, for ``select``.
+
+    The raw socket is held only to ask "readable yet?" without
+    consuming bytes; all reads and writes go through
+    ``socket_transport``.
+    """
+
+    def __init__(self, sock, connection):
+        self.sock = sock
+        self.conn = connection
+
+    @property
+    def peer_id(self):
+        return self.conn.peer_id
+
+    @property
+    def channel(self):
+        return self.conn.channel
+
+    def readable(self, seconds):
+        if seconds <= 0:
+            return False
+        ready, _, _ = select.select([self.sock], [], [], seconds)
+        return bool(ready)
+
+    def close(self):
+        self.conn.close()
+
+
+def _wrap(sock, channel, policy):
+    return _Connection(sock, st.SocketConnection(
+        sock, channel, timeout=policy.io_timeout,
+        max_consecutive_rejected_frames=policy.max_rejected_frames))
+
+
+def _connect_adapter(adapter, address, policy):
+    """Initiator handshake for any adapter with the shared shape."""
+    hello = adapter.begin_handshake()
+    sock = st.connect_socket(address, timeout=policy.io_timeout)
+    try:
+        st.write_framed(sock, hello, timeout=policy.io_timeout)
+        confirm = adapter.accept_response(
+            st.read_framed(sock, timeout=policy.io_timeout))
+        st.write_framed(sock, confirm, timeout=policy.io_timeout)
+        channel = adapter.accept_finished(
+            st.read_framed(sock, timeout=policy.io_timeout))
+    except BaseException:
+        sock.close()
+        raise
+    return _wrap(sock, channel, policy)
+
+
+def _accept_adapter(adapter, sock, policy, lock):
+    hello = st.read_framed(sock, timeout=policy.io_timeout)
+    with lock:      # adapter endpoint state is not thread-safe
+        pending, response = adapter.begin_handshake(hello)
+    st.write_framed(sock, response, timeout=policy.io_timeout)
+    confirm = st.read_framed(sock, timeout=policy.io_timeout)
+    with lock:
+        channel, finished = adapter.finish_handshake(pending, confirm)
+    st.write_framed(sock, finished, timeout=policy.io_timeout)
+    return _wrap(sock, channel, policy)
+
+
+class _Server:
+    """Accept adapter handshakes and collect phases under deadlines."""
+
+    def __init__(self, adapter, listener, policy):
+        self._adapter = adapter
+        self._listener = listener
+        self._policy = policy
+        self._lock = threading.Lock()
+        self.connections = {}       # peer_id -> _Connection
+        self.handshake_errors = ()
+
+    @property
+    def address(self):
+        return self._listener.address
+
+    def accept_peers(self, expected, deadline=None):
+        """Handshakes for up to ``expected`` peers, one thread each.
+
+        A connection that fails or stalls its handshake is closed
+        and counted as nobody; the deadline, not the slowest peer,
+        ends the phase.  Returns the peer ids actually established.
+        """
+        deadline = time.monotonic() + (self._policy.phase_deadline
+                                       if deadline is None else deadline)
+        threads, errors = [], []
+
+        def serve(sock):
+            try:
+                conn = _accept_adapter(self._adapter, sock,
+                                       self._policy, self._lock)
+            except Exception as exc:            # noqa: BLE001 - recorded
+                errors.append(f"{type(exc).__name__}: {exc}")
+                sock.close()
+                return
+            with self._lock:
+                self.connections[conn.peer_id] = conn
+
+        while len(threads) < expected:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                break
+            try:
+                sock = self._listener.accept_socket(timeout=remaining)
+            except st.SocketTransportError:
+                break
+            thread = threading.Thread(target=serve, args=(sock,),
+                                      daemon=True)
+            thread.start()
+            threads.append(thread)
+        for thread in threads:
+            thread.join(max(0.0, deadline - time.monotonic()))
+        self.handshake_errors = tuple(errors)
+        return tuple(sorted(self.connections))
+
+    def collect(self, peer_ids, handler, deadline=None):
+        """One frame per peer, judged by ``handler(conn, frame)``.
+
+        Junk frames are rejected inside the budget and the wait
+        continues; protocol violations, socket failures and the
+        deadline drop the peer with the reason.  Threads are joined
+        against the deadline plus one I/O timeout, so a phase always
+        returns -- a thread still stuck in a framed read is bounded
+        by ``io_timeout`` and its connection is closed here.
+        """
+        deadline = time.monotonic() + (self._policy.phase_deadline
+                                       if deadline is None else deadline)
+        delivered, dropped = {}, {}
+
+        def wait_one(peer_id):
+            conn = self.connections[peer_id]
+            try:
+                while True:
+                    remaining = deadline - time.monotonic()
+                    if remaining <= 0 or not conn.readable(remaining):
+                        dropped[peer_id] = "silent: phase deadline"
+                        return
+                    frame = conn.conn.receive_frame()
+                    try:
+                        with self._lock:
+                            result = handler(conn, frame)
+                    except auth.FrameRejected:
+                        conn.conn.record_frame_rejected()  # may close
+                        continue
+                    conn.conn.record_frame_accepted()
+                    delivered[peer_id] = result
+                    return
+            except st.SocketTransportError as exc:  # subclass: first
+                dropped[peer_id] = f"socket: {exc}"
+            except _PROTOCOL_ERRORS as exc:
+                dropped[peer_id] = f"protocol: {exc}"
+
+        threads = [threading.Thread(target=wait_one, args=(i,),
+                                     daemon=True) for i in peer_ids]
+        for thread in threads:
+            thread.start()
+        for thread in threads:
+            thread.join(max(0.0, deadline - time.monotonic())
+                        + self._policy.io_timeout)
+        for peer_id in peer_ids:
+            if peer_id not in delivered and peer_id not in dropped:
+                dropped[peer_id] = "silent: phase deadline"
+                self.connections[peer_id].close()
+        return PhaseOutcome(delivered, dropped)
+
+    def send(self, peer_id, frame):
+        self.connections[peer_id].conn.send_frame(frame)
+
+    def close(self):
+        self._listener.close()
+        for conn in self.connections.values():
+            conn.close()
+
+
+class _Client:
+    """One connection, with exact-frame retransmission while waiting."""
+
+    def __init__(self, adapter, policy):
+        self._adapter = adapter
+        self._policy = policy
+        self._conn = None
+        self.retransmissions = 0
+
+    def connect(self, address):
+        self._conn = _connect_adapter(self._adapter, address,
+                                      self._policy)
+        return self
+
+    @property
+    def connection(self):
+        return self._conn
+
+    def send(self, frame):
+        self._conn.conn.send_frame(frame)
+
+    def receive(self, *, retry=True):
+        """Next coordinator frame, inside one phase deadline.
+
+        While the socket stays unreadable the identical last frame
+        is resent, at most ``max_retransmissions`` times; after
+        that the wait simply continues to the deadline -- a slow
+        honest coordinator under load is not a dead one.
+        """
+        deadline = time.monotonic() + self._policy.phase_deadline
+        attempts = 0
+        while True:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                raise Round0SocketError(
+                    "coordinator silent past the phase deadline and "
+                    f"{attempts} exact-frame retransmission(s); "
+                    "the session ends, nothing is re-signed")
+            if self._conn.readable(min(self._policy.retry_wait,
+                                       remaining)):
+                return self._conn.conn.receive_frame()
+            if retry and attempts < self._policy.max_retransmissions:
+                self._conn.conn.resend_last_frame()
+                attempts += 1
+                self.retransmissions += 1
+
+    def close(self):
+        if self._conn is not None:
+            self._conn.close()
+
+
+# --- Round 0 ----------------------------------------------------------------
+
+
+class SocketRound0Coordinator:
+    """``rt.Round0Coordinator`` served over TCP; trusted for nothing."""
+
+    def __init__(self, coordinator, listener, policy=SocketPolicy()):
+        self.coordinator = coordinator
+        self._server = _Server(coordinator, listener, policy)
+
+    @property
+    def address(self):
+        return self._server.address
+
+    @property
+    def connections(self):
+        return self._server.connections
+
+    def accept_oracles(self, expected, deadline=None):
+        return self._server.accept_peers(expected, deadline)
+
+    def collect_proposals(self, peer_ids=None, deadline=None):
+        peer_ids = tuple(sorted(self.connections)) \
+            if peer_ids is None else tuple(peer_ids)
+        return self._server.collect(
+            peer_ids,
+            lambda c, f: self.coordinator.receive_proposal_frame(
+                c.channel, f), deadline)
+
+    def send_proposal_sets(self, peer_ids):
+        for peer_id in peer_ids:
+            self._server.send(
+                peer_id, self.coordinator.proposal_set_frame(peer_id))
+
+    def collect_acceptances(self, peer_ids, deadline=None):
+        return self._server.collect(
+            tuple(peer_ids),
+            lambda c, f: self.coordinator.receive_acceptance_frame(
+                c.channel, f), deadline)
+
+    def send_offer(self, offer, peer_ids):
+        for peer_id in peer_ids:
+            self._server.send(peer_id, self.coordinator
+                              .signing_offer_frame(peer_id, offer))
+
+    def send_result(self, attestation, peer_ids, *, breaker_active, now):
+        for peer_id in peer_ids:
+            self._server.send(peer_id, self.coordinator
+                              .attestation_result_frame(
+                                  peer_id, attestation,
+                                  breaker_active=breaker_active, now=now))
+
+    def close(self):
+        self._server.close()
+
+
+class SocketRound0Oracle:
+    """``rt.Round0Oracle`` over TCP: propose, judge, accept, verify."""
+
+    def __init__(self, oracle, policy=SocketPolicy()):
+        self.oracle = oracle
+        self._client = _Client(oracle, policy)
+
+    @property
+    def retransmissions(self):
+        return self._client.retransmissions
+
+    @property
+    def connection(self):
+        return self._client.connection
+
+    def connect(self, address):
+        self._client.connect(address)
+        return self
+
+    def propose(self, closes_cents, sources):
+        self._client.send(self.oracle.proposal_frame(closes_cents,
+                                                     sources))
+
+    def judge_set_and_accept(self):
+        """Wait for the set (retrying the identical proposal frame),
+        judge it locally, burn first, then send the acceptance."""
+        frame = self._client.receive()
+        self._client.send(self.oracle.receive_proposal_set_frame(frame))
+
+    def receive_offer(self, *, breaker_active, now):
+        return self.oracle.receive_signing_offer_frame(
+            self._client.receive(), breaker_active=breaker_active, now=now)
+
+    def receive_result(self, *, breaker_active, now):
+        # No retry here: the last frame sent was the acceptance, and
+        # the coordinator reads nothing more on this connection.
+        frame = self._receive_result_frame()
+        return self.oracle.receive_attestation_result_frame(
+            frame, breaker_active=breaker_active, now=now)
+
+    def _receive_result_frame(self):
+        conn = self._client.connection
+        if not conn.readable(self._client._policy.phase_deadline):
+            raise Round0SocketError(
+                "coordinator silent past the phase deadline; "
+                "no result is invented")
+        return conn.conn.receive_frame()
+
+    def close(self):
+        self._client.close()
+
+
+# --- FROST signing session ----------------------------------------------------
+
+
+class SocketSigningCoordinator:
+    """``auth.AuthenticatedCoordinator`` over TCP, same policy."""
+
+    def __init__(self, coordinator, listener, policy=SocketPolicy()):
+        self.coordinator = coordinator
+        self._server = _Server(coordinator, listener, policy)
+
+    @property
+    def address(self):
+        return self._server.address
+
+    def accept_signers(self, expected):
+        return self._server.accept_peers(expected)
+
+    def _round(self, peer_ids, what):
+        outcome = self._server.collect(
+            tuple(peer_ids),
+            lambda c, f: self.coordinator.receive_frame(c.channel, f))
+        if outcome.dropped:
+            raise Round0SocketError(
+                f"signing {what} incomplete, dropped "
+                f"{outcome.dropped}; a FROST session is not patched "
+                "mid-flight -- start a new session")
+        replies = [r for r in outcome.delivered.values() if r]
+        if len(replies) != 1:
+            raise Round0SocketError(
+                f"signing {what} produced {len(replies)} replies, "
+                "expected exactly one")
+        return replies[0]
+
+    def collect_commitments(self, peer_ids):
+        """Returns the round-2 wire once every commitment is in."""
+        return self._round(peer_ids, "commitments")
+
+    def send_round2(self, wire, peer_ids):
+        for peer_id in peer_ids:
+            self._server.send(peer_id,
+                              self.coordinator.frame_for(peer_id, wire))
+
+    def collect_partials(self, peer_ids):
+        """Returns the result wire carrying the group signature."""
+        return self._round(peer_ids, "partials")
+
+    def close(self):
+        self._server.close()
+
+
+class SocketSigningParticipant:
+    """``auth.AuthenticatedParticipant`` over TCP."""
+
+    def __init__(self, participant, policy=SocketPolicy()):
+        self.participant = participant
+        self._client = _Client(participant, policy)
+
+    @property
+    def retransmissions(self):
+        return self._client.retransmissions
+
+    def connect(self, address):
+        self._client.connect(address)
+        return self
+
+    def commit(self):
+        self._client.send(self.participant.commitment_frame())
+
+    def answer_round2(self):
+        frame = self._client.receive()
+        self._client.send(self.participant.receive_round2_frame(frame))
+
+    def close(self):
+        self._client.close()
