@@ -74,7 +74,9 @@ exactly is the shape of the attack, on the real attested hours:
   moves the minute median not at all, and two bad sources have a
   drag supremum of ``tol / (1 - tol)`` up and ``tol / (1 + tol)``
   down -- 1.0101% / 0.9901% at the 1% tolerance, not the round
-  1.00% the spec's corner table states -- whether three or four
+  1.00% the spec's corner table used to state (corrected there
+  2026-12-18, table locked by tests/test_spec_median_table.py) --
+  whether three or four
   sources are present. Past the cap the minute refuses instead
   of moving (and the oracle's float comparison refuses the exact
   up boundary itself, which is why it is a supremum here).

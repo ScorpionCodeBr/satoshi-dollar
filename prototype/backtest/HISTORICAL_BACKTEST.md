@@ -571,7 +571,13 @@ quantization) prices venues, push, duration and prize. The
 discard rule is the cap: one bad source moves the minute median
 not at all, two bad sources have a drag supremum of **1.0101% up
 / 0.9901% down** -- not the round 1.00% the spec's corner table
-states, a small correction recorded here and not edited there --
+used to state; corrected at the origin on 2026-12-18, with the whole
+table re-derived against the code and locked by
+`tests/test_spec_median_table.py`, which also caught the spec still
+attesting the -2% row through the retired fallback, a present-tense
++0.84% amplification the fail-closed rule had already refused, and a
+2-2 emptying threshold that is 2.0202% from the lower cluster, not
+2% --
 whether three or four sources are present, and past the cap the
 minute refuses instead of moving. Three bad sources of four own
 the median outright; no line choice fixes that.
