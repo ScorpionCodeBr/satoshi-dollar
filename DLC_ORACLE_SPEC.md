@@ -764,7 +764,9 @@ Each oracle publishes its four source prices and its TWAP inputs alongside
 its signature, so anyone can recompute and check it.
 
 **Discard corner (measured, not assumed).** The discard rule can empty
-the set: when the sample splits 2-2 more than 2% apart, the median sits
+the set: when the sample splits 2-2 with the clusters more than
+2.0202% apart, measured from the lower cluster (exactly 2% still
+attests), the median sits
 between the clusters and every source is more than 1% from it, so the
 rule discards all four. Defined 2026-12-17, identically in the oracle
 and `simulate.py`: fewer than three agreeing venues is **no price**
@@ -775,13 +777,24 @@ price); now the round refuses, at a stated liveness cost.
 One frozen source is harmless (0.00% drag). Robustness of the rule as
 specified (verified by `simulate.py`: `median_price`,
 `attested_median`, `source_drag_frac`; 12 tests): one bad source cannot
-move the median at all, for any size of push; two can drag it up to
-1.00% without tripping the discard (at exactly +2% they sit 0.99% from
-the moved median — the boundary is not symmetric, since two sources
-pushed -2% empty the set instead); three own the median outright, the
-drag is the full push, and the discard fires on the honest source
-instead. With honest sources spread $89,000 / $90,000 / $91,000, the
-discard can amplify a small push: middle source +0.56% attests +0.84%.
+move the median at all, for any size of push; two have a drag
+supremum of 1.0101% up / 0.9901% down, honest sources equal --
+`t/(1-t)` and `t/(1+t)` at tolerance `t`, corrected 2026-12-18 from
+the round 1.00% this paragraph used to print, which was only the +2%
+example (at exactly +2% they sit 0.99% from the moved median). Four
+sources present, the bad pair is pushed twice the drag (+2.0202% /
+-1.9802%); three present, the push is the drag. The exactly
+constructed boundary is refused by the float comparison in both
+implementations, unequal bad sources never beat the cap, and past it
+the round refuses: two sources pushed -2% are no price, not a lower
+one. An honest spread moves the cap and is not measured here. Three
+own the median outright, the drag is the full push, and the discard
+fires on the honest source instead. With honest sources spread
+$89,000 / $90,000 / $91,000, the old rule amplified a small push
+(middle source +0.56%, +0.84% attested from two survivors); two
+survivors is now no price. Every row of this spec's median table and the
+whitepaper's is re-derived against the code by
+`prototype/backtest/tests/test_spec_median_table.py`.
 See whitepaper §5.7.
 
 ### 5.3 Attestation message format
@@ -1497,7 +1510,7 @@ Median of sources (§5.2; honest price $90,000; 1% discard, strict `>`):
 |---|---|---|---|---|
 | 1 of 4 | +5% | $90,000 | 0.00% | pushed source discarded |
 | 2 of 4 | +2% | $90,900 | +1.00% | nothing discarded |
-| 2 of 4 | -2% | $89,100 | -1.00% | set emptied — fallback |
+| 2 of 4 | -2% | no price | — | fail closed (old fallback $89,100) |
 | 2 of 4 | +5% | no price | — | fail closed (old fallback $92,250) |
 | 3 of 4 | +2% | $91,800 | +2.00% | honest source discarded |
 | 3 of 4 | +5% | $94,500 | +5.00% | honest source discarded |

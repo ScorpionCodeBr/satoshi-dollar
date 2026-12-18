@@ -661,12 +661,18 @@ def breaker_fires_hour_over_hour(move_per_hour, threshold=0.20):
 #     the mean of the middle two; a single pushed source is an extreme,
 #     never one of the middle two. Same with 3 sources (one missing):
 #     the median is the middle value and a single push cannot move it.
-#   - Two bad sources: they can drag the attested price by up to 1.00%
-#     without tripping the discard — at exactly +-2% the pushed sources
-#     sit 0.99% from the moved median on the upside and survive. The
-#     boundary is not symmetric: on the downside the median sits lower,
-#     so the same 2% push is 1.01% from the median and the discard
-#     empties the set (see below).
+#   - Two bad sources: a drag supremum of 1.0101% up / 0.9901% down,
+#     honest sources equal -- t/(1-t) and t/(1+t) at tolerance t,
+#     corrected 2026-12-18 from the round 1.00% printed here before,
+#     which was only the +2% example (at exactly +2% the pushed
+#     sources sit 0.99% from the moved median and survive). Four
+#     present, the pair is pushed twice the drag (+2.0202% /
+#     -1.9802%); three present, the push is the drag; the exact
+#     boundary is refused by the float comparison, unequal bad
+#     sources never beat the cap, and past it the round refuses: the
+#     same 2% push downward is 1.01% from the lower median and is no
+#     price. An honest spread moves the cap, unmeasured here. Locked
+#     by prototype/backtest/tests/test_spec_median_table.py.
 #   - Three bad sources: the median is theirs. The drag is the full
 #     push (2% in, 2% attested; 5% in, 5% attested) and the discard
 #     never fires on them, because the bad sources agree with the
@@ -675,7 +681,8 @@ def breaker_fires_hour_over_hour(move_per_hour, threshold=0.20):
 #     feed tolerates a minority of bad sources, not a majority — the
 #     same shape as the 5-of-7 oracle trust assumption.
 #   - The discard can empty the set. When the sample splits 2-2 more
-#     than 2% apart, the median sits between the clusters and every
+#     than 2.0202% apart from the lower cluster (exactly 2% still
+#     attests), the median sits between the clusters and every
 #     source is more than 1% from it, so the rule as written discards
 #     all four. REMEDIATED 2026-12-17 (AUD-15), identically in
 #     prototype/satd-oracle/oracle.py and here: fewer than three
@@ -1823,7 +1830,9 @@ if __name__ == "__main__":
         print("  Honest spread $89k/$90k/$91k, middle pushed +0.56%: "
               "NO PRICE — two survivors is not a median (old rule: +0.84%).")
     print("  Headline: one bad source cannot move the median at all; two")
-    print("  can drag it 1.00% without tripping the discard; three own it")
+    print(f"  have a drag supremum of {0.01 / 0.99:.4%} up / "
+          f"{0.01 / 1.01:.4%} down, honest sources")
+    print("  equal (past it, no price); three own it")
     print("  outright. The feed tolerates a minority of bad sources, not")
     print("  a majority — the same shape as the 5-of-7 trust assumption.")
     print("  Contested rounds now refuse instead of attesting; the cost")
