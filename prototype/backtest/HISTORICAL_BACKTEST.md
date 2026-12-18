@@ -16,7 +16,8 @@ Reproduce everything: `python3 prototype/backtest/historical_backtest.py`,
 `python3 prototype/backtest/twap_backtest.py`,
 `python3 prototype/backtest/crash_months_backtest.py`,
 `python3 prototype/backtest/stress_boundaries_backtest.py` and
-`python3 prototype/backtest/stress_false_positives_backtest.py`
+`python3 prototype/backtest/stress_false_positives_backtest.py` and
+`python3 prototype/backtest/roll_execution_backtest.py`
 (no network; they
 read the committed snapshots) and
 `python3 -m unittest discover -s prototype/backtest/tests`, which pins
@@ -943,6 +944,113 @@ below: the fourth source, a live sampler's spot samples, volume or
 order-book data for a dollar attack cost, and the council decision
 itself.
 
+## Roll-execution lag and slippage: days of margin at closes, one bar inside them, and a cost that lands on the HP
+
+The replay above rolls instantly at the close that decided the roll.
+`roll_execution_backtest.py` delays that execution on the same pinned
+series (no new data), settles every leg through the unchanged engine
+-- lag 0 at 0 bps is pinned leg for leg against the published
+365-leg chain, HP +$64,820.57 and holder loss $0.00, before any new
+number is believed -- and keeps "slippage" in the three channels it
+actually is. **Liquidity is not measured here and stays open:** the
+snapshot is closes and bar extremes, with no volume, depth, or book,
+so every basis point below is a declared hypothesis, never a market
+cost. Denominators: a vault opened at every 4h close reaching a
+decision whose delayed execution exists (15,213 entries at lag 0,
+overlapping, never independent trials), the published chain, and a
+scan of every exact lag 0–84 bars. Lags are 4h bars; the one declared
+missing bar makes a delay crossing it four hours longer than its
+label. The decision is this replay's 4h-close decision, not the
+design's hourly TWAP attestation -- TWAP lag and execution lag stack
+in the real design, and that sum is not measured here.
+
+**At closes, the holder tolerates almost four days; the first break
+is small and the clean lags after it are luck.** Scanning every exact
+lag, no entry is holder-short through 23 bars of delay (92h nominal;
+worst window close 0.5230x). At 24 bars the March 2020 trigger leg
+entered 2020-03-05 20:00 UTC, decided 2020-03-12 12:00, executes
+2020-03-16 12:00 at **0.4989x**: 2 of 15,189 legs dead (below 0.5x,
+HP leg worth zero), 1 holder-short, by **$18.68** on $10,000 -- the
+buffer covers the first sliver under the floor, which is why at lag
+61 a 0.499943x leg is dead yet leaves the holder whole. Exact lags
+25–56 are then clean again, a full cycle of delay (42 bars) included,
+because a fixed delay can land on a recovery; that is not tolerance,
+and the monotone window column is the quotable one. Losses return at
+57 and 60 bars and at every lag 62–84; two cycles of delay (84 bars)
+settle worst 0.4653x, max holder loss $690.60, 34 legs under the
+floor at some close during the delay. The cap never binds: no leg
+executes above 2.0x at any scanned lag (best 1.8107x at 84 bars), so
+on this path delay risk is entirely the low tail.
+
+**Inside the bars there is no such margin.** One bar of execution
+delay puts **22 entries under the floor at an intra-bar low** (worst
+0.4502x -- the hinge bar of the intra-bar section, traded the bar
+after the trigger close that saved the close-only replay); a day of
+delay, 44 (worst 0.4133x); a cycle, 80. A low is one venue's worst
+trade, not an attestation or a settlement, so none of these is a
+measured holder loss. What they remove is the comfortable reading of
+the paragraph above: "four days of margin" is a property of closes,
+and a successor asked to roll during those days was being asked from
+a price the market had already gone through.
+
+**Adverse roll-price deviation -- the roll struck below the observed
+close, a harsh quote/basis hypothesis that revalues the whole 2x
+collateral -- shorts the HP long before the holder.** How many adverse
+bps the worst leg tolerates before the holder is short a dollar,
+bisected on the engine's own settlement: 1,252 bps at lag 0; at a day
+or two of delay 1,420–1,497 bps at the exact execution close but only
+**471 bps at the worst close the delay lived through**; 0 at 24 bars,
+where the leg is already short. In the grid (0/10/50/100/250/500/1000
+bps, at the exact execution closes lags 0–12 bars never short any
+entry's holder even at 1000 bps;
+at 24 bars 10 bps shorts 3 legs (max $28.66), 100 bps 12 ($118.49),
+1000 bps 20 ($1,016.81); at 42 bars only 1000 bps shorts one
+($10.09). The HP's bill is of another order: 10 bps of systematic
+deviation on every roll of the published chain costs him $7,344.10
+over the path, about $1,055/yr on a $10,000 vault against a fee share
+near $240/yr, and 100 bps $73,441.03, while 1000 bps still never
+shorts that chain's holder. Systematic quote deviation is therefore
+an HP-compensation problem first -- and a party who can refuse a
+quote is not forced to pay it, which is exactly the availability
+question no bps grid answers. The one chain it does kill: at 24 bars
+the published chain holds a 0.502268x roll, 10 bps survives, **50 bps
+ends the dollar at leg 7 in March 2020** (holder short $1.99, the
+rest of the path never happens; P&L differences after a stop are not
+costs and are not printed as such).
+
+**External execution is cheaper than the quote channel, because a
+roll sells no collateral.** A delta-hedged HP trades only the change
+in delta, 2·M·|1 − r| inside the range: $438,004.53 over the
+published chain's 364 rolls, so hypothetical hedge slippage of 10 bps
+is $438.00 over the path ($62.92/yr), 50 bps $2,190.02 ($314.61/yr,
+already above the fee share), 500 bps $21,900.23 -- against $36,720.52
+for the same 50 bps charged as roll-price deviation. Delay shrinks
+the traded delta only by rolling less often ($356,511.63 at 24 bars,
+$321,777.36 at 42), which is fewer, larger exposures, not efficiency.
+Funding, fees, margin, the initial hedge and final unwind are
+excluded; tail rolls are counted unpriced rather than priced by a
+delta formula that stopped being true (none in these chains). A
+holder's exit to dollars is bps once on what he received -- 50 bps on
+$10,000 is $50.00, not per roll. Dead and near-dead legs say who
+carries delay: at 0 bps the HP loses at least half of notional in 119
+of 15,213 entries at lag 0, 149 at 12 bars, 174 at 24, 233 at 42,
+while the holder's loss count stays at most 1 in the printed grid.
+
+**Verdict, precisely.** On this one path, at 4h closes, execution
+delay alone does not short the holder until 24 bars (four days), and
+adverse roll-price deviation alone needs about 12.5% at lag 0, or
+4.7% against the worst close of a one-day delay; combined, four days
+of delay leaves no margin at all and 50 bps kills the published
+chain. But the binding constraints this measurement exposes are not
+the holder's closes: one bar of delay marks collateral under the
+floor inside the bar, and even 10 bps of systematic deviation or
+50 bps of hedge slippage each exceed what the 3% reference buffer
+pays the HP. What remains unmeasured, named: liquidity itself (depth
+at size, impact, who is there in a crash), any real distribution of
+execution delay or successor availability, the design's TWAP decision
+plus execution lag combined, and a cleared rate that would compensate
+the HP for any of it.
+
 ## What item 8 still owes
 
 Closed: a real series in the repository with enforced provenance, the
@@ -992,8 +1100,12 @@ for a dollar attack cost, before any constant moves
 above, was fixed in the oracle on 2026-12-18 to this same close
 instant; no backtest number moved, because this replay already
 stamped closes at the close instant);
-roll-execution lag, slippage and
-liquidity; a cleared stability rate instead of the 3% reference; real
+liquidity itself (roll-execution lag and slippage are measured
+above as declared delays and basis-point hypotheses on the pinned
+series -- first holder loss at 24 bars of delay at closes, 22
+entries under the floor inside a bar at one bar, and costs that
+land on the HP before the holder -- but the snapshot carries no
+volume, depth, or book, so no bps there is a market cost); a cleared stability rate instead of the 3% reference; real
 HP behaviour instead of always-present or a labelled walkaway rule;
 fee-rate history instead of assumed constants; and redistribution terms
 for the snapshot, which was collected from a public market-data endpoint
