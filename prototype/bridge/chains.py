@@ -345,41 +345,61 @@ class EmulatedChain:
         return None
 
     # -- verification (never trusts the presenter) --
+    def validate_header(self, header, height, prev_hash, prev_ts):
+        """One header against its expected place; returns its hash.
+
+        The single copy of these rules: whole-chain validation, the
+        suffix replay after a state checkpoint, and the header-only
+        ancestry proof between two checkpoints all call it, so a
+        cheap path can never drift into a weaker one."""
+        h = header
+        if not isinstance(h, dict) or set(h) != {
+                "chain", "height", "prev", "merkle_root",
+                "timestamp", "bits", "nonce"}:
+            raise ChainError("malformed header")
+        if h["chain"] != self.chain_id:
+            raise ChainError("wrong chain id")
+        if h["height"] != height or h["prev"] != prev_hash:
+            raise ChainError("broken header linkage")
+        if h["bits"] != self.bits:
+            raise ChainError("difficulty not the pinned difficulty")
+        check_int(h["timestamp"], "timestamp")
+        check_int(h["nonce"], "nonce")
+        if h["timestamp"] <= prev_ts and height:
+            raise ChainError("timestamps must increase in the emulation")
+        if not self._pow_ok(h):
+            raise ChainError("insufficient proof of work")
+        return self.header_hash(h)
+
+    def validate_block(self, block, height, prev_hash, prev_ts):
+        """One whole block (header, ceilings, Merkle root, duplicate
+        items) against its expected place; returns the header hash.
+        State transitions are the subclass's, applied separately."""
+        if not isinstance(block, dict) or set(block) != {"header", "items"}:
+            raise ChainError("malformed block")
+        header_hash = self.validate_header(
+            block["header"], height, prev_hash, prev_ts)
+        check_block_items(block["items"])
+        items = []
+        for raw in block["items"]:
+            try:
+                items.append(bytes.fromhex(raw))
+            except (ValueError, TypeError):
+                raise ChainError("item is not hex") from None
+        if merkle_root(items) != block["header"]["merkle_root"]:
+            raise ChainError("merkle root does not match block items")
+        if len({item_id(i) for i in items}) != len(items):
+            raise ChainError("duplicate item in one block")
+        return header_hash
+
     def validate(self, blocks=None):
         blocks = self.blocks if blocks is None else blocks
         check_chain_length(blocks)
         prev_hash, prev_ts = ZERO32, -1
         for height, block in enumerate(blocks):
-            if not isinstance(block, dict) or set(block) != {"header", "items"}:
-                raise ChainError("malformed block")
-            h = block["header"]
-            if set(h) != {"chain", "height", "prev", "merkle_root",
-                          "timestamp", "bits", "nonce"}:
-                raise ChainError("malformed header")
-            if h["chain"] != self.chain_id:
-                raise ChainError("wrong chain id")
-            if h["height"] != height or h["prev"] != prev_hash:
-                raise ChainError("broken header linkage")
-            if h["bits"] != self.bits:
-                raise ChainError("difficulty not the pinned difficulty")
-            check_int(h["timestamp"], "timestamp")
-            check_int(h["nonce"], "nonce")
-            if h["timestamp"] <= prev_ts and height:
-                raise ChainError("timestamps must increase in the emulation")
-            if not self._pow_ok(h):
-                raise ChainError("insufficient proof of work")
-            check_block_items(block["items"])
-            items = []
-            for raw in block["items"]:
-                try:
-                    items.append(bytes.fromhex(raw))
-                except (ValueError, TypeError):
-                    raise ChainError("item is not hex") from None
-            if merkle_root(items) != h["merkle_root"]:
-                raise ChainError("merkle root does not match block items")
-            if len({item_id(i) for i in items}) != len(items):
-                raise ChainError("duplicate item in one block")
-            prev_hash, prev_ts = self.header_hash(h), h["timestamp"]
+            prev_hash = self.validate_block(block, height, prev_hash,
+                                            prev_ts)
+            prev_ts = block["header"]["timestamp"]
         if blocks[0] != self._genesis():
             raise ChainError("genesis is not the pinned genesis")
         self.validate_items(blocks)
@@ -501,36 +521,49 @@ class L1Chain(EmulatedChain):
     def utxo_set(blocks):
         utxos, seen_txids = {}, set()
         for block in blocks:
-            coinbases = 0
-            for raw_hex in block["items"]:
-                raw = bytes.fromhex(raw_hex)
-                tx, txid = decode_tx(raw), item_id(raw)
-                if txid in seen_txids:
-                    raise ChainError("duplicate txid in chain")
-                seen_txids.add(txid)
-                total_out = sum(o["sats"] for o in tx["outputs"])
-                if tx["kind"] == "coinbase":
-                    coinbases += 1
-                    if tx["inputs"] or total_out > COINBASE_CAP_SATS:
-                        raise ChainError("coinbase over cap or with inputs")
-                    if tx["data"].get("height") != block["header"]["height"]:
-                        raise ChainError("coinbase must commit to its height")
-                else:
-                    if not tx["inputs"]:
-                        raise ChainError("non-coinbase without inputs")
-                    total_in = 0
-                    for t, v in tx["inputs"]:
-                        if (t, v) not in utxos:
-                            raise ChainError(
-                                "input missing or already spent (double spend)")
-                        total_in += utxos.pop((t, v))["sats"]
-                    if total_out > total_in:
-                        raise ChainError("outputs exceed inputs")
-                for v, out in enumerate(tx["outputs"]):
-                    utxos[(txid, v)] = out
-            if coinbases > 1:
-                raise ChainError("more than one coinbase in a block")
+            L1Chain.apply_block(utxos, seen_txids, block)
         return utxos
+
+    @staticmethod
+    def apply_block(utxos, seen_txids, block):
+        """Apply one validated block's transactions to a state.
+
+        The single copy of the L1 transition rules: replay from
+        genesis and replay of the suffix after a state checkpoint
+        both call it, so the cheap path refuses exactly what the
+        whole chain refuses (double spend, a txid seen before the
+        checkpoint, coinbase over cap).  Mutates both arguments;
+        a refusal may leave them partly applied, so a caller that
+        must keep its old state copies first."""
+        coinbases = 0
+        for raw_hex in block["items"]:
+            raw = bytes.fromhex(raw_hex)
+            tx, txid = decode_tx(raw), item_id(raw)
+            if txid in seen_txids:
+                raise ChainError("duplicate txid in chain")
+            seen_txids.add(txid)
+            total_out = sum(o["sats"] for o in tx["outputs"])
+            if tx["kind"] == "coinbase":
+                coinbases += 1
+                if tx["inputs"] or total_out > COINBASE_CAP_SATS:
+                    raise ChainError("coinbase over cap or with inputs")
+                if tx["data"].get("height") != block["header"]["height"]:
+                    raise ChainError("coinbase must commit to its height")
+            else:
+                if not tx["inputs"]:
+                    raise ChainError("non-coinbase without inputs")
+                total_in = 0
+                for t, v in tx["inputs"]:
+                    if (t, v) not in utxos:
+                        raise ChainError(
+                            "input missing or already spent (double spend)")
+                    total_in += utxos.pop((t, v))["sats"]
+                if total_out > total_in:
+                    raise ChainError("outputs exceed inputs")
+            for v, out in enumerate(tx["outputs"]):
+                utxos[(txid, v)] = out
+        if coinbases > 1:
+            raise ChainError("more than one coinbase in a block")
 
     def coinbase(self, sats, script="miner"):
         height = self.tip_height + 1
