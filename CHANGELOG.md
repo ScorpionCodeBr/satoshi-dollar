@@ -6,6 +6,36 @@ contract exists, and no real funds have ever been involved. Dates
 are commit dates; details live in the linked documents and in git
 history.
 
+## 2026-12-17 — Buffered bundle verified, TCP Round 0, issuance state machine, intra-bar truth
+
+- **Buffered whole-bundle verifier and funding wiring** (gaps 1/2/4):
+  21 x 603 plus the 603 CET transactions byte for byte against the Rust
+  form, 602 distinct as an admissibility gate (a pre-signed fee that
+  eats the buffer is refused, not funded smaller); the funding builder
+  funds 2C + buffer through it or not at all, and the blanket buffer
+  refusal is gone. Guard signature cryptography, refund contents and
+  Rust/FROST announcement wiring remain open.
+- **v3 Round 0 over real loopback TCP** (gap 3): phase deadlines drop
+  silent, slow or disconnecting peers without stalling the quorum,
+  retry is identical-frame retransmission only, tampered, duplicated,
+  truncated, cross-session and v2 bytes are refused on the wire.
+  Loopback threads are not a live oracle network; coordinator
+  replacement is not built.
+- **Issuance state machine** (gap 6): breaker stops mint only with no
+  silent timeout, a failed oracle set stops mint and roll until a
+  timelocked, audit-noted rotation, an attested tribunal verdict halts
+  issuance terminally with exits open. Verdicts, bonds and prices
+  remain attestations; mandatory regimes wait on bridge records.
+- **Intra-bar extremes measured** (gap 8): OHLC twin of the pinned 4h
+  series, every close verified identical. With the trigger checked at
+  4h closes the 0.5x floor was never touched in 15,213 possible
+  entries (worst 0.5249x, escape one bar wide in 2020-03); keeper-dead
+  it was gone through (38 legs, worst 0.4142x) where closes saw
+  nothing. A 4h low is not a TWAP attestation; whether the hourly
+  four-source TWAP trigger would have fired in time remains open.
+- All eight code-only gaps remain partial with named remainders;
+  limits 9-11 unchanged. Nothing deployed, no real funds.
+
 ## 2026-12-17 — Buffer in the CETs, funding builder, bridge emulation, stake gate
 
 - **Buffered guarded CETs** (gap 1, transaction half): 2C + buffer in

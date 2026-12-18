@@ -170,10 +170,15 @@ One list, so nobody has to reconstruct it from four fronts:
    (tail-low no longer equals the floor step). Still open, named: fund
    custody (item 9), guard policy for the buffered roll (item 5's guard checks the unbuffered form), a regtest
    rehearsal of the multi-input roll, engine cents-versus-satoshis
-   buffer reconciliation, the funding/coverage verifiers rebuilt
-   against the buffered bundle (items 2 and 4), v3 tier/subset wiring,
+   buffer reconciliation, v3 tier/subset wiring,
    and minimum-vault figures re-derived from the new weights. This
-   item is partial, not closed.
+   item is partial, not closed. The funding/coverage verifiers were
+   rebuilt against the buffered bundle the same day (items 2 and 4):
+   `coverage/buffered_coverage.py` checks 21 x 603 plus the 603 CET
+   transactions byte for byte against the Rust form, with 602 distinct
+   as an admissibility gate -- a pre-signed fee that eats the buffer,
+   or a buffer that folds as dust, collapses the form to 601 and is
+   refused, not funded smaller.
 2. **Subset coverage decided and enumerated; wiring not done.**
    The tailed price was computed first
    (`subset_coverage.guarded_tailed_plan`, objects not bytes, seven
@@ -200,7 +205,7 @@ One list, so nobody has to reconstruct it from four fronts:
    guard signature (and Rust signing time measured then, not
    extrapolated), and a regtest rehearsal settling from a
    non-designated subset and a tail. This item is not closed.
-3. **v3 transport wired in local emulation only.** Round 0
+3. **v3 transport over real loopback TCP; not a live network.** Round 0
    proposals on the proposer's own authenticated channel, the
    relayed set judged by each oracle (silent exclusion refused),
    burn-first acceptances, the signing offer re-derived and
@@ -209,13 +214,22 @@ One list, so nobody has to reconstruct it from four fronts:
    verified whole (`prototype/frost/round0_transport.py`,
    2026-12-17). No v2 compatibility mode: downgrade is refused,
    not negotiated, and no deployed v2 fleet exists. Limits,
-   stated in the module: in-memory endpoints, one process playing
-   every role in the tests, those sessions not exercised over
-   TCP sockets, no live oracle set, discovery, retry/timeout
-   policy or coordinator replacement, and the 10 bps coherence
-   band remains policy, not measured venue behaviour.
-4. **v2 funding builder built for the unbuffered form (2026-12-17);
-   buffered wiring open.** `prototype/funding/`, labelled emulation:
+   stated in the module. The same day those sessions ran end to end
+   over real loopback TCP (`round0_socket.py`): proposals, set,
+   acceptances, offer, FROST signing and result, phase deadlines
+   dropping silent, slow or disconnecting peers without stalling the
+   quorum, retry as identical-frame retransmission only (never
+   re-signing, never re-burning), and tampered, duplicated,
+   truncated, cross-session and v2 bytes refused on the wire. Still
+   open, named: loopback threads are not a live oracle network (no
+   discovery, NAT or WAN latency; roles are threads, not processes),
+   deadline numbers are policy not measurements, retry does not
+   recover a tampered coordinator-to-oracle frame, coordinator
+   replacement is not built (one pinned identity; oracle adapters
+   cannot yet re-handshake or re-frame identical signed records), and
+   the 10 bps coherence band remains policy, not measured venue
+   behaviour. Partial, not closed.
+4. **v2 funding builder built for both forms (2026-12-17).** `prototype/funding/`, labelled emulation:
    freeze the canonical joint funding transaction (SegWit-only inputs
    so the txid cannot move, final sequences so no RBF orphans the
    bundle, P2A anchor as the surviving CPFP path), verify the whole
@@ -223,10 +237,15 @@ One list, so nobody has to reconstruct it from four fronts:
    reimplemented, publish digest-checked, then fund; independent
    byte-level re-verification, replay registry claimed before
    broadcast, uncertain broadcasts never blindly retried, migration at
-   the roll only. Honest seam, kept as a refusal instead of fake
-   wiring: `buffer_sats != 0` raises, because this verifier checks
-   only the unbuffered 601-CET form while the buffered Rust form (602,
-   five outputs) needs its own whole-bundle verifier. Also open: real
+   the roll only. The buffered form was wired the same day through
+   its own whole-bundle verifier, and the blanket `buffer_sats != 0`
+   refusal is gone: a buffered vault commits its four settlement
+   scripts and declared CET fee in the signed terms hash, the envelope
+   must carry the 603 CET transactions themselves (txids alone are
+   refused), the published digest commits the CET bytes, and the joint
+   output pays 2C + buffer with the issuer pre-funding the buffer.
+   Also open: refund contents (txid only, both forms), escrow script
+   derivation in Rust, real
    guard cryptography (item 2), vault-script derivation (supplied, not
    proved to be the guarded leaf), and a regtest rehearsal of this
    builder. Partial, not closed.
@@ -269,10 +288,18 @@ One list, so nobody has to reconstruct it from four fronts:
    from under live coverage. A never-validated roll cycle (negative
    days, negative buffer) was reproduced and fixed. Still open: the
    regime is declared at genesis or absent — making coverage mandatory
-   waits on bridge records carrying shard and price; bonds and prices
-   are attestations, not verified locks; an adjudicated theft does not
-   halt issuance here; oracle rotation and pause conditions are not a
-   state machine; depeg is an attested event. Partial, not closed.
+   waits on bridge records carrying shard, price and oracle set;
+   bonds and prices are attestations, not verified locks; depeg is an
+   attested event. Pause, oracle rotation and the incident halt became
+   one explicit state machine the same day (`issuance_state.py`): the
+   section 5.4 breaker stops mint only with no silent timeout, a failed
+   oracle set stops mint and roll until a timelocked, audit-noted
+   rotation atomically switches the issuing set, and an attested
+   tribunal verdict halts issuance terminally with exits open and no
+   resume method, all under strictly sequenced, replay-safe events
+   persisted with the ledger. The verdict remains an attestation, not
+   verification -- its guarantee is the asymmetry (it only stops
+   births, never exits). Partial, not closed.
 7. **Bridge protocol demonstrated in rollup-agnostic emulation
    (2026-12-17); not wired, no L2 chosen.** `prototype/bridge/`:
    verified L1 inclusion instead of attested proof ids (pinned
@@ -300,8 +327,15 @@ One list, so nobody has to reconstruct it from four fronts:
    211%/yr for 2022), the unseeded fund at 6.61% of mint after
    6.96 years and $6.90 at the 2020-03 crash: availability, not
    the peg at closes, is the measured failure mode. Still owed,
-   named there: intra-bar extremes (closes cannot certify the
-   floor was never touched), the design's own four-source
+   named there: whether the design's hourly four-source TWAP trigger
+   would have fired in time in 2020-03 (intra-bar extremes are now
+   measured at 4h on one venue, the OHLC twin of the pinned series
+   with every close verified identical: with the trigger checked at
+   4h closes the 0.5x floor was never touched in 15,213 possible
+   entries, worst 0.5249x, but the escape was one bar wide, and
+   keeper-dead the floor was gone through -- 38 legs, worst 0.4142x --
+   where closes saw nothing; a 4h low is not a TWAP attestation, so
+   this is not a measured holder loss), the design's own four-source
    median/TWAP hourly price instead of one venue's 4h USDT closes,
    roll-execution lag, slippage and liquidity, a cleared stability
    rate, real hedge-provider behaviour, fee-rate history, and
