@@ -82,6 +82,7 @@ import oracle  # noqa: E402
 import price_consensus as pc  # noqa: E402
 import round0_socket as rs  # noqa: E402
 import scheduled_node as sn  # noqa: E402
+import slot_deadlines as sd  # noqa: E402
 import session_scheduler as sch  # noqa: E402
 import threshold_policy as tp  # noqa: E402
 import window_agreement_socket as was  # noqa: E402
@@ -138,10 +139,17 @@ def budget_arithmetic():
         "agreement_acceptance_default_s":
             agreement["acceptance_seconds"].default,
         "agreement_quiet_default_s": agreement["quiet"].default,
-        "fetch_venues_sequential": venues,
+        "fetch_venues_parallel": venues,
         "fetch_min_sources": oracle.MIN_SOURCES,
-        "fetch_timeout_per_venue_s": fetch_timeout,
-        "fetch_worst_successful_s": venues * fetch_timeout,
+        "fetch_default_timeout_per_venue_s": fetch_timeout,
+        "stress_fetch_timeout_per_venue_s":
+            sd.STRESS_FETCH_TIMEOUT_SECONDS,
+        # One deadline for every venue, plus the parse allowance
+        # the join itself is bounded by (slot_deadlines.py).
+        "fetch_worst_successful_s":
+            sd.STRESS_FETCH_TIMEOUT_SECONDS
+            + oracle.FETCH_PARSE_ALLOWANCE_SECONDS,
+        "deadline_arithmetic": sd.deadline_arithmetic(),
         "fetch_http_byte_cap": oracle._MAX_HTTP_BYTES,
         "fetches_per_slot_with_agreement": 2,
         "max_fetch_rows": sn.MAX_FETCH_ROWS,

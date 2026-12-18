@@ -117,6 +117,7 @@ import auth_transport as auth  # noqa: E402
 import coordinator as signing  # noqa: E402
 import price_consensus as pc  # noqa: E402
 import round0_transport as rt  # noqa: E402
+import slot_deadlines  # noqa: E402
 import socket_transport as st  # noqa: E402
 
 __all__ = [
@@ -149,9 +150,16 @@ class SocketPolicy:
     exhaust the budget meant for junk.
     """
 
-    io_timeout: float = 15.0
-    phase_deadline: float = 60.0
-    retry_wait: float = 5.0
+    # Derived from the session reserve, not defaulted beside it
+    # (``slot_deadlines.py``): six phases plus four sends
+    # plus the unallocated CPU allowance are the 60-second reserve
+    # exactly.  The old defaults (phase 60, I/O 15) let one silent
+    # peer spend the whole reserve in a single phase.  An explicit
+    # pinned policy may choose otherwise; ``slot_deadlines.
+    # policy_fits_reserve`` sums the choice.
+    io_timeout: float = slot_deadlines.DERIVED_IO_TIMEOUT_SECONDS
+    phase_deadline: float = slot_deadlines.DERIVED_PHASE_DEADLINE_SECONDS
+    retry_wait: float = slot_deadlines.DERIVED_RETRY_WAIT_SECONDS
     max_retransmissions: int = 3
     max_rejected_frames: int = 8
 
@@ -215,22 +223,45 @@ def _wrap(sock, channel, policy):
         max_consecutive_rejected_frames=policy.max_rejected_frames))
 
 
+def _remaining(deadline, what):
+    remaining = deadline - time.monotonic()
+    if remaining <= 0:
+        raise Round0SocketError(
+            f"{what} did not finish inside its one total deadline; "
+            f"a slow flight does not buy the next flight a fresh "
+            f"timeout")
+    return remaining
+
+
 def _connect_adapter(adapter, address, policy, **handshake):
     """Initiator handshake for any adapter with the shared shape.
 
     The hello is built before the socket is opened, so an adapter
     refusal (an epoch behind the oracle's monotonic epoch, say)
-    means no connection to that coordinator ever existed.
+    means no connection to that coordinator ever existed.  Connect
+    and every flight share one total deadline, a whole phase
+    (``slot_deadlines.py``): five flights of one timeout each let
+    a handshake alone spend more than the session reserve, and
+    anything shorter than a phase refuses the oracles queued
+    behind a coordinator's serialised handshake crypto.  An
+    explicit policy whose I/O timeout exceeds its phase (a short
+    silence deadline over slow crypto) keeps the larger number;
+    ``policy_fits_reserve`` sums it that way too.
     """
     hello = adapter.begin_handshake(**handshake)
-    sock = st.connect_socket(address, timeout=policy.io_timeout)
+    deadline = time.monotonic() + max(policy.phase_deadline,
+                                      policy.io_timeout)
+    sock = st.connect_socket(
+        address, timeout=_remaining(deadline, "handshake"))
     try:
-        st.write_framed(sock, hello, timeout=policy.io_timeout)
-        confirm = adapter.accept_response(
-            st.read_framed(sock, timeout=policy.io_timeout))
-        st.write_framed(sock, confirm, timeout=policy.io_timeout)
-        channel = adapter.accept_finished(
-            st.read_framed(sock, timeout=policy.io_timeout))
+        st.write_framed(sock, hello,
+                        timeout=_remaining(deadline, "handshake"))
+        confirm = adapter.accept_response(st.read_framed(
+            sock, timeout=_remaining(deadline, "handshake")))
+        st.write_framed(sock, confirm,
+                        timeout=_remaining(deadline, "handshake"))
+        channel = adapter.accept_finished(st.read_framed(
+            sock, timeout=_remaining(deadline, "handshake")))
     except BaseException:
         sock.close()
         raise
@@ -238,14 +269,22 @@ def _connect_adapter(adapter, address, policy, **handshake):
 
 
 def _accept_adapter(adapter, sock, policy, lock):
-    hello = st.read_framed(sock, timeout=policy.io_timeout)
+    # One total deadline, as on the dialling side.  Time spent
+    # waiting for the adapter lock is inside it: a queue of slow
+    # handshakes is the phase's cost, not a reason to extend it.
+    deadline = time.monotonic() + max(policy.phase_deadline,
+                                      policy.io_timeout)
+    hello = st.read_framed(sock, timeout=_remaining(deadline, "handshake"))
     with lock:      # adapter endpoint state is not thread-safe
         pending, response = adapter.begin_handshake(hello)
-    st.write_framed(sock, response, timeout=policy.io_timeout)
-    confirm = st.read_framed(sock, timeout=policy.io_timeout)
+    st.write_framed(sock, response,
+                    timeout=_remaining(deadline, "handshake"))
+    confirm = st.read_framed(
+        sock, timeout=_remaining(deadline, "handshake"))
     with lock:
         channel, finished = adapter.finish_handshake(pending, confirm)
-    st.write_framed(sock, finished, timeout=policy.io_timeout)
+    st.write_framed(sock, finished,
+                    timeout=_remaining(deadline, "handshake"))
     return _wrap(sock, channel, policy)
 
 
@@ -325,7 +364,7 @@ class _Server:
                     if remaining <= 0 or not conn.readable(remaining):
                         dropped[peer_id] = "silent: phase deadline"
                         return
-                    frame = conn.conn.receive_frame()
+                    frame = conn.conn.receive_frame_before(deadline)
                     try:
                         with self._lock:
                             result = handler(conn, frame)
@@ -344,9 +383,12 @@ class _Server:
                                      daemon=True) for i in peer_ids]
         for thread in threads:
             thread.start()
+        # One absolute join deadline: the handler's local crypto may
+        # outrun the wire deadline by an I/O timeout, once -- joined
+        # per thread, each stuck peer used to buy that timeout again.
+        join_deadline = deadline + self._policy.io_timeout
         for thread in threads:
-            thread.join(max(0.0, deadline - time.monotonic())
-                        + self._policy.io_timeout)
+            thread.join(max(0.0, join_deadline - time.monotonic()))
         for peer_id in peer_ids:
             if peer_id not in delivered and peer_id not in dropped:
                 dropped[peer_id] = "silent: phase deadline"
@@ -414,9 +456,10 @@ class _Client:
                     "the session ends, nothing is re-signed")
             if self._conn.readable(min(self._policy.retry_wait,
                                        remaining)):
-                return self._conn.conn.receive_frame()
-            if retry and attempts < self._policy.max_retransmissions:
-                self._conn.conn.resend_last_frame()
+                return self._conn.conn.receive_frame_before(deadline)
+            if retry and attempts < self._policy.max_retransmissions \
+                    and time.monotonic() < deadline:
+                self._conn.conn.resend_last_frame_before(deadline)
                 attempts += 1
                 self.retransmissions += 1
 
@@ -545,7 +588,7 @@ class SocketRound0Oracle:
                     "no result is invented")
             if conn.readable(min(self._client._policy.retry_wait,
                                  remaining)):
-                return conn.conn.receive_frame()
+                return conn.conn.receive_frame_before(deadline)
 
     def close(self):
         self._client.close()

@@ -17,6 +17,7 @@ import json
 import math
 import re
 import statistics
+import threading
 import time
 import urllib.error
 import urllib.request
@@ -124,6 +125,27 @@ _CANDLE_URLS = {
 # at the requested URL, at most ~57 KB), so a redirect is a missing
 # source, never a followed one.
 _MAX_HTTP_BYTES = 5_000_000
+#: One venue's total network deadline when no slot budget says
+#: otherwise.  A scheduled stress slot passes a smaller, derived
+#: number (``prototype/frost/slot_deadlines.py``); this default is
+#: the unhurried caller's, not the slot's.
+DEFAULT_FETCH_TIMEOUT_SECONDS = 15
+#: After the network deadline, a parallel fetch waits at most this
+#: long for a venue thread still parsing.  Measured 2026-12-18
+#: (``prototype/frost/SLOT_BUDGET.md``): an honest venue's code is
+#: about 3 ms and a payload at the byte cap parses in about
+#: 220 ms, three of those under one GIL about 660 ms -- one second
+#: covers the measured worst parse with room, and a thread still
+#: running after it is a missing source, never a slot held open.
+#: The daemon thread may finish its parse in the background; its
+#: answer is discarded either way.
+FETCH_PARSE_ALLOWANCE_SECONDS = 1.0
+#: Candle rows one answer may carry: the most minutes a caller may
+#: ask for (10,080) plus the ten extra one venue is asked for.
+#: Refused by length before a row is walked -- at the byte cap a
+#: hostile answer holds some 166,000 rows, and walking them to
+#: discover a repeated stamp was the fetcher's largest code cost.
+MAX_CANDLE_ROWS = 10080 + 10
 _HTTP_CHUNK_BYTES = 65_536
 _PRICE_TEXT = re.compile(
     r"(?:[0-9]+(?:\.[0-9]*)?|\.[0-9]+)(?:[eE][+-]?[0-9]+)?\Z")
@@ -171,11 +193,16 @@ def _open_venue(req, timeout):
     return opener.open(req, timeout=timeout)
 
 
-def _http_get_json(url, timeout=15):
+def _checked_fetch_timeout(timeout):
     if isinstance(timeout, bool) \
             or not isinstance(timeout, (int, float)) \
             or not math.isfinite(timeout) or timeout <= 0:
         raise ValueError(f"exchange fetch timeout {timeout!r} is invalid")
+    return timeout
+
+
+def _http_get_json(url, timeout=DEFAULT_FETCH_TIMEOUT_SECONDS):
+    _checked_fetch_timeout(timeout)
     if not url.startswith("https://"):
         raise ValueError(f"exchange URL {url!r} is not HTTPS")
     req = urllib.request.Request(url, headers={"User-Agent": "satd-oracle/0.1"})
@@ -219,6 +246,12 @@ def _http_get_json(url, timeout=15):
                 raise ValueError(
                     f"exchange payload exceeds {_MAX_HTTP_BYTES} bytes")
             chunks.append(chunk)
+    if time.monotonic() > deadline:
+        # Bytes that finished after the deadline (a read the socket
+        # timeout could not cut exactly) are late, not a head start
+        # on the parse allowance.
+        raise ValueError(
+            f"exchange payload did not finish within {timeout} seconds")
     try:
         text = b"".join(chunks).decode("utf-8")
     except UnicodeDecodeError:
@@ -236,6 +269,16 @@ def _require_list(value, what):
     if not isinstance(value, list):
         raise ValueError(f"{what} is not a JSON array")
     return value
+
+
+def _candle_rows(value, what):
+    rows = _require_list(value, what)
+    if len(rows) > MAX_CANDLE_ROWS:
+        raise ValueError(
+            f"{what} carries {len(rows)} rows, more than the "
+            f"{MAX_CANDLE_ROWS} any caller can ask for; refused by "
+            f"length, not walked")
+    return rows
 
 
 def _exchange_price(value, what):
@@ -341,7 +384,8 @@ def fetch_spot_all():
     return prices, errors
 
 
-def fetch_candles(source, minutes=60, now=None):
+def fetch_candles(source, minutes=60, now=None,
+                  timeout=DEFAULT_FETCH_TIMEOUT_SECONDS):
     """Closed 1-minute candle closes for the last `minutes` minutes.
 
     Returns a list of (unix_ts, close_usd) sorted by time, one entry
@@ -365,14 +409,15 @@ def fetch_candles(source, minutes=60, now=None):
     live rows one series. A close is still the last trade of its
     minute, not a spot sample taken at the boundary.
     """
+    _checked_fetch_timeout(timeout)
     now = int(time.time()) if now is None else now
     if isinstance(minutes, bool) or not isinstance(minutes, int) \
             or not 1 <= minutes <= 10080:
         raise ValueError(f"minutes {minutes!r} is not an integer in 1..10080")
     if source == "kraken":
-        result = _kraken_result(_http_get_json(_CANDLE_URLS[source]),
+        result = _kraken_result(_http_get_json(_CANDLE_URLS[source], timeout=timeout),
                                 "kraken candle payload")
-        rows = _require_list(result.get("XXBTZUSD"), "kraken candle rows")
+        rows = _candle_rows(result.get("XXBTZUSD"), "kraken candle rows")
         parsed = []
         for row in rows:
             row = _require_list(row, "kraken candle row")
@@ -382,8 +427,8 @@ def fetch_candles(source, minutes=60, now=None):
                 _exchange_timestamp(row[0], "kraken candle timestamp"),
                 _exchange_price(row[4], "kraken candle close")))
     elif source == "coinbase":
-        rows = _require_list(_http_get_json(_CANDLE_URLS[source]),
-                             "coinbase candle payload")
+        rows = _candle_rows(_http_get_json(_CANDLE_URLS[source], timeout=timeout),
+                            "coinbase candle payload")
         # Newest first: [ts, low, high, open, close, volume].
         parsed = []
         for row in rows:
@@ -395,14 +440,15 @@ def fetch_candles(source, minutes=60, now=None):
                 _exchange_price(row[4], "coinbase candle close")))
     elif source == "bitstamp":
         data = _require_dict(
-            _http_get_json(_CANDLE_URLS[source].format(limit=minutes + 10)),
+            _http_get_json(_CANDLE_URLS[source].format(limit=minutes + 10),
+                           timeout=timeout),
             "bitstamp candle payload")
         inner = _require_dict(data.get("data"), "bitstamp candle data")
         if inner.get("pair") not in (None, "BTC/USD"):
             raise ValueError(
                 f"bitstamp candle payload is for {inner.get('pair')!r}, "
                 "not BTC/USD")
-        rows = _require_list(inner.get("ohlc"), "bitstamp candle rows")
+        rows = _candle_rows(inner.get("ohlc"), "bitstamp candle rows")
         parsed = []
         for row in rows:
             row = _require_dict(row, "bitstamp candle row")
@@ -430,7 +476,8 @@ def fetch_candles(source, minutes=60, now=None):
     return sorted(closed)[-minutes:]
 
 
-def fetch_minute_medians(minutes=60):
+def fetch_minute_medians(minutes=60,
+                         timeout=DEFAULT_FETCH_TIMEOUT_SECONDS):
     """Per-minute median spot price for the last `minutes` minutes.
 
     For each minute, the median of the available sources' 1-minute
@@ -438,18 +485,50 @@ def fetch_minute_medians(minutes=60):
     (unix_ts, median_usd) sorted by time; evidence records, per minute,
     which sources were present. Binance is absent (region-blocked);
     the other three sources are enough for the spec's 3-of-4 rule.
+
+    The venues are fetched in parallel, one thread each, all under
+    the same total network `timeout` counted from the same start:
+    a worst-case fetch costs one timeout, not one per venue
+    (2026-12-18: sequentially, three venues at 15 seconds fetched
+    twice permitted 90 seconds of timeouts against a stress slot's
+    60-second half).  The join itself has a deadline --
+    `timeout + FETCH_PARSE_ALLOWANCE_SECONDS` from the start -- so
+    a venue whose name lookup or parse outruns its socket deadline
+    is a missing source at a named instant, never a slot held open
+    by a thread nobody can cut.  Absence keeps its old meaning
+    exactly: three candle venues and `MIN_SOURCES` three, so one
+    missing, late, malformed or contested venue is silence for
+    that minute, never a two-venue price (the arithmetic behind
+    keeping that rule is in `prototype/frost/slot_deadlines.py`).
+    Results are assembled in the fixed source order, so thread
+    timing cannot change a median, an evidence row or a refusal.
     """
+    _checked_fetch_timeout(timeout)
     # One close cutoff for every source, taken before the fetches:
     # a minute closing mid-fetch must not be present for the
     # sources fetched after it and absent for the ones before.
     now = int(time.time())
-    by_source = {}
-    for source in ("kraken", "coinbase", "bitstamp"):
+    sources = ("kraken", "coinbase", "bitstamp")
+    answers = {}
+
+    def one_venue(source):
         try:
-            by_source[source] = dict(
-                fetch_candles(source, minutes, now=now))
-        except Exception as exc:  # noqa: BLE001 - logged, not fatal
-            by_source[source] = {}
+            answers[source] = dict(fetch_candles(
+                source, minutes, now=now, timeout=timeout))
+        except Exception:  # noqa: BLE001 - a missing source, by rule
+            answers[source] = {}
+
+    started = time.monotonic()
+    threads = [threading.Thread(target=one_venue, args=(source,),
+                                 daemon=True) for source in sources]
+    for thread in threads:
+        thread.start()
+    join_deadline = started + timeout + FETCH_PARSE_ALLOWANCE_SECONDS
+    for thread in threads:
+        thread.join(max(0.0, join_deadline - time.monotonic()))
+    # A thread still running at the join deadline has no answer in
+    # the dict yet; if it lands one later, nobody reads it.
+    by_source = {source: answers.get(source, {}) for source in sources}
     stamps = sorted({ts for rows in by_source.values() for ts in rows})
     samples, evidence = [], []
     for ts in stamps:
