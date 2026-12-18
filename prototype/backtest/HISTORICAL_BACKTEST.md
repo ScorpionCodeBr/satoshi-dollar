@@ -1051,6 +1051,102 @@ execution delay or successor availability, the design's TWAP decision
 plus execution lag combined, and a cleared rate that would compensate
 the HP for any of it.
 
+## TWAP time stacked on execution lag: the clock is not the binding channel, the price and the refusals are
+
+The section above measured execution delay alone and named the sum it
+owed. `twap_execution_stack_backtest.py` pays it on the same pinned 4h
+series, no new data -- as a declared TIME hypothesis, never a TWAP
+replay. 4h bars from one venue cannot manufacture the design's
+multi-source TWAP price; the measured TWAP months above are that
+evidence, for the months they cover. Two channels therefore stay
+outside every number here, and in a fast crash both are larger than
+the clock: the PRICE channel (settling at a TWAP above spot -- 17.65%
+of peg in the whitepaper's reference -30%/h hour at the plain window,
+section 5.3; this module settles at observed closes, so it measures
+when a delayed roll lands, never the staleness of the price it lands
+at) and LIQUIDITY, still unmeasured and open, because the snapshot
+carries no volume, depth, or book and no delay here is a distribution
+of anyone's operations.
+
+The hypotheses are arithmetic on published constants, imported from
+the keeper and pinned by test: window 3600 s (900 s stress), v3 roll
+checks every 600 s, freshness 600 s (180 s stress), Phase 1's hourly
+cadence kept as the older design. A trigger stack is TWAP crossing
+delay + worst cadence wait + freshness. The crossing delay is read at
+HALF the window (a rolling TWAP of a sustained linear move equals
+spot half a window ago, at any rate -- the spot price at that moment
+is the section 6.2 price problem, not a longer time) and at the FULL
+window (the worst crossing delay if spot stays beyond the trigger and
+attestations keep coming: after one window every sample is beyond it;
+a step to exactly the trigger, then flat, approaches the bound, and
+the test suite re-derives both in exact fractions). A spot that
+crosses and comes back may never trigger the TWAP, and a refused
+attestation breaks the bound outright -- the crash months refused
+hours in exactly the crash -- so +8h (the longest attestation gap
+measured, May 2022) and +24h (not observed) refusal add-ons are
+scanned as declared hypotheses, never a distribution. Maturity,
+known seven days ahead, is charged freshness only. Placement is
+conservative and said so: the stack is added after the 4h close that
+decided the roll, although ten-minute checks would usually decide
+before that close, so part of a bar is double-counted.
+
+**Every stack without a refusal is under one bar, so closes cannot
+resolve it -- and that is proved, not asserted.** Trigger stacks:
+v3 stress 1,230-1,680 s, v3 normal 3,000 s (half) to 4,800 s (full,
+1.333h), Phase 1 hourly 6,000-7,800 s (2.167h). Quantized to whole
+4h bars they are all exactly one extra bar, all six hypotheses give
+the identical scan, and the first holder loss moves from execution
+lag 24 bars to 23 -- the same March 2020 leg (entered 2020-03-05
+20:00 UTC, decided 2020-03-12 12:00, 0.4989x, $18.68 short on
+$10,000). A 20-minute stress stack and a 2.17-hour Phase 1 stack
+costing the same bar is a 4h sampling artifact, not a finding about
+the TWAP, and no close-based number can rank them.
+
+**In continuous hours, the TWAP clock spends about one hour of a
+92-hour close margin; refusals spend days.** Execution only, the last
+clean close is 92h after the decision close and the first holder-loss
+close 96h (between them, closes know nothing). Execution time
+remaining to the last clean close: 91.658h at v3 stress half,
+91.167h v3 normal half, 90.667h v3 normal full, 89.833h Phase 1
+hourly full -- the whole half-vs-full, stress-vs-normal, v3-vs-Phase 1
+argument is worth under two hours of this margin. The refusal
+add-ons are another order: +8h leaves 82.667h (quantized first loss
+at execution lag 21 bars), +24h leaves 66.667h (17 bars), the same
+leg breaking in every row. If oracle liveness is the question, the
+fail-closed gaps already measured in the crash months matter more
+than any window-length choice; if holder loss in a fast crash is the
+question, the staleness price above matters more than either.
+
+**Inside the bars there was never margin to spend.** The v3 full stack
+alone, zero execution lag, already rides a bar whose pinned low is
+under the 0.5x floor for 22 of 15,212 entries (worst 0.4502x); +24h
+refused, 44 (0.4133x). A low is one venue's worst trade at an unknown
+instant inside the bar -- it may have printed before or after the
+hypothetical execution -- so this is exposure, never a measured loss.
+
+**Deciding at the intra-bar touch helps the exposure, not the close
+margin.** The first bar whose pinned low or high touched +-30%
+(decision at that bar's close; OHLC does not timestamp the touch, and
+a spot print is not a TWAP attestation) decides earlier for 176 of
+15,213 entries, by up to 40 bars, with 267 trigger legs against 152;
+the worst lag-0 close improves 0.5714x to 0.6057x and the stack-alone
+below-floor exposure falls 22 to 14 entries (worst 0.4773x). But the
+March 2020 leg that breaks decided in the same bar either way, so the
+first loss stays at 24 bars execution-only and 23 quantized: earlier
+spot detection does not buy close margin on the leg that binds.
+
+Verdict, precisely. On this one path, TWAP decision time stacked on
+execution lag does not change the holder's close story -- roughly an
+hour against 92, unresolvable at 4h -- while refused attestations
+spend the margin in days and intra-bar marks had none to begin with.
+What this does not close, named: the TWAP price channel combined with
+execution delay (the measured TWAP months executed instantly at the
+attested price), liquidity and successor availability, any real
+distribution of refusal gaps or execution delay, and a fourth source.
+Timing, this machine under load: load and provenance 1.472s, whole
+stack 12.672s wall (quantized scans cached by extra-bar pair, so
+eight hypotheses cost three scans per decision mode).
+
 ## What item 8 still owes
 
 Closed: a real series in the repository with enforced provenance, the
@@ -1105,7 +1201,11 @@ above as declared delays and basis-point hypotheses on the pinned
 series -- first holder loss at 24 bars of delay at closes, 22
 entries under the floor inside a bar at one bar, and costs that
 land on the HP before the holder -- but the snapshot carries no
-volume, depth, or book, so no bps there is a market cost); a cleared stability rate instead of the 3% reference; real
+volume, depth, or book, so no bps there is a market cost; TWAP decision
+TIME is now stacked on that lag above -- about an hour against a 92-hour
+close margin, unresolvable at 4h, refusals spending days -- while the
+TWAP PRICE channel combined with execution delay remains unmeasured,
+because the measured TWAP months executed instantly); a cleared stability rate instead of the 3% reference; real
 HP behaviour instead of always-present or a labelled walkaway rule;
 fee-rate history instead of assumed constants; and redistribution terms
 for the snapshot, which was collected from a public market-data endpoint
