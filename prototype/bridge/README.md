@@ -441,6 +441,14 @@ implementation.
   escrow, burns, forced exit, live FIFO redeem and roster rotation
   in the same emulation. A real rollup testnet exit is what remains
   of gap 7, and it waits on a direction nobody has decided.
+- **Item ids are not Bitcoin txids.** Stored ids stay internal byte
+  order -- they sit inside hashed inputs and judge signatures, so
+  flipping them would break every chain while naming no wire
+  transaction. Crossings go through the typed, labelled boundary in
+  `chains.py` (`BridgeItemId` / `DisplayOrderId`), and a reversed id
+  is refused by name, never silent (`ID_ORDER_DECISION.md`). No
+  bridge-to-wire translation exists; that design decision is stated,
+  not taken.
 - **Persistence rollback.** One checksummed atomic file; restoring an
   older copy un-burns nullifiers. No external monotonic witness,
   same declared limit as the evidence burn store.
