@@ -67,8 +67,10 @@ Honest limits.  Nodes fetch independently, so near a 20%
 boundary, or after a venue revises a candle, honest nodes can
 select different windows or tiers and land in different
 sessions with no quorum in either; agreeing the window before
-proposing is a named residue, not solved by this wiring, and
-the failure direction is silence, not a wrong price.  The
+proposing is ``window_agreement_socket.py``, wired here as the
+optional ``agreement`` callable (a refusal is the slot's silence,
+never the solo window), and without it that split remains exactly
+as stated.  The failure direction is silence, not a wrong price.  The
 boundary close stands in for the hour-start spot (a close is
 the last trade of its minute).  One vault per scheduler,
 unkeyed local files, and the scheduler not surviving its own
@@ -102,7 +104,7 @@ import threshold_policy as tp  # noqa: E402
 
 __all__ = [
     "JobRefusal", "SlotOutcome", "ScheduledNode",
-    "build_roll_check_job", "run_scheduled_node",
+    "build_roll_check_job", "fetch_slot_closes", "run_scheduled_node",
     "MAX_FETCH_MINUTES", "MAX_FETCH_ROWS", "MAX_JOB_BYTES",
 ]
 
@@ -190,6 +192,27 @@ def _checked_series(slot, fetch, now):
             "absent; a gap is refused, never interpolated, in the "
             "reference hour as much as the attested one")
     return closes, kept
+
+
+def fetch_slot_closes(slot, *, clock, fetch=None):
+    """This node's exact two-hour closes for ``slot``, or ``JobRefusal``.
+
+    The one checked series, exposed so the window-agreement driver
+    (``window_agreement_socket.py``) observes exactly the grid a job
+    would be built from -- same bounds, same refusals, no second
+    fetcher path.  The job build fetches again afterwards (the
+    window is fixed by the agreement; revised closes are Round 0's
+    to judge), which is stated there, not hidden here.
+    """
+    try:
+        sch.validate_job_window(slot.vault_id, "roll_check",
+                                slot.twap_end - _HOUR, slot.twap_end,
+                                clock())
+    except (sch.ScheduleError, ValueError) as exc:
+        raise JobRefusal(str(exc)) from exc
+    closes, _kept = _checked_series(
+        slot, fetch or oracle.fetch_minute_medians, clock())
+    return closes
 
 
 def build_roll_check_job(slot, *, clock, fetch=None, agreed=None):
@@ -322,7 +345,18 @@ class ScheduledNode:
     """``run_slot`` for the scheduler: build or reuse, then supervise."""
 
     def __init__(self, supervisor, vault_id, work_dir, *, clock,
-                 fetch=None, policy=_DEFAULT, watchdog=_DEFAULT):
+                 fetch=None, policy=_DEFAULT, watchdog=_DEFAULT,
+                 agreement=None):
+        # ``agreement`` is a callable(slot) -> WindowDecision whose
+        # quorum certificate it verified (window_agreement_socket
+        # builds one from the pinned config), or None for the solo
+        # derivation.  When present it is not advisory: a refusal is
+        # this slot's silence, never a fall back to the window this
+        # node would have picked alone -- that fallback is exactly
+        # the boundary split the agreement exists to remove.
+        if agreement is not None and not callable(agreement):
+            raise JobRefusal("agreement must be callable or None")
+        self._agreement = agreement
         self._supervisor = supervisor
         self._vault_id = vault_id
         self._dir = Path(work_dir)
@@ -348,8 +382,24 @@ class ScheduledNode:
                         from exc
                 _validate_existing(record, slot, self._clock())
                 return path, True
+            agreed = None
+            if self._agreement is not None:
+                try:
+                    agreed = self._agreement(slot)
+                except JobRefusal:
+                    raise
+                except Exception as exc:  # noqa: BLE001 - named silence
+                    raise JobRefusal(
+                        f"window agreement refused this slot "
+                        f"({type(exc).__name__}: {exc}); no job is "
+                        "built on this node's window alone") from exc
+                if agreed is None:
+                    raise JobRefusal(
+                        "window agreement returned no decision; no "
+                        "job is built on this node's window alone")
             record = build_roll_check_job(slot, clock=self._clock,
-                                          fetch=self._fetch)
+                                          fetch=self._fetch,
+                                          agreed=agreed)
             tmp = self._dir / f".job-{slot.twap_end}.{os.getpid()}.tmp"
             fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
             try:
@@ -394,11 +444,11 @@ class ScheduledNode:
 
 def run_scheduled_node(supervisor, vault_id, work_dir, *, clock, sleep,
                        max_sessions, fetch=None, policy=_DEFAULT,
-                       watchdog=_DEFAULT):
+                       watchdog=_DEFAULT, agreement=None):
     """Cadence plus builder plus supervision, state beside the jobs."""
     scheduled = ScheduledNode(supervisor, vault_id, work_dir, clock=clock,
                               fetch=fetch, policy=policy,
-                              watchdog=watchdog)
+                              watchdog=watchdog, agreement=agreement)
     return sch.run_scheduler(
         vault_id, scheduled.run_slot, clock=clock, sleep=sleep,
         max_sessions=max_sessions,
