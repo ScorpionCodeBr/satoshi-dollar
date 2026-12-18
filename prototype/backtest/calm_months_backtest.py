@@ -6,27 +6,45 @@ could not measure a calm month at minutes, because no calm month's
 minutes existed in this repository; it measured calm days inside
 crash months and 4h impossibility bounds instead, and named the
 exact rate as still owed. This module first closed that debt for the
-calmest month, and now also measures the least calm month still
-inside the calm quartile -- the edge the floor round named as owed,
-because a floor month cannot discriminate endpoint 5% from lag over
-2%. It changes no constant.
+calmest month, then the least calm month still inside the calm
+quartile -- the edge the floor round named as owed, because a
+floor month cannot discriminate endpoint 5% from lag over 2% --
+and now the interior batch whose pinned-4h bound allows an
+endpoint-over-5% hour at all, the only interior months in which
+that candidate could speak on source A's path. It changes no
+constant.
 
 **Month selection, declared before collecting and computed, not
 remembered.** Complete calendar months of the pinned 4h series are
 ranked by RMS adjacent 4h close log return (that round's own calm
 definition, imported); calm is the lowest quartile (``n // 4``
-months). Collected: the calmest month of the whole series (the
-floor) and the least calm month still inside the quartile (the
-edge), both named by ``selection`` from the ranking, never by
-memory. The limit is stated plainly: two selected endpoints of a
-quartile are not a calm-quartile rate -- the interior months remain
-bounded at 4h in the earlier round and unmeasured at minutes, and
-the edge is the hardest month the quartile contains only by the 4h
-RMS rank, which does not promise the hardest hour, the most lag or
-the most firings of any interior month. Calm by a 4h rank does not
-promise calm in every hour, which is exactly what the minutes are
-for. ``selection`` recomputes the choice from the pinned series, so
-a refreshed 4h series cannot silently re-label these snapshots: the
+months). Collected first: the calmest month of the whole series
+(the floor) and the least calm month still inside the quartile
+(the edge). The interior batch added on 2026-12-18 was declared
+from the pinned 4h series alone, before any of its minutes were
+fetched: **every interior month whose 4h impossibility bound
+allows an endpoint-over-5% firing hour** (``fp.month_bounds``,
+source A's path, the earlier round's own bound) -- the only
+interior months in which the endpoint candidate could speak at
+all on that path, short of the median printing outside source A's
+bar. Lag-only discrimination is *not* confined to the batch: the
+unmeasured interior's lag bound is far from zero, so a material
+hour endpoint 5% cannot see could still sit there, and this batch
+does not settle that. That last seam is real and stays
+named: the bound is a source-A proxy, so an unmeasured interior
+month is bounded, never proved silent, and its lag lines are not
+bounded to zero at all. The limit is stated plainly: selected
+months of a quartile are not a calm-quartile rate -- the interior
+months outside the batch remain bounded at 4h and unmeasured at
+minutes, the batch was chosen *because* its months could fire, so
+pooling it with the floor and edge into a quartile rate would be
+selection bias wearing a denominator, and the edge is the hardest
+month the quartile contains only by the 4h RMS rank, which does
+not promise the hardest hour, the most lag or the most firings of
+any interior month. Calm by a 4h rank does not promise calm in
+every hour, which is exactly what the minutes are for.
+``selection`` recomputes the choice from the pinned series, so a
+refreshed 4h series cannot silently re-label these snapshots: the
 loaders would ask for the newly picked months by name.
 
 **Discrimination is counted hour by hour, not argued.** For each
@@ -89,21 +107,33 @@ import twap_backtest as tb  # noqa: E402
 
 
 def selection():
-    """Ranked months, calm quartile, floor, edge, interior owed.
+    """Ranked months, calm quartile, floor, batch, edge, owed.
 
-    The rule in the docstring, executed: the calmest complete month
-    and the least calm month still inside the quartile are picked;
+    The rule in the docstring, executed: the calmest complete month,
+    the least calm month still inside the quartile, and every
+    interior month whose pinned-4h bound allows an
+    endpoint-over-5% hour are picked, in rank order; the rest of
     the interior is named as still owed, never silently treated as
-    measured. Callers get the ranking too, so the printed record
+    measured. The per-month bound that admitted each batch month
+    rides along, so the record shows what the minutes were fetched
+    to settle. Callers get the ranking too, so the printed record
     carries the denominator the choice came from.
     """
     _man, bars = ib.load_ohlc()
     months, partial = fp.complete_months(bars)
     calm = months[:len(months) // 4]
+    interior_bounds = {m["month"]: fp.month_bounds([m])
+                       for m in calm[1:-1]}
+    batch = tuple(m["month"] for m in calm[1:-1]
+                  if interior_bounds[m["month"]]["possible"]
+                  ["endpoint>5%"] > 0)
+    owed = tuple(m["month"] for m in calm[1:-1]
+                 if m["month"] not in batch)
     return {"months": months, "partial": partial, "calm": calm,
-            "picked": (calm[0]["month"], calm[-1]["month"]),
+            "picked": (calm[0]["month"],) + batch + (calm[-1]["month"],),
             "floor": calm[0]["month"], "edge": calm[-1]["month"],
-            "interior_owed": tuple(m["month"] for m in calm[1:-1])}
+            "interior_batch": batch, "interior_owed": owed,
+            "interior_bounds_by_month": interior_bounds}
 
 
 def cross_check_4h(rows, month_row):
@@ -180,6 +210,48 @@ def discriminate(records):
     }
 
 
+def refused_hours_detail(rows, manifest, evidence, records):
+    """Every refused clock hour, on each source's own path.
+
+    A refused hour has no design price, so no line can be scored on
+    it -- but silence about *which* hour was refused would let a
+    violent hour hide inside a calm denominator. For each refused
+    hour: the insufficient and contested minute closes inside its
+    window, and per source the closes present, first, last,
+    endpoint move and range over the hour's 61 boundary closes.
+    Source paths are labelled as source paths, never the median,
+    and no firing is claimed for an hour the design refused.
+    """
+    by_open = dict(rows)
+    attested_ends = {r["hour"]["end_s"] for r in records}
+    out = []
+    for end in range(manifest["month_start_s"] + 3600,
+                     manifest["month_end_s"] + 1, 3600):
+        if end in attested_ends:
+            continue
+        start = end - 3600
+        sources = {}
+        for name in manifest["source_labels"]:
+            closes = [by_open[t][name]
+                      for t in range(start - 60, end, 60)
+                      if name in by_open.get(t, {})]
+            sources[name] = None if not closes else {
+                "closes": len(closes), "first": closes[0],
+                "last": closes[-1],
+                "move": closes[-1] / closes[0] - 1,
+                "range": max(closes) / min(closes) - 1}
+        out.append({
+            "start_s": start, "end_s": end,
+            "insufficient_close_s": [
+                t for t in evidence["insufficient_close_s"]
+                if start <= t <= end],
+            "contested_close_s": [
+                t for t in evidence["contested_close_s"]
+                if start <= t <= end],
+            "sources": sources})
+    return out
+
+
 def run_all():
     chosen = selection()
     ranked = {m["month"]: m for m in chosen["months"]}
@@ -207,6 +279,8 @@ def run_all():
             "max_abs_move": max((abs(r["move"])
                                  for r in month["records"]), default=None),
             "discrimination": discriminate(month["records"]),
+            "refused_detail": refused_hours_detail(
+                rows, man, evidence, month["records"]),
             "attacks": {line: fp.attack_line(month["records"], line)
                         for line in fp.ATTACK_LINES},
         })
@@ -218,9 +292,16 @@ def run_all():
         "attacks": {line: fp.attack_line(records, line)
                     for line in fp.ATTACK_LINES},
         "discrimination": discriminate(records),
-        # The interior, as bounds only: what its 4h bars still allow
-        # is the size of what two measured endpoints do not settle.
-        "interior_bounds_4h": fp.month_bounds(chosen["calm"][1:-1]),
+        # The unmeasured interior, as bounds only: what its 4h bars
+        # still allow is the size of what the measured months do
+        # not settle. The batch bound rides beside it, so what the
+        # batch minutes were fetched to settle stays in the record.
+        "interior_bounds_4h": fp.month_bounds(
+            [m for m in chosen["calm"]
+             if m["month"] in chosen["interior_owed"]]),
+        "batch_bounds_4h": fp.month_bounds(
+            [m for m in chosen["calm"]
+             if m["month"] in chosen["interior_batch"]]),
         "clock_hours": sum(m["hours"] for m in months),
         "attested_hours": len(records),
     }
@@ -242,10 +323,13 @@ def main():
           f"(partial {chosen['partial']}), calm quartile "
           f"{len(chosen['calm'])} months "
           f"{chosen['calm'][0]['month']}..{chosen['calm'][-1]['month']} "
-          f"by rank; picked floor {chosen['floor']} and quartile "
-          f"edge {chosen['edge']}; interior "
-          f"{len(chosen['interior_owed'])} months still owed at "
-          f"minutes {chosen['interior_owed']}")
+          f"by rank; picked floor {chosen['floor']}, quartile "
+          f"edge {chosen['edge']}, and the interior batch whose 4h "
+          f"bound allows an endpoint>5% hour "
+          f"{chosen['interior_batch']} (possible hours "
+          f"{ {m: chosen['interior_bounds_by_month'][m]['possible']['endpoint>5%'] for m in chosen['interior_batch']} }); "
+          f"interior {len(chosen['interior_owed'])} months still "
+          f"owed at minutes {chosen['interior_owed']}")
     for m in r["months"]:
         man, ev, cc = m["manifest"], m["evidence"], m["cross_check"]
         print(f"\n{m['month']} (rank {m['rank'] + 1} of "
@@ -268,6 +352,15 @@ def main():
               f"({(m['hours'] - m['attested']) / m['hours']:.2%}); "
               f"min samples in an attested hour "
               f"{m['min_samples_in_attested_hour']}")
+        for h in m["refused_detail"]:
+            print(f"  REFUSED hour ending {_utc(h['end_s'])} UTC: "
+                  f"insufficient minutes "
+                  f"{len(h['insufficient_close_s'])}, contested "
+                  f"{len(h['contested_close_s'])}; no design price, "
+                  f"no line scored; source paths " + "; ".join(
+                      f"{name} {s['closes']} closes, endpoint move "
+                      f"{_pct(s['move'])}, range {_pct(s['range'])}"
+                      for name, s in h["sources"].items() if s))
         print(f"  hour-TWAP lag: median {_pct(m['lag_median'], 3)}, p95 "
               f"{_pct(m['lag_p95'], 3)}, p99 {_pct(m['lag_p99'], 3)}, max "
               f"{_pct(m['max_lag'], 3)} ending {_utc(m['worst_lag_end_s'])} "
@@ -335,13 +428,20 @@ def main():
           f"only {d['endpoint_only']}, lag only {d['lag_only']}, "
           f"neither {d['neither']} of {d['hours']}")
     b = r["interior_bounds_4h"]
-    print(f"Interior {len(b['months'])} months, 4h bounds only "
-          f"({b['clock_hours']} clock hours, unmeasured "
+    print(f"Unmeasured interior {len(b['months'])} months, 4h "
+          f"bounds only ({b['clock_hours']} clock hours, unmeasured "
           f"{b['unmeasured_hours']}): "
           + ", ".join(f"{line} at most {n}"
                       for line, n in b["possible"].items()))
-    print("Two selected months are two paths, not a probability and "
-          "not a quartile rate; no constant was changed.")
+    bb = r["batch_bounds_4h"]
+    print(f"Batch bound the minutes were fetched to settle "
+          f"({len(bb['months'])} months, {bb['clock_hours']} clock "
+          f"hours): "
+          + ", ".join(f"{line} at most {n}"
+                      for line, n in bb["possible"].items()))
+    print("Selected months are selected paths -- the batch chosen "
+          "because it could fire -- not a probability and not a "
+          "quartile rate; no constant was changed.")
 
 
 if __name__ == "__main__":
