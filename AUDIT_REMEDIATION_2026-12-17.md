@@ -167,12 +167,24 @@ One list, so nobody has to reconstruct it from four fronts:
    signed transactions (438 vB CET, 525 vB roll), Bitcoin Core regtest
    7/7, full Rust suite green at integration. Distinct transactions:
    **602 buffered against 601 unbuffered** — both true, per form
-   (tail-low no longer equals the floor step). Still open, named: fund
-   custody (item 9), guard policy for the buffered roll (item 5's guard checks the unbuffered form), a regtest
-   rehearsal of the multi-input roll, engine cents-versus-satoshis
-   buffer reconciliation, v3 tier/subset wiring,
-   and minimum-vault figures re-derived from the new weights. This
-   item is partial, not closed. The funding/coverage verifiers were
+   (tail-low no longer equals the floor step). The multi-input roll
+   itself was rehearsed in Core regtest the same day
+   (`prototype/regtest/rehearse_buffered_roll.py`, 20/20): real funder
+   key-path signatures over `sighash_buffered_roll_topup`, the +10%
+   roll mined at 525 vB and its successor settled through an
+   adaptor-locked CET, a 0.4999x three-input roll at 497 vB with the
+   dust fund share in the change, and Core refusing the dummy top-up
+   witness, a one-satoshi mis-stated prevout, the buffer moved to the
+   change after signing, and the pair with fewer than five guards.
+   The driver plain-signs guards, so that proves the transaction, not
+   the policy. Still open, named: fund
+   custody (item 9), guard policy for the buffered form and its roll
+   (item 5's guard checks the unbuffered form; no successor bundle or
+   entry attestation is checked at roll time, and the rehearsal price
+   is a scenario constant), guard-set rotation at the roll, engine
+   cents-versus-satoshis buffer reconciliation, v3 tier/subset
+   wiring, and minimum-vault figures re-derived from the new weights.
+   This item is partial, not closed. The funding/coverage verifiers were
    rebuilt against the buffered bundle the same day (items 2 and 4):
    `coverage/buffered_coverage.py` checks 21 x 603 plus the 603 CET
    transactions byte for byte against the Rust form, with 602 distinct
