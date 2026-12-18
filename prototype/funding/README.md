@@ -123,8 +123,32 @@ signatures and the initial refund (11,111,111 / 11,109,871 / 5,115 /
   refused with the count named, never funded on a smaller
   expectation. One declared pre-signed CET fee for all 603; the
   anchor and CPFP are the fee-market path.
-- Entry-price attestation (`verify_p0` / v3), UTXO existence,
-  confirmation tracking are not done. The builder's regtest rehearsal
+- **Confirmation tracking is done; broadcast is not alive**
+  (2026-12-18, `confirmation_tracking.py`, 31 emulation tests plus
+  `regtest/rehearse_confirmation_tracking.py`, 14/14 against Core
+  v32.1). `fund()` ends `funded` on a broadcaster's word and now says
+  `live: False` in its return, because either party can still revoke
+  its own input alone under full RBF. The tracker trusts no
+  `confirmations` field: headers from a pinned checkpoint, linkage,
+  policy bits, proof of work and merkle roots recomputed, heights
+  derived, the raw funding bytes witness-stripped and required equal
+  to the frozen transaction with vout 0 exact. Live only at 6
+  confirmations inside a six-hour funding window (an unconfirmed
+  vault is a free option against `P0`; late is `confirmed_too_late`,
+  never minted against), output unspent. Measured in regtest: stuck
+  0-conf, stranger's anchor pin, honest CPFP package, 5 of 6 refused
+  at the gate, 6 live with Core's count and the 22,228,615-sat UTXO
+  agreeing, the funding block invalidated under seven empty blocks
+  (live demoted to `reorged_out`, alarmed), re-mined to depth and
+  live again, and a second vault killed by a party's full-RBF
+  double-spend into terminal `aborted_double_spend`. Residue, exact:
+  the source must be the operator's own full node (omission of a
+  known conflict is undetectable), difficulty adjustment is policy
+  bits per height, not validated retargets, header times carry
+  consensus slack, and no engine/minter calls `require_live()` yet —
+  the gate exists, the wiring into minting does not.
+- Entry-price attestation (`verify_p0` / v3) and UTXO existence
+  before broadcast are not done. The builder's regtest rehearsal
   ran (above) with its seams: no witness in the builder, guard
   adaptors labelled doubles, no CET settlement. The stuck-funding
   bump is done and spent in regtest (`funding_cpfp.py`,
