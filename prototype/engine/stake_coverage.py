@@ -54,11 +54,13 @@ What this does not close, stated plainly: bonds, shards and the price
 arrive as attestations -- this engine verifies no Bitcoin lock, no
 tribunal bond and no venue, so the gate is only as honest as those
 inputs (the bridge, item 7, is where proof would replace attestation);
-an adjudicated theft does not halt issuance here (the profile's
-incident halt needs a tribunal verdict this engine cannot yet verify,
-and an attested "theft happened" flag would be a pause switch wearing
-a costume); oracle rotation and pause conditions are still not a
-state machine, and depeg is still an attested event.  The regime is
+the incident halt is now wired (issuance_state.py, same day), and
+the objection recorded here first -- an attested "theft happened"
+flag is a pause switch wearing a costume -- is answered there, not
+deleted: the verdict is still an attestation this engine cannot
+verify, and what the machine guarantees is that the switch only ever
+stops births, terminally, never resumes, mints or blocks an exit.
+Depeg is still an attested event.  The regime is
 declared at genesis or not at all -- a ledger that already minted
 uncovered cannot switch it on and call the result covered -- and a
 ledger that never declares it says so in its state, because the

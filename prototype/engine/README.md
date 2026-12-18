@@ -231,8 +231,11 @@ python3 -m unittest discover -s prototype/engine/tests -v
 - Keeper/oracle pools accrue their 30%/20% shares; paying individual
   keepers/oracles against proofs is not modeled.
 - No admin functions exist by design: no mint without activation, no
-  balance editing, and the breaker enters only as an attested input
-  event that pauses minting, never redemption.
+  balance editing, and pause/rotation/halt enter only as sequenced
+  attested input events (`issuance_state.py`) that can stop births,
+  never redemption. A lying sequencer can halt issuance with a false
+  verdict — terminally, which is the stated cost of attestation
+  until the verified bridge replaces it.
 - The persistence checksum is integrity protection against corruption
   and tamper detection, not authentication: anyone with write access
   can recompute it. `VaultBridge.from_dict` plus the nonce ledger
@@ -293,11 +296,44 @@ predecessor, and bonds do not leave from under live coverage. A
 ledger that never declares the regime says so in its state: the
 Phase 1 bridge records carry no shard, bond or price yet, so making
 coverage the only regime is that integration, not claimed. Bonds and
-prices are attestations, an adjudicated theft does not halt issuance
-here, oracle rotation and pause conditions are not a state machine,
-and depeg is still an attested event. Tests:
-`tests/test_stake_coverage.py`. Store format is version 5 for the new
-ledger shape. All of this
+prices are attestations, and depeg is still an attested event. Tests:
+`tests/test_stake_coverage.py`.
+
+The third gate is `issuance_state.py` (2026-12-17): pause, oracle
+rotation and the incident halt as one explicit state machine, built
+from the conditions the documents already declare. States: `NORMAL`,
+`PAUSED_BREAKER` (section 5.4; mint only, rolls and exits open, and
+resume is only the declared attested transition — no silent timeout
+on an attested clock), `PAUSED_ORACLE_SET_FAILED` (a set that keeps
+conflicting; the section 5.5 fallback is settlement only, so mint
+and roll refuse until a rotation completes), the combined pause, and
+`HALTED_ADJUDICATED_THEFT` (terminal, no resume method, per the
+security profile; exits stay open, a second verdict on another vault
+still records, the same vault is never judged twice). Rotation is
+announce-with-audit-note, timelock (1,008 blocks, a declared policy
+constant — the documents require the timelock, not the duration),
+atomic switch of one current-set pointer: retired and not-yet-active
+sets issue nothing, existing vaults keep the set recorded on them,
+and cancellation exists only before the effective block. Events are
+strictly sequenced: gaps and rewritten payloads refuse, an exact
+replay is an idempotent no-op (a replayed resume never resumes a
+later pause), a refused transition consumes no sequence number, and
+the state persists inside the store envelope, so a restart forgets
+neither a halt nor a timelock. The oracle set is declared at genesis
+or absent, like coverage: the bridge does not forward `oracle_set_id`
+yet, so an undeclared ledger says so and rotation is unavailable
+rather than decorative, while breaker and theft halt work in both
+regimes. What it is not: no oracle signature is checked and no
+tribunal verdict is verified — the verdict is an attestation, and
+the module states the asymmetry plainly (the switch can only stop
+births, terminally; abusing it griefs growth, never holders) instead
+of calling it proof. Shard-level bond freezing stays in the tribunal
+records, depeg pauses scaling only because no document makes it
+pause issuance, and making either regime mandatory waits on bridge
+records carrying shard, price and oracle set. Tests:
+`tests/test_issuance_state.py`, including the full state × event
+tables written from the documents. Store format is version 6 for the
+new ledger shape. All of this
 is emulation over attested proofs: the L1 half requires CET legs
 paying escrow addresses and an inclusion-proof queue, which this
 engine does not verify. Tests: `tests/test_audit_remediation.py`.
