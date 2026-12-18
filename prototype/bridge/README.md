@@ -306,9 +306,33 @@ exit expires -- an old settlement still books under a current tip,
 the forced-exit window is a minimum with no maximum, and a refusal
 consumes no sequence, nonce, nullifier or balance. The one
 indefinite pause is an L1 with no block for two hours, on which the
-escrow coins could not move anyway. Named residues: mempool absence
-on exits, clock and node wrong together, the un-wired Phase 1 and
-raw engine doors, censorship unchanged.
+escrow coins could not move anyway. Named residues: clock and node
+wrong together, the un-wired Phase 1 and raw engine doors,
+censorship unchanged.
+
+The exits gained the operator's mempool snapshot the same day
+(`EXIT_MEMPOOL_DECISION.md`, `tests/test_exit_mempool.py`), closing
+that gate's named residue. Measured before, tip age zero and a raw
+spend of the 1,000,000-satoshi escrow unconfirmed, a burn destroyed
+10,000 cents for a 99,900-satoshi instruction the next block
+unbacked, booking pooled 1,000,000 phantom satoshis, a no-cancel
+lock locked 10,000 cents behind leaving coins, and a compelled
+redeem destroyed 50,000 cents and pooled 500,500 phantom satoshis
+-- no exit method could even be handed a snapshot. The one
+`_canonical` choke point now takes it as a required argument, raw
+transactions parsed in the producer under the birth gate's bound,
+any spend of a pooled escrow or of the escrow a record is about to
+book refusing whole and consuming no sequence, nonce, nullifier or
+balance: a spend that drops costs a retry, a spend that confirms is
+refused on the truth with the SATD intact, and no exit expires, so
+the gate delays and never forfeits. Only the holders' escrow output
+is watched -- the hedge provider moving its own leg blocks nobody --
+and roster rotation is deliberately ungated, because it rests on no
+coin and a guard spend must not hold a cancellation hostage until
+its timelock runs out. Named residues: omission and privately
+relayed spends undetectable, any confirmed escrow spend still ends
+pool records (change re-booking not designed), unsigned inputs, the
+un-wired doors.
 
 ## Run
 

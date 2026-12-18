@@ -164,7 +164,24 @@ delays a record until the node syncs and can never forfeit one.
 Crystallised rights are not re-priced or re-proved; only the
 absence the record is about to rely on must be current.  The one
 state paused indefinitely is an L1 with no block for two hours,
-on which the escrow coins could not move anyway.
+on which the escrow coins could not move anyway.  The same choke
+point now takes the operator's mempool snapshot too
+(``EXIT_MEMPOOL_DECISION.md``, 2026-12-18), the birth gate's raw
+evidence pattern: a fresh tip proves the escrow unspent in blocks,
+not that it is not already leaving in the operator's own mempool.
+Measured before, tip age zero and a raw escrow spend unconfirmed,
+a burn destroyed 10,000 cents for a 99,900-satoshi instruction the
+next block unbacked, booking pooled 1,000,000 phantom satoshis, a
+no-cancel lock locked 10,000 cents behind leaving coins, and a
+compelled redeem destroyed 50,000 cents and pooled 500,500 phantom
+satoshis -- the exits could not even be handed the snapshot.  Any
+snapshot transaction spending a pooled escrow outpoint, or the
+escrow a record is about to book, refuses the record whole and
+consumes nothing, so a spend that drops costs a retry and a spend
+that confirms is then refused on the truth with the SATD intact.
+Rotation is deliberately not mempool-gated: it rests on no coin,
+only on the tip height, and a guard spend must not be able to hold
+a cancellation hostage until its timelock runs out.
 
 A refused record consumes no sequence number, no nonce and no
 nullifier, and moves no balance: canonical-chain adoption happens
@@ -237,12 +254,20 @@ Limits, kept declared
   times here are miner-claimed with no median-time-past rule, so a
   miner who timestamps fresh blocks old can pause exits until an
   honest header lands -- delay, never forfeiture, and the same
-  boundary births already state.  A mempool spend of the escrow is
-  also invisible to exits (births take a snapshot; exits read
-  confirmed absence only), so a payout instruction can still race
-  an unconfirmed guard spend inside the freshness window; custody
-  was already the guard threshold's, and that race is named, not
-  solved.  The Phase 1 ``Bridge`` in ``bridge.py`` has no clock at
+  boundary births already state.  The mempool snapshot has the
+  same boundary (``EXIT_MEMPOOL_DECISION.md``): an omitted conflict
+  is undetectable in any evidence format, the default empty
+  snapshot is the operator asserting his node's mempool holds
+  nothing against the pool, exactly as at birth, and a spend no
+  node has seen -- private relay, a miner's own transaction -- is
+  still invisible until it confirms.  Inputs here are unsigned, so
+  the snapshot must be a validated node's mempool; in the real
+  design a spend of the escrow needs the guard threshold, here a
+  crafted raw spend in the snapshot can only delay, never take.
+  Any escrow spend, theft or a legitimate guard payout alike, ends
+  pool records once confirmed -- change-output re-booking is not
+  designed, the custody limit above sharpened, not solved.  The
+  Phase 1 ``Bridge`` in ``bridge.py`` has no clock at
   all -- its mint, escrow and payouts are the un-wired door, kept
   empty by the wired path and named with the raw engine door.
 - Emulation is not a rollup and not Bitcoin: eight-bit proof of
@@ -565,6 +590,7 @@ class WiredExitsEngine(WiredBridgeEngine):
     def __init__(self, **kwargs):
         self._exits = _empty_exits()
         self._live_tip_facts = None
+        self._mempool_spent = None
         super().__init__(**kwargs)
 
     # -- views ------------------------------------------------------------
@@ -691,7 +717,7 @@ class WiredExitsEngine(WiredBridgeEngine):
                 raise WiringRefused(str(exc)) from exc
             raise
 
-    def _canonical(self, l1_blocks):
+    def _canonical(self, l1_blocks, mempool):
         # The bridge is the L1 node; same-package private, on purpose,
         # so exits and births can never follow different chains.
         # Adoption first, as a node would -- a heavier chain is kept
@@ -700,13 +726,98 @@ class WiredExitsEngine(WiredBridgeEngine):
         # this class or a subclass applies (escrow, burn, exit lock,
         # forced exit, compelled redeem, roster rotation) acts only
         # on a tip the operator's clock calls live.  One choke point
-        # a future exit cannot forget to call.
+        # a future exit cannot forget to call.  ``mempool`` has no
+        # default here on purpose: a caller must say what its record
+        # rests on -- the operator's raw snapshot for every record
+        # that relies on escrow coins, or ``None`` only for rotation,
+        # which relies on no coin at all (EXIT_MEMPOOL_DECISION.md).
         try:
             blocks = self._bridge._canonical_l1(l1_blocks)
         except (BridgeError, ChainError) as exc:
             raise WiringRefused(f"L1 chain refused: {exc}") from exc
         self._live_tip_facts = self._check_live_tip(blocks)
+        self._mempool_spent = None
+        if mempool is not None:
+            self._mempool_spent = self._parse_mempool(mempool)
+            self._live_tip_facts = {
+                **self._live_tip_facts,
+                "mempool_txs_checked": len(mempool)}
+            # The pool is one pool: while any pooled escrow is being
+            # spent in the operator's mempool, no record burns,
+            # locks, books or pays against books whose coins are
+            # leaving.  The escrow a record is about to book is not
+            # pooled yet, so its own check rides the verified
+            # outpoint inside the record (_check_mempool_clear).
+            for outpoint in self._exits["escrow_outpoints"]:
+                self._check_mempool_clear(outpoint, "pooled escrow")
         return blocks
+
+    def _parse_mempool(self, mempool):
+        """The operator's snapshot, raw transactions parsed here.
+
+        The birth gate's evidence pattern, its constants included
+        (``engine_wiring.MAX_MEMPOOL_TXS``): a bounded sequence of
+        raw bytes, every one decoded in this module.  An opaque id,
+        a state string, a cached "clear" or unparseable bytes refuse
+        the record whole -- evidence that cannot be parsed cannot
+        clear an exit.  Returns every outpoint the snapshot spends.
+        What a snapshot omits is undetectable in any format, so it
+        must be the operator's own validated node, the boundary
+        births already state; inputs in this emulation are unsigned,
+        where a real node's mempool would hold only a spend the
+        guard threshold actually signed.
+        """
+        if not isinstance(mempool, (tuple, list)) or \
+                len(mempool) > engine_wiring.MAX_MEMPOOL_TXS:
+            raise WiringRefused(
+                "mempool evidence is a bounded sequence of raw "
+                "transactions, never an opaque verdict")
+        spent = set()
+        for raw in mempool:
+            if not isinstance(raw, (bytes, bytearray)):
+                raise WiringRefused(
+                    "a mempool entry that is not raw transaction bytes "
+                    "is an opaque claim; refused whole")
+            try:
+                tx = decode_tx(bytes(raw))
+            except ChainError as exc:
+                raise WiringRefused(
+                    f"malformed mempool transaction: {exc}; evidence "
+                    "that cannot be parsed cannot clear an exit") from exc
+            spent.update(f"{t}:{v}" for t, v in tx["inputs"])
+        return frozenset(spent)
+
+    def _check_mempool_clear(self, outpoint, what):
+        """No snapshot transaction spends the coins this record needs.
+
+        A mempool spend is not consensus and this gate does not call
+        it theft: it may drop, be replaced, or be the guards' own
+        payout.  What it is, certainly, is the absence the record
+        was about to rely on already failing in the operator's own
+        node, and every irreversible half of an exit -- SATD
+        destroyed, a no-cancel lock, phantom satoshis pooled -- is
+        on the holder's side.  Refusing whole consumes no sequence,
+        nonce, nullifier or balance, so the same record applies the
+        moment the snapshot clears, and if the spend confirms
+        instead the confirmed check refuses it on the truth with the
+        claim still intact.  Delay, never forfeiture, exactly the
+        wall-clock gate's shape.  Only the unspent escrow output is
+        watched, not the settlement's confirmed-spent input or the
+        hedge-provider and fund legs: a double-spend of a
+        six-confirmation input is a reorganisation no honest mempool
+        holds, and the other legs are not the holders' coins.
+        """
+        if self._mempool_spent is None:
+            raise WiringRefused(
+                "an exit record reached the escrow with no mempool "
+                "snapshot; the choke point was bypassed, refusing")
+        if outpoint in self._mempool_spent:
+            raise WiringRefused(
+                f"a mempool transaction spends {what} outpoint "
+                f"{outpoint}: the coins are already leaving in the "
+                "operator's own node, so nothing burns, locks, books "
+                "or pays against them; the claim, nonce and sequence "
+                "stay exactly as they were for a snapshot that clears")
 
     def _check_live_tip(self, blocks):
         """The tip is live against the operator's clock, or nothing.
@@ -923,7 +1034,7 @@ class WiredExitsEngine(WiredBridgeEngine):
             raise WiringRefused(str(exc)) from exc
         return result, breaker
 
-    def fund_escrow(self, record, l1_blocks, proof):
+    def fund_escrow(self, record, l1_blocks, proof, mempool=()):
         """Book one vault's L1 settlement into escrow, whole."""
         self._check_seq(record, "escrow", _ESCROW_FIELDS, version=2)
         for field in ("vault_id", "session_id", "evidence_root",
@@ -939,7 +1050,7 @@ class WiredExitsEngine(WiredBridgeEngine):
                 len(record["acceptances"]) > 14:
             raise WiringRefused("escrow amounts are integers and the "
                                 "evidence is an honest roster's size")
-        l1_blocks = self._canonical(l1_blocks)
+        l1_blocks = self._canonical(l1_blocks, mempool)
 
         def apply():
             vault_id = record["vault_id"]
@@ -993,6 +1104,7 @@ class WiredExitsEngine(WiredBridgeEngine):
                 hp_sats = leg["sats"]
             if (txid, 0) not in L1Chain.utxo_set(l1_blocks):
                 raise WiringRefused("escrow outpoint already spent on L1")
+            self._check_mempool_clear(outpoint, "settlement escrow")
             settled_at = l1_blocks[height]["header"]["timestamp"]
             price, breaker = self._check_settlement_price(record,
                                                            settled_at)
@@ -1039,7 +1151,7 @@ class WiredExitsEngine(WiredBridgeEngine):
 
     # -- burns ----------------------------------------------------------------
 
-    def burn(self, record, l1_blocks):
+    def burn(self, record, l1_blocks, mempool=()):
         """One batch of signed holder burns against the escrow pool."""
         self._check_seq(record, "burn",
                         {"version", "kind", "seq", "claims"})
@@ -1050,7 +1162,7 @@ class WiredExitsEngine(WiredBridgeEngine):
                     for c in claims):
             raise WiringRefused("a burn is a non-empty batch of signed "
                                 "claims, bounded, each exactly shaped")
-        l1_blocks = self._canonical(l1_blocks)
+        l1_blocks = self._canonical(l1_blocks, mempool)
 
         def apply():
             self._escrow_still_there(l1_blocks)
@@ -1092,10 +1204,10 @@ class WiredExitsEngine(WiredBridgeEngine):
 
     # -- forced exit ------------------------------------------------------------
 
-    def lock_exit(self, record, l1_blocks):
+    def lock_exit(self, record, l1_blocks, mempool=()):
         """Lock SATD in the engine and reserve its escrow obligation."""
         self._check_seq(record, "exit_lock", _LOCK_FIELDS)
-        l1_blocks = self._canonical(l1_blocks)
+        l1_blocks = self._canonical(l1_blocks, mempool)
 
         def apply():
             self._escrow_still_there(l1_blocks)
@@ -1139,13 +1251,13 @@ class WiredExitsEngine(WiredBridgeEngine):
         return self._atomic(apply)
 
     def execute_forced_exit(self, record, l1_blocks, anchor_proof,
-                            request_proof):
+                            request_proof, mempool=()):
         """Pay a locked exit once its L1 request is a window old."""
         self._check_seq(record, "forced_exit",
                         {"version", "kind", "seq", "lock_id"})
         if not _is_hex(record["lock_id"], 64):
             raise WiringRefused("lock_id must be 64 lowercase hex")
-        l1_blocks = self._canonical(l1_blocks)
+        l1_blocks = self._canonical(l1_blocks, mempool)
 
         def apply():
             self._escrow_still_there(l1_blocks)
@@ -1222,7 +1334,7 @@ class WiredExitsEngine(WiredBridgeEngine):
                 live.append((birth["seq"], vault_id, vault))
         return [(v, rec) for _, v, rec in sorted(live)]
 
-    def redeem_live(self, record, l1_blocks, proofs):
+    def redeem_live(self, record, l1_blocks, proofs, mempool=()):
         """Burn one signed claim, compelling the oldest live vaults.
 
         The claim is paid from escrow first and live vaults are
@@ -1270,7 +1382,7 @@ class WiredExitsEngine(WiredBridgeEngine):
                     len(x["proposals"]) > 28 or len(x["acceptances"]) > 14:
                 raise WiringRefused("settlement evidence is an honest "
                                     "roster's size, ids 64 lowercase hex")
-        l1_blocks = self._canonical(l1_blocks)
+        l1_blocks = self._canonical(l1_blocks, mempool)
 
         def apply():
             self._escrow_still_there(l1_blocks)
@@ -1361,6 +1473,7 @@ class WiredExitsEngine(WiredBridgeEngine):
                 if (txid, 0) not in L1Chain.utxo_set(l1_blocks):
                     raise WiringRefused("escrow outpoint already spent "
                                         "on L1")
+                self._check_mempool_clear(outpoint, "compelled escrow")
                 sats = split["holder_escrow_sats"]
                 holder_leg_cents = min(
                     remaining, sats * price // SATS_PER_BTC)
