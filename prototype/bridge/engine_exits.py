@@ -761,6 +761,40 @@ def _replay_exit_log(log, locks, genesis_fingerprint=None):
     for entry in log:
         kind = entry["kind"]
         if kind == "escrow":
+            # A present recovery observation must be this entry's
+            # own coins (RECOVERY_BUFFER_DECISION.md): the holder
+            # escrow, hedge-provider output, fee and price the log
+            # states, conserving one lock, the buffer inside it.
+            # A hand-edited satoshi fails the load.  Absent is a
+            # store written before the record, replayed as the
+            # cents inference it was.
+            obs = entry.get("buffer_recovery")
+            if obs is not None and (
+                    not isinstance(obs, dict)
+                    or set(obs) != {"buffer_sats", "total_sats",
+                                    "holder_escrow_sats",
+                                    "hp_output_sats",
+                                    "network_fee_sats",
+                                    "price_cents_per_btc"}
+                    or any(not _is_int(v) for v in obs.values())
+                    or obs["holder_escrow_sats"] != entry.get("sats")
+                    or obs["hp_output_sats"] != entry.get("hp_leg_sats")
+                    or obs["network_fee_sats"] != entry.get("l1_fee_sats")
+                    or obs["price_cents_per_btc"]
+                    != entry.get("price_cents_per_btc")
+                    or obs["holder_escrow_sats"] + obs["hp_output_sats"]
+                    + obs["network_fee_sats"] != obs["total_sats"]
+                    or not 0 <= obs["buffer_sats"] <= obs["total_sats"]
+                    or not obs["holder_escrow_sats"]
+                    or min(obs.values()) < 0
+                    or obs["total_sats"] > cet_terms.MAX_SATS
+                    or not 0 < obs["price_cents_per_btc"]
+                    or obs["price_cents_per_btc"].bit_length() > 64):
+                raise WiringRefused(
+                    "exit log recovery observation is not the "
+                    "entry's own observed coins conserving one "
+                    "lock; the log does not get to move a satoshi "
+                    "the chain already moved")
             book(entry)
         elif kind == "live_redeem":
             # Settlements first, then the claim they were compelled
@@ -1568,9 +1602,36 @@ class WiredExitsEngine(WiredBridgeEngine):
                     f"price is {par_sats}: the holder leg is capped at "
                     "par, and more is the hedge provider's coins")
             holder_leg_cents = min(remaining, sats * cents // SATS_PER_BTC)
+            # The buffer, observed and unattributed
+            # (RECOVERY_BUFFER_DECISION.md): the lock must still
+            # re-derive from the vault's terms, as compulsion
+            # already demanded, or the buffer residual names
+            # coins the books cannot explain; then the engine gets
+            # the coins this transaction actually showed -- never
+            # the sign of the loss, which used to create
+            # hedge-provider and fund claims on spends that paid
+            # neither, and never a waterfall convention for a
+            # spend nobody presigned.  Prior accrual, if a direct
+            # engine caller booked any (this path never accrues),
+            # freezes exact and unresolved in the engine record.
+            if birth["collateral_sats"] != exposure_sats(
+                    vault["mint_cents"],
+                    vault["stability_buffer_initial_cents"],
+                    birth["price_cents_per_btc"]):
+                raise WiringRefused(
+                    "locked total does not re-derive from the "
+                    "vault's terms; the books disagree, and a "
+                    "recovery does not guess which lock it spent")
+            try:
+                observation = cet_terms.recovery_buffer_observation(
+                    vault["mint_cents"], birth["price_cents_per_btc"],
+                    birth["collateral_sats"], sats, hp_sats, cents)
+            except cet_terms.CetRefused as exc:
+                raise WiringRefused(str(exc)) from exc
             booked = self._ledger.record_l1_settlement_without_roll(
                 vault_id, holder_leg_cents,
-                hp_sats * cents // SATS_PER_BTC, outpoint)
+                hp_sats * cents // SATS_PER_BTC, outpoint,
+                buffer_recovery=observation)
             exits = self._exits
             exits["pool_sats"] += sats
             exits["pool_claim_cents"] += remaining
@@ -1592,6 +1653,7 @@ class WiredExitsEngine(WiredBridgeEngine):
                      "breaker_active": breaker["active"],
                      "breaker_reference_price_cents_per_btc":
                          breaker["reference_price_cents_per_btc"],
+                     "buffer_recovery": observation,
                      "l1_height": height,
                      "live_tip": self._live_tip_facts}
             exits["log"].append(entry)
