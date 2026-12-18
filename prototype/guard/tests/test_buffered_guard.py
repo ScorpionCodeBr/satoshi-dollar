@@ -575,9 +575,20 @@ class FormsAndThreshold(unittest.TestCase):
             {"vault_id": VAULT, "slot": 1, "attestation": {},
              "fee_sats": FEE, "outputs": {}, "locktime": 0},
             now=CREATED + DAY)
-        self.assertEqual(result["reason"], "vault_form_mismatch")
+        # Retired at the guard (2026-12-18): this used to be a form
+        # mismatch, and the line below it asserted the policy node
+        # *signed* an unbuffered setup -- the downgrade itself, in a
+        # test.  Now the act is refused before the vault is read, and
+        # the only unbuffered vault that can be in this state is one
+        # approved before the retirement, which the buffered acts
+        # still refuse as a mismatch.
+        self.assertEqual(result["reason"], "unbuffered_form_retired")
         plain = WORLD.setup_request(user=47, hp=48)
-        assert guard.setup_terms(plain, now=CREATED + 60)["signed"]
+        refused = guard.setup_terms(plain, now=CREATED + 60)
+        self.assertFalse(refused["signed"])
+        self.assertEqual(refused["reason"], "unbuffered_form_retired")
+        legacy = WORLD.guard(1, Path(tmp) / "guard-1.json")
+        assert legacy.setup_terms(plain, now=CREATED + 60)["signed"]
         result = guard.buffered_refund_update(
             {**refund_request(1, P0, CREATED + DAY),
              "vault_id": plain["terms"]["vault_id"]}, now=CREATED + DAY)

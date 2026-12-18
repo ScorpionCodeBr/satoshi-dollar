@@ -446,7 +446,14 @@ def _settlement_scripts(scripts):
 
 
 class BufferedGuardNode(gp.GuardNode):
-    """A guard that also signs the buffered form; same key and state.
+    """The policy guard: the buffered form only; same key and state.
+
+    The unbuffered acts inherited from the base are refused at the
+    signing chokepoint (``unbuffered_form_retired``, 2026-12-18) --
+    including over a state file that approved an unbuffered vault
+    before the retirement -- so this node cannot be walked into
+    signing the form funding refused.  The historical proof is
+    ``guard_policy.LegacyUnbufferedGuardNode``, test keys only.
 
     ``fund_script`` is pinned at construction, beside the guard set
     and tier keys, and folded into the policy set id: two guards

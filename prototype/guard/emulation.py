@@ -1,6 +1,15 @@
 """Seven guards, one threshold, in labelled local emulation.
 
-What this is: seven :class:`guard_policy.GuardNode` instances in one
+Historical proof, since 2026-12-18: the unbuffered form this
+emulation walks end to end was refused at funding and retired at
+the guard, so its nodes are
+:class:`guard_policy.LegacyUnbufferedGuardNode` -- test keys,
+never wired, nothing here signs for the policy, whose node is
+``buffered_guard.BufferedGuardNode`` and refuses every act below.
+The fixture builders still serve the buffered tests their keys,
+attestations and honest-request shapes.
+
+What this is: seven legacy guard instances in one
 process, each with its own key and its own durable state directory,
 and a coordinator that asks the online guards, verifies every
 BIP 340 signature under the pinned guard key, refuses to count
@@ -71,7 +80,8 @@ class TestWorld:
         self.burn_observer = bip340.pubkey_from_secret(self.burn_secret)
 
     def guard(self, guard_id, state_path):
-        return guard_policy.GuardNode(
+        # The legacy proof node by name: see the module docstring.
+        return guard_policy.LegacyUnbufferedGuardNode(
             guard_id, self.guard_secrets[guard_id], state_path,
             guard_xonly=self.guard_xonly, tier_pubkeys=self.tier_pubkeys,
             chain_observer_xonly=self.chain_observer,

@@ -1,4 +1,27 @@
-"""Live guard policy as an executable service, in labelled emulation.
+"""Guard policy plumbing and the retired unbuffered form, in emulation.
+
+**The unbuffered form is retired at the guard (2026-12-18).**  The
+funding council refused it there (``funding/UNBUFFERED_DECISION.md``)
+on the ground, among others, that "the guards will not sign" it --
+and that ground was not yet true of this tree: ``BufferedGuardNode``
+inherits this class, so the wired guard still carried all six
+unbuffered acts as public methods, and an honest unbuffered setup
+(canonical 11,111,111 sats a side, no buffer field at all) came back
+``signed`` with a BIP 340 signature verifying under the guard key,
+reproduced before this gate.  One form now, at the signing
+chokepoint: ``_run`` refuses every unbuffered act by name before the
+request is even read, settlement intake refuses the same way, and
+the refusal is burned durably like any other.  A state file that
+approved an unbuffered vault before the retirement changes nothing:
+reopened under the policy node, its bundle, refund, roll, settlement
+and distribution are all refused, so no pre-retirement memory can be
+walked forward into a signature.  The acts below survive only on
+:class:`LegacyUnbufferedGuardNode`, the labelled historical proof
+the old tests and demo run on -- test keys, never wired, and nothing
+it signs funds, mints or settles anywhere.  The policy node is
+``buffered_guard.BufferedGuardNode``; this base alone signs nothing.
+
+The historical text follows, as the proof it now is.
 
 Gap 5 of ``AUDIT_REMEDIATION_2026-12-17.md``: "setup verification,
 refund updates, cooperative-roll checks, and escrow burn-evidence
@@ -91,7 +114,8 @@ import combined_coverage  # noqa: E402
 import taproot_scripts  # noqa: E402
 
 __all__ = [
-    "GuardError", "GuardNode", "settle_sats", "split_outputs",
+    "GuardError", "GuardNode", "LegacyUnbufferedGuardNode",
+    "UNBUFFERED_ACTS", "settle_sats", "split_outputs",
     "refund_schedule", "derive_terms", "bundle_digest",
     "settlement_evidence_digest", "burn_evidence_digest",
     "statement_digest", "redeem_fee_cents", "ANCHOR_SATS",
@@ -131,6 +155,12 @@ PRESIGNED_FEE_CAP_BPS = 25
 LIVE_FEE_CAP_BPS = 100
 MIN_SETTLEMENT_CONFIRMATIONS = 6
 MAX_BURNS_PER_BATCH = 64
+#: Every act of the retired form.  ``observe_settlement`` is intake,
+#: not a signing act, and is refused at its own door; the other five
+#: all pass the one signing chokepoint, ``GuardNode._run``.
+UNBUFFERED_ACTS = frozenset({
+    "setup_terms", "setup_bundle", "refund_update",
+    "cooperative_roll", "escrow_distribution", "observe_settlement"})
 
 
 class GuardError(ValueError):
@@ -431,6 +461,26 @@ class GuardNode:
     not run; the input is labelled, not hidden.
     """
 
+    #: Only the labelled legacy proof class sets this, on the class.
+    #: It is read off ``type(self)``, so flipping it on a live
+    #: instance reopens nothing.  Code that can define a new class
+    #: in this process already holds the secret and can sign
+    #: anything; this gate is policy reachability, not a sandbox.
+    _legacy_unbuffered_proof = False
+
+    def _refuse_retired_unbuffered(self, act):
+        if act in UNBUFFERED_ACTS \
+                and type(self)._legacy_unbuffered_proof is not True:
+            _refuse("unbuffered_form_retired",
+                    f"{act} is an act of the unbuffered form, refused "
+                    "at funding by council decision and retired at "
+                    "the guard: the one form this guard signs locks "
+                    "2C plus the exact policy buffer "
+                    "(buffered_guard.py); the unbuffered acts survive "
+                    "only as the labelled historical proof, "
+                    "LegacyUnbufferedGuardNode, which no policy node "
+                    "is")
+
     def __init__(self, guard_id, secret, state_path, *, guard_xonly,
                  tier_pubkeys, chain_observer_xonly,
                  burn_observer_xonly):
@@ -476,6 +526,7 @@ class GuardNode:
         """Verify, burn the decision durably, only then return a signature."""
         def transact(payload):
             try:
+                self._refuse_retired_unbuffered(act)
                 body, apply = work(payload)
             except _Refuse as refusal:
                 payload["refusals"].append(
@@ -876,6 +927,7 @@ class GuardNode:
         """
         def transact(payload):
             try:
+                self._refuse_retired_unbuffered("observe_settlement")
                 _exact_keys(evidence, {"vault_id", "source", "escrow_sats",
                                        "obligation_cents", "txid",
                                        "confirmations", "signature"},
@@ -1052,3 +1104,22 @@ class GuardNode:
                 kept["burned_ids"] = sorted(kept["burned_ids"] + burn_ids)
             return body, apply
         return self._run("escrow_distribution", now, work)
+
+
+class LegacyUnbufferedGuardNode(GuardNode):
+    """The unbuffered guard as a historical proof, and nothing else.
+
+    This is the node the unbuffered tests, the seven-guard emulation
+    and the demo run on: deterministic test keys, labelled emulation,
+    the arithmetic and refusal policy of a form the council refused
+    at funding (``funding/UNBUFFERED_DECISION.md``) and this module
+    retired at the guard.  It is not reachable from the policy --
+    ``BufferedGuardNode`` and the bare base refuse every act in
+    ``UNBUFFERED_ACTS`` -- nothing it signs is accepted by funding,
+    the engine or the buffered guard, and wiring it to a real key
+    would be re-adopting the retired form, a policy decision no
+    caller gets to make by choosing a class name quietly: the name
+    says what it is.
+    """
+
+    _legacy_unbuffered_proof = True

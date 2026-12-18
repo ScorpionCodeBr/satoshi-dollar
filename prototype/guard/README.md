@@ -19,7 +19,40 @@ python3 -m unittest discover -s prototype/guard/tests -v
 Pure-Python BIP 340 makes both slow (minutes, not seconds).
 Signatures are real, not mocked, and that is the price.
 
-## What a guard does
+## One form: the unbuffered guard is retired (2026-12-18)
+
+The funding council refused the unbuffered form there
+([UNBUFFERED_DECISION.md](../funding/UNBUFFERED_DECISION.md)) partly
+because "the guards will not sign" it. At the guard that was not yet
+true: `BufferedGuardNode` inherits `guard_policy.GuardNode`, so the
+policy guard carried all six unbuffered acts as public methods, and
+the honest unbuffered setup (canonical 11,111,111 sats a side, no
+buffer field at all) came back signed, the signature verifying under
+the pinned guard key — reproduced before the gate. Now every
+unbuffered act (`setup_terms`, `setup_bundle`, `refund_update`,
+`cooperative_roll`, `escrow_distribution`, and settlement intake) is
+refused by name, `unbuffered_form_retired`, at the one signing
+chokepoint before the request is read, the refusal burned durably.
+That holds on the policy node and the bare base (which now signs
+nothing alone), and over a state file that approved an unbuffered
+vault before the retirement: no later unbuffered act runs on it, and
+the buffered acts refuse it as a form mismatch, so pre-retirement
+memory cannot be walked forward or converted. Flipping the legacy
+flag on a live instance reopens nothing; it is read off the class.
+The acts described next survive only on
+`guard_policy.LegacyUnbufferedGuardNode`, the labelled historical
+proof the old tests, the seven-guard emulation and the demo run on —
+test keys, never wired, constructed nowhere but that emulation, and
+nothing it signs funds, mints or settles anywhere. The policy node
+is the buffered form below. Honest limit: this is policy
+reachability in one Python process, not a sandbox — code that can
+define a new class here already holds the secret. The unbuffered
+*verifiers* elsewhere (the generic party-signature shape in
+coverage, the Rust form and its regtest rehearsals) remain proof
+artifacts that sign and fund nothing; funding refuses the form at
+its own gate. Evidence: `tests/test_unbuffered_retired.py`, 5 tests.
+
+## What a guard does (the historical unbuffered proof)
 
 `guard_policy.GuardNode` holds one key, the pinned guard set and tier
 keys, and durable memory (flock, checksum, atomic rename, fsync —
