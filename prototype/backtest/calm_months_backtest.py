@@ -5,24 +5,40 @@ The false-positives round (``stress_false_positives_backtest.py``)
 could not measure a calm month at minutes, because no calm month's
 minutes existed in this repository; it measured calm days inside
 crash months and 4h impossibility bounds instead, and named the
-exact rate as still owed. This module closes that named debt for
-one month and changes no constant.
+exact rate as still owed. This module first closed that debt for the
+calmest month, and now also measures the least calm month still
+inside the calm quartile -- the edge the floor round named as owed,
+because a floor month cannot discriminate endpoint 5% from lag over
+2%. It changes no constant.
 
 **Month selection, declared before collecting and computed, not
 remembered.** Complete calendar months of the pinned 4h series are
 ranked by RMS adjacent 4h close log return (that round's own calm
 definition, imported); calm is the lowest quartile (``n // 4``
-months). Collected this round: the calmest month of the whole series. That
-is the floor, and the limit is stated plainly: it is the quietest
-path history offers, so its rates are a floor measurement, not a
-calm-quartile rate. The least calm month still inside the quartile
-(the edge, named by ``selection``) and the interior months remain
-bounded at 4h in the earlier round and unmeasured at minutes,
-and calm by a 4h rank does not promise calm in every hour, which is
-exactly what the minutes are for. ``selection`` recomputes the
-choice from the pinned series and refuses if the committed
-snapshots are not the months the rule picks, so a refreshed 4h
-series cannot silently re-label these snapshots.
+months). Collected: the calmest month of the whole series (the
+floor) and the least calm month still inside the quartile (the
+edge), both named by ``selection`` from the ranking, never by
+memory. The limit is stated plainly: two selected endpoints of a
+quartile are not a calm-quartile rate -- the interior months remain
+bounded at 4h in the earlier round and unmeasured at minutes, and
+the edge is the hardest month the quartile contains only by the 4h
+RMS rank, which does not promise the hardest hour, the most lag or
+the most firings of any interior month. Calm by a 4h rank does not
+promise calm in every hour, which is exactly what the minutes are
+for. ``selection`` recomputes the choice from the pinned series, so
+a refreshed 4h series cannot silently re-label these snapshots: the
+loaders would ask for the newly picked months by name.
+
+**Discrimination is counted hour by hour, not argued.** For each
+month, ``discriminate`` puts endpoint over 5% and lag over 2% on the
+same attested hours -- both, either alone, neither, the material
+hours each misses, and every hour where they disagree, with its lag
+and endpoint move -- plus how close each variable came to its own
+line, so a month where both stay silent still says whether the
+silence was comfortable or narrow. Agreement in one month is not
+equivalence of the lines: lag over 2% fires on exactly the material
+hours by construction, endpoint 5% only when the move also survives
+to the endpoints.
 
 **Collection is the crash collector unchanged** (same public
 endpoints, sources A/B/D in prose, source C probed per month and
@@ -73,19 +89,21 @@ import twap_backtest as tb  # noqa: E402
 
 
 def selection():
-    """Ranked months, calm quartile, the picked label, the edge.
+    """Ranked months, calm quartile, floor, edge, interior owed.
 
     The rule in the docstring, executed: the calmest complete month
-    is picked; the quartile edge is named as still owed, never
-    silently treated as measured. Callers get the ranking too, so
-    the printed record carries the denominator the choice came from.
+    and the least calm month still inside the quartile are picked;
+    the interior is named as still owed, never silently treated as
+    measured. Callers get the ranking too, so the printed record
+    carries the denominator the choice came from.
     """
     _man, bars = ib.load_ohlc()
     months, partial = fp.complete_months(bars)
     calm = months[:len(months) // 4]
     return {"months": months, "partial": partial, "calm": calm,
-            "picked": (calm[0]["month"],),
-            "edge_owed": calm[-1]["month"]}
+            "picked": (calm[0]["month"], calm[-1]["month"]),
+            "floor": calm[0]["month"], "edge": calm[-1]["month"],
+            "interior_owed": tuple(m["month"] for m in calm[1:-1])}
 
 
 def cross_check_4h(rows, month_row):
@@ -110,6 +128,56 @@ def cross_check_4h(rows, month_row):
             disagreed.append((minute_open, present["A"], close))
     return {"bars": len(month_row["bars"]), "matched": matched,
             "missing_minute_open_s": missing, "disagreed": disagreed}
+
+
+def discriminate(records):
+    """Endpoint over 5% against lag over 2%, same attested hours.
+
+    Firing is the earlier round's exact interval test (``fp.fires``);
+    material is its definition too (lag over 2%), which is why the
+    lag line's missed-material count is zero by construction and is
+    reported as such, never as a finding. Disagreeing hours are
+    listed with both variables, and ``closest`` is each variable's
+    largest value as a fraction of its own line, so silence carries
+    its margin.
+    """
+    from fractions import Fraction
+    cells = {"both": [], "endpoint_only": [], "lag_only": [],
+             "neither": []}
+    for record in records:
+        endpoint = fp.fires(record, "endpoint>5%")
+        lag = fp.fires(record, "lag>2%")
+        key = ("both" if endpoint and lag else
+               "endpoint_only" if endpoint else
+               "lag_only" if lag else "neither")
+        cells[key].append(record)
+    material = [r for r in records
+                if fp.exact_lags(r)[0] > fp.MATERIAL]
+    def detail(record):
+        return {"end_s": record["hour"]["end_s"],
+                "move": record["move"], "lag": record["lag"],
+                "range": record["range"]}
+    max_move = max((abs(r["move"]) for r in records), default=None)
+    max_lag = max((r["lag"] for r in records), default=None)
+    return {
+        "hours": len(records),
+        **{k: len(v) for k, v in cells.items()},
+        "disagreements": [detail(r) for r in
+                          cells["endpoint_only"] + cells["lag_only"]],
+        "endpoint_only_hours": [detail(r)
+                                for r in cells["endpoint_only"]],
+        "lag_only_hours": [detail(r) for r in cells["lag_only"]],
+        "material_hours": len(material),
+        "endpoint_missed_material": sum(
+            not fp.fires(r, "endpoint>5%") for r in material),
+        "lag_missed_material": sum(
+            not fp.fires(r, "lag>2%") for r in material),
+        "max_abs_move": max_move, "max_lag": max_lag,
+        "closest": {
+            "endpoint>5%": None if max_move is None else max_move / 0.05,
+            "lag>2%": None if max_lag is None else max_lag / 0.02},
+        "material_is_lag_line": fp.MATERIAL == Fraction(2, 100),
+    }
 
 
 def run_all():
@@ -138,6 +206,9 @@ def run_all():
             "max_lag": lags[-1] if lags else None,
             "max_abs_move": max((abs(r["move"])
                                  for r in month["records"]), default=None),
+            "discrimination": discriminate(month["records"]),
+            "attacks": {line: fp.attack_line(month["records"], line)
+                        for line in fp.ATTACK_LINES},
         })
     records = [r for m in months for r in m["records"]]
     return {
@@ -146,6 +217,10 @@ def run_all():
                            for line in fp.LINES},
         "attacks": {line: fp.attack_line(records, line)
                     for line in fp.ATTACK_LINES},
+        "discrimination": discriminate(records),
+        # The interior, as bounds only: what its 4h bars still allow
+        # is the size of what two measured endpoints do not settle.
+        "interior_bounds_4h": fp.month_bounds(chosen["calm"][1:-1]),
         "clock_hours": sum(m["hours"] for m in months),
         "attested_hours": len(records),
     }
@@ -167,8 +242,10 @@ def main():
           f"(partial {chosen['partial']}), calm quartile "
           f"{len(chosen['calm'])} months "
           f"{chosen['calm'][0]['month']}..{chosen['calm'][-1]['month']} "
-          f"by rank; picked the calmest {chosen['picked']}, "
-          f"quartile edge {chosen['edge_owed']} still owed at minutes")
+          f"by rank; picked floor {chosen['floor']} and quartile "
+          f"edge {chosen['edge']}; interior "
+          f"{len(chosen['interior_owed'])} months still owed at "
+          f"minutes {chosen['interior_owed']}")
     for m in r["months"]:
         man, ev, cc = m["manifest"], m["evidence"], m["cross_check"]
         print(f"\n{m['month']} (rank {m['rank'] + 1} of "
@@ -205,6 +282,37 @@ def main():
                           for line, n in m["bounds_4h"]["possible"].items()))
         fp._line_table(f"  Lines at minutes, {m['month']}:",
                        m["line_classes"])
+        d = m["discrimination"]
+        print(f"  discrimination endpoint>5% vs lag>2% on "
+              f"{d['hours']} attested hours: both {d['both']}, "
+              f"endpoint only {d['endpoint_only']}, lag only "
+              f"{d['lag_only']}, neither {d['neither']}; material "
+              f"{d['material_hours']}, endpoint missed "
+              f"{d['endpoint_missed_material']}, lag missed "
+              f"{d['lag_missed_material']} (by construction); "
+              f"largest |move| {_pct(d['max_abs_move'])} = "
+              f"{d['closest']['endpoint>5%']:.3f} of its line, "
+              f"largest lag {_pct(d['max_lag'], 3)} = "
+              f"{d['closest']['lag>2%']:.3f} of its line")
+        for h in d["disagreements"]:
+            print(f"    disagreeing hour ending {_utc(h['end_s'])} "
+                  f"UTC: endpoint move {_pct(h['move'])}, lag "
+                  f"{_pct(h['lag'], 3)}, intra-hour range "
+                  f"{_pct(h['range'])}")
+        for name, a in m["attacks"].items():
+            best = a["best_feasible"]
+            detail = "none feasible" if best is None else (
+                f"best feasible {best['state']} {best['direction']} "
+                f"push {_pct(best['push'], 3)} ending "
+                f"{_utc(best['end_s'])}, prize "
+                f"{_pct(best['prize'], 3)}")
+            print(f"  attack {name}: natural "
+                  f"{a['natural_firings']}/{a['hours']}, always-fires "
+                  f"{a['always_fires']}, feasible induce "
+                  f"{a['feasible_induce']}, suppress "
+                  f"{a['feasible_suppress']}, prize >0.5% "
+                  f"{a['feasible_prize_over_0.5pct']}, >1% "
+                  f"{a['feasible_prize_over_1pct']}; {detail}")
     fp._line_table(f"\nCollected calm month(s) ({r['attested_hours']} attested "
                    f"of {r['clock_hours']} clock hours):",
                    r["combined_lines"])
@@ -222,8 +330,18 @@ def main():
               f"{a['feasible_suppress']}, feasible prize >0.5% "
               f"{a['feasible_prize_over_0.5pct']}, >1% "
               f"{a['feasible_prize_over_1pct']}; {detail}")
-    print("One selected month is one path, not a probability; no "
-          "constant was changed.")
+    d = r["discrimination"]
+    print(f"\nCombined discrimination: both {d['both']}, endpoint "
+          f"only {d['endpoint_only']}, lag only {d['lag_only']}, "
+          f"neither {d['neither']} of {d['hours']}")
+    b = r["interior_bounds_4h"]
+    print(f"Interior {len(b['months'])} months, 4h bounds only "
+          f"({b['clock_hours']} clock hours, unmeasured "
+          f"{b['unmeasured_hours']}): "
+          + ", ".join(f"{line} at most {n}"
+                      for line, n in b["possible"].items()))
+    print("Two selected months are two paths, not a probability and "
+          "not a quartile rate; no constant was changed.")
 
 
 if __name__ == "__main__":
