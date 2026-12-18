@@ -145,8 +145,34 @@ signatures and the initial refund (11,111,111 / 11,109,871 / 5,115 /
   the source must be the operator's own full node (omission of a
   known conflict is undetectable), difficulty adjustment is policy
   bits per height, not validated retargets, header times carry
-  consensus slack, and no engine/minter calls `require_live()` yet —
-  the gate exists, the wiring into minting does not.
+  consensus slack. (The mint wiring that residue named is the next
+  bullet.)
+- **Mint wiring and the signed birth certificate are done, funding
+  half** (2026-12-18, `mint_wiring.py`). `LiveMinter` re-observes the
+  evidence and calls `require_live()` itself at the mint instant --
+  no verdict, state string or cached live is an argument -- adds tip
+  freshness (two hours each way), floors under the tracker's policy,
+  no birth at or after maturity, everything about the vault derived
+  from the frozen plan, and one outpoint one birth read from the
+  ledger. Measured then: a ledger that had declared the engine's
+  birth-proof regime refused this minter's genuinely live
+  six-confirmation canonical vault outright, supply 0, because no
+  funding caller produced a certificate. A minter now pins a verifier
+  key at construction and, only after that live check passes whole,
+  signs the engine's certificate over exactly the resolved birth
+  (frozen outpoint, terms hash and notional, the vault UTXO's exact
+  22,228,615 satoshis canonical, 576 ceiling buffer cents passed
+  explicitly, re-derived depth, mint instant); no live or stale
+  evidence signs nothing, counted in tests, a ledger refusal hands
+  out no certificate, both regime mismatches and an unpinned key
+  refuse by name, and signed accounts must name the terms' pubkeys
+  (`pk:` or `xonly:`), never a caller-typed label. Residue, exact:
+  the bridge caller does not pin a key or sign yet, so an undeclared
+  ledger still takes an opaque string; rolls are not tracked here;
+  the certificate carries no ledger identity, so a copy refused by
+  this ledger's nullifier births on a second ledger that pinned the
+  same key (an engine-format seam, pinned by test); key custody is
+  this process, test keys only, no HSM or signing service.
 - Entry-price attestation (`verify_p0` / v3) and UTXO existence
   before broadcast are not done. The builder's regtest rehearsal
   ran (above) with its seams: no witness in the builder, guard

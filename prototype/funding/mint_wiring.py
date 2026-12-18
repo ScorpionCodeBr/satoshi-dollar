@@ -76,6 +76,67 @@ outpoint is consumed here, and the same evidence may be presented
 again once the ledger's objection is answered, because the tracker
 allows its current tip to be re-observed.
 
+The signed birth certificate (2026-12-18, the funding half of the
+engine's birth-proof regime).  Measured before it: a ledger that had
+declared the regime at genesis refused this minter's genuinely live
+six-confirmation canonical vault outright -- ``an opaque
+lock_proof_id births nothing``, supply 0 -- because no funding caller
+produced a certificate at all (no signing key in the constructor, no
+signing name in the module).  The gate was honest and, for this
+caller, a brick.  Now a minter constructed with ``verifier_secret``
+pins that key for its whole life (no rotation method, no per-mint key
+argument) and, only after its own live check above has passed whole --
+re-observed, ``require_live()``, verdict cross-checked, tip fresh --
+signs ``engine/birth_proof.py``'s certificate over exactly the
+resolved birth and books with it: kind ``mint``, the frozen plan's
+vault id, outpoint, terms hash and notional, the vault output's exact
+22,228,615 satoshis on the canonical vault (the total UTXO, the
+engine test's convention, never a per-side figure wearing the same
+name), the pinned rate and cycle, the engine's ceiling buffer cents
+(576 canonical, passed explicitly so the signed and booked amounts
+are one number and the ledger still refuses an underfunded one), the
+depth the tracker just re-derived, and ``verified_at`` the mint
+instant.  No live, no signature: every refusal above happens before
+anything is signed, a ledger refusal hands out no certificate to
+replay elsewhere, and a retry re-observes and re-signs at its own
+instant.  Fail-closed in both directions -- a signing minter refuses
+an undeclared ledger (it will not quietly book the opaque birth its
+key exists to prevent), a verifier the genesis declaration did not
+pin, and a declared depth the live evidence does not reach; an
+unsigned minter refuses a declared ledger by name instead of
+discovering it as a ledger error.  Signing also sharpens the account
+question the opaque path could leave to the caller: a certificate
+over caller-typed account strings would let whoever can call ``mint``
+have a live vault signed over to any name, so in signed mode both
+accounts must name the frozen terms' own pubkeys, in either
+convention already in the tree (the engine bridge's ``pk:`` +
+compressed hex, the bridge wiring's ``xonly:`` + x-coordinate);
+labels are refused.  What the certificate still does not carry,
+measured and pinned by test rather than hidden: a ledger identity.
+The regime stores no genesis id a certificate could bind, so a
+certificate copied after a successful birth is refused by this
+ledger's nullifier but accepted by a second ledger that pinned the
+same key -- cross-ledger replay is an engine-format seam (bind a
+genesis id at declaration), not something this caller can sign away.
+Freshness likewise remains this verifier's check, as the engine
+states: it has no chain clock, so an old certificate is stopped here
+by never being signed over stale evidence, and after booking by the
+nullifier, not by an engine expiry nobody built.  Key custody is a
+labelled prototype seam: the secret lives in this process, test keys
+only; no HSM or signing service exists.
+  The format likewise binds no
+mint fee, coverage or oracle set -- those are not in the frozen
+terms, so they stay the operator's and the bridge's consent checks,
+forwarded untouched, and a certificate must never be read as the
+verifier having priced them.  A failed live check leaves the
+tracker exactly where its evidence put it (a terminal abort is a
+fact, not a mint side effect to roll back); the regime, account and
+nullifier refusals all happen before the evidence is read, so they
+poison no tracker.  Mints through one minter are serialised, the
+ledger's atomicity being snapshot-and-restore rather than a lock;
+several minters over one ledger in several threads are the engine's
+seam.
+
 The exact seam, stated so nobody mistakes this for the whole road.
 The emulated production minter is ``prototype/bridge/engine_wiring.py``
 (``_birth``): it verifies a lock on the bridge's own emulated chain
@@ -91,19 +152,20 @@ forwards untouched) or demand this module's certificate bound to the
 record's outpoint and terms hash before it books.  Until then:
 
 * ``TokenLedger.activate_vault`` called directly still accepts an
-  opaque proof -- this module is the honest path, not a lock on the
-  engine's door.  Closing that door is an engine regime decision
-  (the stake-coverage shape: declared at genesis or not at all),
-  and the bridge records would have to carry the live certificate.
+  opaque proof on a ledger that never declared the birth-proof
+  regime.  The regime now exists (``engine/birth_proof.py``) and this
+  caller satisfies it (above); making it the only door still needs
+  the bridge caller to pin a key and sign after its own live check,
+  which is bridge-area work, not done here.
 * Rolls are not wired.  A successor lock spends its predecessor, so
   it is not a joint ``FundingPlan`` and this tracker does not track
   it; ``roll_vault`` still births a successor on an opaque proof in
   the raw engine and on the emulated chain in the bridge.
-* Account binding is the caller's.  Which rollup account a user or
-  hedge-provider pubkey owns is the bridge's ``account_for`` rule;
-  the certificate carries both pubkeys beside both accounts so that
-  binding can be checked where the rule lives, and this module
-  invents no second convention.
+* Account binding, opaque mode only, is the caller's.  Signed mode
+  refuses any account that does not name the terms' pubkey (above);
+  the opaque certificate still carries both pubkeys beside both
+  accounts so the bridge's ``account_for`` rule can be checked where
+  it lives, and this module invents no third convention.
 * The evidence source must be the operator's own full node, for the
   tracker's stated reason: omission of a known conflict is
   undetectable in any evidence format.  Freshness bounds how old a
@@ -116,10 +178,13 @@ no network code, no mainnet, no real funds, nothing deployed.
 from __future__ import annotations
 
 import sys
+import threading
 from dataclasses import dataclass
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
+sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "engine"))
+import birth_proof as bp  # noqa: E402
 import confirmation_tracking as ct  # noqa: E402
 import funding_v2 as fv  # noqa: E402
 
@@ -171,21 +236,123 @@ class LiveMinter:
     would be a minter that chose its own rules.
     """
 
-    def __init__(self, ledger, policy=None):
+    def __init__(self, ledger, policy=None, *, verifier_secret=None):
         for method in ("activate_vault", "vault_ids", "vault_record"):
             if not callable(getattr(ledger, method, None)):
                 raise MintRefused(
                     f"ledger has no {method}(); the minter books into "
                     "the engine's ledger, not into a lookalike")
         self._ledger = ledger
+        # One mint at a time through this minter: the ledger's
+        # atomicity is snapshot-and-restore, not a lock, so two
+        # threads racing the same outpoint here could both pass the
+        # nullifier scan before either books.  Several minters over
+        # one ledger in several threads remain the engine's seam.
+        self._lock = threading.Lock()
         self.policy = policy or MintPolicy()
         if not isinstance(self.policy, MintPolicy):
             raise MintRefused("policy must be a MintPolicy")
+        # The verifier key, pinned at construction or absent: there is
+        # no per-mint key argument and no rotation, so who this minter
+        # signs as is decided once, by whoever built it, exactly as
+        # the ledger pins whose signatures it takes at genesis.  The
+        # secret is validated by the engine's own key code and never
+        # logged, returned or put in a certificate.
+        self._verifier_secret = None
+        self.verifier_id = None
+        if verifier_secret is not None:
+            if not callable(getattr(ledger, "birth_proof_state", None)):
+                raise MintRefused(
+                    "a signing minter needs a ledger that can state "
+                    "its birth-proof regime; signing into a lookalike "
+                    "that cannot re-derive the certificate is theatre")
+            try:
+                self.verifier_id = bp.verifier_for_secret(verifier_secret)
+            except bp.BirthProofRefused as exc:
+                raise MintRefused(str(exc)) from exc
+            self._verifier_secret = bytes(verifier_secret)
+
+    # -- the birth-proof regime, checked before any evidence --------------
+    def _regime(self):
+        """The declared regime this mint must satisfy, or ``None``.
+
+        Read at the mint instant, not cached at construction: a
+        regime declared at genesis after this minter was built still
+        governs it.  Both mismatches refuse whole -- a signing minter
+        never downgrades to an opaque birth, and an unsigned one
+        never pretends a declared ledger might take a string.
+        """
+        state = getattr(self._ledger, "birth_proof_state", None)
+        regime = state() if callable(state) else {"required": False}
+        # The real ledger always states this shape; anything else is
+        # refused as a regime, never discovered as a KeyError halfway
+        # through a mint or, worse, read loosely -- a string of
+        # verifiers would make the pinned-key test a substring test,
+        # and a depth under the engine floor is a gate somebody
+        # lowered while building it.
+        if not isinstance(regime, dict) \
+                or not isinstance(regime.get("required"), bool):
+            raise MintRefused("the ledger's birth-proof state is not "
+                              "a regime; refused whole")
+        if regime["required"]:
+            verifiers = regime.get("verifiers")
+            depth = regime.get("min_confirmations")
+            if not isinstance(verifiers, (list, tuple)) or not verifiers \
+                    or not all(isinstance(v, str) for v in verifiers) \
+                    or not isinstance(depth, int) \
+                    or isinstance(depth, bool) \
+                    or depth < bp.MIN_CONFIRMATIONS_FLOOR:
+                raise MintRefused(
+                    "the declared birth-proof regime carries no pinned "
+                    "key list or a depth under the engine floor; "
+                    "refused whole")
+        if self._verifier_secret is None:
+            if regime["required"]:
+                raise MintRefused(
+                    "the ledger declared the birth-proof regime and "
+                    "this minter holds no verifier key; construct it "
+                    "with the genesis-pinned secret, or it births "
+                    "nothing here")
+            return None
+        if not regime["required"]:
+            raise MintRefused(
+                "this minter signs birth certificates and the ledger "
+                "never declared the regime; it will not quietly book "
+                "the opaque birth its key exists to prevent")
+        if self.verifier_id not in regime["verifiers"]:
+            raise MintRefused(
+                f"verifier {self.verifier_id} is not pinned in the "
+                "ledger's genesis declaration; a signature nobody "
+                "pinned proves the presenter")
+        return regime
+
+    @staticmethod
+    def _account_names_key(account, pubkey, what):
+        pubkey = bytes(pubkey)
+        if account not in ("pk:" + pubkey.hex(),
+                           "xonly:" + pubkey[1:].hex()):
+            raise MintRefused(
+                f"{what} {account!r} does not name the frozen terms' "
+                "pubkey ('pk:' + compressed hex or 'xonly:' + "
+                "x-coordinate, the two conventions in the tree); a "
+                "signed certificate over a caller-typed label would "
+                "sign a live vault over to any name")
 
     # -- the one birth path -------------------------------------------------
     def mint(self, tracker, chain, mempool=None, *, observed_at,
              user_account, hp_account, coverage=None, oracle_set_id=None,
              mint_fee_bps=None):
+        """One mint at a time (the lock's reason is in ``__init__``)."""
+        with self._lock:
+            return self._mint(
+                tracker, chain, mempool, observed_at=observed_at,
+                user_account=user_account, hp_account=hp_account,
+                coverage=coverage, oracle_set_id=oracle_set_id,
+                mint_fee_bps=mint_fee_bps)
+
+    def _mint(self, tracker, chain, mempool=None, *, observed_at,
+              user_account, hp_account, coverage=None, oracle_set_id=None,
+              mint_fee_bps=None):
         """Re-derive live from evidence, then book exactly that vault.
 
         ``coverage``, ``oracle_set_id`` and ``mint_fee_bps`` are the
@@ -207,6 +374,16 @@ class LiveMinter:
             raise MintRefused("observed_at must be an integer >= 1")
         plan, terms = tracker.plan, tracker.plan.terms
         outpoint = f"{plan.txid_hex}:{fv.VAULT_VOUT}"
+
+        # The regime and, in signed mode, the account binding, before
+        # the evidence is read: a mismatch here is not cured by a
+        # fresher chain, and nothing is observed on its behalf.
+        regime = self._regime()
+        if regime is not None:
+            self._account_names_key(user_account, terms.user_pubkey,
+                                    "user_account")
+            self._account_names_key(hp_account, terms.hp_pubkey,
+                                    "hp_account")
 
         # One outpoint, one birth -- asked of the ledger, before the
         # evidence is even read, so a spent nullifier cannot be
@@ -280,13 +457,72 @@ class LiveMinter:
                 "seconds in the future, past the consensus slack the "
                 "policy allows; a clock that far off mints nothing")
 
+        # Only now, live re-derived and fresh, may anything be
+        # signed.  Every field is the frozen plan's, the tracker's
+        # just-verified verdict's, or arithmetic the ledger re-checks;
+        # no caller field rides in.  The buffer cents are the engine's
+        # ceiling formula at the pinned rate and cycle, passed
+        # explicitly below so signed and booked are one number -- and
+        # if the two formulas ever drift apart the ledger refuses an
+        # underfunded buffer or a mismatched certificate, never books
+        # a quieter amount than was signed.
+        certificate = None
         extra = {} if mint_fee_bps is None else {"mint_fee_bps": mint_fee_bps}
-        booked = self._ledger.activate_vault(
-            terms.vault_id.hex(), user_account, hp_account,
-            terms.mint_cents, outpoint,
-            stability_bps_annual=fv.STABILITY_FEE_BPS_ANNUAL,
-            stability_cycle_days=fv.BUFFER_DAYS,
-            coverage=coverage, oracle_set_id=oracle_set_id, **extra)
+        if regime is not None:
+            if verdict["confirmations"] < regime["min_confirmations"]:
+                raise MintRefused(
+                    f"live at {verdict['confirmations']} confirmations, "
+                    f"under the {regime['min_confirmations']} the ledger "
+                    "declared at genesis; no certificate is signed "
+                    "under the declared depth")
+            buffer_cents = -(-terms.mint_cents
+                             * fv.STABILITY_FEE_BPS_ANNUAL
+                             * fv.BUFFER_DAYS // (10_000 * 365))
+            try:
+                certificate = bp.sign_birth_proof(
+                    self._verifier_secret, bp.build_birth_proof(
+                        kind="mint", vault_id=terms.vault_id.hex(),
+                        old_vault_id=None, user=user_account,
+                        hp_of_record=hp_account,
+                        mint_cents=terms.mint_cents, outpoint=outpoint,
+                        collateral_sats=terms.vault_sats,
+                        terms_hash=terms.terms_hash.hex(),
+                        stability_bps_annual=fv.STABILITY_FEE_BPS_ANNUAL,
+                        stability_cycle_days=fv.BUFFER_DAYS,
+                        stability_buffer_cents=buffer_cents,
+                        confirmations=verdict["confirmations"],
+                        verified_at=observed_at))
+            except bp.BirthProofRefused as exc:
+                raise MintRefused(str(exc)) from exc
+            extra.update(stability_buffer_cents=buffer_cents,
+                         lock_proof=certificate)
+        # A ledger refusal from here hands out no certificate -- and
+        # a local is not enough for that claim in Python: a raised
+        # exception's traceback carries this frame, certificate and
+        # all, so a caller who provoked a refusal (an impossible fee,
+        # say) could read the signed dict out of it and book or replay
+        # it elsewhere.  The certificate is dropped before the
+        # refusal is re-raised, same type and message, no chain; a
+        # retry re-observes and re-signs.
+        refusal = None
+        try:
+            booked = self._ledger.activate_vault(
+                terms.vault_id.hex(), user_account, hp_account,
+                terms.mint_cents, outpoint,
+                stability_bps_annual=fv.STABILITY_FEE_BPS_ANNUAL,
+                stability_cycle_days=fv.BUFFER_DAYS,
+                coverage=coverage, oracle_set_id=oracle_set_id, **extra)
+        except Exception as exc:
+            if certificate is None:
+                raise
+            # Type and message only, re-raised outside the handler:
+            # inside it, the new exception's context would still be
+            # the original, traceback and certificate included.
+            refusal = (type(exc), exc.args)
+            certificate = None
+            extra.pop("lock_proof", None)
+        if refusal is not None:
+            raise refusal[0](*refusal[1])
 
         booked = dict(booked)
         booked["live_funding"] = {
@@ -317,4 +553,11 @@ class LiveMinter:
             "hp_account": hp_account,
             "alarms": list(verdict.get("alarms", ())),
         }
+        if certificate is not None:
+            # Public material -- terms and a signature, never the
+            # secret -- so the birth can be audited against the
+            # ledger's own verified summary.  Replaying it here dies
+            # on the nullifier; the cross-ledger seam is the module
+            # docstring's, stated.
+            booked["birth_certificate"] = certificate
         return booked
