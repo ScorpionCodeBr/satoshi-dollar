@@ -39,6 +39,17 @@ UNITS, BOND_SATS, COLLATERAL = 166_714_680, 33_342_936, 22_228_615
 JUDGES = ["j1", "j2", "j3"]
 SECRETS = {j: bytes([31 + i]) * 32 for i, j in enumerate(JUDGES)}
 KEYS = {j: signed_intents.account_for_secret(SECRETS[j]) for j in JUDGES}
+# Claims (2026-12-18): the presenter is a key, not a name, and the
+# beneficiaries ride inside the terms every judge signs.  Shares
+# chosen so floor division leaves dust, not a tidy accident.
+PRESENTER_SECRET = bytes([71]) * 32
+PRESENTER = signed_intents.account_for_secret(PRESENTER_SECRET)
+BEN_NAMES = ["b1", "b2", "b3"]
+BEN_SECRETS = {b: bytes([81 + i]) * 32 for i, b in enumerate(BEN_NAMES)}
+BEN_KEYS = {b: signed_intents.account_for_secret(BEN_SECRETS[b])
+            for b in BEN_NAMES}
+SHARES = {"b1": 6_000, "b2": 2_500, "b3": 1_500}
+BENEFICIARIES = {BEN_KEYS[b]: SHARES[b] for b in BEN_NAMES}
 
 # The sentence, re-derived here: floor bounty, ceiling coverage.
 SEIZED = 2 * UNITS
@@ -156,9 +167,10 @@ class World:
     def authorized(self, vault_id):
         return self.spend(vault_id, "user-settlement", {"cet": 1})
 
-    def register(self, vault_id):
+    def register(self, vault_id, beneficiaries=None):
         terms = self.led.theft_registration_terms(
             vault_id, [chains.item_id(self.authorized(vault_id))],
+            BENEFICIARIES if beneficiaries is None else beneficiaries,
             self.l1_blocks)
         return self.led.register_theft_tribunal_vault(
             terms,
@@ -173,23 +185,26 @@ class World:
         return chains.item_id(raw)
 
     def seize(self, vault_id, raw, txid, judges=("j1", "j2"), seq=1,
-              signatures=None, l1=None, at=SEIZE_AT):
+              signatures=None, l1=None, at=SEIZE_AT, presenter=None):
         if self.ts < at:
             self.tribunal_add(ts=at)     # fresh tribunal tip
         sigs = signatures if signatures is not None else {
             j: vb.sign_theft_spend(SECRETS[j], raw.hex()) for j in judges}
         return self.led.seize_bonds_on_theft_proof(
             vault_id, txid, sigs, l1 or self.l1_blocks,
-            self.tribunal_blocks, "watchtower", at, BTC, BOND, at, seq)
+            self.tribunal_blocks, PRESENTER if presenter is None
+            else presenter, at, BTC, BOND, at, seq)
 
 
 class Registration(unittest.TestCase):
     def test_only_what_every_judge_signed_books(self):
         w = World()
         with self.assertRaisesRegex(TokenLedgerError, "empty"):
-            w.led.theft_registration_terms("v1", [], w.l1_blocks)
+            w.led.theft_registration_terms("v1", [], BENEFICIARIES,
+                                           w.l1_blocks)
         terms = w.led.theft_registration_terms(
-            "v1", [chains.item_id(w.authorized("v1"))], w.l1_blocks)
+            "v1", [chains.item_id(w.authorized("v1"))], BENEFICIARIES,
+            w.l1_blocks)
         self.assertEqual(terms["coverage_sats"], COVERAGE)
         self.assertEqual(terms["outpoint"], w.outpoints["v1"])
         sigs = {j: vb.sign_theft_registration(SECRETS[j], terms)
@@ -246,7 +261,7 @@ class Sentence(unittest.TestCase):
         self.assertEqual(sorted(state["charges"]), ["v2"])
         self.assertEqual(state["verified"]["reserve_units"], RESERVE)
         self.assertEqual(state["verified"]["bounty_owed_units"],
-                         {"watchtower": BOUNTY})
+                         {PRESENTER: BOUNTY})
         self.assertEqual(state["verified"]["compensation_pools_units"],
                          {"v1": COVERAGE_UNITS})
         self.assertEqual(sorted(state["verified"]["slashed_keys"]),
