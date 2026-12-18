@@ -168,7 +168,7 @@ signatures and the initial refund (11,111,111 / 11,109,871 / 5,115 /
   refuse by name, and signed accounts must name the terms' pubkeys
   (`pk:` or `xonly:`), never a caller-typed label. Residue, exact:
   the bridge caller does not pin a key or sign yet, so an undeclared
-  ledger still takes an opaque string; rolls are not tracked here;
+  ledger still takes an opaque string;
   key custody is this process, test keys only, no HSM or signing
   service. (Since: format v2 bound the genesis ledger identity and
   the resolved fee, and v3, 2026-12-18, the gate-derived coverage
@@ -176,6 +176,31 @@ signatures and the initial refund (11,111,111 / 11,109,871 / 5,115 /
   both from the ledger and signs them, exposure required to reach
   the frozen lock's satoshis; the price stays the operator's
   co-signed attestation, not a venue check.)
+- **Funding-side rolls are done, same guarantees as the mint**
+  (2026-12-18, `roll_tracking.py` plus `LiveMinter.roll`). Measured
+  before: a genuinely confirmed six-confirmation maturity roll
+  (22,228,615 sats into a 20,207,832-sat successor at 9,900,000)
+  was refused outright by a declared ledger, no funding caller
+  existing, while an undeclared ledger booked an `ACTIVE` successor
+  on an invented lock string with no chain at all. The frozen roll
+  is the guard's own `roll_shares`/`roll_transaction` imported,
+  never a second implementation -- short holder, past 8.0x, changed
+  notional or user, underfunding, dust change and an uncapped fee
+  refused at construction -- and the tracker mirrors the funding
+  one on the shared chain proof: exact bytes, depth derived from
+  headers, inside the six-hour window (an unconfirmed roll is the
+  funder's free option), successor unspent, a rival spend of the
+  predecessor or a revoked top-up a conflict, terminal at depth,
+  reorgs and replayed tips refused. Only then is a v4 certificate
+  signed over exactly the resolved successor, fee zero by
+  construction, coverage and verified bonds as the ledger derives
+  them beside the predecessor's charge; no live signs nothing,
+  counted, and a provoked refusal leaks no certificate. Residue,
+  exact: the attested price, whether the roll was due, the successor
+  bundle and guard signatures are the guard's check, not re-checked
+  here; the bridge caller still does not sign; no user rotation
+  (the engine has no such door); key custody unchanged; evidence
+  size unbounded, linear in what the operator's node hands over.
 - Entry-price attestation (`verify_p0` / v3) and UTXO existence
   before broadcast are not done. The builder's regtest rehearsal
   ran (above) with its seams: no witness in the builder, guard

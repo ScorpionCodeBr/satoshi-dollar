@@ -171,10 +171,28 @@ record's outpoint and terms hash before it books.  Until then:
   caller satisfies it (above); making it the only door still needs
   the bridge caller to pin a key and sign after its own live check,
   which is bridge-area work, not done here.
-* Rolls are not wired.  A successor lock spends its predecessor, so
-  it is not a joint ``FundingPlan`` and this tracker does not track
-  it; ``roll_vault`` still births a successor on an opaque proof in
-  the raw engine and on the emulated chain in the bridge.
+* Rolls are wired here (2026-12-18, ``LiveMinter.roll`` over
+  ``roll_tracking.py``'s frozen ``RollPlan`` and ``RollTracker``,
+  whose docstring carries the measured before): the guard's own
+  roll bytes re-derived live at the roll instant -- never a cached
+  verdict from the mint, the guard or an earlier poll -- tip fresh,
+  the predecessor read from the ledger and, under the regime,
+  required to be the vault its signed birth commits to, one
+  outpoint one birth, and a v4 certificate signed only then over
+  exactly the resolved successor, kind ``roll``, fee zero by
+  construction (there is no fee argument), coverage and verified
+  bonds as the ledger derives them beside the predecessor's
+  standing charge, a provoked ledger refusal leaking no
+  certificate.  What remains the guard's is stated in
+  ``roll_tracking.py``: the attested price and whether the roll was
+  due, the successor bundle and its CET bytes, entry attestations
+  and guard signatures are checked where the guard signs, not
+  re-checked here -- this caller proves the frozen transaction
+  confirmed and the successor stands, not that anyone was entitled
+  to sign it.  The bridge caller still births rolls on its own
+  emulated chain without this certificate, and a direct
+  ``roll_vault`` on an undeclared ledger still takes an opaque
+  string; key custody is the prototype seam above, unchanged.
 * Account binding, opaque mode only, is the caller's.  Signed mode
   refuses any account that does not name the terms' pubkey (above);
   the opaque certificate still carries both pubkeys beside both
@@ -201,6 +219,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "engine"))
 import birth_proof as bp  # noqa: E402
 import confirmation_tracking as ct  # noqa: E402
 import funding_v2 as fv  # noqa: E402
+import roll_tracking as rt  # noqa: E402
 from token_ledger import MINT_FEE_BPS as ENGINE_MINT_FEE_BPS  # noqa: E402
 
 __all__ = ["MintRefused", "MintPolicy", "LiveMinter"]
@@ -358,7 +377,147 @@ class LiveMinter:
                 "signed certificate over a caller-typed label would "
                 "sign a live vault over to any name")
 
-    # -- the one birth path -------------------------------------------------
+    # -- what a mint and a roll share, once --------------------------------
+    # A roll is a birth with a predecessor; the nullifier, the policy
+    # floors, tip freshness, the signature and the no-leak booking
+    # must not grow a second copy that can drift from the mint's.
+    def _refuse_used_outpoint(self, outpoint, what):
+        for vault_id in self._ledger.vault_ids():
+            if self._ledger.vault_record(vault_id)["lock_proof_id"] \
+                    == outpoint:
+                raise MintRefused(
+                    f"{what} outpoint {outpoint} already birthed vault "
+                    f"{vault_id!r}; one lock backs one supply, whatever "
+                    "the second vault is called")
+
+    def _check_tracker_policy(self, tracker):
+        if tracker.policy.required_confirmations \
+                < self.policy.min_confirmations \
+                or tracker.policy.confirm_within_seconds \
+                > self.policy.max_funding_window_seconds:
+            raise MintRefused(
+                f"tracker policy is weaker than the mint floor "
+                f"({tracker.policy.required_confirmations} confirmations, "
+                f"{tracker.policy.confirm_within_seconds}-second window, "
+                f"against {self.policy.min_confirmations} and "
+                f"{self.policy.max_funding_window_seconds}); a caller "
+                "who builds the gate does not get to lower it")
+
+    def _fresh_tip_time(self, chain, observed_at):
+        # From the tip header the tracker just verified (linkage,
+        # work, merkle): its time is bytes 68..72, read here rather
+        # than claimed in any summary.
+        if not chain.blocks:
+            raise MintRefused("live with no blocks is not a chain")
+        tip_time = int.from_bytes(bytes(chain.blocks[-1].header)[68:72],
+                                  "little")
+        if observed_at - tip_time > self.policy.max_tip_age_seconds:
+            raise MintRefused(
+                f"verified tip is {observed_at - tip_time} seconds old "
+                f"at the mint instant, past the "
+                f"{self.policy.max_tip_age_seconds}-second policy; real "
+                "headers from hours ago cannot see the reorg, spend or "
+                "refund that followed them")
+        if tip_time - observed_at > self.policy.max_tip_future_seconds:
+            raise MintRefused(
+                f"verified tip claims to be {tip_time - observed_at} "
+                "seconds in the future, past the consensus slack the "
+                "policy allows; a clock that far off mints nothing")
+        return tip_time
+
+    def _sign_birth(self, regime, verdict, *, kind, vault_id,
+                    old_vault_id, user, hp_of_record, mint_cents,
+                    outpoint, collateral_sats, terms_hash, fee_bps,
+                    observed_at, coverage, bond_evidence):
+        """The v4 certificate over exactly the resolved birth.
+
+        Only ever called after live was re-derived and fresh.  The
+        buffer cents are the engine's ceiling formula at the pinned
+        rate and cycle, returned beside the certificate so signed and
+        booked are one number -- and if the two formulas ever drift
+        apart the ledger refuses an underfunded buffer or a
+        mismatched certificate, never books a quieter amount than was
+        signed.  The commitments are read from the ledger, never typed
+        here: the issuing oracle set and epoch, the coverage record
+        its gate derives, and -- under the verified regime, from the
+        tribunal evidence forwarded untouched -- the derived bond
+        set.  A verified ledger offered no evidence refuses the
+        preview, so nothing is signed against remembered bonds.
+        """
+        if verdict["confirmations"] < regime["min_confirmations"]:
+            raise MintRefused(
+                f"live at {verdict['confirmations']} confirmations, "
+                f"under the {regime['min_confirmations']} the ledger "
+                "declared at genesis; no certificate is signed "
+                "under the declared depth")
+        issuance = getattr(self._ledger, "issuance_state", None)
+        preview = getattr(self._ledger, "birth_commitments", None)
+        if not callable(issuance) or not callable(preview):
+            raise MintRefused(
+                "the ledger declared the birth-proof regime but "
+                "exposes no issuance state or coverage derivation; "
+                "signing into a lookalike proves the lookalike")
+        state = issuance()
+        if not isinstance(state, dict) \
+                or "oracle_set_id" not in state \
+                or "oracle_epoch" not in state:
+            raise MintRefused("the ledger's issuance state is not "
+                              "the engine's shape; refused whole")
+        buffer_cents = -(-mint_cents * fv.STABILITY_FEE_BPS_ANNUAL
+                         * fv.BUFFER_DAYS // (10_000 * 365))
+        commitments = preview(vault_id, mint_cents, buffer_cents,
+                              fv.BUFFER_DAYS, coverage, bond_evidence)
+        if not isinstance(commitments, dict) or set(commitments) != {
+                "coverage", "verified_bonds"}:
+            raise MintRefused("the ledger's birth commitments are "
+                              "not the engine's shape; refused whole")
+        try:
+            certificate = bp.sign_birth_proof(
+                self._verifier_secret, bp.build_birth_proof(
+                    ledger_id=regime["ledger_id"], mint_fee_bps=fee_bps,
+                    kind=kind, vault_id=vault_id,
+                    old_vault_id=old_vault_id, user=user,
+                    hp_of_record=hp_of_record, mint_cents=mint_cents,
+                    outpoint=outpoint, collateral_sats=collateral_sats,
+                    terms_hash=terms_hash,
+                    stability_bps_annual=fv.STABILITY_FEE_BPS_ANNUAL,
+                    stability_cycle_days=fv.BUFFER_DAYS,
+                    stability_buffer_cents=buffer_cents,
+                    confirmations=verdict["confirmations"],
+                    verified_at=observed_at,
+                    oracle_set_id=state["oracle_set_id"],
+                    oracle_epoch=state["oracle_epoch"],
+                    coverage=commitments["coverage"],
+                    verified_bonds=commitments["verified_bonds"]))
+        except bp.BirthProofRefused as exc:
+            raise MintRefused(str(exc)) from exc
+        return certificate, buffer_cents
+
+    @staticmethod
+    def _attempt_booking(call, extra):
+        """Book, or hand back a refusal carrying no certificate.
+
+        A ledger refusal hands out no certificate -- and a local is
+        not enough for that claim in Python: a raised exception's
+        traceback carries every frame it passes, certificate and all,
+        so a caller who provoked a refusal (an oracle set nobody
+        declared, say) could read the signed dict out of it and book
+        or replay it elsewhere.  So the signed path returns type and
+        message only, the certificate already dropped from ``extra``,
+        and the caller clears its own local before re-raising outside
+        any handler; a retry re-observes and re-signs.  The opaque
+        path signed nothing and its refusal propagates whole.
+        """
+        try:
+            return call(), None
+        except Exception as exc:
+            if "lock_proof" not in extra:
+                raise
+            refusal = (type(exc), exc.args)
+            extra.pop("lock_proof", None)
+            return None, refusal
+
+    # -- the mint path ------------------------------------------------------
     def mint(self, tracker, chain, mempool=None, *, observed_at,
              user_account, hp_account, coverage=None, oracle_set_id=None,
              mint_fee_bps=None, bond_evidence=None):
@@ -408,25 +567,8 @@ class LiveMinter:
         # One outpoint, one birth -- asked of the ledger, before the
         # evidence is even read, so a spent nullifier cannot be
         # re-argued with a fresher chain.
-        for vault_id in self._ledger.vault_ids():
-            if self._ledger.vault_record(vault_id)["lock_proof_id"] \
-                    == outpoint:
-                raise MintRefused(
-                    f"funding outpoint {outpoint} already birthed vault "
-                    f"{vault_id!r}; one lock backs one supply, whatever "
-                    "the second vault is called")
-
-        if tracker.policy.required_confirmations \
-                < self.policy.min_confirmations \
-                or tracker.policy.confirm_within_seconds \
-                > self.policy.max_funding_window_seconds:
-            raise MintRefused(
-                f"tracker policy is weaker than the mint floor "
-                f"({tracker.policy.required_confirmations} confirmations, "
-                f"{tracker.policy.confirm_within_seconds}-second window, "
-                f"against {self.policy.min_confirmations} and "
-                f"{self.policy.max_funding_window_seconds}); a caller "
-                "who builds the gate does not get to lower it")
+        self._refuse_used_outpoint(outpoint, "funding")
+        self._check_tracker_policy(tracker)
 
         if observed_at >= terms.maturity:
             raise MintRefused(
@@ -457,130 +599,38 @@ class LiveMinter:
                 "its exact vault output and the required depth; "
                 "refused whole")
 
-        # Freshness, from the tip header the tracker just verified
-        # (linkage, work, merkle): its time is bytes 68..72, read
-        # here rather than claimed in any summary.
-        if not chain.blocks:
-            raise MintRefused("live with no blocks is not a chain")
-        tip_time = int.from_bytes(bytes(chain.blocks[-1].header)[68:72],
-                                  "little")
-        if observed_at - tip_time > self.policy.max_tip_age_seconds:
-            raise MintRefused(
-                f"verified tip is {observed_at - tip_time} seconds old "
-                f"at the mint instant, past the "
-                f"{self.policy.max_tip_age_seconds}-second policy; real "
-                "headers from hours ago cannot see the reorg, spend or "
-                "refund that followed them")
-        if tip_time - observed_at > self.policy.max_tip_future_seconds:
-            raise MintRefused(
-                f"verified tip claims to be {tip_time - observed_at} "
-                "seconds in the future, past the consensus slack the "
-                "policy allows; a clock that far off mints nothing")
+        tip_time = self._fresh_tip_time(chain, observed_at)
 
         # Only now, live re-derived and fresh, may anything be
         # signed.  Every field is the frozen plan's, the tracker's
         # just-verified verdict's, or arithmetic the ledger re-checks;
-        # no caller field rides in.  The buffer cents are the engine's
-        # ceiling formula at the pinned rate and cycle, passed
-        # explicitly below so signed and booked are one number -- and
-        # if the two formulas ever drift apart the ledger refuses an
-        # underfunded buffer or a mismatched certificate, never books
-        # a quieter amount than was signed.
+        # no caller field rides in.
         certificate = None
         extra = {} if mint_fee_bps is None else {"mint_fee_bps": mint_fee_bps}
         if bond_evidence is not None:
             extra["bond_evidence"] = bond_evidence
         if regime is not None:
-            if verdict["confirmations"] < regime["min_confirmations"]:
-                raise MintRefused(
-                    f"live at {verdict['confirmations']} confirmations, "
-                    f"under the {regime['min_confirmations']} the ledger "
-                    "declared at genesis; no certificate is signed "
-                    "under the declared depth")
             fee_bps = ENGINE_MINT_FEE_BPS if mint_fee_bps is None \
                 else mint_fee_bps
-            # V4 commitments, read from the ledger, never typed here:
-            # the issuing oracle set and epoch, the coverage record
-            # its gate derives, and -- under the verified regime,
-            # from the tribunal evidence forwarded untouched -- the
-            # derived bond set.  A verified ledger offered no
-            # evidence refuses the preview, so nothing is signed
-            # against remembered bonds.  A lookalike without either
-            # surface signs nothing.
-            issuance = getattr(self._ledger, "issuance_state", None)
-            preview = getattr(self._ledger, "birth_commitments", None)
-            if not callable(issuance) or not callable(preview):
-                raise MintRefused(
-                    "the ledger declared the birth-proof regime but "
-                    "exposes no issuance state or coverage derivation; "
-                    "signing into a lookalike proves the lookalike")
-            state = issuance()
-            if not isinstance(state, dict) \
-                    or "oracle_set_id" not in state \
-                    or "oracle_epoch" not in state:
-                raise MintRefused("the ledger's issuance state is not "
-                                  "the engine's shape; refused whole")
-            buffer_cents = -(-terms.mint_cents
-                             * fv.STABILITY_FEE_BPS_ANNUAL
-                             * fv.BUFFER_DAYS // (10_000 * 365))
-            commitments = preview(terms.vault_id.hex(), terms.mint_cents,
-                                  buffer_cents, fv.BUFFER_DAYS, coverage,
-                                  bond_evidence)
-            if not isinstance(commitments, dict) or set(commitments) != {
-                    "coverage", "verified_bonds"}:
-                raise MintRefused("the ledger's birth commitments are "
-                                  "not the engine's shape; refused whole")
-            try:
-                certificate = bp.sign_birth_proof(
-                    self._verifier_secret, bp.build_birth_proof(
-                        ledger_id=regime["ledger_id"],
-                        mint_fee_bps=fee_bps,
-                        kind="mint", vault_id=terms.vault_id.hex(),
-                        old_vault_id=None, user=user_account,
-                        hp_of_record=hp_account,
-                        mint_cents=terms.mint_cents, outpoint=outpoint,
-                        collateral_sats=terms.vault_sats,
-                        terms_hash=terms.terms_hash.hex(),
-                        stability_bps_annual=fv.STABILITY_FEE_BPS_ANNUAL,
-                        stability_cycle_days=fv.BUFFER_DAYS,
-                        stability_buffer_cents=buffer_cents,
-                        confirmations=verdict["confirmations"],
-                        verified_at=observed_at,
-                        oracle_set_id=state["oracle_set_id"],
-                        oracle_epoch=state["oracle_epoch"],
-                        coverage=commitments["coverage"],
-                        verified_bonds=commitments["verified_bonds"]))
-            except bp.BirthProofRefused as exc:
-                raise MintRefused(str(exc)) from exc
+            certificate, buffer_cents = self._sign_birth(
+                regime, verdict, kind="mint",
+                vault_id=terms.vault_id.hex(), old_vault_id=None,
+                user=user_account, hp_of_record=hp_account,
+                mint_cents=terms.mint_cents, outpoint=outpoint,
+                collateral_sats=terms.vault_sats,
+                terms_hash=terms.terms_hash.hex(), fee_bps=fee_bps,
+                observed_at=observed_at, coverage=coverage,
+                bond_evidence=bond_evidence)
             extra.update(stability_buffer_cents=buffer_cents,
-                         mint_fee_bps=fee_bps,
-                         lock_proof=certificate)
-        # A ledger refusal from here hands out no certificate -- and
-        # a local is not enough for that claim in Python: a raised
-        # exception's traceback carries this frame, certificate and
-        # all, so a caller who provoked a refusal (an impossible fee,
-        # say) could read the signed dict out of it and book or replay
-        # it elsewhere.  The certificate is dropped before the
-        # refusal is re-raised, same type and message, no chain; a
-        # retry re-observes and re-signs.
-        refusal = None
-        try:
-            booked = self._ledger.activate_vault(
-                terms.vault_id.hex(), user_account, hp_account,
-                terms.mint_cents, outpoint,
-                stability_bps_annual=fv.STABILITY_FEE_BPS_ANNUAL,
-                stability_cycle_days=fv.BUFFER_DAYS,
-                coverage=coverage, oracle_set_id=oracle_set_id, **extra)
-        except Exception as exc:
-            if certificate is None:
-                raise
-            # Type and message only, re-raised outside the handler:
-            # inside it, the new exception's context would still be
-            # the original, traceback and certificate included.
-            refusal = (type(exc), exc.args)
-            certificate = None
-            extra.pop("lock_proof", None)
+                         mint_fee_bps=fee_bps, lock_proof=certificate)
+        booked, refusal = self._attempt_booking(lambda: self._ledger.activate_vault(
+            terms.vault_id.hex(), user_account, hp_account,
+            terms.mint_cents, outpoint,
+            stability_bps_annual=fv.STABILITY_FEE_BPS_ANNUAL,
+            stability_cycle_days=fv.BUFFER_DAYS,
+            coverage=coverage, oracle_set_id=oracle_set_id, **extra), extra)
         if refusal is not None:
+            certificate = None
             raise refusal[0](*refusal[1])
 
         booked = dict(booked)
@@ -619,5 +669,185 @@ class LiveMinter:
             # on the nullifier, and on another ledger by the genesis
             # identity inside it; what remains is the module
             # docstring's, stated.
+            booked["birth_certificate"] = certificate
+        return booked
+
+    # -- the roll path --------------------------------------------------------
+    def roll(self, tracker, chain, mempool=None, *, observed_at,
+             hp_account=None, coverage=None, oracle_set_id=None,
+             bond_evidence=None):
+        """One roll at a time, under the mint's lock and rules."""
+        with self._lock:
+            return self._roll(
+                tracker, chain, mempool, observed_at=observed_at,
+                hp_account=hp_account, coverage=coverage,
+                oracle_set_id=oracle_set_id, bond_evidence=bond_evidence)
+
+    def _roll(self, tracker, chain, mempool=None, *, observed_at,
+              hp_account=None, coverage=None, oracle_set_id=None,
+              bond_evidence=None):
+        """Re-derive the successor live, then book exactly that roll.
+
+        There is no fee argument, because a roll charges no mint fee
+        and the certificate signs zero; no user, notional, price or
+        outpoint argument either -- the predecessor is read from the
+        ledger, the price is the successor terms' own ``p0_cents``,
+        and the frozen ``RollPlan`` (``roll_tracking.py``) decided
+        every satoshi.  ``hp_account`` names the successor hedge
+        provider only where it changes; ``coverage``,
+        ``oracle_set_id`` and ``bond_evidence`` are forwarded as the
+        mint forwards them.  Returns the ledger's roll record plus
+        ``live_roll``, what was verified at the roll instant.
+        """
+        if not isinstance(tracker, rt.RollTracker):
+            raise MintRefused(
+                "tracker must be a roll_tracking.RollTracker; a funding "
+                "tracker, a verdict dictionary or a confirmation count "
+                "is a claim about another transaction, and claims do "
+                "not roll")
+        if not isinstance(observed_at, int) \
+                or isinstance(observed_at, bool) or observed_at < 1:
+            raise MintRefused("observed_at must be an integer >= 1")
+        if not callable(getattr(self._ledger, "roll_vault", None)):
+            raise MintRefused("ledger has no roll_vault(); the minter "
+                              "books into the engine's ledger, not into "
+                              "a lookalike")
+        plan, old, new = tracker.plan, tracker.plan.old_terms, \
+            tracker.plan.new_terms
+        old_id, new_id = old.vault_id.hex(), new.vault_id.hex()
+        old_outpoint = f"{plan.old_txid_hex}:{plan.old_vout}"
+        outpoint = f"{plan.txid_hex}:{fv.VAULT_VOUT}"
+
+        # The regime, the predecessor and the accounts, before the
+        # evidence is read: none of these is cured by a fresher chain,
+        # and a refusal here poisons no tracker.
+        regime = self._regime()
+        if old_id not in self._ledger.vault_ids():
+            raise MintRefused(
+                f"no vault {old_id!r} in this ledger; a roll spends a "
+                "predecessor the books hold, never one a caller describes")
+        record = self._ledger.vault_record(old_id)
+        if record.get("lock_proof_id") != old_outpoint:
+            raise MintRefused(
+                f"the frozen roll spends {old_outpoint}, the ledger's "
+                f"vault is locked at {record.get('lock_proof_id')!r}; a "
+                "successor of some other lock, or of an opaque string "
+                "no chain can spend, is not this vault's roll")
+        if record.get("mint_cents") != old.mint_cents \
+                or record.get("state") != "ACTIVE":
+            raise MintRefused(
+                f"predecessor is {record.get('state')!r} at "
+                f"{record.get('mint_cents')!r} cents, the frozen terms "
+                f"say ACTIVE at {old.mint_cents}; refused whole")
+        proof = record.get("birth_proof")
+        if regime is not None and not isinstance(proof, dict):
+            raise MintRefused(
+                "the ledger declared the birth-proof regime and the "
+                "predecessor carries no verified birth; signing a "
+                "successor onto an unproved lock proves the presenter")
+        if isinstance(proof, dict) and (
+                proof.get("terms_hash") != old.terms_hash.hex()
+                or proof.get("collateral_sats") != old.vault_sats
+                or proof.get("outpoint") != old_outpoint):
+            raise MintRefused(
+                "the old terms are not the terms the predecessor's "
+                "signed birth commits to (terms hash, lock satoshis, "
+                "outpoint); shares re-derived from other terms would "
+                "split a vault that was never funded")
+        if new_id in self._ledger.vault_ids():
+            raise MintRefused(
+                f"vault {new_id!r} already exists; vault ids are "
+                "single-use, successor included")
+        hp = record["hp_of_record"] if hp_account is None else hp_account
+        if regime is not None:
+            self._account_names_key(record["user"], new.user_pubkey,
+                                    "the predecessor's user")
+            self._account_names_key(hp, new.hp_pubkey, "hp_account")
+
+        self._refuse_used_outpoint(outpoint, "successor")
+        self._check_tracker_policy(tracker)
+        if observed_at >= new.maturity:
+            raise MintRefused(
+                f"observed_at {observed_at} is at or after the "
+                f"successor's maturity {new.maturity}; a successor "
+                "whose seven days are over is a settlement or a refund, "
+                "not backing to book")
+
+        # The gate, at the roll instant, on evidence re-derived here:
+        # no cached live from the mint, the guard or an earlier poll
+        # survives a reorg, a rival spend of the predecessor, a
+        # revoked top-up or a successor already leaving.
+        try:
+            tracker.observe(chain, mempool, observed_at=observed_at)
+            verdict = tracker.require_live()
+        except ct.TrackingError as exc:
+            raise MintRefused(str(exc)) from exc
+        if verdict.get("state") != ct.LIVE \
+                or verdict.get("txid") != plan.txid_hex \
+                or verdict.get("vault_sats") != new.vault_sats \
+                or verdict.get("old_outpoint") != old_outpoint \
+                or verdict.get("confirmations", 0) \
+                < tracker.policy.required_confirmations:
+            raise MintRefused(
+                "live verdict does not name this frozen roll, the lock "
+                "it spends, its exact successor and the required depth; "
+                "refused whole")
+        tip_time = self._fresh_tip_time(chain, observed_at)
+
+        # Only now may anything be signed: kind ``roll``, the
+        # predecessor by name, fee zero, the successor's whole lock
+        # and terms hash, coverage and bonds as the ledger derives
+        # them beside the predecessor's standing charge.
+        certificate = None
+        extra = {}
+        if bond_evidence is not None:
+            extra["bond_evidence"] = bond_evidence
+        if regime is not None:
+            certificate, buffer_cents = self._sign_birth(
+                regime, verdict, kind="roll", vault_id=new_id,
+                old_vault_id=old_id, user=record["user"], hp_of_record=hp,
+                mint_cents=new.mint_cents, outpoint=outpoint,
+                collateral_sats=new.vault_sats,
+                terms_hash=new.terms_hash.hex(), fee_bps=0,
+                observed_at=observed_at, coverage=coverage,
+                bond_evidence=bond_evidence)
+            extra.update(stability_buffer_cents=buffer_cents,
+                         lock_proof=certificate)
+        booked, refusal = self._attempt_booking(lambda: self._ledger.roll_vault(
+            old_id, new_id, outpoint, new_hp_of_record=hp,
+            stability_bps_annual=fv.STABILITY_FEE_BPS_ANNUAL,
+            stability_cycle_days=fv.BUFFER_DAYS,
+            coverage=coverage, oracle_set_id=oracle_set_id, **extra), extra)
+        if refusal is not None:
+            certificate = None
+            raise refusal[0](*refusal[1])
+
+        booked = dict(booked)
+        booked["live_roll"] = {
+            "label": "labelled emulation; operator-node evidence, "
+                     "no mainnet, no real funds",
+            "outpoint": outpoint, "old_outpoint": old_outpoint,
+            "txid": plan.txid_hex, "old_vault_id": old_id,
+            "new_vault_id": new_id,
+            "old_terms_hash": old.terms_hash.hex(),
+            "terms_hash": new.terms_hash.hex(),
+            "mint_cents": new.mint_cents, "roll_price_cents": new.p0_cents,
+            "old_vault_sats": old.vault_sats,
+            "vault_sats": new.vault_sats, "amounts": plan.amounts,
+            "confirmations": verdict["confirmations"],
+            "required_confirmations": verdict["required_confirmations"],
+            "block_height": verdict["block_height"],
+            "block_hash": verdict["block_hash"],
+            "block_time": verdict["block_time"],
+            "tip_height": verdict["tip_height"],
+            "tip_hash": verdict["tip_hash"], "tip_time": tip_time,
+            "roll_deadline": verdict["deadline"],
+            "maturity": new.maturity, "observed_at": observed_at,
+            "user_pubkey": bytes(new.user_pubkey).hex(),
+            "hp_pubkey": bytes(new.hp_pubkey).hex(),
+            "user_account": record["user"], "hp_account": hp,
+            "alarms": list(verdict.get("alarms", ())),
+        }
+        if certificate is not None:
             booked["birth_certificate"] = certificate
         return booked

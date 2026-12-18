@@ -103,7 +103,8 @@ import funding_v2 as fv  # noqa: E402
 __all__ = ["TrackingError", "TrackingPolicy", "Checkpoint",
            "BlockEvidence", "ChainEvidence", "MempoolEvidence",
            "FundingTracker", "strip_witness", "txid_of",
-           "merkle_root", "target_of_bits", "REGTEST_BITS"]
+           "merkle_root", "target_of_bits", "REGTEST_BITS",
+           "verify_chain_evidence"]
 
 REGTEST_BITS = 0x207FFFFF
 
@@ -331,6 +332,60 @@ class MempoolEvidence:
     raw_txs: tuple = ()      # raw bytes, parsed here, never summarised
 
 
+def verify_chain_evidence(checkpoint, policy, chain):
+    """Headers, work, merkle commitments; heights derived, not claimed.
+
+    The one chain proof, shared: the funding tracker and the roll
+    tracker (``roll_tracking.py``) must not each grow a verifier
+    that can drift from the other.
+    """
+    blocks, prev = [], checkpoint.hash_hex
+    seen_txids = {}
+    for offset, block in enumerate(chain.blocks):
+        height = checkpoint.height + 1 + offset
+        header = bytes(block.header)
+        if len(header) != 80:
+            raise TrackingError(f"height {height}: header is "
+                                f"{len(header)} bytes, not 80")
+        if header[4:36][::-1].hex() != prev:
+            raise TrackingError(
+                f"height {height}: header does not extend "
+                f"{'the pinned checkpoint' if offset == 0 else 'its predecessor'}; "
+                "a chain from somewhere else proves nothing here")
+        bits = int.from_bytes(header[72:76], "little")
+        if bits != policy.bits_at(height):
+            raise TrackingError(
+                f"height {height}: bits {bits:#010x} are not the "
+                f"policy bits {policy.bits_at(height):#010x}; "
+                "difficulty a header claims for itself is not work")
+        digest = _dsha(header)
+        if int.from_bytes(digest, "little") > target_of_bits(bits):
+            raise TrackingError(f"height {height}: header does not "
+                                "meet its own proof-of-work target")
+        txids = tuple(str(t).lower() for t in block.txids)
+        if any(len(t) != 64 or any(c not in "0123456789abcdef" for c in t)
+               for t in txids):
+            raise TrackingError(f"height {height}: malformed txid")
+        if len(set(txids)) != len(txids):
+            raise TrackingError(f"height {height}: a txid listed twice "
+                                "in one block (the merkle ambiguity "
+                                "is refused, not resolved)")
+        for t in txids:
+            if t in seen_txids:
+                raise TrackingError(f"txid {t[:16]}.. in two blocks, "
+                                    f"{seen_txids[t]} and {height}")
+            seen_txids[t] = height
+        if merkle_root(txids) != header[36:68]:
+            raise TrackingError(
+                f"height {height}: txid list does not recompute the "
+                "header's merkle root; inclusion is forged or the "
+                "list is not the block's")
+        prev = digest[::-1].hex()
+        blocks.append({"height": height, "hash": prev,
+                       "time": int.from_bytes(header[68:72], "little"),
+                       "txids": txids})
+    return blocks
+
 # ------------------------------------------------------------- tracker
 @dataclass
 class FundingTracker:
@@ -414,53 +469,8 @@ class FundingTracker:
 
     # ---------------------------------------------------- chain proof
     def _verify_chain(self, chain):
-        """Headers, work, merkle commitments; heights derived, not claimed."""
-        blocks, prev = [], self.checkpoint.hash_hex
-        seen_txids = {}
-        for offset, block in enumerate(chain.blocks):
-            height = self.checkpoint.height + 1 + offset
-            header = bytes(block.header)
-            if len(header) != 80:
-                raise TrackingError(f"height {height}: header is "
-                                    f"{len(header)} bytes, not 80")
-            if header[4:36][::-1].hex() != prev:
-                raise TrackingError(
-                    f"height {height}: header does not extend "
-                    f"{'the pinned checkpoint' if offset == 0 else 'its predecessor'}; "
-                    "a chain from somewhere else proves nothing here")
-            bits = int.from_bytes(header[72:76], "little")
-            if bits != self.policy.bits_at(height):
-                raise TrackingError(
-                    f"height {height}: bits {bits:#010x} are not the "
-                    f"policy bits {self.policy.bits_at(height):#010x}; "
-                    "difficulty a header claims for itself is not work")
-            digest = _dsha(header)
-            if int.from_bytes(digest, "little") > target_of_bits(bits):
-                raise TrackingError(f"height {height}: header does not "
-                                    "meet its own proof-of-work target")
-            txids = tuple(str(t).lower() for t in block.txids)
-            if any(len(t) != 64 or any(c not in "0123456789abcdef" for c in t)
-                   for t in txids):
-                raise TrackingError(f"height {height}: malformed txid")
-            if len(set(txids)) != len(txids):
-                raise TrackingError(f"height {height}: a txid listed twice "
-                                    "in one block (the merkle ambiguity "
-                                    "is refused, not resolved)")
-            for t in txids:
-                if t in seen_txids:
-                    raise TrackingError(f"txid {t[:16]}.. in two blocks, "
-                                        f"{seen_txids[t]} and {height}")
-                seen_txids[t] = height
-            if merkle_root(txids) != header[36:68]:
-                raise TrackingError(
-                    f"height {height}: txid list does not recompute the "
-                    "header's merkle root; inclusion is forged or the "
-                    "list is not the block's")
-            prev = digest[::-1].hex()
-            blocks.append({"height": height, "hash": prev,
-                           "time": int.from_bytes(header[68:72], "little"),
-                           "txids": txids})
-        return blocks
+        return verify_chain_evidence(self.checkpoint, self.policy,
+                                     chain)
 
     def _classify(self, raw):
         """One raw transaction against the frozen facts."""
