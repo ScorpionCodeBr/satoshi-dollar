@@ -155,6 +155,33 @@ not restated counts.
 
 One list, so nobody has to reconstruct it from four fronts:
 
+**Update 2026-12-18 (second parallel round; the items below keep their
+history, this paragraph is the current residue map).** Buffered funding
+is now gated by the party (U+HP) signature set and the signed initial
+refund (envelope field and digest, fail-closed whole-set hook, guard
+keys committed, vault leaf re-derived, refund bytes re-derived with all
+nine setup signatures, nonce reuse refused; the unbuffered form remains
+txid-only and is labelled not verified). Buffered escrow observation
+and both-leg distribution exist in labelled emulation, with BULL2 burn
+evidence defined and single-use nullifiers across vaults and legs (the
+signed-observer seam, keeper/oracle fee scripts and change chaining
+remain). Live-vault redeem is wired in the emulated bridge: strict FIFO
+compelled settlement only for the shortfall, the split re-derived from
+terms and tags for compelled vaults -- voluntary recovery escrow stays
+bounded on purpose, so exactness is not claimed for every escrowed coin
+-- with the forced-exit reserve untouched; real L1 compulsion, roster
+rotation and threshold custody remain open, and no rollup is chosen.
+March 2020 hourly TWAP was measured on real one-minute closes from
+three sources (source C proved unavailable for 2020, never four): 715
+of 744 hours attested, the crash hours refused with ten hours of
+blindness, the floor never attested yet five legs at or below 0.5x in
+minute medians before they could exit -- saved by the rebound, not the
+design. New named flaws not yet fixed: the oracle bootstrap stamps a
+candle close with its open time, and the engine/unbuffered redemption
+fee can be avoided in 999-cent pieces. No item 1-8 is closed without
+qualification; 9-11 remain honest external limits.
+
+
 1. **Stability buffer and HP-leg escrow: transaction half built and
    regtest-proved (2026-12-17); wiring remains.** Rust
    `satd-vault/src/buffered.rs`: 2C + buffer in one joint UTXO, five
