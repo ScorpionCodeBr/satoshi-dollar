@@ -1706,6 +1706,163 @@ author's open decisions are unchanged: rollup/L2 and wrapped-BTC
 direction, and who decides a roster successor plus any recovery rule
 below five signing keys. Nothing deployed, no real funds, no mainnet.
 
+**Update 2026-12-18 (twenty-second parallel round).** The buffer
+satoshis decide, parallel venue fetch with slot deadlines derived
+from the slot, a signed external guard head with a store file
+ceiling, and TWAP decision time stacked on execution lag; no queue
+item closes here, items 1, 3, 5, 7 and 8 keep smaller named
+remainders. (1) The buffer satoshis decide, not the sign of the loss
+(`prototype/bridge/BUFFER_SATS_DECISION.md`, bridge and engine):
+measured before on the canonical vault (mint 100,000 cents, a
+580-satoshi buffer sized at 58 entry cents), the mismatch the
+quantization decision named was one of four -- a 100-cent
+quantization loss released all 58 entry cents to the holder while
+the presigned CET had paid 464 satoshis to the hedge provider and
+116 to the fund; no loss counted the buffer fee twice, once to the
+wrong people (BULL2 holders paid the combined output and the books
+added 47 claimable hedge-provider cents and 11 fund cents on top);
+the floor step spent all 58 entry cents though only 368 buffer
+satoshis were paid; and one cent below the floor invented
+hedge-provider and fund claims on coins the holder holds. No
+threshold on the loss fixes it, the two varying independently.
+`cet_terms.buffer_sats_disposition` re-derives where every buffer
+satoshi of a verified split went from the waterfall's own algebra
+-- the network fee borne by the buffer first, a zero unpaid buffer
+meaning the fee fell on the hedge-provider leg -- conservation
+exact at every one of the 603 outcomes over five terms, a divergent
+CET refused by name in the bridge and again in the engine, which
+re-checks the disposition it is handed, hostile integers refused
+by bound before any product. Satoshis are the authority, cents a
+floored valuation at the attested price with the under-four-cents
+residual named in the record; a fee paid on chain is distributed,
+never claimable again, a BULL2 buyer gets the leg (100,878 cents in
+the canonical loss case) while the hedge provider keeps the fee
+(46), the fund's share is a sats-paid claim, a defaulted vault's
+old guess is reversed by name, and prior accrual against a
+presigned set refuses -- an accrual wiring must decide that before
+it accrues a day. Exact qualifications: recovery (`fund_escrow`) is
+not reconciled, its buffer cents remaining the old bounded
+inference, pinned by test and never presented as the CET's story,
+old stores replaying as written; the engine still verifies no
+chain, internal consistency not provenance; an unearned whole-cycle
+buffer, dust, fee bumping and the fund claim's sweep wiring are
+unchanged. Measured on the front, shared CPU: one disposition
+0.047 ms, all 603 outcomes 35.3 ms, the settlement with the record
+1.120 ms against 1.022 ms for the legacy inference, a 200,000-digit
+buffer and price refused in 0.296 ms (bridge 208 by loader, engine
+275 unchanged in count). (2) Parallel fetch and derived deadlines
+(`prototype/frost/SLOT_BUDGET.md`, `slot_deadlines.py`): venues fetch
+in parallel under one deadline with a bounded join, at 11 s a venue
+while a stress start is reachable -- 2 x (11 + 1 parse allowance) +
+35 agreement + 1 job build = the 60-second half exactly, against
+90 s of sequential timeouts -- and the unhurried 15 s once only the
+normal window remains; three venues delaying 1.0 s each fetch in
+1.015 s wall at the fetcher's seam, a hung venue ends at its join
+deadline, 166,667 hostile rows refused by length in 0.053 ms of CPU
+instead of walked. Socket defaults are derived from the reserve
+(phase 7 s, I/O 1.75 s, retry 1.75 s: six phases, two of them
+handshakes after the real-TCP suite refused a handshake priced as
+one I/O operation, plus four sends plus 11 s unallocated = 60; the
+old defaults summed to 431 s), a handshake is one total deadline,
+and a phase bounds its frame read and retransmission. Venue absence
+was priced and kept at 3-of-3: two venues would attest one forged
+venue's price +1.01% wrong silently, while a fourth venue buys
+nearly all the availability and none of the wrong price. Still
+outside every number: wide-area latency and venue behaviour, the
+agreement judgment's CPU overrun of its own slot end, gossip's
+pinned window and a second coordinator epoch, a 7-second accept
+phase's presumption that oracles start together, FROST signing CPU,
+fsyncs, independent machines and clocks -- the slot's bounded terms
+close by construction, real venues answering inside them is an
+external limit (frost 634, oracle 84, by loader). (3) The signed
+external head and the file ceiling (`prototype/guard/SPEED.md`):
+reproducing the unkeyed-pins limit made it worse than the sentence
+that named it -- a vault record edited, re-checksummed, its pin
+shard and the manifest updated together reopened believed with
+generation, act-chain head and watermark byte-identical, so even a
+bare head witnessed outside the disk would have believed the
+rewrite. `export_external_head` signs with the guard's own BIP 340
+key a digest of the whole audited manifest, pin-shard hashes
+included, into a 526-byte statement meant to live off the disk,
+auditing every pin first and refusing a path inside the store;
+opening pinned refuses by name the consistent rewrite, rollback
+behind the pin, a store past a stale or replayed head, and forged,
+edited, other-guard, truncated, deep, oversized or missing heads.
+The match is exact, a head proving no ancestry: legitimate acts
+past the exported head refuse until the operator re-exports,
+dropping the pin deliberate and never a fallback, unpinned
+behaviour declared unchanged, custody of head and key and export
+cadence external, the backup tool's bare `--expect-head` keeping
+the measured weakness. `MAX_STORE_FILES` = 256 shards x 1,024 =
+262,144 pinned files, refused by counting directory entries with an
+early stop at open, again on the pins, and at commit; inside the
+ceiling the open audit stays linear by design, now bounded.
+Measured on the front under heavy parallel load: 1,000 vaults, open
+about 1,089 ms unpinned against 1,787 ms pinned, the difference one
+pure-Python BIP 340 verification paid once per process; a 5 MB head
+file refused unread in under 0.1 ms by the 4,096-byte ceiling
+(guard 111 by loader, the whole guard suite green on the front).
+The guard README's stale state-rollback paragraph, which still told
+the operator to pin the bare head, was corrected at integration.
+(4) TWAP time stacked on execution lag
+(`prototype/backtest/twap_execution_stack_backtest.py`, item 8; a
+declared TIME hypothesis on the same pinned 4h series, never a TWAP
+replay, constants imported from the keeper and pinned by test):
+every stack without a refusal is under one bar -- v3 stress
+1,230-1,680 s, v3 normal 3,000 to 4,800 s, Phase 1 hourly 6,000 to
+7,800 s -- so all six hypotheses quantize to the identical scan and
+the first holder loss moves from execution lag 24 bars to 23, the
+same March 2020 leg ($18.68 short on $10,000), a 4h sampling
+artifact, not a ranking of the TWAP. In continuous hours the clock
+spends about one hour of a 92-hour close margin (90.667h remaining
+at v3 normal full, the whole half-vs-full, stress-vs-normal,
+v3-vs-Phase 1 argument worth under two hours), while refusal
+add-ons are another order: +8h leaves 82.667h, +24h leaves 66.667h.
+Inside the bars there was never margin to spend (the v3 full stack
+alone rides a bar whose low is under the floor for 22 of 15,212
+entries, exposure, never a measured loss), and deciding at the
+intra-bar touch helps the exposure, not the close margin on the leg
+that binds. Unmeasured, named: the TWAP PRICE channel combined with
+execution delay -- settling at a TWAP above spot, 17.65% of peg in
+the whitepaper's reference hour, larger in a fast crash than the
+clock, the measured TWAP months having executed instantly at the
+attested price -- liquidity and successor availability, any real
+distribution of refusal gaps or delay, and a fourth source
+(backtest 151 by loader). Next named residues: recovery's buffer
+inference and the accrual incompatibility, one transaction format
+across bridge, funding, regtest vault and FROST with a spendable
+adaptor signature, the agreement judgment's CPU overrun and a second
+coordinator epoch inside the slot, head custody and cadence in
+operations, the TWAP price channel combined with execution delay,
+and the full bridge and frost suites on an uncontended tree.
+Integration verification on the merged tree (2026-12-18, shared
+contended CPU, the four branches disjoint by module except the
+engine the bridge front touched, merged sequentially with no
+conflict, compileall and directed tests between merges): the new
+buffer-satoshis file whole, 15/15, its live-world compelled exit
+included; frost slot deadlines 13/13 and slot budget 6/6; guard
+external head 8/8; TWAP-stack backtest 10/10; the engine files the
+buffer books touch, fee sink 14/14 and token ledger 35/35; and the
+whole oracle suite 84/84, the parallel fetch having touched it
+(first run under a group-writable TMPDIR failed 25 by the oracle's
+own store-ancestor refusal, an environment fact reproduced and
+named, green whole under a sticky temporary directory);
+`check_docs` green after the loader counts above (bridge 208, frost
+634, guard 111, backtest 151, engine 275, oracle 84, counted by the
+loader, not summed by hand). The only integration defect found was
+documentation: the guard README's stale bare-head advice, corrected
+above. The full bridge, frost, engine and funding suites, cargo and
+regtest were NOT rerun whole here -- the fronts' own evidence stands
+as theirs (the whole guard suite green on its front among it), and
+the sample above is not those suites. Denominator unchanged: **0 of 8 closed without
+qualification**, 8 partial with smaller named remainders; items
+9-11 honest external limits, never a denominator. No new percentage
+is claimed, and "100%" remains only the declared v1.0 scope (design
+plus prototypes), never a deployable stablecoin. The author's open
+decisions are unchanged: rollup/L2 and wrapped-BTC direction, and
+who decides a roster successor plus any recovery rule below five
+signing keys. Nothing deployed, no real funds, no mainnet.
+
 1. **Stability buffer and HP-leg escrow: transaction half built and
    regtest-proved (2026-12-17); wiring remains.** Rust
    `satd-vault/src/buffered.rs`: 2C + buffer in one joint UTXO, five

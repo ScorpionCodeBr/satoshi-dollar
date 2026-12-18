@@ -348,11 +348,30 @@ alternatives that lost:
   lock and restores only what the watermark witnesses exactly, or,
   on a fresh disk, what an externally pinned head or generation
   floor witnesses -- an older backup never resurrects a burned
-  decision, and there is no force flag.  What stays open, exactly:
-  pins are unkeyed, so files, pins, manifest and watermark
-  rewritten consistently open, and a fresh restore with no external
-  head is the operator's word; pin `snapshot()["head"]` outside
-  the disk to close both.  Refusals are a bounded ledger, not a
+  decision, and there is no force flag.  The pins themselves are
+  unkeyed, and reproducing that limit (2026-12-18) made it worse
+  than a bare head: a vault record, its pin shard and the manifest
+  rewritten consistently reopened believed with generation,
+  act-chain head and watermark byte-identical, so pinning
+  `snapshot()["head"]` outside the disk would have believed it too.
+  `GuardNode.export_external_head` therefore signs, with the
+  guard's own BIP 340 key, a digest of the whole audited manifest
+  (guard, generation, head, counts, every pin-shard hash,
+  pinned-file count) into a statement meant to live off the disk;
+  opening with `external_head=` verifies the signature against the
+  pinned set and refuses by name the consistent rewrite, rollback
+  behind the pin, a store past a stale or replayed head, and a
+  forged, other-guard, truncated or oversized head.  The match is
+  exact -- a head cannot prove ancestry, so legitimate acts past
+  the exported head refuse until the operator re-exports, and
+  dropping the pin is deliberate, never a fallback; no head pinned
+  is exactly the unkeyed behaviour, a fresh restore with no signed
+  head is still the operator's word, the backup tool's bare
+  `--expect-head` keeps the measured weakness, and custody of the
+  head file, the guard key and export cadence are external.  The
+  store also has a declared ceiling, `MAX_STORE_FILES` = 262,144
+  pinned files (256 shards x 1,024), refused by count at open and
+  at commit; inside it the open audit stays linear by design.  Refusals are a bounded ledger, not a
   file per act, and `compact()` absorbs legacy segments through
   the journal while auditing, never rewriting, decisions, vaults
   and markers (`SPEED.md`).

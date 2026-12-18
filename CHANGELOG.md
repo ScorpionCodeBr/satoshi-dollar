@@ -6,6 +6,52 @@ contract exists, and no real funds have ever been involved. Dates
 are commit dates; details live in the linked documents and in git
 history.
 
+## 2026-12-18 — Buffer satoshis decide, parallel fetch, signed guard head, TWAP time stacked
+
+- **The buffer satoshis decide, not the sign of the loss** (gaps
+  1/7, partial): four measured mismatches on the canonical vault --
+  a quantization loss releasing the buffer to the holder in cents
+  while the CET paid the hedge provider and fund, no loss counting
+  the fee twice once to the wrong people, the floor spending entry
+  cents the fee had eaten, the tail inventing claims on the holder's
+  coins. The disposition of every buffer satoshi is now re-derived
+  exactly from the verified split (conservation at all 603 outcomes),
+  satoshis the authority and cents a floored valuation, a fee paid
+  on chain never claimable again, prior accrual against a presigned
+  set refused by name; recovery stays the old bounded inference,
+  named. Merged-tree verification: buffer satoshis 15/15 with its
+  live world, frost slot deadlines 13/13 and budget 6/6, guard
+  external head 8/8, TWAP stack 10/10, engine fee sink 14/14 and
+  token ledger 35/35, the whole oracle suite 84/84, check_docs
+  green; full bridge/frost/engine/funding suites, cargo and regtest
+  not rerun whole under CPU contention, claimed as nothing more.
+- **Parallel venue fetch, deadlines derived from the slot** (gap 3,
+  partial): one bounded join at 11 s a venue while a stress start is
+  reachable, two fetches plus agreement plus job build the 60-second
+  half exactly against 90 s of sequential timeouts; socket defaults
+  derived from the reserve (60, against 431 s before), a handshake
+  one total deadline. Venue absence priced and kept at 3-of-3 -- two
+  venues would attest one forged venue +1.01% wrong silently. Wide
+  area, gossip window, a second epoch and FROST signing CPU stay
+  outside every number.
+- **Signed external guard head, store file ceiling** (gap 5,
+  partial): the consistent rewrite reopened believed with generation,
+  head and watermark byte-identical, so the signed head binds the
+  whole audited manifest, pin-shard hashes included; opening pinned
+  refuses that rewrite, rollback, stale or replayed and forged heads
+  by name, exact match, unpinned behaviour unchanged, custody
+  external. 262,144 pinned files, refused by count at open and at
+  commit. The guard README's stale bare-head advice corrected.
+- **TWAP time stacked on execution lag** (gap 8, partial): a declared
+  time hypothesis, never a TWAP replay. Every stack without a refusal
+  is under one 4h bar, first holder loss 24 to 23 bars, a sampling
+  artifact; in continuous hours 90.667h of a 92-hour margin remain,
+  refusal add-ons of +8h/+24h another order. The TWAP price channel
+  combined with execution delay and liquidity remain unmeasured.
+- Code-only queue items 1-8: 0 of 8 closed without qualification,
+  8 partial; limits 9-11 unchanged. Nothing deployed, no real
+  funds, no mainnet.
+
 ## 2026-12-18 — Quantization taken whole, guard pins and backup, roll lag measured, slot budget halves
 
 - **The attested price selects a presigned outcome, or no compelled
