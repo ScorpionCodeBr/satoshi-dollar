@@ -15,10 +15,15 @@ outcome price, tag scripts, unsigned inputs.  Since 2026-12-18
 (``GRID_COMPLETENESS_DECISION.md``) this module also owns the
 presigned grid a birth must carry whole -- the guarded vault's own
 603 outcomes, mirrored constant for constant, never a second grid
-invented for the bridge.  No adaptor signature and no Bitcoin
-Script exist in this emulation, the compelled settlement path
-still books the continuous waterfall at its attested price, and
-nothing in this module claims otherwise.
+invented for the bridge -- and, later the same day
+(``QUANTIZATION_DECISION.md``), the selection that makes the grid
+the exit mechanism: an attested price names exactly one of those
+outcomes by the guarded vault's own rule, and the compelled
+settlement is that outcome's presigned transaction byte for byte,
+never the continuous waterfall between grid points.  No adaptor
+signature and no Bitcoin Script exist in this emulation, the
+bounded recovery door still books what actually reached escrow,
+and nothing in this module claims otherwise.
 
 Standard library only.  No real money, no mainnet, no token.
 """
@@ -30,10 +35,12 @@ import os
 import sys
 
 _HERE = os.path.dirname(os.path.abspath(__file__))
-for _path in (_HERE, os.path.join(_HERE, "..", "engine")):
+for _path in (_HERE, os.path.join(_HERE, "..", "engine"),
+              os.path.join(_HERE, "..", "coverage")):
     if _path not in sys.path:
         sys.path.insert(0, _path)
 
+import combined_coverage  # noqa: E402
 from bridge import ESCROW_SCRIPT, escrow_commitment  # noqa: E402
 from chains import canonical, encode_tx  # noqa: E402
 from token_ledger import FUND_SHARE_STABILITY_BPS  # noqa: E402
@@ -65,6 +72,13 @@ OUTCOME_V2_COUNT = 603
 # of it has no grid and is refused by bound before any waterfall
 # arithmetic touches a caller integer with 200,000 digits.
 MAX_OUTCOME_PRICE_CENTS = 10 ** 12
+# The attested price's own domain is the guarded vault's, not the
+# grid ceiling's: ``outcome_for_price_v2`` takes a u64 of cents and
+# every positive one maps, the tails included, so a bridge ceiling
+# below that would strand a vault the vault itself would settle.
+# Past u64 there is no Rust price to agree with, and a caller integer
+# with 200,000 digits is refused by bit length before any product.
+MAX_ATTESTED_PRICE_CENTS = 2 ** 64 - 1
 
 
 class CetRefused(ValueError):
@@ -121,10 +135,11 @@ def cet_split_sats(mint_cents, p0_cents, total_sats, p1_cents):
     network fee is the fixed pre-signed :data:`CET_FEE_SATS`.
     Conservation is exact: holder + hedge provider + fund + fee is
     the locked total, at every positive price, tails included.
-    This is the continuous waterfall at the attested price; the
-    presigned grid below evaluates it at the guarded vault's 603
-    outcomes, and the compelled path still books it continuous,
-    named in the limits."""
+    This is the continuous waterfall at one price; the presigned
+    grid below evaluates it at the guarded vault's 603 outcomes,
+    and since the quantization decision the compelled path books
+    only the selected outcome's evaluation of it, never the
+    attested price's own."""
     if not _is_int(p1_cents) or p1_cents <= 0:
         raise CetRefused("CET terms and prices are positive integers")
     per_side, buffer_sats, net = _validated_terms(
@@ -263,27 +278,105 @@ def presigned_grid_txs(vault_id, mint_cents, p0_cents, total_sats,
     imposed here: this emulation folds no dust and its honest
     fund leg can be 116 satoshis, so borrowing the number without
     the dust rule would be a policy wearing a mirror's name."""
+    _validated_terms(mint_cents, p0_cents, total_sats)
+    return [(outcome, _tx_from_split(
+        vault_id, mint_cents,
+        _split_for_outcome(mint_cents, p0_cents, total_sats, outcome),
+        outpoint)) for outcome in grid_outcomes(p0_cents)]
+
+
+def _split_for_outcome(mint_cents, p0_cents, total_sats, outcome):
+    """One outcome's split: the only copy birth and exit both read.
+
+    Tail-low pays the holder the whole net, every other outcome the
+    shared waterfall at the outcome's price, and an outcome paying
+    the holder zero satoshis does not exist -- the reasoning and the
+    declared floor discontinuity are :func:`presigned_grid_txs`'s,
+    kept in one place so the transaction a birth commits and the
+    transaction an attested price later selects cannot drift into
+    two settlements under one outcome index."""
     per_side, buffer_sats, net = _validated_terms(
         mint_cents, p0_cents, total_sats)
-    built = []
-    for outcome in grid_outcomes(p0_cents):
-        if outcome["kind"] == "tail_low":
-            split = {"collateral_sats_per_side": per_side,
-                     "buffer_sats": buffer_sats,
-                     "total_sats": total_sats,
-                     "holder_escrow_sats": net, "hp_leg_sats": 0,
-                     "hp_fee_sats": 0, "fund_fee_sats": 0,
-                     "network_fee_sats": CET_FEE_SATS,
-                     "shortfall_sats": None, "tail": "low"}
-        else:
-            split = cet_split_sats(mint_cents, p0_cents, total_sats,
-                                   outcome["price_cents"])
-            if split["holder_escrow_sats"] < 1:
-                raise CetRefused(
-                    "the grid end pays the holder zero satoshis: "
-                    "a buffer dwarfing the mint has no presigned "
-                    "settlement the chain could carry, and no grid "
-                    "is demanded of terms no CET exists for")
-        built.append((outcome, _tx_from_split(
-            vault_id, mint_cents, split, outpoint)))
-    return built
+    if outcome["kind"] == "tail_low":
+        return {"collateral_sats_per_side": per_side,
+                "buffer_sats": buffer_sats, "total_sats": total_sats,
+                "holder_escrow_sats": net, "hp_leg_sats": 0,
+                "hp_fee_sats": 0, "fund_fee_sats": 0,
+                "network_fee_sats": CET_FEE_SATS,
+                "shortfall_sats": None, "tail": "low"}
+    split = cet_split_sats(mint_cents, p0_cents, total_sats,
+                           outcome["price_cents"])
+    if split["holder_escrow_sats"] < 1:
+        raise CetRefused(
+            "the grid end pays the holder zero satoshis: "
+            "a buffer dwarfing the mint has no presigned "
+            "settlement the chain could carry, and no grid "
+            "is demanded of terms no CET exists for")
+    return split
+
+
+def outcome_for_price(p0_cents, p1_cents):
+    """The one presigned outcome an attested price settles at.
+
+    The guarded vault's ``outcome_for_price_v2``, not a bridge rule
+    beside it: the selection itself is
+    ``coverage/combined_coverage.py``'s exact mirror of the Rust --
+    strictly below 0.5x tail-low, strictly above 8.0x tail-high,
+    otherwise the nearest grid step by exact integer distance
+    ``|P1*10000 - P0*bps|`` (AUD-12, one comparison, no price-to-bps
+    double rounding), an exact midpoint to the even grid index --
+    imported rather than copied, so Python holds one selection rule
+    and a drift in it is one edit, never two grids.  Two bridge
+    guards stand around it, both fail-closed.  The domain first: an
+    entry price with no presigned grid here (the 8.0x ceiling
+    :func:`grid_outcomes` already refuses by) and an attested price
+    that is not a positive u64 of cents -- the Rust type, tails
+    included, so no bridge ceiling strands a vault at a price the
+    vault would settle, and a 200,000-digit integer is refused by
+    bit length before any product touches it.  Then the answer is
+    checked against this module's own grid: index, kind and bps
+    must name the outcome a birth here would have committed, or the
+    two mirrors have drifted and nothing settles until they agree.
+    Distance is against the exact ratio, never the rounded grid
+    cents: half a cent below an odd entry's floor is the tail, and
+    a tiny entry price whose grid prices round onto one cent still
+    separates its outcomes."""
+    outcomes = grid_outcomes(p0_cents)     # entry domain, by bound
+    if not _is_int(p1_cents) or p1_cents <= 0 \
+            or p1_cents.bit_length() > 64:
+        raise CetRefused(
+            "an attested price is a positive u64 of cents, the "
+            "guarded vault's own type: zero, negative, non-integer "
+            "or past u64 names no outcome, and no fallback price "
+            "is invented for it")
+    chosen = combined_coverage.outcome_for_price(p0_cents, p1_cents)
+    outcome = outcomes[chosen.index] \
+        if 0 <= chosen.index < len(outcomes) else None
+    if outcome is None or outcome["kind"] != chosen.kind \
+            or outcome["price_bps"] != chosen.price_bps:
+        raise CetRefused(
+            "the selection mirror and this module's grid disagree "
+            "about the outcome; two grids settle nothing")
+    return dict(outcome)
+
+
+def presigned_settlement_for_price(vault_id, mint_cents, p0_cents,
+                                   total_sats, p1_cents, outpoint):
+    """``(outcome, split, transaction)`` for one attested price.
+
+    The transaction is the selected outcome's member of the grid a
+    birth commits -- same split function, same encoding, byte for
+    byte -- so the compelled exit can demand the bytes themselves
+    instead of a split that merely resembles them: an extra data
+    object or a moved satoshi is a transaction nobody presigned,
+    whatever its outputs add up to.  What quantization costs is
+    declared in ``QUANTIZATION_DECISION.md`` with numbers: nearest
+    step is at most 25 bps of the entry price away in the core and
+    100 in the upper band, the holder's shortfall or excess against
+    par at the attested price is real money the books name, and the
+    tails clamp exactly as the guarded vault decided."""
+    outcome = outcome_for_price(p0_cents, p1_cents)
+    split = _split_for_outcome(mint_cents, p0_cents, total_sats,
+                               outcome)
+    return outcome, split, _tx_from_split(vault_id, mint_cents, split,
+                                          outpoint)

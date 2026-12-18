@@ -174,8 +174,9 @@ What a record must prove, all of it, fail-closed
    re-derives from the terms since record version 5
    (``PRESIGNED_SET_DECISION.md``), the whole 603-outcome grid
    since version 6 (``GRID_COMPLETENESS_DECISION.md``) --
-   committed and judge-signed, with no adaptor signature and the
-   continuous settlement path unchanged -- key custody is this
+   committed and judge-signed, the compelled exit quantized onto
+   it since 2026-12-18 (``QUANTIZATION_DECISION.md``), still with
+   no adaptor signature -- key custody is this
    process, and a raw ledger nobody
    declared anything on stays opaque, labelled there.
 
@@ -1256,12 +1257,11 @@ class WiredBridgeEngine:
         What it is not, exact: no adaptor signature exists in this
         emulation (inputs are unsigned), so "presigned" is the
         committed, judge-signed, independently re-derived set, not
-        a spendable signature; the compelled settlement path still
-        books the continuous waterfall at its attested price, so a
-        settlement between grid points is a booked legitimate
-        spend at proof time, not a member of this set -- restricting
-        exits to the grid is the quantisation decision, taken whole
-        or not at all; rolls and refunds are not in the set, for
+        a spendable signature; the compelled settlement path books
+        only the member of this set its attested price selects since
+        the quantization decision (``QUANTIZATION_DECISION.md``),
+        while the bounded recovery door still books what actually
+        reached escrow; rolls and refunds are not in the set, for
         the reasons the decision note keeps named."""
         presigned = bundle["presigned"]
         authorized = bundle["terms"]["authorized_txids"]
