@@ -472,11 +472,17 @@ class BufferedGuardNode(gp.GuardNode):
         self._fund_script = fund_script
         self._rust_set_id = rust_guard_set_id(self._guards,
                                               self._tiers["normal"])
+        self.policy_set_id = self._policy_set_id_for(self._guards)
+
+    def _policy_set_id_for(self, guards):
+        # The buffered id over any epoch's guards, so a successor's
+        # decision-memory bridge (guard_policy._run) re-derives an
+        # earlier epoch's digest with that epoch's Rust set id too.
         h = hashlib.sha256(b"SATD-GUARD-POLICY-SET-BUFFERED-v1\x00")
-        h.update(bytes.fromhex(self.policy_set_id))
+        h.update(bytes.fromhex(self._base_policy_set_id(guards)))
         h.update(self._fund_script)
-        h.update(self._rust_set_id)
-        self.policy_set_id = h.hexdigest()
+        h.update(rust_guard_set_id(guards, self._tiers["normal"]))
+        return h.hexdigest()
 
     @property
     def fund_script(self):
