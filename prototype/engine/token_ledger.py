@@ -763,6 +763,7 @@ class TokenLedger:
                 "kind": "mint", "vault_id": vault_id,
                 "old_vault_id": None, "user": user,
                 "hp_of_record": hp_of_record, "mint_cents": mint_cents,
+                "mint_fee_bps": mint_fee_bps,
                 "outpoint": lock_proof_id,
                 "stability_bps_annual": stability_bps_annual,
                 "stability_cycle_days": stability_cycle_days,
@@ -1046,6 +1047,7 @@ class TokenLedger:
                 "kind": "roll", "vault_id": new_vault_id,
                 "old_vault_id": old_vault_id, "user": old["user"],
                 "hp_of_record": hp, "mint_cents": old["mint_cents"],
+                "mint_fee_bps": 0,   # a roll charges no mint fee
                 "outpoint": lock_proof_id,
                 "stability_bps_annual": bps,
                 "stability_cycle_days": cycle_days,
@@ -1971,7 +1973,8 @@ class TokenLedger:
 
     def declare_birth_proof_regime(
             self, verifier_pubkeys, attestation_id,
-            min_confirmations=MIN_CONFIRMATIONS_FLOOR):
+            min_confirmations=MIN_CONFIRMATIONS_FLOOR,
+            genesis_nonce=None):
         """Pin the verifier keys at genesis, irreversibly.
 
         Refused once any vault exists: a ledger that already birthed
@@ -1987,13 +1990,17 @@ class TokenLedger:
                     "not at all: this ledger already has vaults born "
                     "on opaque strings")
             try:
-                self._birth.declare(verifier_pubkeys, min_confirmations)
+                self._birth.declare(
+                    verifier_pubkeys, min_confirmations,
+                    genesis_block=self._cap.genesis_block,
+                    genesis_nonce=genesis_nonce)
             except BirthProofRefused as exc:
                 raise TokenLedgerError(str(exc)) from exc
             self._log("declare_birth_proof_regime",
                       verifier_pubkeys=list(self._birth.verifiers),
                       attestation_id=attestation_id,
-                      min_confirmations=min_confirmations)
+                      min_confirmations=min_confirmations,
+                      genesis_nonce=self._birth.genesis_nonce)
             return self.birth_proof_state()
         return self._atomic(op)
 

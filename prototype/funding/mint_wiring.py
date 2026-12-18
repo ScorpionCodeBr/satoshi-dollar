@@ -111,21 +111,23 @@ have a live vault signed over to any name, so in signed mode both
 accounts must name the frozen terms' own pubkeys, in either
 convention already in the tree (the engine bridge's ``pk:`` +
 compressed hex, the bridge wiring's ``xonly:`` + x-coordinate);
-labels are refused.  What the certificate still does not carry,
-measured and pinned by test rather than hidden: a ledger identity.
-The regime stores no genesis id a certificate could bind, so a
-certificate copied after a successful birth is refused by this
-ledger's nullifier but accepted by a second ledger that pinned the
-same key -- cross-ledger replay is an engine-format seam (bind a
-genesis id at declaration), not something this caller can sign away.
+labels are refused.  The certificate (format v2) also carries the
+ledger identity the engine derives from its pinned genesis -- read
+from the ledger's own regime state, shape-checked here, never a
+caller string -- and the resolved mint fee, so a copy is refused by
+a second ledger that pinned the same key and no unsigned fee can be
+booked under a signed lock (both measured open before v2: the copy
+minted a second 1,000,000 cents at an unsigned 500 bps).  A genesis
+cloned whole shares that identity by construction; the engine states
+that limit, and this caller cannot sign it away.
 Freshness likewise remains this verifier's check, as the engine
 states: it has no chain clock, so an old certificate is stopped here
 by never being signed over stale evidence, and after booking by the
 nullifier, not by an engine expiry nobody built.  Key custody is a
 labelled prototype seam: the secret lives in this process, test keys
 only; no HSM or signing service exists.
-  The format likewise binds no
-mint fee, coverage or oracle set -- those are not in the frozen
+  The format binds no
+coverage or oracle set -- those are not in the frozen
 terms, so they stay the operator's and the bridge's consent checks,
 forwarded untouched, and a certificate must never be read as the
 verifier having priced them.  A failed live check leaves the
@@ -187,6 +189,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "engine"))
 import birth_proof as bp  # noqa: E402
 import confirmation_tracking as ct  # noqa: E402
 import funding_v2 as fv  # noqa: E402
+from token_ledger import MINT_FEE_BPS as ENGINE_MINT_FEE_BPS  # noqa: E402
 
 __all__ = ["MintRefused", "MintPolicy", "LiveMinter"]
 
@@ -301,10 +304,15 @@ class LiveMinter:
                     or not all(isinstance(v, str) for v in verifiers) \
                     or not isinstance(depth, int) \
                     or isinstance(depth, bool) \
-                    or depth < bp.MIN_CONFIRMATIONS_FLOOR:
+                    or depth < bp.MIN_CONFIRMATIONS_FLOOR \
+                    or not isinstance(regime.get("ledger_id"), str) \
+                    or len(regime["ledger_id"]) != 64 \
+                    or any(c not in "0123456789abcdef"
+                           for c in regime["ledger_id"]):
                 raise MintRefused(
                     "the declared birth-proof regime carries no pinned "
-                    "key list or a depth under the engine floor; "
+                    "key list, a depth under the engine floor, or no "
+                    "genesis-derived ledger identity to bind; "
                     "refused whole")
         if self._verifier_secret is None:
             if regime["required"]:
@@ -475,12 +483,16 @@ class LiveMinter:
                     f"under the {regime['min_confirmations']} the ledger "
                     "declared at genesis; no certificate is signed "
                     "under the declared depth")
+            fee_bps = ENGINE_MINT_FEE_BPS if mint_fee_bps is None \
+                else mint_fee_bps
             buffer_cents = -(-terms.mint_cents
                              * fv.STABILITY_FEE_BPS_ANNUAL
                              * fv.BUFFER_DAYS // (10_000 * 365))
             try:
                 certificate = bp.sign_birth_proof(
                     self._verifier_secret, bp.build_birth_proof(
+                        ledger_id=regime["ledger_id"],
+                        mint_fee_bps=fee_bps,
                         kind="mint", vault_id=terms.vault_id.hex(),
                         old_vault_id=None, user=user_account,
                         hp_of_record=hp_account,
@@ -495,6 +507,7 @@ class LiveMinter:
             except bp.BirthProofRefused as exc:
                 raise MintRefused(str(exc)) from exc
             extra.update(stability_buffer_cents=buffer_cents,
+                         mint_fee_bps=fee_bps,
                          lock_proof=certificate)
         # A ledger refusal from here hands out no certificate -- and
         # a local is not enough for that claim in Python: a raised
@@ -557,7 +570,8 @@ class LiveMinter:
             # Public material -- terms and a signature, never the
             # secret -- so the birth can be audited against the
             # ledger's own verified summary.  Replaying it here dies
-            # on the nullifier; the cross-ledger seam is the module
+            # on the nullifier, and on another ledger by the genesis
+            # identity inside it; what remains is the module
             # docstring's, stated.
             booked["birth_certificate"] = certificate
         return booked

@@ -10,6 +10,8 @@ and verifies itself, bound to the exact resolved birth, one outpoint
 one birth in every regime.
 """
 
+import hashlib
+import json
 import sys
 import unittest
 from pathlib import Path
@@ -24,10 +26,23 @@ STRANGER = bytes(range(101, 133))
 OUT = "ab" * 32 + ":0"
 OUT2 = "cd" * 32 + ":0"
 BUFFER = 576  # ceil(1_000_000 * 300 * 7 / (10_000 * 365))
+NONCE = "11" * 32
+
+
+def oracle_ledger_id(nonce=NONCE, block=0, depth=6):
+    # Independent oracle: the identity restated from the pinned
+    # genesis fields here, never read back from the regime it checks.
+    return hashlib.sha256(json.dumps(
+        {"domain": "satd-ledger-genesis-v1", "genesis_block": block,
+         "verifiers": [bp.verifier_for_secret(VERIFIER)],
+         "min_confirmations": depth, "genesis_nonce": nonce},
+        sort_keys=True, separators=(",", ":"),
+        ensure_ascii=True).encode("ascii")).hexdigest()
 
 
 def cert(secret=VERIFIER, **over):
     fields = {
+        "ledger_id": oracle_ledger_id(), "mint_fee_bps": 10,
         "kind": "mint", "vault_id": "v1", "old_vault_id": None,
         "user": "alice", "hp_of_record": "hp", "mint_cents": 1_000_000,
         "outpoint": OUT, "collateral_sats": 22_228_615,
@@ -39,10 +54,11 @@ def cert(secret=VERIFIER, **over):
     return bp.sign_birth_proof(secret, bp.build_birth_proof(**fields))
 
 
-def declared():
-    ledger = TokenLedger()
+def declared(nonce=NONCE, block=0):
+    ledger = TokenLedger(genesis_block=block)
     ledger.declare_birth_proof_regime(
-        [bp.verifier_for_secret(VERIFIER)], attestation_id="genesis")
+        [bp.verifier_for_secret(VERIFIER)], attestation_id="genesis",
+        genesis_nonce=nonce)
     return ledger
 
 
@@ -135,7 +151,7 @@ class OpaqueDoorTest(unittest.TestCase):
                               lock_proof=cert(vault_id="v2", outpoint=OUT2))
         rolled = ledger.roll_vault(
             "v1", "v2", OUT2,
-            lock_proof=cert(kind="roll", vault_id="v2",
+            lock_proof=cert(kind="roll", vault_id="v2", mint_fee_bps=0,
                             old_vault_id="v1", outpoint=OUT2))
         self.assertEqual(rolled["new_vault"]["state"], "ACTIVE")
         self.assertEqual(ledger.satd_supply(), 1_000_000)
@@ -170,6 +186,55 @@ class OpaqueDoorTest(unittest.TestCase):
         with self.assertRaisesRegex(TokenLedgerError, "never declared"):
             ledger.activate_vault("v1", "alice", "hp", 1_000_000, OUT,
                                   lock_proof=cert())
+
+
+class LedgerIdentityTest(unittest.TestCase):
+    def test_identity_rederives_and_cross_ledger_replay_refused(self):
+        # Before v2 the identical dict minted 1,000,000 on each of two
+        # ledgers pinning the same key, the second at an unsigned
+        # 500 bps fee.  Now: identity matches the independent oracle,
+        # an independently declared ledger (engine-generated nonce)
+        # and a same-nonce different-block ledger both refuse whole.
+        ledger = declared()
+        self.assertEqual(ledger.birth_proof_state()["ledger_id"],
+                         oracle_ledger_id())
+        ledger.activate_vault("v1", "alice", "hp", 1_000_000, OUT,
+                              lock_proof=cert())
+        for other in (declared(nonce=None), declared(block=900_000)):
+            self.assertNotEqual(other.birth_proof_state()["ledger_id"],
+                                oracle_ledger_id())
+            with self.assertRaisesRegex(TokenLedgerError, "another"):
+                other.activate_vault("v1", "alice", "hp", 1_000_000, OUT,
+                                     lock_proof=cert())
+            self.assertEqual(other.satd_supply(), 0)
+
+    def test_unsigned_fee_and_v1_certificate_refused(self):
+        ledger = declared()
+        with self.assertRaisesRegex(TokenLedgerError, "mint_fee_bps"):
+            ledger.activate_vault("v1", "alice", "hp", 1_000_000, OUT,
+                                  mint_fee_bps=500, lock_proof=cert())
+        old = cert()
+        del old["ledger_id"], old["mint_fee_bps"]
+        old["version"], old["domain"] = 1, "satd-engine-birth-proof-v1"
+        with self.assertRaises(TokenLedgerError):
+            ledger.activate_vault("v1", "alice", "hp", 1_000_000, OUT,
+                                  lock_proof=old)
+        self.assertEqual(ledger.satd_supply(), 0)
+        # A signed non-default fee books exactly that fee.
+        record = ledger.activate_vault(
+            "v1", "alice", "hp", 1_000_000, OUT, mint_fee_bps=500,
+            lock_proof=cert(mint_fee_bps=500))
+        self.assertEqual(record["mint_fee_bps"], 500)
+        self.assertTrue(ledger.audit())
+
+    def test_tampered_identity_in_state_fails_restore(self):
+        ledger = declared()
+        ledger.activate_vault("v1", "alice", "hp", 1_000_000, OUT,
+                              lock_proof=cert())
+        data = ledger.to_dict()
+        data["birth_proof"]["ledger_id"] = "22" * 32
+        with self.assertRaises(TokenLedgerError):
+            TokenLedger.from_dict(data)
 
 
 if __name__ == "__main__":
