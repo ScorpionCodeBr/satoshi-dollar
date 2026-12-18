@@ -2,9 +2,15 @@
 
 Gap item 4 of `AUDIT_REMEDIATION_2026-12-17.md`, in labelled local
 emulation. No mainnet, no real funds, no network: publication and
-broadcast are injected objects, and no regtest rehearsal of this
-builder has run (the guarded spends were proved in regtest
-separately).
+broadcast are injected objects. A regtest rehearsal of this builder
+ran on 2026-12-18 (`prototype/regtest/rehearse_funding_builder.py`,
+22/22 checks, Core accepted 3 and rejected 6): funding mined at
+264 vB with the bundle's txid intact and the bundle's own initial
+refund spent after its locktime. Its seams stay named there: the
+builder builds no witness (input signing is an external wallet
+act), and the guard adaptor signatures were the labelled hash-tag
+doubles, so no vault whose guard adaptors nobody cryptographically
+checked is claimed safe to fund.
 
 ## The order, and why "freeze" comes first
 
@@ -115,8 +121,10 @@ signatures and the initial refund (11,111,111 / 11,109,871 / 5,115 /
   expectation. One declared pre-signed CET fee for all 603; the
   anchor and CPFP are the fee-market path.
 - Entry-price attestation (`verify_p0` / v3), UTXO existence,
-  confirmation tracking, stuck-funding policy beyond the anchor, and
-  a regtest rehearsal of this builder are not done.
+  confirmation tracking, and stuck-funding policy beyond the anchor
+  are not done. The builder's regtest rehearsal ran (above) with its
+  seams: no witness in the builder, guard adaptors labelled doubles,
+  no CET settlement, no CPFP of a stuck funding transaction.
 
 ## Run
 

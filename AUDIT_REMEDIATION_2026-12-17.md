@@ -181,6 +181,75 @@ candle close with its open time, and the engine/unbuffered redemption
 fee can be avoided in 999-cent pieces. No item 1-8 is closed without
 qualification; 9-11 remain honest external limits.
 
+**Update 2026-12-18 (later rounds the same day; this paragraph
+supersedes the residue sentences above where they conflict, the
+items below keep their history).** The two flaws named just above
+were fixed first: the oracle bootstrap stamps a candle close at its
+close instant (open + 60 s, in-progress and future candles dropped;
+historical samples keep their stamps), and one ceiled redeem-fee
+formula serves the engine's redeem, forced exit, escrow and FIFO
+forced redeem and the unbuffered guard, so 999-cent slicing dodges
+nothing (the buffered form keeps its cumulative rational in
+satoshis; the two agree on the rate, not to the satoshi; named
+limits of that fix -- fund-share floor starvation by slicing,
+mint-fee floor cross-ledger, manual close without a maturity gate
+-- stand in the engine record). Then four fronts: (1) the
+unbuffered funding form is refused by council decision, exact
+policy buffer only (`funding/UNBUFFERED_DECISION.md`); the hidden
+flaw found was wider than the label -- a shrunken 1,653-sat
+canonical buffer, 25.9% of policy and still 602 distinct
+transactions, funded before the gate; zero, shrunken and inflated
+buffers are now refused by name in the builder and by the
+independent verifier's own arithmetic, constants pinned to the
+guard and engine sources. The unbuffered Rust form and guard policy
+remain proof artifacts, not funded paths; retiring or re-scoping
+the unbuffered guard policy is still open. (2) May 2021, May 2022,
+June 2022 and November 2022 were measured at the March 2020 TWAP
+engine unchanged, three sources, never four: floor never attested
+or printed in a minute median in 2,235 trigger legs, 21 of 2,928
+hours refused with an 8-hour blind gap in May 2022, and the
+15-minute stress window and the breaker never fired in any of the
+five crash months (largest attested within-hour move 7.74% against
+a line of strictly over 20%; refused hours have no attested move).
+Whether 20% is the right line is a design question these numbers
+pose with evidence; the line was not moved. The bootstrap-stamp fix
+moved no backtest number, because the replay already stamped
+closes at the close instant -- re-run at integration, numbers
+unchanged. (3) Roster rotation exists in the emulated bridge
+(`bridge/engine_rotation.py`): verified 1,008-block timelock read
+from the canonical L1, a re-verifiable certificate under a rule
+pinned at genesis or absent, the one rule built being quorum
+continuity (5 of the outgoing 7 identity keys plus acceptance from
+every successor key), vaults keeping their birth roster, books
+summed across the switch, theft halt dropping a pending rotation.
+Which rule a deployment should pin -- who decides the successor
+roster -- and whether any recovery rule should exist below five
+signing keys are the author's open decisions, recorded and not
+adopted here; building quorum_continuity is a mechanism, not a
+philosophical adoption. Under it a set that cannot sign cannot
+rotate: births stay stopped, only the price-free exits are
+guaranteed. Shard rosters do not rotate, the stress tier and
+verified tribunal bonds remain open, and no L2 or wrapped-BTC
+direction was touched. (4) The funding builder ran end to end in
+Bitcoin Core regtest (`regtest/rehearse_funding_builder.py`, 22/22
+checks, Core accepted 3 and rejected 6): funding mined at 264 vB
+with the bundle's txid intact, the bundle's own initial refund
+spent after its slot-0 locktime. Seams, named: the builder builds
+no witness, so input signing is an external wallet act; the guard
+adaptor signatures were the labelled hash-tag doubles, because no
+producer announces and signs 21 x 603 oracle points yet; no CET
+settlement, no CPFP of a stuck funding transaction, no transport
+or confirmation tracking. Denominator, declared: the code-only
+queue is items 1-8 below, and **0 of 8 is closed without
+qualification** -- every item keeps a named remainder in its own
+record (producer and announcement provenance, transport beyond
+loopback, guard rotation and sighash cryptography, verified bonds,
+stress tier, censorship and threshold custody, four-source and
+boundary-crossing backtest months, among the rest); no percentage
+is claimed beyond that count. Items 9-11 remain honest external
+limits, never a denominator. Nothing deployed, no real funds, no
+mainnet.
+
 
 1. **Stability buffer and HP-leg escrow: transaction half built and
    regtest-proved (2026-12-17); wiring remains.** Rust

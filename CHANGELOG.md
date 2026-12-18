@@ -6,6 +6,39 @@ contract exists, and no real funds have ever been involved. Dates
 are commit dates; details live in the linked documents and in git
 history.
 
+## 2026-12-18 — Unbuffered refused, four crash months, roster rotation, funding builder in regtest
+
+- **Oracle stamp and redeem fee fixed first**: candle closes stamped
+  at the close instant (in-progress/future candles dropped), and one
+  ceiled redeem-fee formula in engine and unbuffered guard so
+  999-cent slicing dodges nothing; named limits stand in the engine
+  record.
+- **Unbuffered funding refused, exact policy buffer only** (gap 4,
+  partial): a shrunken 1,653-sat buffer (25.9% of policy, still 602
+  distinct transactions) funded before the gate; zero, shrunken and
+  inflated buffers refused by name in builder and independent
+  verifier. Unbuffered Rust/guard artifacts remain proofs, not
+  funded paths.
+- **Four later crash months at the hourly TWAP** (gap 8, partial):
+  May 2021, May 2022, June 2022, November 2022, three sources never
+  four; floor never attested in 2,235 trigger legs, 21 of 2,928
+  hours refused (8-hour blind gap, May 2022), the 15-minute stress
+  window never fired in five crash months -- the 20% line is now a
+  design question with evidence, not moved.
+- **Roster rotation in the emulated bridge** (gaps 6/7, partial):
+  verified 1,008-block timelock, quorum-continuity certificate
+  pinned at genesis or absent, vaults keep their birth roster, books
+  summed across the switch. Who decides a successor and any recovery
+  rule below five signing keys remain the author's open decision,
+  not adopted; no L2 chosen.
+- **Funding builder end to end in regtest** (gaps 1/2/4, partial):
+  22/22 checks, funding mined at 264 vB, initial refund spent after
+  its locktime; seams kept -- no witness in the builder, guard
+  adaptors labelled doubles, no CET settlement or CPFP.
+- Code-only queue items 1-8: 0 of 8 closed without qualification;
+  limits 9-11 unchanged. Nothing deployed, no real funds, no
+  mainnet.
+
 ## 2026-12-18 — Buffered guard, engine exits, subset tails in regtest, party signatures
 
 - **Buffered guard policy** (gaps 1/5, partial): `BufferedGuardNode`

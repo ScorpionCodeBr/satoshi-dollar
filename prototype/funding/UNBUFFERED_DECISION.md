@@ -112,9 +112,11 @@ the count named.
   the guards sign is a policy decision above this module, and it
   would arrive as pinned constants moving together, never as a
   request field.
-- Producer, announcement provenance, escrow script derivation in
-  Rust, and a regtest rehearsal of this builder remain item 4's open
-  list, unchanged.
+- Producer, announcement provenance, and escrow script derivation
+  in Rust remain item 4's open list. The builder's regtest rehearsal
+  ran on 2026-12-18 (22/22, funding mined and its initial refund
+  spent), with named seams: no witness in the builder and guard
+  adaptor signatures as labelled doubles.
 
 ## Evidence
 
