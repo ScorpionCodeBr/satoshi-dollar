@@ -6,6 +6,51 @@ contract exists, and no real funds have ever been involved. Dates
 are commit dates; details live in the linked documents and in git
 history.
 
+## 2026-12-18 — Quantization taken whole, guard pins and backup, roll lag measured, slot budget halves
+
+- **The attested price selects a presigned outcome, or no compelled
+  exit** (gaps 2/7, partial): the guarded vault's own selection rule
+  imported (exact distance, ties to even, strict tails, u64 domain),
+  a compelled exit booking only the selected outcome's transaction
+  byte for byte; the continuous waterfall between grid points,
+  booked whole before, refused by outcome name. Cost measured and
+  booked at the attested price (canonical worst shortfall 496 cents,
+  excess 500), recovery bounded and deliberately not quantized, no
+  adaptor signature still, and the engine's buffer-cents release
+  against the CET's buffer satoshis named as the next slice, not
+  absorbed. Merged-tree verification: grid-birth 1/1, presigned set
+  2/2, live-redeem FIFO 3/3 plus breaker/failed-set/halt 1/1,
+  quantization 14/14, frost slot budget 6/6, guard pins/backup 13/13,
+  roll-execution backtest 15/15, check_docs green; full bridge/frost/
+  engine/funding suites, cargo and regtest not rerun whole under CPU
+  contention, claimed as nothing more.
+- **Per-file guard pins, watermark, backup tool** (gap 5, partial):
+  every state file pinned by exact bytes in 256 shards the v4
+  manifest pins, whole-store audit on open, acts verifying what they
+  touch; re-checksummed edits, same-count rollbacks and whole-store
+  rollback named; backup under the lock, restore verified whole
+  first, only the exact backup where a watermark stands, no force
+  flag. Unkeyed pins: a consistently rewritten store still needs a
+  head pinned outside the disk.
+- **Roll-execution lag and slippage measured** (gap 8, partial):
+  declared delays and basis-point hypotheses on the pinned series,
+  never a market cost. No holder loss at closes through 23 bars,
+  first at 24 in March 2020 ($18.68 on $10,000); one bar marks 22
+  entries under the floor inside the bar; deviation and hedge
+  slippage exceed the HP's fee share long before they short the
+  holder. Liquidity itself and the TWAP-plus-execution sum stay open.
+- **Stress slot budget, fetch and Round 0 halves** (gap 3, partial):
+  two 60-second halves; sequential fetch permits 90 s of timeouts
+  against one of them and 3-of-3 venues makes one absence silence,
+  Round 0 about 3.3 CPU seconds a node while the default phase
+  deadline can spend the whole reserve on one silent peer. The slot
+  closes conditionally, not by construction; parallel fetch,
+  stress-aware timeouts and reserve-derived deadlines named; three
+  hostile-record defects bounded and regressed.
+- Code-only queue items 1-8: 0 of 8 closed without qualification,
+  8 partial; limits 9-11 unchanged. Nothing deployed, no real
+  funds, no mainnet.
+
 ## 2026-12-18 — Whole grid or no birth, agreement socket driver, bounded refusal ledger
 
 - **Grid completeness for the presigned set** (gaps 2/7, partial):

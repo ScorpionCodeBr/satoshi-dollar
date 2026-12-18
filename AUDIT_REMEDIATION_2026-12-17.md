@@ -1570,6 +1570,142 @@ wrapped-BTC direction, and who decides a roster successor plus any
 recovery rule below five signing keys. Nothing deployed, no real
 funds, no mainnet.
 
+**Update 2026-12-18 (twenty-first parallel round).** The
+quantization decision taken whole, per-file guard pins with a backup
+tool, roll-execution lag and slippage measured, and the stress slot
+budget's fetch and Round 0 halves; no queue item closes here, items
+2, 3, 5, 7 and 8 keep smaller named remainders. (1) The attested
+price selects a presigned outcome, or no compelled exit
+(`prototype/bridge/QUANTIZATION_DECISION.md`): measured before, at a
+price between grid steps the continuous waterfall nobody presigned
+booked whole and the committed 1.0x CET was refused as a lying split
+-- the grid narrowed the theft ambiguity on paper while the
+legitimate exit walked around it. `outcome_for_price` imports the
+guarded vault's own selection mirror (AUD-12 exact distance, ties to
+even, strict tails, positive u64 cents, a 200,000-digit price
+refused by bit length), checks the answer names this module's grid,
+and `redeem_live` books only the selected outcome's transaction
+byte for byte, the log naming the outcome beside the attested price;
+stores written before the decision replay as the continuous
+settlements they were. The cost is measured, not rounded away:
+canonical worst shortfall 496 cents and worst excess 500 against par
+at the attested price, about 0.5% of the mint at the floor, books
+always at the attested price because grid-price accounting lies in
+both tails; the 368-satoshi floor discontinuity stands. Exact
+qualifications: recovery (`fund_escrow`) stays bounded, deliberately
+not quantized, so compulsion is exactly the presigned grid and an
+unbooked continuous spend presented through recovery is still only
+bounded; no adaptor signature, rolls and refunds outside the set, no
+dust rule or fee bumping; and one mismatch named, not absorbed --
+any positive loss makes the engine release the stability buffer to
+the holder in cents while the presigned CET paid the buffer satoshis
+to the hedge provider and the fund, routine now that quantization
+makes such losses ordinary, and reconciling the two is the next
+named slice. Measured on the front, shared CPU: selection 1.49 ms
+interior, 0.76 ms tail, the whole presigned settlement 1.14 ms, a
+prebuilt 200,000-digit price refused in 1.17 ms, none of it
+arithmetic on the hostile integer (bridge 193 by loader). (2)
+Per-file guard pins, watermark and the backup tool
+(`prototype/guard/SPEED.md`, `guard_backup.py`): every state file
+pinned by the hash of its exact bytes in 256 shards the v4 manifest
+pins, opening verifies every pin whole and fail-closed (size ceiling,
+then pin, then JSON -- a hostile plant costs one hash, never a
+parser), acts verify what they touch so corruption stays contained.
+Reproduced before: the unkeyed per-file checksum believed an edited
+and re-checksummed record, and a same-count rollback of one file was
+invisible; both are named now, and a watermark advanced inside every
+commit refuses manifest and store rolled back together. Pre-pin state
+upgrades trust-on-first-use once, corruption refused rather than
+pinned; compaction moves through the journal. Backup is built under
+the lock from exactly the pinned files, restore verified whole
+before the target is touched and swapped through a marker the next
+open finishes; where a watermark stands only the exact backup
+restores -- older, newer and divergent refused, no force flag -- and
+a fresh disk takes an externally pinned head or generation floor as
+its witness, named in the report. Honest limits: pins are unkeyed,
+so files, shards, manifest and watermark rewritten consistently
+open, and only a head pinned outside the guard's disk closes that; a
+fresh restore with no external head is the operator's word; no
+declared ceiling on the number of files, backup and restore linear
+in it with an fsync per file. Measured on the front, tmpfs under
+heavy shared load: 1,000 vaults, open 0.3 ms before -- it read
+nothing -- against about 500-900 ms of whole-store audit, an act
+flat in the store (about 4.2 ms at 100 vaults, 4.9 ms at 1,000), a
+1 MB 500,000-deep JSON plant refused by its pin, never parsed (guard
+103 by loader, the whole guard suite green on the front). (3)
+Roll-execution lag and slippage on the pinned series
+(`prototype/backtest/roll_execution_backtest.py`, item 8; lag 0 at
+0 bps pinned leg for leg against the published 365-leg chain before
+any new number is believed, every basis point a declared hypothesis,
+never a market cost -- the snapshot has no volume, depth or book, so
+liquidity itself stays open): at 4h closes no entry is holder-short
+through 23 bars of delay, the first break at 24 bars in March 2020
+by $18.68 on $10,000, clean exact lags after it being luck, not
+tolerance; inside the bars there is no such margin, one bar of delay
+marking 22 entries under the floor at an intra-bar low, which is one
+venue's worst trade and no measured holder loss. Adverse roll-price
+deviation shorts the hedge provider long before the holder (1,252 bps
+tolerated at lag 0, 471 against the worst close of a one-day delay;
+10 bps systematic costs the HP about $1,055 a year on a $10,000 vault
+against a fee share near $240, and 50 bps at 24 bars ends the
+published chain in March 2020); external hedge execution is cheaper
+because a roll sells no collateral, and still 50 bps of it exceeds
+the fee share. Unmeasured, named: liquidity at size, any real
+distribution of delay or successor availability, the design's TWAP
+decision plus execution lag combined, a cleared rate (backtest 141
+by loader). (4) The stress slot budget's missing halves
+(`prototype/frost/SLOT_BUDGET.md`, `slot_budget.py`): there are two
+60-second halves, not one, read from the code. One fetch's code is
+roughly 3 ms and hostile payloads at the fetcher's own cap are
+bounded, but the three venues are fetched sequentially at 15 seconds
+of total deadline each and the slot fetches twice -- 90 seconds of
+permitted timeouts against a 60-second half, and 3-of-3 venues means
+one missing is silence at any speed; Round 0 is 3.18-3.32 CPU seconds
+a node in seven processes, comfortable against the reserve, while
+the default 60-second phase deadline lets one silent peer spend the
+whole reserve in a single phase. The slot therefore closes
+conditionally, not by construction; parallel fetch, a stress-aware
+per-venue timeout with its liveness price, and phase deadlines
+derived from the reserve are the named fixes, none smuggled in as
+done, and wide-area rounds, venue behaviour, independent machines,
+FROST signing time and a real BIP 340 library stay outside every
+number here. Three hostile-record defects found and fixed at the
+origin, each regressed: consensus judgments walked a list of any
+length (now capped at four records per roster member, refused by
+length, the bounded worst case 2.2 CPU seconds declared), a
+100,000-digit price escaped `verify_proposal` as a plain ValueError
+and 200,000 source names were sorted before the byte cap, and 30,000
+nested arrays inside the 64 KiB cap escaped the Round 0 decoder as
+RecursionError (frost 621 by loader). Next named residues: the
+engine's buffer-cents mismatch against the presigned CET's satoshis,
+parallel fetch and stress-aware timeouts with phase deadlines derived
+from the reserve, one transaction format across bridge, funding,
+regtest vault and FROST with a spendable adaptor signature, the full
+bridge and frost suites on an uncontended tree, a guard head pinned
+outside the guard's disk, and the TWAP-plus-execution lag sum.
+Integration verification on the merged tree (2026-12-18, shared
+contended CPU, the four branches disjoint by module and merged
+sequentially with no conflict): the quantization's real semantic
+risk run whole rather than assumed -- grid-birth 1/1, the presigned
+set 2/2, live-redeem FIFO 3/3 plus the compelled exit open under
+breaker, failed set and halt 1/1 (503.5 s under contention), and
+the new quantization file itself 14/14; directed, frost slot budget
+6/6, guard pins and backup 13/13, roll-execution backtest 15/15;
+`check_docs` green after the loader counts above (bridge 193, guard
+103, frost 621, backtest 141, counted by the loader, not summed by
+hand). No integration defect was found. The full bridge, frost,
+engine and funding suites, cargo and regtest were NOT rerun whole
+here -- the fronts' own evidence stands as theirs (the whole guard
+suite green on its front among it), and the sample above is not
+those suites. Denominator unchanged: **0 of 8 closed
+without qualification**, 8 partial with smaller named remainders;
+items 9-11 honest external limits, never a denominator. No new
+percentage is claimed, and "100%" remains only the declared v1.0
+scope (design plus prototypes), never a deployable stablecoin. The
+author's open decisions are unchanged: rollup/L2 and wrapped-BTC
+direction, and who decides a roster successor plus any recovery rule
+below five signing keys. Nothing deployed, no real funds, no mainnet.
+
 1. **Stability buffer and HP-leg escrow: transaction half built and
    regtest-proved (2026-12-17); wiring remains.** Rust
    `satd-vault/src/buffered.rs`: 2C + buffer in one joint UTXO, five
