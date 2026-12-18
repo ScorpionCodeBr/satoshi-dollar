@@ -72,7 +72,7 @@ _V1_NAMESPACES = _NAMESPACES[:3]
 _ROUND0_IMMUTABLE = ("proposal", "judged_proposals", "acceptance",
                      "unsigned")
 _ROUND0_FIELDS = frozenset(_ROUND0_IMMUTABLE) | {
-    "epoch", "selected", "participant_minted"}
+    "epoch", "selected", "participant_minted", "peer_acceptances"}
 
 
 class BurnStoreError(ValueError):
@@ -279,6 +279,25 @@ class EvidenceBurnStore:
                     raise BurnRefusal(
                         f"round0 {name} is already committed "
                         "differently; released records do not change")
+            if "peer_acceptances" in fields:
+                # Verified peer evidence only grows, by claim: a
+                # restart or a second copy must not un-learn a
+                # double acceptance.  Signatures may converge to a
+                # smaller re-signature of the same claim; claims
+                # may not disappear.
+                def claims(records):
+                    return {(r.get("oracle_id"),
+                             r.get("evidence_root"),
+                             r.get("price_usd_cents"))
+                            for r in records
+                            if isinstance(r, dict)} \
+                        if isinstance(records, list) else None
+                new = claims(fields["peer_acceptances"])
+                old = claims(state.get("peer_acceptances", []))
+                if new is None or old is None or not old <= new:
+                    raise BurnRefusal(
+                        "peer acceptances shrink or are malformed; "
+                        "learned evidence is not un-learned")
             if state.get("participant_minted"):
                 if "selected" in fields \
                         and fields["selected"] != state.get("selected"):
