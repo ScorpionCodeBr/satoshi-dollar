@@ -36,7 +36,11 @@ python3 attest.py verify-outcome --file runs/<outcome>.json \
   — a redirecting or slow-drip venue is a missing source.
 - Computes the 1-hour TWAP from per-minute medians (trapezoid rule) and
   logs the 15-minute TWAP alongside for the Phase 2 staleness decision
-  (spec §11.6 candidate (a)).
+  (spec §11.6 candidate (a)). Bootstrapped candle closes are stamped
+  at their close instant (open + 60s, unclosed minutes dropped),
+  matching live samples stamped at observation; the committed
+  pre-fix `samples.jsonl`/`runs/` evidence is open-stamped and kept
+  as recorded (RUNBOOK.md §2).
 - Signs the canonical §5.3 attestation JSON with a plain BIP340 Schnorr
   signature (`bip340.py`, pure Python, cross-checked against the Rust
   `secp256k1` crate). Refuses to sign a price outside the vault range.

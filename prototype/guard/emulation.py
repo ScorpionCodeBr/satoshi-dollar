@@ -244,7 +244,11 @@ class TestWorld:
                              obligation_cents, current_sats, fee_sats=5_080):
         outputs = []
         for burn in burns:
-            claim = burn["gross_cents"] - burn["gross_cents"] * 10 // 10_000
+            # The guard's (and the engine's) ceiling-in-cents fee: a
+            # keeper building the old floored claim is refused, which
+            # the tests execute rather than assume.
+            claim = (burn["gross_cents"]
+                     - guard_policy.redeem_fee_cents(burn["gross_cents"]))
             outputs.append({
                 "burn_id": burn["burn_id"], "script": burn["holder_script"],
                 "sats": claim * total_sats // obligation_cents})

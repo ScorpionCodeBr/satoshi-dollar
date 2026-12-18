@@ -40,6 +40,7 @@ TWAP_WINDOW_SECONDS = 3600  # 1 hour, spec section 5.3.
 # so no gap inside the window may exceed two minutes.
 MAX_SAMPLE_GAP_SECONDS = 120
 FRESHNESS_SECONDS = 600  # TWAP window must end within 10 min of signing.
+CANDLE_SECONDS = 60  # 1-minute candles; a close exists at open + 60s.
 ATTESTATION_VERSION = 1
 ATTESTATION_TYPES = ("settlement", "roll_check", "maturity", "default")
 BREAKER_THRESHOLD = 0.20  # spec section 5.4, strict `>`.
@@ -340,14 +341,31 @@ def fetch_spot_all():
     return prices, errors
 
 
-def fetch_candles(source, minutes=60):
-    """1-minute candle closes for the last `minutes` minutes.
+def fetch_candles(source, minutes=60, now=None):
+    """Closed 1-minute candle closes for the last `minutes` minutes.
 
     Returns a list of (unix_ts, close_usd) sorted by time, one entry
-    per minute. Used to bootstrap the TWAP sample series from public
-    exchange history until the live sampler has run for an hour.
-    Binance has no candle fetcher here: it is region-blocked.
+    per minute, each stamped at its close instant. Used to bootstrap
+    the TWAP sample series from public exchange history until the
+    live sampler has run for an hour. Binance has no candle fetcher
+    here: it is region-blocked.
+
+    The stamp is the close instant, open + 60s, never the open time
+    every venue labels the candle with (premise check 2026-12-18):
+    keeping the open stamp backdated each close by a minute, so a
+    signed [start, end] window held the closes observed in
+    (start, end + 60], the in-progress candle's partial close
+    entered as the window's last point, and freshness was judged on
+    a stamp 60s older than the newest price signed. A candle whose
+    close instant is still ahead of `now` -- the in-progress minute
+    every feed carries, or a future-dated row -- has no close yet
+    and is dropped, never sampled early; one closing exactly at
+    `now` has closed and stays. A live `sample` row is stamped at
+    its observation instant, so this is what makes bootstrapped and
+    live rows one series. A close is still the last trade of its
+    minute, not a spot sample taken at the boundary.
     """
+    now = int(time.time()) if now is None else now
     if isinstance(minutes, bool) or not isinstance(minutes, int) \
             or not 1 <= minutes <= 10080:
         raise ValueError(f"minutes {minutes!r} is not an integer in 1..10080")
@@ -403,7 +421,13 @@ def fetch_candles(source, minutes=60):
             raise ValueError(
                 f"{source} candle payload repeats timestamp {ts}")
         seen.add(ts)
-    return sorted(parsed)[-minutes:]
+    # Payload stamps are open times; samples are closes (see the
+    # docstring). Drop unclosed minutes before the slice, so
+    # `minutes` counts closed candles, not rows the feed sent.
+    closed = [(opened + CANDLE_SECONDS, close)
+              for opened, close in parsed
+              if opened + CANDLE_SECONDS <= now]
+    return sorted(closed)[-minutes:]
 
 
 def fetch_minute_medians(minutes=60):
@@ -415,10 +439,15 @@ def fetch_minute_medians(minutes=60):
     which sources were present. Binance is absent (region-blocked);
     the other three sources are enough for the spec's 3-of-4 rule.
     """
+    # One close cutoff for every source, taken before the fetches:
+    # a minute closing mid-fetch must not be present for the
+    # sources fetched after it and absent for the ones before.
+    now = int(time.time())
     by_source = {}
     for source in ("kraken", "coinbase", "bitstamp"):
         try:
-            by_source[source] = dict(fetch_candles(source, minutes))
+            by_source[source] = dict(
+                fetch_candles(source, minutes, now=now))
         except Exception as exc:  # noqa: BLE001 - logged, not fatal
             by_source[source] = {}
     stamps = sorted({ts for rows in by_source.values() for ts in rows})

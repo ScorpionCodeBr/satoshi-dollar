@@ -59,10 +59,35 @@ close burns, minus cumulative insurance draws. ``audit()`` checks the
 stronger statement that replaying the event log reproduces every
 balance, supply, and vault record exactly.
 
-Fee splitting and rounding (mirrors prototype/cli/ledger.py):
-fees are ``amount * bps // 10_000`` (floor); the insurance fund share
-is ``fee * share_bps // 10_000`` (floor) and the remainder goes to the
-fee sink, so the parts always sum exactly to the fee. Haircuts round
+Fee splitting and rounding: the redeem fee rounds UP,
+``ceil(amount * REDEEM_FEE_BPS / 10_000)``, in every exit path that
+charges it (vault redeem, forced exit, escrow redeem, the FIFO
+forced-redemption queue). Floor made it optional: at 10 bps a
+999-cent redeem paid 0, so slicing any amount into pieces of at
+most 999 cents redeemed fee-free. Ceiling is superadditive, so no
+slicing pays less than the whole; a positive amount pays at least
+1 cent with no separate minimum, the overcharge against the exact
+10 bps is strictly under 1 cent per redeem, and multiples of 1,000
+cents pay exactly what floor charged. The dust price is stated: a
+1-cent redeem pays its whole cent and claims 0 (rejecting it would
+strand a 1-cent remainder forever), a 100-cent redeem pays 1 cent.
+This diverges from the Phase 1 ledger (``prototype/cli/ledger.py``),
+whose redeem fee still floors on the full vault mint -- one fee per
+vault, never partial, so at most 1 cent per vault and not sliceable
+per redeem; the bridge validates the Phase 1 record against the
+Phase 1 formula and reports both fees. The mint fee still floors
+here too, matching Phase 1: slicing a mint into sub-1,000-cent
+vaults would evade it in this emulation (no minimum mint; each
+vault needs its own attested funded lock, whose real L1 cost dwarfs
+1 cent), and changing it is a cross-ledger decision, not an
+engine-only one. The stability fee floors once on the cumulative
+days, so slicing accruals cannot reduce it. The insurance fund
+share is ``fee * share_bps // 10_000`` (floor) and the remainder
+goes to the fee sink, so the parts always sum exactly to the fee --
+which leaves a measured split limit: a 1-cent fee gives the fund 0
+and the oracle pool the whole cent, so slicing into 1,000-cent
+pieces starves the fund at no cost to the slicer; closing that
+needs a global remainder carry across fees. Haircuts round
 up (ceil) so a recorded haircut never understates the loss. The fund
 target is 10.5% of supply, rounded up; while the fund is at or above
 target (checked before the fee credit, against the supply after the
@@ -233,6 +258,23 @@ def _check_timestamp(value, what):
 
 def _ceil_div(num, den):
     return -(-num // den)
+
+
+def _redeem_fee_cents(amount_cents):
+    """The one redeem-fee formula, for every exit path that pays it.
+
+    Ceiling, never floor: at 10 bps floor charged 0 on any redeem
+    of at most 999 cents, so slicing made the fee optional.
+    Ceiling is superadditive (``ceil(a) + ceil(b) >= ceil(a + b)``),
+    so no slicing of a total pays less than the total at once, and
+    a positive amount pays at least 1 cent without a separate
+    minimum rule. Forced exit uses it too: its economics are a full
+    redeem of the remainder by design, and the user chooses that
+    remainder by partial-redeeming first, so a floor there would be
+    the one remaining fee dodge. ``audit()`` keeps no second copy:
+    it replays the event log through these same methods.
+    """
+    return _ceil_div(amount_cents * REDEEM_FEE_BPS, 10_000)
 
 
 class TokenLedger:
@@ -750,7 +792,8 @@ class TokenLedger:
     def redeem(self, vault_id, holder, amount_cents):
         """Burn SATD against one ACTIVE or DEFAULTED vault.
 
-        The redeem fee (10 bps of the gross amount, floored) is taken
+        The redeem fee (10 bps of the gross amount, rounded up so
+        slicing can never reduce it; see ``_redeem_fee_cents``) is taken
         from the burned amount and split 50% fund / remainder sink;
         the net claim is ``amount - fee``, reduced by the vault's
         haircut (ceil) if it defaulted. Partial redeems are allowed;
@@ -777,7 +820,7 @@ class TokenLedger:
                 raise TokenLedgerError(
                     f"insufficient SATD balance for {holder!r}: "
                     f"{self._satd.get(holder, 0)} < {amount_cents}")
-            fee_cents = amount_cents * REDEEM_FEE_BPS // 10_000
+            fee_cents = _redeem_fee_cents(amount_cents)
             self._debit_satd(holder, amount_cents)
             to_fund, to_sink = self._charge_fee(
                 vault, "redeem", fee_cents, FUND_SHARE_MINT_REDEEM_BPS,
@@ -1102,7 +1145,7 @@ class TokenLedger:
                     f"insufficient SATD balance for {requester!r}: "
                     f"{self._satd.get(requester, 0)} < {remaining} "
                     "(the remaining gross notional must be burned)")
-            fee_cents = remaining * REDEEM_FEE_BPS // 10_000
+            fee_cents = _redeem_fee_cents(remaining)
             self._debit_satd(requester, remaining)
             to_fund, to_sink = self._charge_fee(
                 vault, "redeem", fee_cents, FUND_SHARE_MINT_REDEEM_BPS,
@@ -1394,7 +1437,7 @@ class TokenLedger:
             if amount_cents > self._rem["escrow_obligation_cents"]:
                 raise TokenLedgerError("amount exceeds escrow obligation")
             loss = self._take_global_loss(amount_cents)
-            fee = amount_cents * REDEEM_FEE_BPS // 10_000
+            fee = _redeem_fee_cents(amount_cents)
             self._debit_satd(holder, amount_cents)
             to_fund, to_sink = self._charge_fee(
                 None, "redeem", fee, FUND_SHARE_MINT_REDEEM_BPS,
@@ -1478,7 +1521,7 @@ class TokenLedger:
             if amount > self._total_obligations_cents():
                 raise TokenLedgerError("amount exceeds total backing obligations")
             loss = self._take_global_loss(amount)
-            fee = amount * REDEEM_FEE_BPS // 10_000
+            fee = _redeem_fee_cents(amount)
             self._debit_satd(FORCED_REDEEM_ESCROW_ACCOUNT, amount)
             self._charge_fee(None, "redeem", fee, FUND_SHARE_MINT_REDEEM_BPS,
                              self.satd_supply() + fee)

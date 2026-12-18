@@ -111,10 +111,13 @@ The acts, and what is re-derived:
    satoshi of rounding and the last BULL2 batch closes the escrow
    to the satoshi (payouts sum to the escrow exactly).  The holder
    leg charges the engine's 10 bps redeem fee inside the
-   cumulative rational, not as a per-burn floored cents fee --
-   per-burn flooring is a fee a holder dodges whole by burning in
-   999-cent pieces, which the engine and the unbuffered guard
-   still do and this form does not copy.  What remains when the
+   cumulative rational, not as a per-burn cents fee -- floored,
+   that was a fee a holder dodged whole by burning in 999-cent
+   pieces; the engine and the unbuffered guard now round it up in
+   cents instead, slice-proof the other way, so the forms agree on
+   the 10 bps rate but not to the satoshi (under a cent a burn of
+   ceiling there, exact here), which the bridge reconciliation
+   still has to name.  What remains when the
    holder obligation closes is that fee, named, still in the
    escrow: this act never distributes it, because the keeper and
    oracle pool scripts it splits to are pinned nowhere yet.  A
@@ -386,9 +389,10 @@ def cumulative_entitlement(total_sats, denominator, cumulative_gross,
     batches were paid, so rounding remainder always stays with
     those who have not redeemed, redeeming first is never an
     advantage beyond a satoshi, and splitting a burn changes
-    nothing -- where a per-burn floored cents fee (the engine's,
-    and the unbuffered guard's) is dodged whole in 999-cent pieces
-    at 10 bps.  At the full denominator with no fee this is the
+    nothing -- where the per-burn cents fee, floored, was dodged
+    whole in 999-cent pieces at 10 bps; the engine and the
+    unbuffered guard now ceil it in cents, this form stays exact
+    in satoshis.  At the full denominator with no fee this is the
     escrow itself, to the satoshi.
     """
     return (total_sats * cumulative_gross * (10_000 - fee_bps)

@@ -28,10 +28,10 @@ Declared parameters where the spec leaves a seam:
 * A minute sample is the median of the sources' candle closes,
   stamped at the close instant (open + 60 s), never used before it
   existed. A candle close is the last trade of its minute, not a
-  spot sample taken at the boundary. (The oracle's live bootstrap,
-  fetch_candles, stamps a close with its bar's open time; this
-  backtest does not copy that, and the difference is a named
-  residual, not silently fixed in another front's file.)
+  spot sample taken at the boundary. (The oracle's live bootstrap
+  once stamped a close with its bar's open time; that was fixed on
+  2026-12-18 to the same open + 60 s stamping used here. Samples
+  recorded before the fix keep their historical stamps.)
 * Attestations are the 744 clock hours of March 2020 UTC, window
   ending on the hour. An hour attests only if the one-hour density
   gate passes (at least 60 samples, no gap over 120 s) and, in a

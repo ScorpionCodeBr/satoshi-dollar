@@ -437,7 +437,12 @@ class TestEscrow(unittest.TestCase):
         by_id = {o["burn_id"]: o["sats"]
                  for o in result["statement"]["body"]["outputs"]}
         for burn, gross in ((burns[0], 400_000), (burns[1], 300_000)):
-            claim = gross - gross * 10 // 10_000
+            # The engine's redeem fee, rounded up in cents (independent
+            # arithmetic: ceil(gross * 10 / 10_000)).  These grosses are
+            # multiples of 1,000 cents, where ceiling and the old floor
+            # agree to the cent, so this case alone could never see the
+            # slicing dodge the next test executes.
+            claim = gross - (-(-gross * 10 // 10_000))
             self.assertEqual(by_id[burn["burn_id"]],
                              claim * self.ESCROW // 1_000_000)
         restarted = WORLD.guard(1, path)
@@ -446,6 +451,95 @@ class TestEscrow(unittest.TestCase):
         self.assertEqual(
             restarted.escrow_distribution(again, now=self.NOW)["reason"],
             "burn_evidence_reused")
+
+    def test_slicing_into_999_cent_burns_dodges_no_fee(self):
+        # The burn is the holder's to slice, and nothing here stops
+        # it: gross_cents need only be positive, the evidence binds
+        # no account or nonce (a burn_id and a script, observer-
+        # signed), one batch takes 64 burns and batches repeat until
+        # the obligation is gone, and a 999-cent payout on this
+        # escrow is 13,861 sats, nowhere near dust.  So the fee rule
+        # itself has to be slice-proof.  Floored in cents it was not:
+        # 999 * 10 // 10_000 is 0, and 9,990 cents in ten 999-cent
+        # burns paid 138,740 sats against 138,624 whole -- the whole
+        # 9-cent fee dodged, plus rounding.  The engine's rule,
+        # ceiling in cents, is superadditive, and the per-burn payout
+        # floor in sats can only shave a sliced total further, so no
+        # slicing pays more than the whole.
+        whole_guard, _ = self.settled("escrow-slice-whole")
+        whole = whole_guard.escrow_distribution(
+            self.distribution([WORLD.burn(VAULT, "whole", 9_990,
+                                          holder=51)]),
+            now=self.NOW)
+        self.assertTrue(whole["signed"], whole)
+        whole_sats = whole["statement"]["body"]["outputs"][0]["sats"]
+
+        # Same holder script, ten burns, one batch: no aggregation
+        # rule is being leaned on, because there is none.
+        guard, _ = self.settled("escrow-slice-pieces")
+        pieces = [WORLD.burn(VAULT, f"piece-{i}", 999, holder=51)
+                  for i in range(10)]
+        request = self.distribution(pieces)
+        sliced = guard.escrow_distribution(request, now=self.NOW)
+        self.assertTrue(sliced["signed"], sliced)
+        sliced_sats = sum(o["sats"] for o in
+                          sliced["statement"]["body"]["outputs"])
+        self.assertLessEqual(sliced_sats, whole_sats)
+        # Exact, independent arithmetic: ceil(9_990 * 10 / 10_000) is
+        # a 10-cent fee whole; each 999-cent piece pays 1 cent, the
+        # same 10 cents in total, and loses one satoshi to the ten
+        # payout floors.  The overcharge against exact 10 bps is
+        # under a cent a burn, and it stays in the escrow residual.
+        self.assertEqual(whole_sats, 9_980 * self.ESCROW // 1_000_000)
+        self.assertEqual(whole_sats, 138_611)
+        self.assertEqual(sliced_sats,
+                         10 * (998 * self.ESCROW // 1_000_000))
+        self.assertEqual(sliced_sats, 138_610)
+        # Conservation is untouched: payouts plus change are the
+        # escrow, to the satoshi, either way.
+        self.assertEqual(sliced_sats + request["change_sats"],
+                         self.ESCROW)
+
+        # The guard itself, not just the keeper builder: a request
+        # paying a 999-cent burn fee-free -- what the floored fee
+        # signed -- is refused by name.
+        fee_free = self.distribution(
+            [WORLD.burn(VAULT, "fee-free", 999, holder=51)],
+            current=request["change_sats"])
+        fee_free["outputs"][0]["sats"] = 999 * self.ESCROW // 1_000_000
+        fee_free["change_sats"] = (request["change_sats"]
+                                   - fee_free["outputs"][0]["sats"])
+        self.assertEqual(fee_free["outputs"][0]["sats"], 13_874)
+        refused = guard.escrow_distribution(fee_free, now=self.NOW)
+        self.assertFalse(refused["signed"], refused)
+        self.assertEqual(refused["reason"],
+                         "distribution_outputs_mismatch")
+
+    def test_redeem_fee_ceiling_at_the_dust_edge(self):
+        # Ceiling needs no separate minimum: a positive burn pays at
+        # least 1 cent, so a 1-cent burn's claim is 0 (the engine's
+        # stated dust price) and a 24-cent burn claims 23 cents,
+        # 319 sats here -- dust, refused, where the floored fee
+        # signed 333.  25 cents claims 24 and relays.  Nothing is
+        # stranded by the 1-cent refusal: the claim is zero, not
+        # money held back; a holder with more to burn accumulates.
+        guard, _ = self.settled("escrow-fee-dust")
+        for label, gross in (("one-cent", 1), ("twenty-four", 24)):
+            result = guard.escrow_distribution(
+                self.distribution([WORLD.burn(VAULT, label, gross,
+                                              holder=51)]),
+                now=self.NOW)
+            self.assertFalse(result["signed"], result)
+            self.assertEqual(result["reason"], "dust_payout")
+        result = guard.escrow_distribution(
+            self.distribution([WORLD.burn(VAULT, "twenty-five", 25,
+                                          holder=51)]),
+            now=self.NOW)
+        self.assertTrue(result["signed"], result)
+        self.assertEqual(result["statement"]["body"]["outputs"][0]["sats"],
+                         24 * self.ESCROW // 1_000_000)
+        self.assertEqual(result["statement"]["body"]["outputs"][0]["sats"],
+                         333)
 
     def test_order_cannot_improve_a_payout(self):
         payouts = []

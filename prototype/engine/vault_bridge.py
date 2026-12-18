@@ -48,6 +48,11 @@ Known divergences between the two ledgers are reported, not hidden:
   (cents), so ``sync_gap_default`` records only the haircut and
   reports the satoshi draw as external, never converting units
   silently.
+- The engine rounds its redeem fee up (floor let 999-cent slices
+  redeem fee-free); Phase 1 still floors its one-per-vault fee on
+  the full mint. ``sync_settlement`` validates the record against
+  the Phase 1 formula and reports both fees; on a full vault they
+  differ by at most 1 cent.
 - Redeem/close in the engine burns the full remaining gross notional
   ``M`` (spec section 7.2), while activation issued only
   ``M - mint_fee`` to the user. The presenter may therefore need SATD
@@ -795,6 +800,18 @@ class VaultBridge:
                     "sync_roll, not sync_settlement")
             if "redeem_fee_cents" in settlement:
                 redeem_fee = settlement["redeem_fee_cents"]
+                # The SOURCE formula, deliberately not the engine's:
+                # Phase 1 floors its one-per-vault redeem fee on the
+                # full mint (cli/ledger.py redeem()), while the
+                # engine rounds its redeem fee up so partial redeems
+                # cannot be sliced fee-free. Validating the record
+                # against the engine's ceiling would reject every
+                # genuine Phase 1 record whose mint is not a multiple
+                # of 1,000 cents. The two fees differ by at most
+                # 1 cent on a full vault, and the result reports both
+                # (``redeem_fee_cents`` engine, ``phase1_redeem_fee_
+                # cents`` source). If Phase 1 ever moves to ceiling,
+                # this expectation moves in the same change.
                 expected = view["mint_cents"] * REDEEM_FEE_BPS // 10_000
                 if not _is_int(redeem_fee) or redeem_fee != expected:
                     raise BridgeError(

@@ -67,12 +67,12 @@ def attestation(vault_id, price_cents, end=CREATED + 3600,
     )
 
 
-def active_vault(led, created_at=CREATED):
+def active_vault(led, created_at=CREATED, mint_cents=MINT):
     """Propose + fixture-fund + activate one Phase 1 vault."""
     _fixture_counter[0] += 1
     n = _fixture_counter[0]
     vault = led.propose(user_pubkey33=USER_PK, hp_pubkey33=HP_PK,
-                        oracle_pubkey32=ORACLE_PK, mint_cents=MINT,
+                        oracle_pubkey32=ORACLE_PK, mint_cents=mint_cents,
                         p0_cents=P0, created_at=created_at)
     led.fund(vault["vault_id"], user_txid=f"fixture-user-{n}",
              hp_txid=f"fixture-hp-{n}", user_confirmations=1,
@@ -368,6 +368,34 @@ class SettlementTest(unittest.TestCase):
         self.assertTrue(engine.audit())
         again = bridge.sync_settlement(settled, USER_ACCOUNT)
         self.assertEqual(again["status"], "already_synced")
+
+    def test_off_multiple_mint_phase1_floor_engine_ceiling(self):
+        # Mint 1,000,500: Phase 1 floors its one-per-vault redeem
+        # fee to 1,000; the engine rounds up to 1,001, because floor
+        # let partial redeems be sliced into 999-cent pieces and pay
+        # nothing. The bridge must validate the genuine record
+        # against the SOURCE formula -- expecting the engine's
+        # ceiling would reject it -- and report both fees. If
+        # Phase 1 moves to ceiling, this test and the bridge
+        # expectation move in the same change.
+        led = phase1.Ledger()
+        record = active_vault(led, mint_cents=1_000_500)
+        bridge = VaultBridge()
+        bridge.sync_activation(record)
+        bridge.sync_activation(active_vault(led, created_at=CREATED + 1))
+        led.redeem(record["vault_id"],
+                   attestation(record["vault_id"], 9_900_000),
+                   ORACLE_PK, now=CREATED + 3600)
+        settled = led.status(record["vault_id"])
+        self.assertEqual(settled["settlement"]["redeem_fee_cents"],
+                         1_000)
+        result = bridge.sync_settlement(settled, USER_ACCOUNT)
+        self.assertEqual(result["status"], "synced")
+        self.assertEqual(result["burned_cents"], 1_000_500)
+        self.assertEqual(result["phase1_redeem_fee_cents"], 1_000)
+        self.assertEqual(result["redeem_fee_cents"], 1_001)
+        self.assertEqual(result["net_claim_cents"], 1_000_500 - 1_001)
+        self.assertTrue(bridge.ledger.audit())
 
     def test_maturity_settle_close_path(self):
         led = phase1.Ledger()

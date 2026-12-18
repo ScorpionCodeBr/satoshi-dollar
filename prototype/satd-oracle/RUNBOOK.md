@@ -43,6 +43,26 @@ never holds funds and cannot move them.
   `sample` runs used to both pass the gate and append the same
   timestamp, poisoning the file for every later signing
   (reproduced 2026-12-14).
+- Candle closes are stamped at their close instant, open + 60s,
+  and a minute that has not closed yet never enters (2026-12-18).
+  Every venue labels a candle by its open time, and the bootstrap
+  used to keep that stamp on the close: a signed [start, end]
+  window actually held the closes observed in (start, end + 60],
+  the in-progress candle's partial close could be the window's
+  last point, and the 10-minute freshness bound was judged on a
+  stamp 60s older than the newest price signed. A live `sample`
+  row is stamped at its observation instant, so close-stamping is
+  what makes bootstrapped and live rows one series; a close is
+  still the last trade of its minute, not a spot sample taken at
+  the boundary. Historical limit, not rewritten: the committed
+  `samples.jsonl` and the `runs/` attestations predate the fix, so
+  their bootstrap rows are open-stamped and their signed windows
+  sit 60s earlier than the closes inside them. The loader cannot
+  tell a pre-fix bootstrap row from a current one (same
+  `candle-bootstrap` label), so rebuild `samples.jsonl` with
+  `bootstrap` after upgrading instead of signing a file written
+  before the fix — in practice the freshness bound already
+  refuses any pre-fix file more than 10 minutes old.
 - Every sample row carries source provenance (live rows: kept
   prices under `sources` plus `discarded` names; bootstrap rows:
   present names under `sources`). Signing derives the attested

@@ -22,8 +22,13 @@ Activation against a caller-attested funded-lock id mints `M` SATD in
 total: `M - mint_fee` to the user, the fee split 50% insurance fund /
 remainder fee sink (floored share, parts sum exactly). BULL2 is
 issued `M` units to the hedge provider of record. Redeem burns gross
-SATD against one vault, takes the 10 bps fee from the burned amount,
-and pays a net claim reduced by any recorded haircut (ceil). A roll
+SATD against one vault, takes the 10 bps fee from the burned amount
+rounded up — floor charged 0 on any redeem of at most 999 cents, so
+slicing made the fee optional; ceiling means no slicing pays less
+than the whole, a positive redeem pays at least 1 cent (a 1-cent
+redeem claims 0), and every exit path that charges the fee uses the
+same formula — and pays a net claim reduced by any recorded haircut
+(ceil). A roll
 touches no SATD — the same supply stays outstanding against the
 successor vault — and only swaps the BULL2 series, burning the old
 one with per-holder settlement claims recorded. The stability fee is pre-funded by the issuer in BTC with the lock,
@@ -70,7 +75,11 @@ ledgers are reported, not hidden: a Phase 1 roll successor books a
 mint fee in Phase 1 accounting while the engine roll charges none
 (roll fee open, spec section 11.7), and a Phase 1 gap default's BTC
 insurance draw in satoshis is not mirrored into the engine's
-SATD-cent fund (unit mismatch, no invented conversion). Redeem/close
+SATD-cent fund (unit mismatch, no invented conversion), and the
+engine rounds its redeem fee up while Phase 1 still floors its
+one-per-vault fee — the bridge validates the record against the
+Phase 1 formula and reports both fees, at most 1 cent apart on a
+full vault. Redeem/close
 burns the full remaining gross `M` while activation issued the user
 `M - mint_fee`, so the presenter may need SATD acquired elsewhere;
 the bridge never fabricates the difference.

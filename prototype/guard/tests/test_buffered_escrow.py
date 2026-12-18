@@ -146,10 +146,13 @@ class PureRules(unittest.TestCase):
         self.assertEqual(bg.ESCROW_LEGS["hp_leg"]["fee_bps"], 0)
 
     def test_splitting_a_burn_dodges_no_fee_and_no_rounding(self):
-        # The per-burn floored cents fee at 10 bps: 999 cents pay 0,
-        # so a million cents in 999-cent pieces pay nothing.  The
-        # cumulative rational charges the same satoshis however the
-        # burns are grouped, to the closing satoshi.
+        # A per-burn floored cents fee at 10 bps: 999 cents pay 0,
+        # so a million cents in 999-cent pieces pay nothing -- the
+        # dodge the engine and the unbuffered guard closed by
+        # ceiling in cents, executed in test_guard_policy.  The
+        # cumulative rational here needs neither rounding: it
+        # charges the same satoshis however the burns are grouped,
+        # to the closing satoshi.
         self.assertEqual(999 * 10 // 10_000, 0)
         escrow, obligation = 5_569_479, 1_000_000
         whole = bg.cumulative_entitlement(escrow, obligation,

@@ -264,10 +264,13 @@ class InsuranceTest(unittest.TestCase):
         self.assertEqual(result["vault_state"], "DEFAULTED")
         self.assertEqual(ledger.fund_balance(), 300)
         redeem = ledger.redeem("vault-1", "alice", 100_001)
-        # Fee 100; gross claim 99,901; haircut ceil(99,901*333/10,000)
-        # = ceil(3,326.7033) = 3,327 -- never understated.
+        # Fee ceil(100.001) = 101 (rounded up, so slicing can never
+        # reduce it; floor charged 100); gross claim 99,900; haircut
+        # ceil(99,900*333/10,000) = ceil(3,326.67) = 3,327 -- never
+        # understated.
+        self.assertEqual(redeem["fee_cents"], 101)
         self.assertEqual(redeem["haircut_cents"], 3_327)
-        self.assertEqual(redeem["net_claim_cents"], 99_901 - 3_327)
+        self.assertEqual(redeem["net_claim_cents"], 99_900 - 3_327)
         self.assertTrue(ledger.audit())
 
     def test_close_defaulted_vault_applies_haircut(self):

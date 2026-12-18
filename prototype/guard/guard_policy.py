@@ -94,8 +94,9 @@ __all__ = [
     "GuardError", "GuardNode", "settle_sats", "split_outputs",
     "refund_schedule", "derive_terms", "bundle_digest",
     "settlement_evidence_digest", "burn_evidence_digest",
-    "statement_digest", "ANCHOR_SATS", "P2TR_DUST_SATS",
-    "REFUND_UPDATES", "ESCROW_FALLBACK_AFTER_MATURITY_SECONDS",
+    "statement_digest", "redeem_fee_cents", "ANCHOR_SATS",
+    "P2TR_DUST_SATS", "REFUND_UPDATES",
+    "ESCROW_FALLBACK_AFTER_MATURITY_SECONDS",
     "GUARD_THRESHOLD",
 ]
 
@@ -283,6 +284,31 @@ def refund_schedule(maturity, updates=REFUND_UPDATES):
 
 def _grid_price_cents(p0_cents, bps):
     return (p0_cents * bps + 5_000) // 10_000
+
+
+def redeem_fee_cents(gross_cents):
+    """The engine's redeem fee, its exact rule: ceiling in cents.
+
+    ``ceil(gross * REDEEM_FEE_BPS / 10_000)``, the formula of
+    ``token_ledger._redeem_fee_cents``, because this guard's claim
+    is in cents too and a second rounding here would price the same
+    burn two ways.  Floor made the fee optional in both places: at
+    10 bps a 999-cent burn paid 0, and the burn is the holder's to
+    slice -- gross need only be positive, the unbuffered evidence
+    binds no account or nonce to aggregate by, a batch takes 64
+    burns and batches repeat, and a 999-cent payout is nowhere near
+    dust on a canonical escrow.  Ceiling is superadditive, so no
+    slicing pays a smaller fee than the whole; a positive burn pays
+    at least 1 cent with no separate minimum (a 1-cent burn claims
+    0, the engine's stated dust price), the overcharge against
+    exact 10 bps is strictly under 1 cent a burn and stays in the
+    escrow residual, and multiples of 1,000 cents pay exactly what
+    floor charged.  The buffered form keeps its own cumulative
+    rational in satoshis, slice-proof the other way; the two agree
+    on the rate, not to the satoshi, which the bridge reconciliation
+    still has to name.
+    """
+    return -(-gross_cents * REDEEM_FEE_BPS // 10_000)
 
 
 def bundle_digest(vault_id, entries):
@@ -929,13 +955,17 @@ class GuardNode:
         socialized loss, the escrow holds satoshis, and no document
         fixes the conversion.  Here the rate is fixed at settlement
         (escrow satoshis per cent of obligation), a burn's claim is
-        its gross minus the engine's 10 bps redeem fee, and the
-        payout is the floor of claim times that rate -- so a short
-        escrow haircuts every holder alike, redeeming first buys
-        nothing beyond a satoshi of rounding, and the fee share plus
-        rounding stays in the escrow as a named residual this act
-        never distributes.  The miner fee is an external keeper
-        input, not escrow money: early redeemers cannot spend later
+        its gross minus the engine's 10 bps redeem fee under the
+        engine's exact rule, ceiling in cents (``redeem_fee_cents``:
+        floored, a 999-cent burn paid no fee at all, and slicing is
+        the holder's free choice here), and the payout is the floor
+        of claim times that rate -- so a short escrow haircuts every
+        holder alike, redeeming first buys nothing beyond a satoshi
+        of rounding, slicing buys less than nothing (the ceiling is
+        superadditive and each payout floor shaves again), and the
+        fee share plus rounding stays in the escrow as a named
+        residual this act never distributes.  The miner fee is
+        an external keeper input, not escrow money: early redeemers cannot spend later
         holders' collateral on fees.  Unifying this with the engine
         cents pool is bridge wiring (gap 7), named in the README.
         """
@@ -983,7 +1013,7 @@ class GuardNode:
                          "burn_evidence_reused",
                          "single-use durably: a restart, a second batch "
                          "or a duplicate in this one re-pays nothing")
-                claim = gross - gross * REDEEM_FEE_BPS // 10_000
+                claim = gross - redeem_fee_cents(gross)
                 payout = (claim * escrow["total_sats"]
                           // escrow["obligation_cents"])
                 _require(payout > P2TR_DUST_SATS, "dust_payout",

@@ -234,8 +234,8 @@ TWAP and density gate are imported from the oracle prototype, the
 stress window and breaker from the keeper. Declared seams, in the
 module: a sample is stamped at its close instant (a candle close is the
 last trade of its minute, not a boundary spot sample; the oracle's live
-bootstrap stamps closes with the bar's open time, which this does not
-copy and names as a residual), attestations are clock hours, a refused
+bootstrap once stamped closes with the bar's open time and was fixed on
+2026-12-18 to this same stamping, historical samples unchanged), attestations are clock hours, a refused
 hour has no fallback price, a leg exits at the first attestation that
 triggers or reaches maturity, execution is instant at the window end
 with a successor present — no freshness or roll-execution lag, slippage,

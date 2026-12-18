@@ -391,21 +391,23 @@ class TestExchangeFeedStrictness(unittest.TestCase):
                     lambda source=source: oracle.fetch_spot(source))
 
     def test_candles_accept_real_shapes_and_refuse_coercion(self):
+        # Expected stamps are close instants, open + 60s
+        # (TestCandleCloseStamping), not the payload's open times.
         good = [
             ("kraken",
              {"error": [], "result": {"XXBTZUSD": [
                  [1796000000, "1", "1", "1", "90000.5", "1", "1", 1],
                  [1796000060, "1", "1", "1", "90100.5", "1", "1", 1]]}},
-             [(1796000000, 90000.5), (1796000060, 90100.5)]),
+             [(1796000060, 90000.5), (1796000120, 90100.5)]),
             ("coinbase",
              [[1796000060, 1, 1, 1, 90100.5, 1],
               [1796000000, 1, 1, 1, 90000.5, 1]],
-             [(1796000000, 90000.5), (1796000060, 90100.5)]),
+             [(1796000060, 90000.5), (1796000120, 90100.5)]),
             ("bitstamp",
              {"data": {"pair": "BTC/USD", "ohlc": [
                  {"timestamp": "1796000000", "close": "90000.50"},
                  {"timestamp": "1796000060", "close": "90100.50"}]}},
-             [(1796000000, 90000.5), (1796000060, 90100.5)]),
+             [(1796000060, 90000.5), (1796000120, 90100.5)]),
         ]
         for source, payload, expected in good:
             rows = self._with_payload(
@@ -468,6 +470,125 @@ class TestExchangeFeedStrictness(unittest.TestCase):
                 attest.cmd_verify_outcome(SimpleNamespace(
                     file=outcome_path, announcement=announcement_path,
                     p0_cents=p0))
+
+
+class TestCandleCloseStamping(unittest.TestCase):
+    """A 1-minute candle close exists at open + 60s, never at open.
+
+    Every venue here labels a candle by its open time, and
+    `fetch_candles` used to keep that stamp on the close, so the
+    bootstrap backdated each close by a minute: the signed
+    [start, end] window actually held the closes observed in
+    (start, end + 60], the in-progress candle's partial close
+    entered as the window's last point, and the freshness bound
+    was judged on a stamp 60s older than the newest price in the
+    window. A live `sample` row is stamped at its observation
+    instant, so close-stamping is also what makes the two series
+    one series. (The March 2020 backtest already stamps closes
+    this way and named the live bootstrap's stamp a residual.)
+    """
+
+    OPEN = 1795999980  # minute-aligned
+
+    @staticmethod
+    def _payload(source, candles):
+        """`candles` is [(open_ts, close)] in the venue's own shape."""
+        if source == "kraken":
+            return {"error": [], "result": {"XXBTZUSD": [
+                [ts, "1", "1", "1", str(close), "1", "1", 1]
+                for ts, close in candles]}}
+        if source == "coinbase":  # newest first
+            return [[ts, 1, 1, 1, close, 1]
+                    for ts, close in reversed(candles)]
+        return {"data": {"pair": "BTC/USD", "ohlc": [
+            {"timestamp": str(ts), "close": str(close)}
+            for ts, close in candles]}}
+
+    def _with_clock_and_payloads(self, now, payloads, fn):
+        from types import SimpleNamespace
+        original_http, original_time = oracle._http_get_json, oracle.time
+
+        def fake_http(url, timeout=15):
+            for source, payload in payloads.items():
+                if source in url:
+                    return payload
+            raise AssertionError(f"unexpected fetch: {url}")
+
+        oracle._http_get_json = fake_http
+        oracle.time = SimpleNamespace(
+            time=lambda: float(now), monotonic=lambda: 0.0)
+        try:
+            return fn()
+        finally:
+            oracle._http_get_json = original_http
+            oracle.time = original_time
+
+    def test_close_is_stamped_at_open_plus_sixty(self):
+        candles = [(self.OPEN, 90000.5), (self.OPEN + 60, 90100.5)]
+        for source in ("kraken", "coinbase", "bitstamp"):
+            rows = self._with_clock_and_payloads(
+                self.OPEN + 180, {source: self._payload(source, candles)},
+                lambda source=source: oracle.fetch_candles(source, 10))
+            self.assertEqual(
+                rows,
+                [(self.OPEN + 60, 90000.5), (self.OPEN + 120, 90100.5)],
+                source)
+
+    def test_in_progress_and_future_candles_never_enter(self):
+        # Now sits mid-minute: the candle opened at OPEN + 120 has
+        # no close yet (its payload "close" is the last trade so
+        # far), and a future-dated candle has no close at all.
+        # Neither is a sample; the closed minutes still are.
+        candles = [(self.OPEN, 90000.0), (self.OPEN + 60, 90100.0),
+                   (self.OPEN + 120, 45000.0),
+                   (self.OPEN + 3600, 46000.0)]
+        for source in ("kraken", "coinbase", "bitstamp"):
+            rows = self._with_clock_and_payloads(
+                self.OPEN + 150, {source: self._payload(source, candles)},
+                lambda source=source: oracle.fetch_candles(source, 10))
+            self.assertEqual(
+                rows,
+                [(self.OPEN + 60, 90000.0), (self.OPEN + 120, 90100.0)],
+                source)
+        # Boundary: a candle whose close instant is exactly now
+        # has closed, and is kept.
+        rows = self._with_clock_and_payloads(
+            self.OPEN + 180, {"kraken": self._payload("kraken", candles)},
+            lambda: oracle.fetch_candles("kraken", 10))
+        self.assertEqual(rows[-1], (self.OPEN + 180, 45000.0))
+
+    def test_bootstrap_window_holds_the_minutes_it_signs(self):
+        # 61 closed candles, closes falling $90,000 -> $84,000,
+        # plus the in-progress minute already printing $45,000.
+        # The signable hour is [end - 3600, end] over the closed
+        # closes alone: TWAP $87,000 exactly, ending 30s ago.
+        # Open-stamping signed the same [start, end] labels over
+        # prices observed a minute later, with the partial
+        # $45,000 close as the window's last point.
+        end = self.OPEN + 3660
+        candles = [(end - 3660 + 60 * i, 90000.0 - 100 * i)
+                   for i in range(61)]
+        candles.append((end, 45000.0))  # in progress at end + 30
+        payloads = {source: self._payload(source, candles)
+                    for source in ("kraken", "coinbase", "bitstamp")}
+        samples, evidence = self._with_clock_and_payloads(
+            end + 30, payloads, lambda: oracle.fetch_minute_medians(90))
+        found = oracle.latest_full_window(samples)
+        self.assertIsNotNone(found)
+        start, window_end, window = found
+        self.assertEqual((start, window_end), (end - 3600, end))
+        self.assertEqual(window[0], (end - 3600, 90000.0))
+        self.assertEqual(window[-1], (end, 84000.0))
+        self.assertNotIn(45000.0, [price for _ts, price in samples])
+        self.assertEqual(oracle.twap(samples, start, window_end), 87000.0)
+        # Freshness is judged on the newest close actually in the
+        # window, 30s old here -- not on a backdated stamp.
+        self.assertEqual(end + 30 - window_end, 30)
+        # Evidence stamps move with the samples, so bootstrap rows
+        # still find their minute's provenance by timestamp.
+        self.assertEqual(
+            sorted(e["ts"] for e in evidence if not e.get("skipped")),
+            [ts for ts, _price in samples])
 
 
 class TestTwap(unittest.TestCase):

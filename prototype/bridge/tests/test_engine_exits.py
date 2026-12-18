@@ -49,7 +49,8 @@ SECRETS = {USER: secret(31), USER2: secret(33)}
 
 
 def fee_for(cents):
-    return cents * 10 // 10_000          # 10 bps redeem fee, floored
+    return -(-cents * 10 // 10_000)      # 10 bps redeem fee, ceiled:
+    # splitting a redeem into 999-cent pieces never dodges it
 
 
 class ExitWorld(World):

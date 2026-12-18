@@ -149,10 +149,11 @@ the other.
   closes the escrow to the satoshi and presentation order buys nobody
   more than a satoshi. Decisions, with the numbers: the holder leg's
   10 bps redeem fee sits **inside the cumulative rational**, not in a
-  per-burn floored cents fee — at 10 bps a 999-cent burn floors to a
-  zero fee, so the engine's and the unbuffered guard's fee is dodged
-  whole in 999-cent pieces; here a 999-cent burn on the canonical
-  CET-300 escrow pays 5,558 sats against 5,563 fee-free, and closing
+  per-burn cents fee — floored, at 10 bps a 999-cent burn paid a zero
+  fee, so the engine's and the unbuffered guard's fee was dodged
+  whole in 999-cent pieces until both rounded it up in cents (below);
+  this form needs neither rounding, and here a 999-cent burn on
+  the canonical CET-300 escrow pays 5,558 sats against 5,563 fee-free, and closing
   leaves the fee itself (5,570 sats on 5,569,479) named in the escrow,
   never distributed by this act because the keeper and oracle pool
   scripts are pinned nowhere yet. A closing residual at or below dust
@@ -178,8 +179,9 @@ builder's check), sighash and adaptor cryptography as below, and the
 observer seam itself — the bridge front verifies L1 inclusion and
 replays an issuance chain in its own emulation, and wiring that
 verifier in place of the two pinned observer keys, with the engine's
-cents pool (its per-burn floored fee included) reconciled to these
-satoshis, is named, not claimed. The holder fee residual also waits
+cents pool (its per-burn ceiling-in-cents fee included, which
+agrees with this rational on the rate but not to the satoshi)
+reconciled to these satoshis, is named, not claimed. The holder fee residual also waits
 on pinned keeper/oracle pool scripts, and a claim whose payout is
 dust still cannot relay.
 
@@ -246,13 +248,30 @@ alternatives that lost:
   with socialized loss; the escrow holds satoshis; no document fixes
   the conversion. The rate is fixed at settlement (escrow satoshis
   per cent of obligation), a burn's claim is gross minus the engine's
-  10 bps redeem fee, payout is the floor of claim times rate — a short
-  escrow haircuts everyone alike, order buys nothing beyond a satoshi
-  of rounding (tested both orders), the fee share and rounding stay
-  as a named residual this act never distributes, and the miner fee
-  is an external keeper input so early redeemers cannot spend later
-  holders' collateral on fees. Unifying this with the engine cents
-  pool is bridge wiring, not a sentence to paper over.
+  10 bps redeem fee under the engine's exact rule — **ceiling in
+  cents**, `redeem_fee_cents` — and payout is the floor of claim times
+  rate. Floored, the fee was optional: the burn is the holder's to
+  slice (gross need only be positive, this form's evidence binds no
+  account or nonce to aggregate by, 64 burns a batch and batches
+  repeat, a 999-cent payout is nowhere near dust), and on the
+  canonical 0.8x escrow 9,990 cents in ten 999-cent burns paid
+  138,740 sats against 138,624 whole. The ceiling is superadditive
+  and each payout floor shaves again, so the same slicing now pays
+  138,610 against 138,611 whole; a fee-free request is refused by
+  name, a positive burn pays at least 1 cent with no separate minimum
+  (1 cent claims 0, the engine's dust price; 24 cents is dust here,
+  25 relays), the overcharge against exact 10 bps is under a cent a
+  burn, and multiples of 1,000 cents are unchanged. A short escrow
+  haircuts everyone alike, order buys nothing beyond a satoshi of
+  rounding (tested both orders), the fee share and rounding stay as a
+  named residual this act never distributes, and the miner fee is an
+  external keeper input so early redeemers cannot spend later
+  holders' collateral on fees. The buffered form stays exact in
+  satoshis inside its cumulative rational, so the forms agree on the
+  rate, not to the satoshi. Unifying this with the engine cents pool
+  is bridge wiring, not a sentence to paper over; pre-existing and
+  unchanged by the ceiling, a closing residual at or below dust is
+  refused here (`dust_change`), where the buffered form folds it.
 - **Settlement and burn evidence are observer-signed.** Pinned test
   keys, 6 confirmations, amounts re-derived by the guard. This is the
   gap 7 seam, labelled everywhere it appears: a real bridge replaces
