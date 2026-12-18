@@ -6,6 +6,30 @@ contract exists, and no real funds have ever been involved. Dates
 are commit dates; details live in the linked documents and in git
 history.
 
+## 2026-12-17 — History replayed, coverage decided, v3 on the wire (emulation)
+
+- **Historical backtest** (remediation gap 8, data half): a real 4h
+  spot series, 2020-01-01 to 2026-12-17, 15,255 bars, provenance
+  enforced by the loader, the existing path engine replayed
+  unchanged. Holder loss $0 at closes over 365 legs, worst 7-day
+  window 0.5301x, 21 dead days break the floor at closes, 2022
+  break-even buffer 211%/yr, unseeded fund 6.61% of mint after
+  6.96 years. Availability is the measured failure; intra-bar
+  extremes, the median/TWAP price, slippage, real hedge-provider
+  behaviour, fee-rate history and snapshot terms remain owed.
+- **Combined subset coverage, decided** (gap 2, design half):
+  normal 5-of-7 tier only, 21 subsets x 603 outcomes, 601 distinct
+  transactions, five guard signatures per point, whole-bundle
+  verifier. This decides what the tailed pricing below priced
+  without deciding; where the two price the same shape they agree
+  exactly, and integration corrected the menu's party signatures
+  to 2 x 601 (the tails pay the grid ends). Rust/FROST wiring and
+  regtest remain open.
+- **v3 transport in local emulation** (gap 3): Round 0 over the
+  authenticated channels, no v2 mode, downgrade refused. In-memory,
+  one process in the tests, TCP not exercised for those sessions,
+  10 bps band policy not measured. Nothing deployed, no real funds.
+
 ## 2026-12-17 — The challenge window, the tier at mint, the tailed price
 
 - **Challenge-phase slashing, built** (the tribunal's sharpest named

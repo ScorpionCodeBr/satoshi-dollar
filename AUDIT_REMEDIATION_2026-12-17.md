@@ -130,8 +130,8 @@ not restated counts.
 | Tails: below 0.5x nothing unlocks, above 2.0x no event type | **PROVEN** (code, tests, regtest) | 603 outcomes: tail-low + 301 core + 300 upper to 8.0x + tail-high; every positive attested price maps to exactly one pre-signed outcome; above 8.0x clamps to the 8.0x split (clamp, not peg). Integer waterfall in `simulate.py::cet_payout_sats`, conservation exact from 0.1x to 10x. |
 | Unauthenticated entry price and oracle set; bridge double-mint | Entry price **PROVEN** in code; bridge **PLAUSIBLE CONJECTURE** | Rust `verify_p0` (pinned set, exact P0, fresh window; inflated P0 and self-made set fail) and v3 `verify_entry_price` (pinned canonical set, exact by default). Whoever pins the canonical set is still a real decision. The L1-to-rollup bridge is not a protocol here; double-mint exclusion on a real rollup is not demonstrated. |
 | Stability-fee circuit does not close | **FEASIBLE AND IMPLEMENTED** (simulation + emulation; L1 wiring gap named) | Buffer pre-funded in BTC at cycle start, fixed in satoshis, per-cycle negotiated rate (3%/yr is a reference, 0 is legal), subordinated to the holder by waterfall; mint/redeem fees split 50% fund / 30% keeper pool / 20% oracle pool; rolls are free by decision. The buffer is **not yet inside the Rust guarded CETs** — see gap list. |
-| No price-consensus protocol; samples not committed | **FEASIBLE AND IMPLEMENTED** (protocol + tests; transport not wired) | Round 0 (`prototype/frost/price_consensus.py`): aligned 1-minute candles, identity-signed proposals, 10 bps coherence band (policy, not measured), lower median, evidence root and session id inside the v3 signed bytes, quorum certificate, equivocation proof. The authenticated transport still speaks v2. |
-| Designated signer sets: "5-of-7" tolerates zero offline designated signers | Combinatorics **PROVEN**; wiring **not done** | `subset_coverage.py`: real tolerance of two failures needs all 21 normal + 7 stress grids = 8,428 CETs per vault on the 301-step core grid (one-failure: 3,311). The external audit's global epoch nonce is insecure; a per-vault variant is a conjecture. Not wired, and not yet combined with the 603-outcome tailed grid (gap list). |
+| No price-consensus protocol; samples not committed | **FEASIBLE AND IMPLEMENTED** (protocol + tests; transport in local emulation) | Round 0 (`prototype/frost/price_consensus.py`): aligned 1-minute candles, identity-signed proposals, 10 bps coherence band (policy, not measured), lower median, evidence root and session id inside the v3 signed bytes, quorum certificate, equivocation proof. `prototype/frost/round0_transport.py` (2026-12-17) carries proposals, the relayed set judged by each oracle, burn-first acceptances and the v3 fields over the authenticated channels, no v2 mode, downgrade refused — in-memory local emulation, those sessions not exercised over TCP. |
+| Designated signer sets: "5-of-7" tolerates zero offline designated signers | Combinatorics and decision **PROVEN** in code; wiring **not done** | `subset_coverage.py`: real tolerance of two failures needs all 21 normal + 7 stress grids = 8,428 CETs per vault on the 301-step core grid (one-failure: 3,311). The external audit's global epoch nonce is insecure; a per-vault variant is a conjecture. Combined and decided 2026-12-17 (`prototype/coverage/DECISION.md`): normal tier only, 21 subsets × 603 outcomes, 601 distinct transactions, five guard signatures per point, whole-bundle verifier. Rust/FROST wiring and regtest not done (gap list). |
 | 4-of-7 fallback unconditional on L1; 50/50 refund; stress tier is booking policy | **FEASIBLE AND IMPLEMENTED** | v3 format has no 4-of-7 key at all; the real L1 threshold of the guarded leaf is 5-of-7; stress remains a booking rule and is labelled one. Refunds use decrementing timelocks at attested prices (crash refund pays escrow everything, proved in regtest). A refund that cryptographically knows it is the last price: **IMPOSSIBLE TODAY** without covenants. |
 | TWAP residual lag, maturity on the 1-hour window, two 20% triggers | Lag **PROVEN** arithmetic; mitigations implemented in policy code | Stress window extended to maturity, stress freshness 180 s, roll checks every 600 s, triggers named `delta_intra` / `delta_hoh`. Two labelled models, never mixed: keeper/audit reference (window ends at -30%, delay falls at 30% of hour-end spot/h) 900 s = 5.085%, +600 s = 9.831%, adopted +180 s = 6.508%; `simulate.py` model (total -30% at settlement, original absolute rate) 900 s + 600 s = 11.11%, adopted 900 s + 180 s = 6.98%, unadopted 300 s + 180 s = 3.78%. Same arithmetic, different anchor and delay rate. |
 | Tradable BULL2 reintroduces custody and rewards abandonment | **FEASIBLE AND IMPLEMENTED** (emulation; HP escrow on L1 is a gap) | BULL2 is a single-cycle claim on a locked leg, no uncapped top-up obligation; the HP leg distributes to BULL2 holders of record, so selling and walking away receives 0 (tested). The guarded CET still pays the HP script it is given; an HP-leg escrow output is in the gap list. |
@@ -142,7 +142,7 @@ not restated counts.
 | Pre-signed fixed fees vs a congested fee market; keeper/oracle pay, stake, slashing | Anchor **PROVEN** in regtest; stake/slashing **PLAUSIBLE CONJECTURE** | P2A anchor output lets anyone CPFP a stale fee. Keeper/oracle fee pools exist in the engine. Trustless slashing without covenants: **IMPOSSIBLE TODAY**; a bond must exceed C per vault and needs a custodian, so it complements guards, never replaces them. |
 | Immutable caps that rise on judged evidence | **FEASIBLE AND IMPLEMENTED**, wired to mint 2026-12-17 | `prototype/engine/supply_cap.py` + `token_ledger.activate_vault`: total supply, system accounts included, never passes the tier; rolls and exits are never gated; heights never regress (the unwired machine accepted an adverse event at block 0 and advanced at once); an internally booked loss dirties the clock by itself until a heighted record restarts it. Tier gate only — the stake-coverage gate is separate and this engine cannot check it. "Depeg" input is an attested event, so the machine is only as honest as that attestation. Judged conditions made autonomous by wording: **IMPOSSIBLE TODAY**. |
 | L1 roll cost and economic minimum vault | **PROVEN** measurements, labelled | v1 sequential roll 632 vB measured on Signet (base 518 vB); guarded v2 single-transaction roll 339 vB measured in regtest (CET 352, tail-low 309, escrow 254; +~58 vB calculated per top-up input). At 20 sats/vB, $90,000 example, 0.50%/yr budget: minimum vault $118,636 v1 sequential, $97,236 v1 base, $63,635 guarded as measured, $74,523 guarded with one calculated top-up. Guarded figures exclude the not-yet-wired buffer outputs, so they are floors. ~275 vB cooperative v1 remains a **PLAUSIBLE CONJECTURE**, never a default. |
-| Monte Carlo: intra-week rolls, Gaussian paths, no backtest | **FEASIBLE AND IMPLEMENTED** (path engine); backtest **not done** | `simulate_price_path` checks the +-30% trigger at every observation (exact for the observed path), tail math, walk-away as a labelled scenario rule; jump (Merton-style) paths labelled as a model, not data. `load_price_series_csv` exists; **no real historical series is in this repository and no backtest result is claimed**. |
+| Monte Carlo: intra-week rolls, Gaussian paths, no backtest | **FEASIBLE AND IMPLEMENTED** (path engine); backtest **data half done** | `simulate_price_path` checks the +-30% trigger at every observation (exact for the observed path), tail math, walk-away as a labelled scenario rule; jump (Merton-style) paths labelled as a model, not data. A real 4h series (2020-01-01 to 2026-12-17, 15,255 bars, provenance enforced by the loader) is replayed in `prototype/backtest/` (2026-12-17): holder loss $0 at closes over 365 legs, worst 7-day window 0.5301x, 21 dead days break the floor at closes, availability the measured failure. Intra-bar extremes, the median/TWAP price, slippage, real hedge-provider behaviour, fee-rate history and snapshot terms remain owed (gap list). |
 | Double rounding in step selection; 1-satoshi divergence | **PROVEN**, one rule everywhere | Exact integer distance, midpoint ties to the even step, floor payout, conservation strict — identical in Rust, the oracle, FROST outcome v2, and (integration, 2026-12-17) the CLI ledger, each with boundary tests. Minimum core collateral 662 sats, not 661. |
 | Circuit breaker contradiction | **PROVEN** (code) | Fixed in docs, both languages, with a check_docs trap: the breaker pauses minting, never redemption. |
 | Post-quantum risk absent | **IMPOSSIBLE TODAY** to fix inside this project | Whitepaper §10.1, both languages; SATD claims no quantum resistance. |
@@ -166,27 +166,46 @@ One list, so nobody has to reconstruct it from four fronts:
    and roll shapes to match, and re-measured weights. Exact design in
    [prototype/remediation/GUARDED_VAULT.md](prototype/remediation/GUARDED_VAULT.md).
    Until then, guarded weights and minimum-vault figures are floors.
-2. **Subset coverage, tails, and guards are not combined.** Coverage
-   was computed on the 301-step core grid (8,428 CETs); the guarded
-   proof used one oracle key and one 603-outcome grid. A FROST outcome
-   point depends on the exact signer subset, so full coverage of the
-   tailed grid multiplies setup again, and which tier's outcome a
-   guarded CET is adaptor-locked to is a design decision not yet made.
-   Individual guard keys remove the subset problem for co-signing, not
-   for the oracle attestation itself. Priced 2026-12-17
-   (`subset_coverage.guarded_tailed_plan`, objects not bytes): full
-   coverage of both tiers on the 603-outcome grid is 28 grids, 16,884
-   signed outcomes and 118,188 guard adaptor signatures per vault —
-   fourteen designated setups, before funding; the normal tier alone
-   is 21 grids and 12,663; one-failure both tiers is 11 grids. The
-   parties' plain signatures are reused across grids; refunds are a
-   constant, excluded. Which tiers a guarded CET locks to remains
-   the open decision; the numbers exist so it is taken with its price
-   attached, and nothing is wired.
-3. **v3 transport is not wired.** Round 0 proposals, acceptances, and
-   v3 fields do not yet travel over the authenticated transport, which
-   still speaks v2. The 10 bps coherence band is policy, not measured
-   venue behaviour.
+2. **Subset coverage decided and enumerated; wiring not done.**
+   The tailed price was computed first
+   (`subset_coverage.guarded_tailed_plan`, objects not bytes, seven
+   guard signatures per point): both tiers at full coverage are 28
+   grids, 16,884 signed outcomes and 118,188 guard adaptor
+   signatures per vault; normal alone 21 grids and 12,663;
+   one-failure both tiers 11 grids. The council decision the same
+   day ([prototype/coverage/DECISION.md](prototype/coverage/DECISION.md))
+   then chose, with enumerated numbers: a guarded CET is
+   adaptor-locked to the normal 5-of-7 tier only, all 21 subsets,
+   all 603 outcomes, exactly five guard signatures per point --
+   a stress CET grid buys no L1 security (the normal grid exists
+   for every funded vault), transactions never multiply (601
+   distinct CETs; the tails pay the grid ends, which also corrected
+   the pricing menu's party signatures from 2 x 603 to 2 x 601 at
+   integration), and a pre-signed signature needs nobody live.
+   Where the two modules price the same shape they agree exactly.
+   `combined_coverage.py` enumerates the whole set, binds tier and
+   subset into outcome message v3, and verifies a bundle whole,
+   refusing missing subsets or tails, duplicates, off-grid
+   outcomes and reused points. Still open, named in DECISION.md:
+   porting the v3 message into Rust and the FROST outcome path,
+   the bundle builder with cryptographic verification of every
+   guard signature (and Rust signing time measured then, not
+   extrapolated), and a regtest rehearsal settling from a
+   non-designated subset and a tail. This item is not closed.
+3. **v3 transport wired in local emulation only.** Round 0
+   proposals on the proposer's own authenticated channel, the
+   relayed set judged by each oracle (silent exclusion refused),
+   burn-first acceptances, the signing offer re-derived and
+   compared field for field, the distributed FROST session bound
+   to the v3 message hash and Round 0 session id, the result
+   verified whole (`prototype/frost/round0_transport.py`,
+   2026-12-17). No v2 compatibility mode: downgrade is refused,
+   not negotiated, and no deployed v2 fleet exists. Limits,
+   stated in the module: in-memory endpoints, one process playing
+   every role in the tests, those sessions not exercised over
+   TCP sockets, no live oracle set, discovery, retry/timeout
+   policy or coordinator replacement, and the 10 bps coherence
+   band remains policy, not measured venue behaviour.
 4. **No v2 funding builder.** Guarded spends, refunds, and the roll
    shape are implemented and measured; building and verifying the joint
    funding transaction (bundle verified whole, then published, then
@@ -207,9 +226,26 @@ One list, so nobody has to reconstruct it from four fronts:
    ids; it does not verify Bitcoin transactions, rollup burns, or L1
    inclusion. Double-mint exclusion, forced exit on a real rollup, and
    escrow distribution against real burns are undemonstrated.
-8. **No historical backtest.** The path engine and a CSV loader exist;
-   no real price series is in the repository, and model paths
-   (Gaussian, jump) are labelled models.
+8. **Historical backtest: data half closed, limits named.**
+   [prototype/backtest/HISTORICAL_BACKTEST.md](prototype/backtest/HISTORICAL_BACKTEST.md)
+   (2026-12-17): a real 4h spot series, 2020-01-01 to 2026-12-17,
+   15,255 bars, provenance manifest enforced by the loader (hash
+   pinned, source, collection date, one declared missing bar,
+   nothing filled), the existing path engine replayed unchanged.
+   Holder loss $0 at closes over 365 legs, worst rolling 7-day
+   window 0.5301x (5.20% of further fall to the floor), 21 dead
+   days break the floor at closes, bear-year hedge-provider losses
+   measured (a 1-8% fee band does not clear them; break-even
+   211%/yr for 2022), the unseeded fund at 6.61% of mint after
+   6.96 years and $6.90 at the 2020-03 crash: availability, not
+   the peg at closes, is the measured failure mode. Still owed,
+   named there: intra-bar extremes (closes cannot certify the
+   floor was never touched), the design's own four-source
+   median/TWAP hourly price instead of one venue's 4h USDT closes,
+   roll-execution lag, slippage and liquidity, a cleared stability
+   rate, real hedge-provider behaviour, fee-rate history, and
+   redistribution terms for the snapshot. One mostly-rising past
+   path proves no future one.
 9. **Fund custody, seeding, and source set.** The reserve needs keys
    (threshold custody if it exists) and a seed — 17.50 years at zero
    churn with free rolls. Price sources are still centralized venues;

@@ -243,7 +243,7 @@ def reannouncement_allowed(*, funded, announcement_published):
 
 
 def guarded_tailed_plan(outcomes=TAILED_OUTCOMES, guards=7):
-    """Gap 2 of the remediation record, priced -- not decided.
+    """Gap 2 of the remediation record, priced here; decided elsewhere.
 
     The 301-step costs above predate the guarded vault's 603-outcome
     tailed grid, and a guarded CET is not signed the way a bilateral
@@ -254,20 +254,26 @@ def guarded_tailed_plan(outcomes=TAILED_OUTCOMES, guards=7):
     signer subset.  Refunds are excluded and named: they are plain-
     signed, subset-independent, and add a constant, not a multiple.
 
-    Which tiers a guarded CET locks to is still the open design
-    decision the remediation record names, so both shapes are priced
-    and neither is chosen here: both tiers at full coverage, and the
-    normal tier alone (the guarded leaf's real L1 threshold is 5-of-7
-    and stress is a booking rule, which is the argument for the
-    smaller number -- and losing a 6-of-7 settlement attestation is
-    the argument against it).  Objects, not invented bytes: setup
-    computation and data availability are the price, since only one
-    CET ever confirms.
+    This function is the pre-decision price menu, at seven guard
+    signatures per point, and chooses nothing.  The decision was
+    taken the same day in ``prototype/coverage/DECISION.md``: CETs
+    lock to the normal 5-of-7 tier only, all 21 subsets, exactly
+    five guard signatures per point -- a stress CET grid buys no L1
+    security, and a pre-signed signature needs nobody live.  Where
+    the two modules price the same shape they agree exactly (full
+    both tiers here is that document's naive plan: 28 grids, 16,884
+    points, 118,188 guard signatures, 88,641 nonce pairs); the
+    chosen plan's numbers live there, not here.  One correction at
+    integration: the tails pay the grid ends' splits, so 603
+    outcomes are 601 distinct transactions, and the parties'
+    plain signatures are 2 x 601, not 2 x 603.  Objects, not
+    invented bytes: setup computation and data availability are
+    the price, since only one CET ever confirms.
     """
     if not isinstance(outcomes, int) or isinstance(outcomes, bool) \
-            or outcomes < 1 or guards != 7:
+            or outcomes < 3 or guards != 7:
         raise CoverageError("the guarded vault is 7 guards; outcomes "
-                            "must be a positive integer")
+                            "must be at least 3 (two tails plus a grid)")
 
     def plan(tiers):
         grids = sum(g for g, _t in tiers)
@@ -276,8 +282,10 @@ def guarded_tailed_plan(outcomes=TAILED_OUTCOMES, guards=7):
             "signed_outcomes": grids * outcomes,
             "guard_adaptor_signatures": grids * outcomes * guards,
             "oracle_nonce_pairs": sum(g * t for g, t in tiers) * outcomes,
-            # Once per vault, reused across grids (same transactions).
-            "party_plain_signatures": 2 * outcomes,
+            # Once per vault, reused across grids. The two tails
+            # pay the grid ends' splits, so distinct transactions
+            # are outcomes - 2 (601 of 603), not outcomes.
+            "party_plain_signatures": 2 * (outcomes - 2),
         }
 
     return {

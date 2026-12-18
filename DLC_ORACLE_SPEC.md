@@ -1,7 +1,7 @@
 # DLC / Oracle Interface Specification (SATD)
 
 **Status:** Interface spec, originally v0.1 for Phase 1; large parts are implemented in the Phase 1/Phase 2 prototypes (Signet rehearsal, local emulation), none deployed, none externally audited. Under audit remediation since 2026-12-17 — where this spec and [AUDIT_REMEDIATION_2026-12-17.md](AUDIT_REMEDIATION_2026-12-17.md) disagree, the remediation record is the newer statement.
-**v2/v3 redesign (2026-12-17), normative where it conflicts with the sections below.** The sections below specify the v1 bilateral vault and v2 attestation as built; they remain accurate for that prototype and are **not** sufficient for a token third parties hold. The redesign rules live, with code, in: [prototype/remediation/GUARDED_VAULT.md](prototype/remediation/GUARDED_VAULT.md) (guarded leaf, NUMS key, 603 tailed outcomes, escrow, decrementing-timelock refunds, authenticated entry price, measured weights, integration gaps); `prototype/frost/price_consensus.py` and `attestation_v3.py` (Round 0 consensus, evidence root in the signed bytes, two tiers only — no 4-of-7 key exists in v3, entry-price verification); `prototype/frost/subset_coverage.py` (designated subsets do not tolerate offline signers; full coverage costed, not wired); `prototype/keeper/stress_twap.py` and `threshold_policy.py` (`delta_intra` vs `delta_hoh`, 900 s stress window including maturity, 180 s stress freshness, 600 s roll checks, stress as booking policy, not an L1 lock); `simulate.py::cet_payout_sats` (integer waterfall, pre-funded buffer, tails, conservation) and the engine (escrow obligation, pro-rata loss, single-cycle BULL2, holder forced redemption). One integer rule everywhere: floor payout, exact-distance step selection, midpoint ties to the even step. Price sources fail closed below three agreeing venues. What is not wired between these pieces is listed in [AUDIT_REMEDIATION_2026-12-17.md](AUDIT_REMEDIATION_2026-12-17.md); do not read this spec as a closed system.
+**v2/v3 redesign (2026-12-17), normative where it conflicts with the sections below.** The sections below specify the v1 bilateral vault and v2 attestation as built; they remain accurate for that prototype and are **not** sufficient for a token third parties hold. The redesign rules live, with code, in: [prototype/remediation/GUARDED_VAULT.md](prototype/remediation/GUARDED_VAULT.md) (guarded leaf, NUMS key, 603 tailed outcomes, escrow, decrementing-timelock refunds, authenticated entry price, measured weights, integration gaps); `prototype/frost/price_consensus.py` and `attestation_v3.py` (Round 0 consensus, evidence root in the signed bytes, two tiers only — no 4-of-7 key exists in v3, entry-price verification); `prototype/frost/subset_coverage.py` and [prototype/coverage/DECISION.md](prototype/coverage/DECISION.md) (designated subsets do not tolerate offline signers; decided 2026-12-17: guarded CETs lock to the normal 5-of-7 tier only, all 21 subsets x 603 outcomes, 601 distinct transactions, five guard signatures per point -- the stress tier gets no CET grid, superseding section 5.1's grid-per-tier text below for the guarded vault; wiring not done); `prototype/frost/round0_transport.py` (Round 0 and v3 fields over the authenticated channels, no v2 mode, local in-memory emulation only); `prototype/keeper/stress_twap.py` and `threshold_policy.py` (`delta_intra` vs `delta_hoh`, 900 s stress window including maturity, 180 s stress freshness, 600 s roll checks, stress as booking policy, not an L1 lock); `simulate.py::cet_payout_sats` (integer waterfall, pre-funded buffer, tails, conservation) and the engine (escrow obligation, pro-rata loss, single-cycle BULL2, holder forced redemption). One integer rule everywhere: floor payout, exact-distance step selection, midpoint ties to the even step. Price sources fail closed below three agreeing venues. What is not wired between these pieces is listed in [AUDIT_REMEDIATION_2026-12-17.md](AUDIT_REMEDIATION_2026-12-17.md); do not read this spec as a closed system.
 **Companion docs:** [WHITEPAPER.md](WHITEPAPER.md) (design), [simulate.py](simulate.py) (verified math).
 **Language:** American English.
 
@@ -455,6 +455,18 @@ witnesses; that the oracle attested the CET's step remains the
   never reused across tiers, and one nonce attests at most once ever.
   Fallback-grid CETs carry `nLockTime = maturity_at + 72h` (§5.5), so
   the fallback tier cannot confirm early even if 4 oracles collude.
+  **Superseded for the guarded vault (2026-12-17, council decision in
+  `prototype/coverage/DECISION.md`):** v3 has no 4-of-7 key at all,
+  and a guarded CET is adaptor-locked to the normal 5-of-7 tier only
+  -- all 21 signer subsets, all 603 tailed outcomes, 601 distinct
+  transactions, exactly five guard adaptor signatures per point. A
+  stress CET grid buys no L1 security, because the normal grid exists
+  for every funded vault (the enforceability limit below, taken to
+  its conclusion); the 6-of-7 stress tier keeps signing price
+  evidence as a booking rule and gets no CET grid. The grid-per-tier
+  text above remains accurate for the v2 prototype as built. Rust/
+  FROST wiring and a regtest rehearsal from a non-designated subset
+  are not done; see the remediation record, gap 2.
 - **`oracle_set_id` v2 construction (recorded 2026-12-15, from the
   local prototype below).** The id is the SHA-256 of the exact
   preimage `"SATD-ORACLE-SET/v2" || 0x00 || "normal" || 0x00 || 5 ||

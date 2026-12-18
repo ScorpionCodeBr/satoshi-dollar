@@ -18,7 +18,8 @@ Verifies, using only the standard library and no network:
    every Python suite in the table (``tests/`` per file,
    ``prototype/engine/tests``, ``prototype/keeper/tests``,
    ``prototype/frost/tests``, ``prototype/cli/tests``, and
-   ``prototype/satd-oracle/tests``, ``prototype/judges/tests``).
+   ``prototype/satd-oracle/tests``, ``prototype/judges/tests``,
+   ``prototype/backtest/tests``, ``prototype/coverage/tests``).
    A stale count in either language
    is a failure, never a warning: the frost count once drifted four
    tests behind the suite while this check still exited 0. The Rust
@@ -92,6 +93,8 @@ COUNT_CHECKS = {
     "prototype/cli": ("prototype/cli/tests", None),
     "prototype/satd-oracle": ("prototype/satd-oracle/tests", None),
     "prototype/judges": ("prototype/judges/tests", None),
+    "prototype/backtest": ("prototype/backtest/tests", None),
+    "prototype/coverage": ("prototype/coverage/tests", None),
 }
 # README component-table row (link target) -> Rust source directory
 # whose #[test] attributes are counted.

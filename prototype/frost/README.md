@@ -1184,7 +1184,8 @@ New modules, each carrying its own honest limits in the docstring:
   `session_id`/`evidence_root`, quorum certificate required before
   any partial, and `verify_entry_price` (B-03: P0 must match the
   pinned canonical set's fresh Round 0 price, exact by default).
-  In-process signer; the authenticated transport still speaks v2.
+  In-process signer here; the distributed path is
+  `round0_transport.py` below.
 - `evidence_burn_store.py` — durable single-use burns for Round 0
   acceptances, nonce commitments and one outcome per vault/tier
   across subset grids, with an optional separate anchor. Rolling
@@ -1197,8 +1198,23 @@ New modules, each carrying its own honest limits in the docstring:
   two failures is impossible. Proven by enumerating failure sets.
   The per-vault DKG-nonce route is a named conjecture, not code; a
   nonce shared across vaults in an epoch would leak the group secret
-  by subtraction. Wiring 28 announcements through the outcome and
-  vault builders is not done here.
+  by subtraction. `guarded_tailed_plan` priced the 603-outcome
+  shapes at seven guard signatures per point without choosing; the
+  decision (normal tier only, 21 subsets, five guard signatures per
+  point, 601 distinct transactions) and the whole-bundle verifier
+  are in `prototype/coverage/`. Wiring the announcements through
+  the outcome and vault builders is not done here.
+- `round0_transport.py` — Round 0 and the v3 fields over the
+  authenticated channels (2026-12-17): proposals only on the
+  proposer's own channel, the relayed set judged by each oracle
+  (silent exclusion refused), burn-first acceptances, the signing
+  offer re-derived and compared field for field, the distributed
+  FROST session bound to the v3 message hash and Round 0 session
+  id, the result verified whole. No v2 mode; downgrade refused,
+  not negotiated. Labelled local emulation: in-memory endpoints,
+  one process in the tests, those sessions not exercised over TCP,
+  no live oracle set or coordinator replacement, and the 10 bps
+  band remains policy, not measured venue behaviour.
 - CET step selection is direct in cents in both Python copies
   (AUD-12): minimise `|price*10000 - P0*(5000+50k)|` exactly,
   midpoint ties to the even step -- checked identical to the Rust

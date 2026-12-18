@@ -347,7 +347,8 @@ class TestSubsetCoverage(unittest.TestCase):
         self.assertEqual(full["signed_outcomes"], 28 * 603)
         self.assertEqual(full["guard_adaptor_signatures"], 28 * 603 * 7)
         self.assertEqual(full["oracle_nonce_pairs"], (21 * 5 + 7 * 6) * 603)
-        self.assertEqual(full["party_plain_signatures"], 2 * 603)
+        # 601 distinct transactions: the tails pay the grid ends.
+        self.assertEqual(full["party_plain_signatures"], 2 * 601)
         self.assertEqual(plan["full_normal_only"]["signed_outcomes"],
                          21 * 603)
         self.assertEqual(plan["one_failure_both_tiers"]["grids"], 4 + 7)
