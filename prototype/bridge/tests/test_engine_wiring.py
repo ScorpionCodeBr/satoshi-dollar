@@ -93,7 +93,8 @@ def config():
                     for j in names},
                 "judge_pubkeys": {j: pubkey(JUDGE_SECRETS[j][-1])
                                   for j in names}}
-    return {"tier_pubkeys": {"normal": pubkey(41), "stress": pubkey(42)},
+    return {"birth_verifier_secret": secret(61),
+            "tier_pubkeys": {"normal": pubkey(41), "stress": pubkey(42)},
             "oracle_identity_pubkeys": {
                 i: pubkey(10 + i) for i in ORACLE_SECRETS},
             "tribunal_contract_id": CONTRACT,
@@ -238,7 +239,9 @@ class World:
                 collateral_delta=0, spend=None, confirm=5, sources=SOURCES,
                 forged=(), acceptors=None, set_id=None,
                 recipient=USER, consent_judges=None, skip_consent=(),
-                tier="normal", reference_price=None, reference=None):
+                tier="normal", reference_price=None, reference=None,
+                theft_authorized=("aa" * 32,),
+                theft_beneficiaries=None):
         vault = vault_id(vault) if isinstance(vault, int) else vault
         old = vault_id(old) if isinstance(old, int) else old
         # Coinbase first, then the lock one step later; the price
@@ -258,7 +261,7 @@ class World:
                 else (result.price_usd_cents if result else PRICE))
         buffer = buffer_for(mint)
         record = {
-            "version": 3, "kind": kind, "seq": seq, "vault_id": vault,
+            "version": 4, "kind": kind, "seq": seq, "vault_id": vault,
             "old_vault_id": old, "shard_id": shard,
             "oracle_set_id": set_id or self.system.oracle_set_id,
             "recipient": recipient, "hp": HP, "mint_cents": mint,
@@ -273,7 +276,7 @@ class World:
             "tier": tier, "breaker_reference": reference,
             "breaker_root": breaker_evidence.evidence_digest(reference),
             "outpoint": "", "terms_hash": "", "consents": {},
-            "tribunal_blocks": []}
+            "tribunal_blocks": [], "theft_registration": None}
         record["terms_hash"] = terms_hash_for(record)
         collateral = exposure_for(mint, buffer, price) + collateral_delta
         coin = encode_tx("coinbase", [], [{"sats": collateral,
@@ -295,6 +298,22 @@ class World:
             self.l1.add_block(timestamp=self._next_ts())
         record["tribunal_blocks"] = self.tribunal_blocks()
         record["outpoint"] = f"{item_id(tx)}:0"
+        # Mandatory theft registration, as an honest presenter
+        # carries it: terms predicted from the pinned genesis and
+        # this record, signed by every judge of the shard.  The
+        # authorized txid is a stand-in for a presigned set this
+        # emulation does not presign (the decision note states it);
+        # beneficiaries default to two pinned keys, 60/40.
+        terms = self.system.birth_theft_terms(
+            record, self.l1.blocks, sorted(theft_authorized),
+            theft_beneficiaries or {
+                signed_intents.account_for_secret(secret(51)): 6_000,
+                signed_intents.account_for_secret(secret(52)): 4_000})
+        names = ("j1", "j2", "j3") if shard == "s1" else ("k1", "k2", "k3")
+        record["theft_registration"] = {
+            "terms": terms,
+            "signatures": {j: verified_bonds.sign_theft_registration(
+                JUDGE_SECRETS[j], terms) for j in names}}
         self.resign(record, consent_judges, skip_consent)
         return record, tx
 
