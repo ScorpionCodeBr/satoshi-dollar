@@ -132,10 +132,19 @@ instead of a 301-grid step.
    outcome path (`outcome_v2.py` announces 301 steps for one designated
    subset today); announce 21 subsets x 603 outcomes.
 2. Wire the bundle builder: FROST announcements -> adaptor points ->
-   five Rust guard adaptor signatures each -> `verify_bundle` plus
-   cryptographic `verify_guard_adaptor` on every signature, before
-   funding. Measure Rust signing/verification time for 63,315
-   signatures then; do not extrapolate it now.
+   five Rust guard adaptor signatures each, before funding. The
+   verification half closed 2026-12-17 (`guard_crypto.py`): every
+   guard signature checked over its CET's real BIP-342 sighash under
+   the re-derived leaf, musig2 equation, announced point pinned per
+   (subset, outcome) because the equation alone cannot see a whole
+   entry moved between subsets; buffered bundle and funding hook
+   wired, bytes locked to a Rust-printed vector. What remains of
+   this item is the producer and the provenance: FROST v3
+   announcements to pin the points from, the Rust bundle builder
+   signing 63,315 signatures (its time still to measure then, not
+   extrapolated now), the parties' plain CET signatures (absent
+   from the bundle format), and the unbuffered envelope, which
+   carries txids only.
 3. A regtest rehearsal settling a CET from a non-designated subset
    (two operators offline) and a tail outcome under that subset.
 4. Spec text: `DLC_ORACLE_SPEC.md` section 5.1 still gives each tier its

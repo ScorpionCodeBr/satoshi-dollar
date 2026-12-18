@@ -18,9 +18,25 @@ what remains unwired are in [DECISION.md](DECISION.md).
   subordinating the buffer), **602 distinct** enforced — a pre-signed
   fee that eats the buffer or a vault whose steps collide is refused
   with the count named. Tests parse the constants and payout vectors
-  out of `buffered.rs` and check the rest from the bytes. Signature
-  cryptography is still Rust's (item 2); refunds and the roll are not
-  in this bundle check.
+  out of `buffered.rs` and check the rest from the bytes. Refunds and
+  the roll are not in this bundle check.
+- `guard_crypto.py` — the signature cryptography (2026-12-17, item
+  2): every guard adaptor signature verified for real over its CET's
+  BIP-342 tapscript sighash under the re-derived guarded leaf, the
+  musig2 equation, with the announced adaptor point pinned per
+  (subset, outcome) — the equation alone cannot see a whole entry
+  moved between subsets, so the pin is required, not optional. The
+  buffered bundle is wired whole, including the funding session's
+  `guard_signature_verifier` hook; the equation, sighash and leaf are
+  locked to bytes printed by the Rust
+  (`satd-vault/examples/guard_crypto_vector.rs`), and adapted
+  signatures pass the repo's BIP-340 verifier. Still open, named in
+  the module: announced-point provenance (the FROST v3 wiring), the
+  unbuffered envelope (txids only, so nobody can verify its
+  signatures from it), the parties' CET signatures (not in the
+  bundle format), refunds.
+- `measure_guard_crypto.py` — one whole bundle of real signatures,
+  built and verified, with measured times.
 - `measure_setup.py` — the setup numbers, enumerated.
 - `tests/` — `python3 -m unittest discover -s prototype/coverage/tests`
   from the repository root.
