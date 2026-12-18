@@ -1700,9 +1700,124 @@ class TokenLedger:
                 "prior_buffer_cents_reversed": prior,
                 "paid_in": "presigned_cet_satoshis"}
 
+    def _buffer_recovery_record(self, vault, observation, remaining,
+                                holder_leg_cents, hp_leg_cents):
+        """Validate one bounded recovery's coins; attribute nothing.
+
+        RECOVERY_BUFFER_DECISION.md (bridge).  The recovery
+        transaction is observed whole -- lock, holder escrow, at
+        most one hedge-provider output, network fee -- but the
+        buffer was never segregated in the one-coin lock and no
+        fund output exists, so which satoshis were the buffer is
+        unobservable, not merely unknown to this code: the same
+        outputs fit the buffer in any destination or split among
+        them.  Fail closed is therefore not refusing holders the
+        remainder (the door exists for theft remainders) and not a
+        waterfall convention dressed as a reading; it is creating
+        NO claim from the buffer.  The un-accrued entry cents close
+        unattributed by name, a prior haircut release of them to
+        the holder is reversed by name rather than left beside
+        coins it guessed at, and the observed outputs are booked
+        only as themselves -- the cent legs the caller passes must
+        be exactly those satoshis at the attested price, holder
+        capped at the remaining notional, so the observation and
+        the books cannot tell two stories.
+
+        Prior accrual is exact, neither erased nor paid twice.
+        Accrued days and cents are facts already booked; the
+        still-open hedge-provider and fund claims they created are
+        moved whole into this record as unresolved and taken out
+        of the claimable books, because the lock that pre-funded
+        them was spent unsegregated -- leaving them claimable
+        would pay, from no named coins, claims the
+        hedge-provider output may already have paid, and deleting
+        them would confiscate earned fees by accounting.  An
+        amount already claimed before the spend stays distributed;
+        only what was open is frozen.  Releasing an unresolved
+        claim needs a recovery/tribunal rule that names its coins,
+        which this slice does not invent.  Buffer cents the
+        invariant below cannot explain refuse whole.
+        """
+        fields = {"buffer_sats", "total_sats", "holder_escrow_sats",
+                  "hp_output_sats", "network_fee_sats",
+                  "price_cents_per_btc"}
+        if not isinstance(observation, dict) \
+                or set(observation) != fields or any(
+                    not isinstance(observation[f], int)
+                    or isinstance(observation[f], bool)
+                    for f in fields):
+            raise TokenLedgerError(
+                "a buffer recovery is exactly the observed lock, "
+                "outputs, fee and attested price, integers shaped "
+                "exactly")
+        price = observation["price_cents_per_btc"]
+        if any(not 0 <= observation[f] <= 2_100_000_000_000_000
+               for f in fields - {"price_cents_per_btc"}) \
+                or price <= 0 or price.bit_length() > 64:
+            raise TokenLedgerError(
+                "recovery satoshis are bounded by the coins that "
+                "can exist and the attested price is a positive "
+                "u64; a hostile integer is refused by bound")
+        if observation["holder_escrow_sats"] \
+                + observation["hp_output_sats"] \
+                + observation["network_fee_sats"] \
+                != observation["total_sats"] \
+                or not observation["total_sats"] \
+                or not observation["holder_escrow_sats"] \
+                or observation["buffer_sats"] > observation["total_sats"] \
+                or holder_leg_cents != min(
+                    remaining,
+                    observation["holder_escrow_sats"] * price // 10 ** 8) \
+                or hp_leg_cents != observation["hp_output_sats"] \
+                * price // 10 ** 8:
+            raise TokenLedgerError(
+                "divergent recovery: the outputs and fee do not "
+                "conserve the lock, the buffer is past the lock, "
+                "nothing reached holder escrow, or the cent legs "
+                "are not the observed satoshis at the attested "
+                "price; nothing is booked")
+        prior = {"to_holder_cents":
+                     vault["stability_buffer_to_holder_cents"],
+                 "refunded_cents":
+                     vault["stability_buffer_refunded_cents"]}
+        unresolved = {
+            "hp_claimable_cents": vault["fee_sink_hp_claimable_cents"],
+            "fund_claim_cents": vault["stability_fund_claim_cents"]}
+        if vault["stability_buffer_initial_cents"] != (
+                vault["stability_fees_cents"]
+                + vault["stability_buffer_remaining_cents"]
+                + sum(prior.values())) \
+                or sum(unresolved.values()) > vault["stability_fees_cents"]:
+            raise TokenLedgerError(
+                "this vault's buffer cents are not its accrued "
+                "fees, what remains and a prior release, or its "
+                "open fee claims exceed what accrued; a recovery "
+                "does not close books it cannot explain")
+        valuation = observation["buffer_sats"] * price // 10 ** 8
+        if valuation > MAX_AMOUNT_CENTS:
+            raise TokenLedgerError(
+                "the buffer's valuation at the attested price is "
+                "past the books' amount bound; no record names "
+                "more than the ledger can name")
+        return {**observation,
+                "attribution": "unobservable_unsegregated_lock",
+                "buffer_valuation_cents": valuation,
+                "entry_buffer_cents_closed":
+                    vault["stability_buffer_initial_cents"],
+                "unattributed_buffer_cents":
+                    vault["stability_buffer_remaining_cents"]
+                    + sum(prior.values()),
+                "prior_buffer_cents_reversed": prior,
+                "accrued_days": vault["stability_days_accrued"],
+                "accrued_fees_cents": vault["stability_fees_cents"],
+                "unresolved_accrued_claims_cents": unresolved,
+                "claims_created_cents": 0,
+                "paid_in": "observed_recovery_satoshis"}
+
     def record_l1_settlement_without_roll(self, vault_id, holder_leg_cents,
                                           hp_leg_cents, proof_id,
-                                          buffer_settlement=None):
+                                          buffer_settlement=None,
+                                          buffer_recovery=None):
         """Book a vault settled on L1 with no successor (A-01).
 
         SATD is not stranded and not unbacked: the remaining notional
@@ -1732,8 +1847,16 @@ class TokenLedger:
         no presigned split is known there, so the old inference
         from the loss stands exactly as written, because replaying
         history under a new rule would prove nothing about the
-        chain -- and a recovery booking's buffer cents remain that
-        inference, named, not a reconciliation.
+        chain.  ``buffer_recovery`` is the wired recovery door
+        since RECOVERY_BUFFER_DECISION.md: the observed coins,
+        the buffer closed unattributed because an unsegregated
+        lock cannot say where it went, prior accrual frozen exact
+        and unresolved, and no claim created -- the inference
+        above now survives only in events written before either
+        record, and in a direct attested caller who presents
+        neither (this engine still verifies no chain; the wired
+        bridge always presents one).  Both records at once is two
+        stories about one buffer, refused.
         """
         def op():
             vault = self._vault(vault_id)
@@ -1755,8 +1878,28 @@ class TokenLedger:
                 for h in sorted(dist)[:dust]:
                     dist[h] += 1
             vault["bull2_leg_distribution_cents"] = dist
-            buffer_record = None
-            if buffer_settlement is not None:
+            if buffer_settlement is not None and buffer_recovery is not None:
+                raise TokenLedgerError(
+                    "a settlement is presigned or recovered, never "
+                    "both; two buffer records are two stories")
+            buffer_record = recovery_record = None
+            if buffer_recovery is not None:
+                recovery_record = self._buffer_recovery_record(
+                    vault, buffer_recovery, remaining,
+                    holder_leg_cents, hp_leg_cents)
+                vault["stability_buffer_recovery"] = recovery_record
+                prior = recovery_record["prior_buffer_cents_reversed"]
+                vault["stability_buffer_to_holder_cents"] -= \
+                    prior["to_holder_cents"]
+                vault["stability_buffer_refunded_cents"] -= \
+                    prior["refunded_cents"]
+                vault["stability_buffer_remaining_cents"] = 0
+                # Open accrued claims live in the record now,
+                # unresolved; claimable books hold only claims
+                # with named coins behind them.
+                vault["fee_sink_hp_claimable_cents"] = 0
+                vault["stability_fund_claim_cents"] = 0
+            elif buffer_settlement is not None:
                 buffer_record = self._buffer_settlement_record(
                     vault, buffer_settlement)
                 vault["stability_buffer_settlement"] = buffer_record
@@ -1790,7 +1933,9 @@ class TokenLedger:
             if loss:
                 self._cap.mark_adverse()
             extra = ({"buffer_settlement": buffer_settlement}
-                     if buffer_settlement is not None else {})
+                     if buffer_settlement is not None else
+                     {"buffer_recovery": buffer_recovery}
+                     if buffer_recovery is not None else {})
             self._log("record_l1_settlement_without_roll", vault_id=vault_id,
                       holder_leg_cents=holder_leg_cents,
                       hp_leg_cents=hp_leg_cents, proof_id=proof_id,
@@ -1803,6 +1948,8 @@ class TokenLedger:
                       "bull2_settlement_claims": claims}
             if buffer_record is not None:
                 result["buffer_settlement"] = buffer_record
+            if recovery_record is not None:
+                result["buffer_recovery"] = recovery_record
             return result
         return self._atomic(op)
 

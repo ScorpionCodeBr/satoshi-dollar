@@ -458,3 +458,66 @@ def buffer_sats_disposition(split, attested_price_cents):
             "network_fee_sats_from_buffer": unpaid - to_holder,
             "network_fee_sats": fee,
             "price_cents_per_btc": attested_price_cents}
+
+
+def recovery_buffer_observation(mint_cents, p0_cents, total_sats,
+                                holder_escrow_sats, hp_output_sats,
+                                attested_price_cents):
+    """What a bounded recovery settlement actually shows, no more.
+
+    RECOVERY_BUFFER_DECISION.md.  Recovery (``fund_escrow``) books a
+    settlement that already happened -- theft remainder, a
+    non-presigned spend -- at what reached escrow, deliberately not
+    the presigned grid.  Its transaction is fully observed: the
+    vault's lock alone in, the holder escrow and at most one
+    hedge-provider output out, the rest network fee.  What is NOT
+    observed is which satoshis were the stability buffer.  The lock
+    is one coin; the buffer was never segregated in it, there is no
+    fund output to read, and the same observed outputs are
+    consistent with the buffer in the holder leg, the
+    hedge-provider output, the fee, or split among them.  The old
+    books filled that silence from the sign of the loss and created
+    hedge-provider and fund claims on transactions that paid
+    neither.  So this returns the observation exactly -- the buffer
+    satoshis the terms funded (``total - 2*floor(M/P0)``, the same
+    residual the waterfall names), the three observed destinations
+    conserving the lock to the satoshi, and the attested price --
+    and attributes the buffer to nobody.  Attribution would be a
+    convention dressed as a reading; the engine closes the buffer
+    unattributed and creates no claim from it.
+
+    A lock that does not cover its two collateral sides, outputs
+    past the lock, or a hostile integer past the coins that can
+    exist / u64 / the books' amount bound is refused by bound
+    before any product touches it.  No pre-signed fee is demanded:
+    a recovery fee is whatever the spend actually paid, including
+    zero and including most of the lock, and refusing holders the
+    remainder over its size would be the worse rule already
+    rejected for this door."""
+    sats = (total_sats, holder_escrow_sats, hp_output_sats)
+    if not _is_int(mint_cents) or not 0 < mint_cents <= 10 ** 18 \
+            or not _is_int(p0_cents) or p0_cents <= 0 \
+            or p0_cents.bit_length() > 64 \
+            or any(not _is_int(s) or not 0 <= s <= MAX_SATS
+                   for s in sats) \
+            or not _is_int(attested_price_cents) \
+            or attested_price_cents <= 0 \
+            or attested_price_cents.bit_length() > 64:
+        raise CetRefused(
+            "a recovery observation needs bounded terms, satoshi "
+            "outputs within the coins that can exist, and positive "
+            "u64 entry and attested prices; anything else names no "
+            "settlement to book")
+    buffer = total_sats - 2 * (mint_cents * SATS_PER_BTC // p0_cents)
+    fee = total_sats - holder_escrow_sats - hp_output_sats
+    if buffer < 0 or fee < 0 or not total_sats or not holder_escrow_sats:
+        raise CetRefused(
+            "divergent recovery: the lock does not cover its two "
+            "collateral sides, the outputs exceed the lock, or "
+            "nothing reached holder escrow, so these coins are not "
+            "this vault's settlement to book")
+    return {"buffer_sats": buffer, "total_sats": total_sats,
+            "holder_escrow_sats": holder_escrow_sats,
+            "hp_output_sats": hp_output_sats,
+            "network_fee_sats": fee,
+            "price_cents_per_btc": attested_price_cents}
