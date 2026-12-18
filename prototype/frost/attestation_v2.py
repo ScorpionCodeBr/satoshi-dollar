@@ -390,16 +390,29 @@ def _check_nonce_pairs(nonce_pairs, signer_ids) -> None:
                     f"nonce pair of signer {signer_id} must be a "
                     "(hiding, binding) pair."
                 ) from exc
-            if hiding == binding:
+            # A negated scalar is the same nonce with a known sign
+            # (one x-coordinate), so distinctness keys on the
+            # canonical scalar.  Malformed values keep their own
+            # identity here and are refused by the scalar check in
+            # frost signing, never silently canonicalized.
+            def key(value):
+                if (isinstance(value, int) and not isinstance(value, bool)
+                        and 1 <= value <= frost._N - 1):
+                    return frost._nonce_scalar_key(value)
+                return ("malformed", type(value).__name__, repr(value))
+
+            if key(hiding) == key(binding):
                 raise AttestationV2Error(
                     f"nonce pair of signer {signer_id} reuses one "
-                    "value as both hiding and binding nonce."
+                    "value as both hiding and binding nonce "
+                    "(negated scalars included)."
                 )
-            injected.extend((hiding, binding))
+            injected.extend((key(hiding), key(binding)))
         if len(set(injected)) != len(injected):
             raise AttestationV2Error(
                 "injected nonce values must be distinct across "
-                "signers; a reused nonce pair leaks the signer's share."
+                "signers, negated scalars included; a reused nonce "
+                "pair leaks the signer's share."
             )
 
 

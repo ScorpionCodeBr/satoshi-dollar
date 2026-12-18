@@ -5411,14 +5411,15 @@ class AuthenticatedOutcomeCoordinator(_EndpointClaimedAdapter):
                     )
                 except frost.FrostError as exc:
                     raise coordinator.MessageRejected(str(exc)) from exc
-                if encoded in points:
+                if frost._nonce_point_key(encoded) in points:
                     raise coordinator.MessageRejected(
-                        "a nonce commitment point repeats within "
-                        f"signer {peer_id}'s submission; reused "
-                        "nonce material leaks the signer's share"
+                        "a nonce commitment x-coordinate repeats "
+                        f"within signer {peer_id}'s submission; "
+                        "reused nonce material (the negated point "
+                        "included) leaks the signer's share"
                     )
-                points.add(encoded)
-            if hiding == binding:
+                points.add(frost._nonce_point_key(encoded))
+            if hiding[1:] == binding[1:]:
                 raise coordinator.MessageRejected(
                     f"signer {peer_id} at step {entry['cet_step']} "
                     "reuses one point as both hiding and binding "
@@ -5455,13 +5456,15 @@ class AuthenticatedOutcomeCoordinator(_EndpointClaimedAdapter):
         for other_id, other in self._commitments.items():
             for commitment in other.values():
                 if (
-                    commitment.hiding in points
-                    or commitment.binding in points
+                    frost._nonce_point_key(commitment.hiding) in points
+                    or frost._nonce_point_key(commitment.binding)
+                    in points
                 ):
                     raise coordinator.MessageRejected(
-                        "a nonce commitment point repeats across "
-                        f"signers {other_id} and {peer_id}; reused "
-                        "nonce material leaks a share"
+                        "a nonce commitment x-coordinate repeats "
+                        f"across signers {other_id} and {peer_id}; "
+                        "reused nonce material (the negated point "
+                        "included) leaks a share"
                     )
         self._commitment_wires[peer_id] = wire
         self._commitments[peer_id] = commitments
@@ -5765,17 +5768,17 @@ class AuthenticatedOutcomeParticipant(_EndpointClaimedAdapter):
                         secrets.randbelow(_N - 1) + 1,
                         secrets.randbelow(_N - 1) + 1,
                     )
-                    if pair[0] != pair[1] and not (
-                        seen_values & set(pair)
-                    ):
+                    keys = {frost._nonce_scalar_key(v) for v in pair}
+                    if len(keys) == 2 and not seen_values & keys:
                         break
-            if seen_values & set(pair):
+            pair_keys = {frost._nonce_scalar_key(v) for v in pair}
+            if seen_values & pair_keys:
                 raise AuthTransportError(
                     "nonce values must be distinct across every "
-                    "step; a reused nonce pair leaks the signer's "
-                    "share"
+                    "step, negated scalars included; a reused "
+                    "nonce pair leaks the signer's share"
                 )
-            seen_values.update(pair)
+            seen_values.update(pair_keys)
             nonce_pairs[step] = pair
         self._endpoint = endpoint
         self._endpoint_claim_token = claim_token

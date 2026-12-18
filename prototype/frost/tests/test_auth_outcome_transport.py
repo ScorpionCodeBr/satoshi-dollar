@@ -1036,6 +1036,63 @@ class RefusalAndBurnTests(OutcomeFixture):
             announcement,
         )
 
+    def test_negated_nonce_commitments_rejected_not_aborted(self):
+        # A negated nonce point (same x, flipped parity) is the same
+        # scalar with a known sign.  The coordinator must reject the
+        # submission identifiably at receive time -- within one
+        # signer's steps and across signers -- instead of letting it
+        # reach announcement derivation or, worse, an announcement.
+        # test_frost_negated_nonce.py proves with an independent
+        # secp256k1 oracle that flipping the parity prefix is exactly
+        # (n - k)*G.  Rejection disturbs nothing: the honest
+        # submission still accepts afterwards.
+        def negated(encoded):
+            return bytes([0x05 - encoded[0]]) + encoded[1:]
+
+        coordinator_side, participants = self.make_session("negated", 47)
+        relay = EmulatedRelay()
+        channels = self.connect_all(coordinator_side, participants, relay)
+        self.assertIsNone(coordinator_side.receive_frame(
+            channels[1], participants[1].announcement_commitments_frame()
+        ))
+        pairs = outcome_nonce_pairs(47)
+        honest = {
+            step: outcome_nonce_commitment(2, pairs[step][2])
+            for step in STEPS
+        }
+        signer1_hiding = outcome_nonce_commitment(
+            1, pairs[STEPS[0]][1]).hiding
+
+        def crafted(commitments):
+            return participants[2].channel.send(
+                encode_outcome_announcement_commitments(
+                    self.session_id("negated"), "normal",
+                    self.setups["normal"].public.group_pubkey, 2,
+                    vault_id=VAULT_ID, p0_cents=P0,
+                    signer_ids=DESIGNATED, steps=STEPS,
+                    commitments=commitments))
+
+        def with_hiding(step, hiding):
+            changed = dict(honest)
+            old = changed[step]
+            changed[step] = frost.NonceCommitment(
+                signer_id=2, hiding=hiding, binding=old.binding)
+            return changed
+
+        # Negated copy of signer 1's point, then of its own earlier
+        # step: both rejected, session neither aborted nor announced.
+        for bad in (negated(signer1_hiding),
+                    negated(honest[STEPS[0]].hiding),
+                    signer1_hiding):
+            with self.assertRaises(coordinator.MessageRejected):
+                coordinator_side.receive_frame(
+                    channels[2], crafted(with_hiding(STEPS[1], bad)))
+            self.assertNotEqual(coordinator_side.state, "aborted")
+            self.assertIsNone(coordinator_side.announcement)
+        self.assertIsNone(coordinator_side.receive_frame(
+            channels[2], participants[2].announcement_commitments_frame()
+        ))
+
     def test_durable_burn_store_per_participant_across_restart(self):
         with tempfile.TemporaryDirectory() as directory:
             burn_path = os.path.join(directory, "signer1-burns.json")

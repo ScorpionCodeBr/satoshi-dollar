@@ -1266,3 +1266,39 @@ identifiable abort, not a safety break) and round-2 private shares
 still carry no signed evidence of what was sent; the stress tier is
 booking policy, not an L1 gate, and the real L1 threshold of a v3
 vault is 5-of-7 in every regime.
+
+## Negated nonce reuse keys on x (2026-12-18)
+
+The v2 nonce-reuse checks compared whole encoded points (and, on the
+secret side, exact scalar values), so a negated nonce point -- same
+x-coordinate, flipped parity, the same scalar with a known sign --
+passed them. Known-relation reuse across sessions is share-leak
+material, so every reuse check in this area now keys on the
+x-coordinate for public points (`frost._nonce_point_key`, applied
+only after malformed encodings are refused) and on the canonical
+scalar `min(k, n - k)` for secret values (`frost._nonce_scalar_key`,
+the two scalars whose points share one x). Fixed at the origin and
+in every sibling with the same defect: the announcement builder and
+the strict announcement-dict parser in `outcome_v2.py`, the
+coordinator's receive-time commitment check in `auth_transport.py`
+(within one signer's submission and across signers, so a negated
+submission is rejected identifiably instead of aborting the session
+at announcement derivation), and the scalar distinctness checks for
+announced, restored, participant and injected attestation nonce
+pairs; freshly drawn pairs redraw on a canonical collision instead
+of refusing. Audited and not changed, with the reason: the
+single-session `frost.Signer`/`coordinator.py` path holds no
+cross-session reuse check to fix (one pair, consumed once; a copied
+or negated commitment there yields no partial without the scalar),
+`attestation_v3.py` delegates its nonce pairs to the v2 check, and
+the Phase 1 oracle in `../satd-oracle/attest.py` already compares
+32-byte x-only nonce points. Proof: `tests/test_frost_negated_nonce.py`
+(13 tests, its own secp256k1 oracle deriving `k*G` and `(n - k)*G`
+without any production helper) plus one transport test -- 9 of those
+cases failed on the previous code and all pass now; exact duplicates
+stay refused and malformed encodings (bad prefix, `x >= p`, off-curve
+x, wrong length) refuse as malformed. Honest residue, unchanged:
+freshness across announcements, tiers, vaults and evidence signing
+is still the caller's duty (one state object cannot see another's
+nonces), and this is prototype Python, not an audited FROST
+implementation. Signet/test design only: no mainnet, no real funds.
