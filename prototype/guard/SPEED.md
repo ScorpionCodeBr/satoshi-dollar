@@ -248,3 +248,50 @@ backup is refused whole with the target untouched.  Real signing
 acts re-derive CET grids and BIP 340 in pure Python far above the
 act numbers; what the open audit buys is that no guard signs from
 memory somebody else rewrote, at a price paid once per process.
+
+## The signed external head and the file ceiling (2026-12-18)
+
+Reproducing the unkeyed-pins limit first made it worse than the
+sentence above: a vault record edited (counter 1 to 999),
+re-checksummed, its pin shard and the manifest's shard hash updated,
+reopened and was believed in ~7 ms with generation, act-chain head
+and watermark byte-identical -- nothing at open recomputes the chain
+from the manifest, so a bare `snapshot()["head"]` pinned outside
+the disk, or the backup tool's `--expect-head`, would have believed
+the rewrite too.  `GuardNode.export_external_head` now signs with
+the guard's own BIP 340 key a digest of the whole audited manifest
+(guard, generation, head, counts, every pin-shard hash, pinned-file
+count) into a 526-byte statement meant to live off the disk; export
+audits every pin first and refuses a path inside the store.  Opening
+with `external_head=` verifies the signature against the pinned set
+before the store is touched and then refuses by name the consistent
+rewrite (same generation and head included), rollback behind the
+pin, a store past a stale or replayed head, and a forged, edited,
+other-guard, truncated, deep, oversized or missing head.  The match
+is exact, because a head cannot prove ancestry: legitimate acts
+past the exported head refuse until the operator re-exports, and
+dropping the pin to do so is deliberate, never a fallback.  No head
+pinned is exactly the unkeyed behaviour above.  Custody of the head
+file and the guard key, and export cadence, are external: a head
+left on the disk it witnesses, or a signer who holds both, closes
+nothing.  The backup tool's bare `--expect-head` keeps the measured
+weakness -- open the restored state with the signed head pinned.
+
+The file count gained its declared ceiling: `MAX_STORE_FILES` =
+256 shards x 1,024 = 262,144 pinned files, refused at open by
+counting directory entries with an early stop (never sorting,
+hashing or parsing past it), again on the pins themselves, and at
+commit before a guard writes memory its own open would refuse.
+Inside the ceiling the open audit stays linear by design; that is
+the honest price, now bounded.
+
+Measured under heavy parallel load (load average 12-14, medians, so
+orders of magnitude): 1,000 vaults, 2,261 store files -- open
+~1,089 ms unpinned against ~1,787 ms pinned, the difference one
+pure-Python BIP 340 verification (~996 ms standalone under that
+load, paid once per process, never per act); export ~2,876 ms (the
+whole-store audit plus one signature); an act ~11 ms, unchanged in
+kind.  Hostile: a 5 MB head file refused unread in under 0.1 ms by
+the 4,096-byte ceiling; 2,000 planted files refused by count in
+~0.9 ms with the ceiling lowered in the bench, against ~5.9 ms for
+the pin audit to name them under the real ceiling.
