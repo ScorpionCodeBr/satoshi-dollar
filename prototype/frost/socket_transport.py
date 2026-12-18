@@ -872,21 +872,39 @@ def _write_framed_before(sock, payload, deadline):
     _write_all(sock, encode_frame(payload), deadline, "framed write")
 
 
-def read_framed(sock, timeout=DEFAULT_TIMEOUT_SECONDS):
+def _check_max_frame_bytes(value):
+    """A caller cap no larger than the wire cap, or ``None``."""
+    if value is None:
+        return MAX_WIRE_FRAME_BYTES
+    if isinstance(value, bool) or not isinstance(value, int) \
+            or not 1 <= value <= MAX_WIRE_FRAME_BYTES:
+        raise SocketTransportError(
+            f"max_frame_bytes must be an integer in "
+            f"1..{MAX_WIRE_FRAME_BYTES}; a protocol whose frames are "
+            "kilobytes must not buffer the wire maximum to learn so")
+    return value
+
+
+def read_framed(sock, timeout=DEFAULT_TIMEOUT_SECONDS,
+                max_frame_bytes=None):
     """Read one length-prefixed payload from a raw socket.
 
     The whole frame -- prefix and body -- must arrive within
     ``timeout`` seconds. A zero or oversized length is refused from
-    the prefix alone, without reading a body. On failure
+    the prefix alone, without reading a body; ``max_frame_bytes``
+    lets a protocol with small frames refuse from the prefix at its
+    own cap, not the wire maximum. On failure
     ``SocketTransportError`` is raised; the caller owns closing the
     socket (``SocketConnection`` does).
     """
     _check_socket_like(sock)
     timeout = _check_timeout(timeout)
-    return _read_framed_before(sock, _deadline(timeout))
+    return _read_framed_before(sock, _deadline(timeout),
+                               _check_max_frame_bytes(max_frame_bytes))
 
 
-def _read_framed_before(sock, deadline):
+def _read_framed_before(sock, deadline,
+                        max_frame_bytes=MAX_WIRE_FRAME_BYTES):
     """``read_framed`` against an existing overall deadline."""
     prefix = _read_exactly(sock, LENGTH_PREFIX_BYTES, deadline,
                            "framed read")
@@ -895,10 +913,10 @@ def _read_framed_before(sock, deadline):
         raise SocketTransportError(
             "framed read failed: zero-length frame refused"
         )
-    if length > MAX_WIRE_FRAME_BYTES:
+    if length > max_frame_bytes:
         raise SocketTransportError(
             f"framed read failed: frame length {length} exceeds "
-            f"{MAX_WIRE_FRAME_BYTES} bytes; body not read"
+            f"{max_frame_bytes} bytes; body not read"
         )
     return _read_exactly(sock, length, deadline, "framed read")
 
@@ -1444,7 +1462,7 @@ class SocketConnection:
             raise
         self._last_frame_retransmissions += 1
 
-    def receive_frame(self):
+    def receive_frame(self, max_frame_bytes=None):
         """Receive one channel frame, still encrypted+MACed.
 
         For adapter callers feeding ``receive_frame(channel, frame)``
@@ -1458,12 +1476,16 @@ class SocketConnection:
         ``receive_message()`` / ``ping()``, never mid-adapter-round.
         """
         self._require_open()
-        return self._receive_frame_before(_deadline(self._timeout))
+        return self._receive_frame_before(
+            _deadline(self._timeout),
+            _check_max_frame_bytes(max_frame_bytes))
 
-    def _receive_frame_before(self, deadline):
+    def _receive_frame_before(self, deadline,
+                              max_frame_bytes=MAX_WIRE_FRAME_BYTES):
         """``receive_frame`` against an existing overall deadline."""
         try:
-            return _read_framed_before(self._sock, deadline)
+            return _read_framed_before(self._sock, deadline,
+                                       max_frame_bytes)
         except SocketTransportError:
             self.close()
             raise

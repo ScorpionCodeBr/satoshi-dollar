@@ -62,44 +62,66 @@ stated rather than hidden behind "fast":
 
 ## Honest limits and open residue
 
-- **Wired to the authenticated channels (2026-12-18, later round).**
-  `window_agreement_transport.py` carries observations and
-  acceptances over the same mutually authenticated, sequenced
-  channels as Round 0 gossip: pinned oracles only, verified store
-  only (at most two records per oracle per kind), whole-store frames
-  capped at 32 KiB with every bound before the work it bounds,
-  per-peer slot budgets that survive reconnection, replay refused
-  by the channel, and a named gate
-  (`proposal_outside_agreed_window`) refusing any Round 0 proposal
-  whose window or tier is not the agreed one. Tested: seven oracles
-  in a ring at the 19.9/20.1% boundary converge to one 900-second
-  decision root and a seven-acceptance certificate; a silent oracle
-  plus an equivocator still yields one five-acceptance certificate
-  with the equivocation in hand; below quorum, forged, other-slot,
-  replayed and wrong-agreement records are named refusals; one
-  handshake plus records frame runs over real TCP loopback through
-  `socket_transport` framing. Still **not** built: a socket driver
-  for the agreement window (listen/dial cadence and deadlines, the
-  `round0_gossip_socket.py` shape), and `scheduled_node.run_slot`
-  running the agreement before building its job — it still fetches
-  again at job build (window fixed by the agreement; revised closes
-  are Round 0's to judge). The in-memory driver is labelled
-  emulation, not a network.
-- **The 60-second stress budget is measured locally, unproven in
-  deployment.** A 900-second slot opens at +60s and must start by
-  +120s; fetch plus agreement plus Round 0 must fit. Measured
-  2026-12-18 on shared, contended CPU with pure-Python BIP340:
-  per-node agreement CPU 14.3-18.1 s (converge, decide, accept,
-  converge, certify; six exchange rounds in a ring), ring handshakes
-  16.8 s for seven serialised in one process (about 2.4 s per node
-  for its two), serialised seven-node wall 111.2 s — that last
-  number is one process playing seven nodes, not latency. So the
-  agreement's own local CPU is roughly a third of the budget even
-  contended and unoptimised; fetch, wide-area rounds and Round 0
-  are **not** in that number and remain unproven. Hostile wire:
-  5 MB refused by length, a 30,000-digit integer refused by the
-  parser hook in about 0.2 ms, 5,000 records refused by length in
-  about 13 ms. Late is silence, as tested.
+- **Driven over real TCP, and wired into the scheduled node
+  (2026-12-18, later rounds).** `window_agreement_transport.py`
+  carries observations and acceptances over the same mutually
+  authenticated, sequenced channels as Round 0 gossip: pinned
+  oracles only, verified store only (at most two records per oracle
+  per kind), whole-store frames capped at 32 KiB with every bound
+  before the work it bounds, per-peer slot budgets that survive
+  reconnection, replay refused by the channel, and a named gate
+  (`proposal_outside_agreed_window`). `window_agreement_socket.py`
+  is the driver that was still missing: listen, dial configured
+  higher peers, accept configured pinned peers only, push the store
+  on connect and on change, decide when every observation is in
+  hand and quiet or at the observation deadline (never earlier on a
+  merely sufficient set -- differing quiet clocks would return the
+  boundary split as a timing split), keep the same connections for
+  acceptances, and end early only with a certificate *and* a quiet
+  store, so an exiting node does not cut its neighbours' relay.
+  One durable JSON result per slot (hard link, fsync, the verified
+  records inside, re-verifiable without trusting the file); a
+  result already on disk refuses a rerun. `ScheduledNode` takes it
+  as the `agreement` callable built from the pinned config (gossip
+  addresses reused sequentially, burn store, tier set id): a refusal
+  is the slot's silence, never the solo window, and the job build
+  still fetches again with the window fixed. Tested on loopback:
+  five oracles (the smallest honest quorum) in a ring at the
+  19.9/20.1% boundary converge to one 900-second root and a
+  five-acceptance certificate at every node; an authenticated
+  hostile peer (junk, replay, then an oversized length prefix) is
+  banned, an 80-connection flood including an unpinned hello and an
+  absent peer cost bounded work, and the deadlines -- not the peers
+  -- end the slot in named silence. A real defect found on the way:
+  the socket framing would buffer its ~1 MiB wire maximum for a
+  protocol whose frames are kilobytes; `read_framed` and
+  `receive_frame` now take `max_frame_bytes`, refused from the
+  prefix at the protocol's own cap (32 KiB + overhead; 1 KiB for
+  handshake flights measured at 103-207 bytes). Loopback is labelled
+  emulation: no NAT, DNS, wide area, independent machines or
+  operators. Valid-looking handshake floods are capped by attempts
+  and pending counts, but each still costs a signature verification
+  under the node lock; a slow peer's send can hold that lock for one
+  io timeout, once, as in gossip.
+- **The 60-second stress budget is still unproven in deployment.**
+  Measured 2026-12-18, shared contended CPU (load ~3-4 on 4 cores,
+  other work running), pure-Python BIP340, five-node ring in one
+  process over loopback TCP: per-node attributed driver CPU
+  5.5-6.8 s (handshakes, frame verification, decide, certify;
+  change-driven pushes, 12-16 frames a node), wall 86.6 s -- that
+  wall is five nodes' crypto serialised by one interpreter on a
+  contended machine, not latency, and it must not be quoted as a
+  slot time. Seven nodes in a ring keep two handshakes a node and
+  add four records to verify and re-verify: roughly 8-10 s of CPU a
+  node, an extrapolation, not a measurement. Hostile wire: a 5 MB
+  prefix refused in about 0.08 ms with no body read, a frame at the
+  cap read in about 0.03 ms, a stalled mid-frame peer dropped at
+  its 0.3 s test timeout (300 ms measured), the hostile slot above
+  ended at its 12 s deadlines with 0.8 s of node CPU. What the
+  60-second budget still lacks, exactly: venue fetch time, wide-area
+  rounds and independent machines, Round 0 after the agreement, and
+  a seven-node end-to-end wall on uncontended hardware with a real
+  BIP340 library. Late is silence, as tested.
 - Liveness needs five present oracles (six under the breaker)
   converging on one observation set, and honest dispersion inside
   the one-percentage-point band; wider dispersion, split views or a
