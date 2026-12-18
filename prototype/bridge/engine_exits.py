@@ -199,9 +199,11 @@ Limits, kept declared
   the re-derived split; it cannot make guards sign or broadcast
   one.  In the real design the pre-signed CET is what removes that
   cooperation, and tag scripts are not Bitcoin Script: no adaptor
-  signature, no grid quantisation (the continuous waterfall at the
-  attested price, not the regtest vault's 603 pre-signed outcomes),
-  no fee bumping or child-pays-for-parent behind the fixed
+  signature -- the grid is quantized since 2026-12-18
+  (``QUANTIZATION_DECISION.md``: the attested price selects one of
+  the 603 presigned outcomes by the guarded vault's own rule and
+  only that transaction books, at the declared quantization cost),
+  but no fee bumping or child-pays-for-parent behind the fixed
   212-satoshi fee, and no dust rule beyond zero legs omitted.  A
   small shortfall can settle a large vault whole, because the lock
   is one outpoint and a partial redeem with a change lock is not
@@ -774,6 +776,34 @@ def _replay_exit_log(log, locks, genesis_fingerprint=None):
                     raise WiringRefused(
                         "exit log settlement split does not conserve "
                         "the locked total")
+                # Entries written since the quantization decision
+                # name the presigned outcome the attested price
+                # selected; a present outcome must be one of the
+                # 603, shaped exactly, its kind the index's own.
+                # Absent is a store written before the decision,
+                # replayed as the continuous settlement it was --
+                # the log is the books, and rewriting history here
+                # would prove nothing about the chain.
+                outcome = settlement.get("outcome")
+                if outcome is not None and (
+                        not isinstance(outcome, dict)
+                        or set(outcome) != {"index", "kind",
+                                            "price_bps",
+                                            "price_cents"}
+                        or not _is_int(outcome["index"])
+                        or not 0 <= outcome["index"]
+                        < cet_terms.OUTCOME_V2_COUNT
+                        or outcome["kind"] != (
+                            "tail_low" if outcome["index"] == 0 else
+                            "tail_high" if outcome["index"]
+                            == cet_terms.OUTCOME_V2_COUNT - 1 else
+                            "grid")
+                        or not _is_int(outcome["price_bps"])
+                        or not _is_int(outcome["price_cents"])
+                        or outcome["price_cents"] <= 0):
+                    raise WiringRefused(
+                        "exit log settlement outcome is not one of "
+                        "the 603 presigned outcomes, shaped exactly")
                 book(settlement)
             pay(entry["payouts"], True)
         elif kind in ("burn", "forced_exit"):
@@ -1745,8 +1775,9 @@ class WiredExitsEngine(WiredBridgeEngine):
         whole vaults, stopping as soon as the shortfall is covered,
         no vault skipped, none extra, none presented out of order.
         Each settlement must spend that vault's verified lock alone
-        and carry exactly the outputs :func:`cet_outputs` re-derives
-        from the books and the re-derived settlement price; the
+        and be, byte for byte, the presigned transaction of the one
+        outcome the re-derived settlement price selects
+        (``QUANTIZATION_DECISION.md``); the
         presenter types no leg, no fee and no obligation.  Whole
         vaults because the lock is one outpoint: what the claim does
         not consume stays in the escrow pool for the holders behind
@@ -1855,26 +1886,54 @@ class WiredExitsEngine(WiredBridgeEngine):
                 settled_at = l1_blocks[height]["header"]["timestamp"]
                 _, breaker = self._check_settlement_price(x, settled_at)
                 price = x["price_cents_per_btc"]
-                split = cet_split_sats(vault["mint_cents"],
-                                       birth["price_cents_per_btc"],
-                                       birth["collateral_sats"], price)
-                if tx["outputs"] != cet_outputs(vault_id,
-                                                vault["mint_cents"], split):
+                # Quantization (QUANTIZATION_DECISION.md): the
+                # attested price selects one of the 603 outcomes the
+                # birth committed, by the guarded vault's own rule,
+                # and the settlement is that outcome's presigned
+                # transaction byte for byte.  The continuous
+                # waterfall between grid points -- exact arithmetic
+                # nobody presigned -- books nothing here any more,
+                # and neither does a presigned split carrying an
+                # extra data object: outputs that resemble the CET
+                # are not the CET, and only the CET is in the
+                # judge-signed authorized set.
+                try:
+                    outcome, split, presigned = \
+                        cet_terms.presigned_settlement_for_price(
+                            vault_id, vault["mint_cents"],
+                            birth["price_cents_per_btc"],
+                            birth["collateral_sats"], price,
+                            birth["outpoint"])
+                except cet_terms.CetRefused as exc:
+                    raise WiringRefused(str(exc)) from exc
+                if raw != presigned:
                     raise WiringRefused(
-                        "settlement outputs are not the split the "
-                        "terms, tags and re-derived price dictate: "
-                        f"holder {split['holder_escrow_sats']}, hedge "
+                        f"settlement is not outcome "
+                        f"{outcome['index']} ({outcome['kind']}, "
+                        f"{outcome['price_bps']} bps, grid price "
+                        f"{outcome['price_cents']} cents), the one "
+                        f"presigned transaction the attested price "
+                        f"{price} selects: holder "
+                        f"{split['holder_escrow_sats']}, hedge "
                         f"provider "
                         f"{split['hp_leg_sats'] + split['hp_fee_sats']}, "
                         f"fund {split['fund_fee_sats']}, fee "
-                        f"{split['network_fee_sats']} satoshis.  One "
-                        "satoshi moved, one tag swapped or one output "
-                        "added is a lying split, refused whole")
+                        f"{split['network_fee_sats']} satoshis, byte "
+                        "for byte.  The continuous split between grid "
+                        "points, one satoshi moved, one tag swapped, "
+                        "one output or data field added is a "
+                        "settlement nobody presigned, refused whole")
                 if (txid, 0) not in L1Chain.utxo_set(l1_blocks):
                     raise WiringRefused("escrow outpoint already spent "
                                         "on L1")
                 self._check_mempool_clear(outpoint, "compelled escrow")
                 sats = split["holder_escrow_sats"]
+                # Assets at the attested price, never the grid price:
+                # a step above the market leaves the holder short of
+                # par and that shortfall is a named loss, a step
+                # below leaves excess satoshis in the pool against a
+                # claim capped at par, and the tail at its floor
+                # price would book a crash as no loss at all.
                 holder_leg_cents = min(
                     remaining, sats * price // SATS_PER_BTC)
                 engine = self._ledger.record_l1_settlement_without_roll(
@@ -1900,7 +1959,8 @@ class WiredExitsEngine(WiredBridgeEngine):
                     "breaker_active": breaker["active"],
                     "breaker_reference_price_cents_per_btc":
                         breaker["reference_price_cents_per_btc"],
-                    "l1_height": height, "split": split})
+                    "l1_height": height, "outcome": outcome,
+                    "split": split})
             obligation = self._ledger.remediation_state()[
                 "escrow_obligation_cents"]
             if claim["cents"] > obligation - self._exits["reserved_cents"]:
