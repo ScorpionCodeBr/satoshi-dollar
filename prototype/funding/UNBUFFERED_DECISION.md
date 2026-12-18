@@ -95,9 +95,11 @@ the count named.
 
 - **The unbuffered artifacts remain, as proofs.** Rust `cet_tx_v2`
   and the guarded regtest rehearsals, the unbuffered guard policy
-  (`guard/guard_policy.py`, which still re-derives that form and
-  still carries the per-burn floored redeem fee the buffered form
-  refused to copy), the combined-coverage points both forms share,
+  (`guard/guard_policy.py`, which still re-derives that form; its
+  per-burn redeem fee was ceiled on 2026-12-18 so 999-cent slicing
+  dodges nothing, while the buffered form keeps its own cumulative
+  rational in satoshis -- the two agree on the rate, not to the
+  satoshi), the combined-coverage points both forms share,
   and the unbuffered shape in `party_signatures.py`. Nothing in
   funding reaches them; retiring or re-scoping the unbuffered guard
   policy is that front's slice, not claimed here.
