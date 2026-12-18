@@ -2056,6 +2056,126 @@ direction, and who decides a roster or guard successor plus any
 recovery rule below quorum. Nothing deployed, no real funds, no
 mainnet.
 
+**Update 2026-12-18 (twenty-fifth parallel round).** The transaction
+parsers are canonical at their owners, the bridge id boundary is
+guarded without flipping stored ids, FROST signing CPU is priced
+inside the stress allowance, and vaults have a migration shape at a
+guard rotation.
+(1) Canonical transaction parsers (cross-cutting, partial;
+`prototype/txformat/TX_FORMAT.md` D1-D8): the tribunal reader
+(`btc_proof`) refuses non-canonical varints, any segwit flag but
+exactly 1, counts the bytes present cannot hold (bounded before any
+loop), duplicate outpoints, superfluous witness and values outside
+the money supply, all as named `ValueError`s instead of
+struct/overflow crashes -- with canonicity enforced, re-encoding is
+the identity on parsed bytes and no txid is reassigned. The
+anchor-CPFP verifier's inline reader is canonical at every varint
+position, so bent bytes refuse end to end; the confirmation tracker
+owns the same consensus shape, so chain evidence cannot name a
+transaction no block can contain. D4 settled by layering, not a hole:
+one declared, exactly-empty P2A anchor input (`--anchor-input`),
+every other input still signed, `--expect-txid` still binding the
+hex, the node still judging whether the coin is an anchor; undeclared
+still refuses. Coinbase shape and version stay caller policy on
+purpose (the tribunal needs coinbases; version is relay policy), and
+`btc_proof`'s signed version is a named wart. Residues asserted, not
+hidden: the frozen-form parsers (`verify_funding`, `guard_crypto`,
+`buffered_coverage`) still accept outputless, duplicate and
+over-supply bytes and the last's reader alone the long-form varint
+(exact-byte equality downstream saves its verifier), D6 marker
+misread, D9 witness-commitment length, D10 size caps and encoder
+ranges, and `assemble_child_witness` splicing by offset unparsed.
+The seven parity tests the fixes broke on purpose were updated with
+the table in the same round; parity green after, hostile claims still
+refusing inside their bounds, an uncontended re-measurement owed.
+(2) Bridge id order (item 7, partial;
+`bridge/ID_ORDER_DECISION.md`): stored item ids do not flip -- they
+sit inside hashed transaction inputs, judge-signed authorized sets,
+nullifiers and checkpoints, so a flip breaks every existing chain
+and signature while canonical JSON still names no Bitcoin
+transaction. `BridgeItemId` and `DisplayOrderId` are distinct types
+with explicit conversion and a labelled data form; a display-order
+copy, typed, smuggled or bare, is refused by name as a byte-order
+mismatch instead of the silent `None` measured before, identical to
+an absent transaction. Measured, shared machine: typed id, conversion
+and labelled round trip hundredths of a millisecond, `proof_for`
+still one linear scan (about 0.50-0.52 ms on a 201-block chain, the
+reversal check one string compare an item, no second hash), hostile
+lengths refused before hashing. Bridge-to-wire unification remains
+stated, not taken -- no L2 chosen, that direction is the author's.
+(3) FROST signing CPU (item 3, partial; `frost/SLOT_BUDGET.md`,
+`signing_budget.py`): the last unmeasured code term in the 11-second
+stress reserve allowance, measured with the real participant and
+coordinator over real wire bytes (CPU time, five fresh stress
+sessions a size, cold public caches a role, shared contended
+machine). A selected oracle spends at most 1.049 CPU seconds signing
+at seven selected, the coordinator 2.564 on all partials. A term
+nobody had charged surfaced -- the offer verifies the quorum
+certificate twice -- and charged at its cited maximum the oracle's
+worst measured terms are 5.489 of 11 seconds, the remaining 5.511 a
+stated remainder for fsyncs, frame cryptography and loading, not
+proof they fit; a machine about twice as slow spends the allowance on
+the measured terms alone. The coordinator fits its phase but not the
+collect grace if every partial lands at the deadline: handlers
+serialise under the collect lock, a common arrival must precede the
+deadline by 0.814 seconds at these numbers, the tail dropped as
+silent -- liveness, never a wrong signature; the named fixes are a
+collect grace derived from the handler's priced CPU, or partial
+verification outside the lock. Hostile bounds counted as
+verifications, not timings; wire lists capped at the oracle set and
+over-digit-limit integers refused as `WireError`. Fsyncs, wide area,
+independent machines and clocks, a real BIP 340 library and the other
+collect handlers' deadline tails stay named.
+(4) Vault migration at a rotation (item 5, partial;
+`guard/vault_migration.py`, labelled emulation): the scripts decide
+the shape -- the vault leaf is five guards and both parties, so no
+quorum moves a live vault alone and no early re-lock spends the
+outpoint 603 pre-signed CETs stand on. Vaults migrate at the natural
+roll or settle into honestly old escrows; escrows are swept by the
+old quorum preserving satoshis and the original fallback clock. The
+inventory is signed by five of the old epoch, attesters overlapping
+setup signers so the quorum is proved alive even past two changed
+seats; below quorum refused by name with no flag, chained receipts,
+exact conservation, retirement only at zero. Measured CPU on a
+contended machine: inventory attestation about 736 ms, a migration
+roll about 1,049 ms, an escrow sweep about 748 ms -- per act the price
+is its quorum, pure-Python BIP 340 throughout; a 4,097-coin inventory,
+10,000 signatures and a 5,000-digit integer refused together in about
+0.5 ms, and the quorum verified before any Taproot tweak so an
+unauthenticated list cannot price the process at 4,096 derivations
+(a genuinely signed inventory near that ceiling is honestly minutes
+of pure-Python curve work, linear, once an epoch). No sighashes,
+transaction bytes or custodied decision-memory wiring claimed; who
+chooses a successor and below-quorum recovery remain the author's
+open decisions.
+Next named residues: D6/D9/D10 and the frozen-form D5/D8 (plus the
+buffered reader's long-form varint), `assemble_child_witness` by
+offset; the collect-grace fix at the 0.814-second bound and the other
+handlers' tails; guard migration wired into custodied decision
+memory; the frozen accrual's verdict rule; liquidity with a book and
+a fourth source; uncontended re-measurement, the full suites and
+regtest.
+Integration verification on the merged tree (2026-12-18, shared
+contended CPU, four disjoint branches merged sequentially with no
+conflict, targeted tests between merges): canonical btc_proof plus
+tracker layering 8/8, anchor broadcast 5/5, funding CPFP 13/13,
+bridge id order 13/13, FROST signing budget 10/10 (42 s wall
+contended), guard vault migration 5/5 (170 s wall, 27 s CPU), and the
+updated txformat parity suite 23/23. The full bridge, frost, engine,
+guard, funding, CLI and backtest suites, cargo, regtest and a whole
+check_docs run (started, stopped unfinished under contention;
+README counts updated by the fronts' new-test diff) were NOT
+rerun here under contention -- the fronts' own evidence stands as
+theirs, and the sample above is not those suites. Denominator
+unchanged: **0 of 8 closed without qualification**, 8 partial with
+smaller named remainders; items 9-11 honest external limits, never a
+denominator. No new percentage is claimed, and "100%" remains only
+the declared v1.0 scope (design plus prototypes), never a deployable
+stablecoin. The author's open decisions are unchanged: rollup/L2 and
+wrapped-BTC direction, and who decides a roster or guard successor
+plus any recovery rule below quorum. Nothing deployed, no real funds,
+no mainnet.
+
 1. **Stability buffer and HP-leg escrow: transaction half built and
    regtest-proved (2026-12-17); wiring remains.** Rust
    `satd-vault/src/buffered.rs`: 2C + buffer in one joint UTXO, five

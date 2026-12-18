@@ -6,6 +6,39 @@ contract exists, and no real funds have ever been involved. Dates
 are commit dates; details live in the linked documents and in git
 history.
 
+## 2026-12-18 — Canonical transaction parsers, guarded bridge ids, signing CPU priced, vault migration
+
+- **Canonical varints and consensus shape at the owners**
+  (txformat D1-D8, partial): tribunal reader, confirmation tracker
+  and anchor-CPFP verifier refuse non-canonical varints, wrong
+  segwit flags, duplicate outpoints, superfluous witness and
+  over-supply values by name; the anchor child broadcasts only with
+  one declared, exactly-empty anchor input. Frozen-form parsers,
+  D6/D9/D10 stay named residues; parity tests and table updated in
+  the same round (23/23).
+- **Bridge id byte-order boundary** (gap 7, partial): stored ids
+  deliberately unflipped (hashed inputs, signed sets, nullifiers,
+  checkpoints), typed and labelled ids, a display-order copy
+  refused by name instead of a silent `None`. Bridge-to-wire
+  unification stated, not taken; no L2 chosen.
+- **FROST signing CPU priced** (gap 3, partial): at most 1.049 CPU
+  seconds an oracle at seven selected, the offer's second quorum
+  verification charged, worst measured terms 5.489 of the 11-second
+  allowance; the collect grace does not fit a deadline pile-up
+  (0.814-second bound, named fixes). Liveness, never a wrong
+  signature.
+- **Vault migration at a guard rotation** (gap 5, partial, labelled
+  emulation): no quorum moves a live vault alone, vaults drain at
+  the natural roll or settle, escrows swept by the old quorum on
+  the original fallback clock, inventory signed five-of-old-epoch,
+  retirement only at zero; custodied wiring named, successor and
+  below-quorum recovery still the author's decisions.
+- Merged-tree verification, contended CPU: targeted fronts 8/8, 5/5,
+  13/13, 13/13, 10/10, 5/5 and parity 23/23; full suites, cargo and
+  regtest not rerun here, claimed as nothing more. Code-only queue
+  items 1-8: 0 of 8 closed without qualification, 8 partial; limits
+  9-11 unchanged. Nothing deployed, no real funds, no mainnet.
+
 ## 2026-12-18 — Fund coins swept, hostile frame off the lock, guard rotation, transaction formats measured
 
 - **Presigned fund coins into the reserve, exact** (gaps 1/7,

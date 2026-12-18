@@ -5,10 +5,14 @@ across bridge, funding, regtest vault and FROST". This file is the
 inventory and the verdict; [oracle.py](oracle.py) is the independent
 parity oracle and [tests/test_txformat_parity.py](tests/test_txformat_parity.py)
 pins every claim below against bytes produced by importing the real
-producers. **Nothing here was adopted by any module.** The reference
-rules are Bitcoin's own serialization rules; no module was edited in
-this round, and every divergence is a named defect for its owner's
-round, not a fix smuggled in from the side.
+producers. The reference rules are Bitcoin's own serialization rules.
+The evidence round edited no module; **round 2026-12-18w then fixed
+D1/D2/D3/D4 and the chain-parser half of D5/D7/D8 at their owners,
+and guarded D11's boundary without flipping stored ids** -- each
+item below now states what closed and what residue stays named, and
+the parity tests were updated in the same round, never deleted.
+Still open as written: D6, D9, D10, the frozen-form residues, and
+the bridge-to-wire unification decision, which no round has taken.
 
 ## The short answer
 
@@ -17,14 +21,16 @@ There is not one format today. There are three, plus one absence:
 1. **Bitcoin wire bytes**, spoken by funding, coverage, guard,
    regtest, the CLI, the Rust vault and the Solidity tribunal — with
    nine separate parsers that agree on every honest transaction and
-   disagree on eleven hostile or edge shapes (D1–D11 below).
+   disagreed on eleven hostile or edge shapes (D1–D11 below; the
+   chain-evidence half closed 2026-12-18w, residues named per item).
 2. **The bridge emulation's canonical JSON**
    (`bridge/chains.py:462` `encode_tx` / `:468` `decode_tx`): exactly
    one encoding, duplicate keys and reordered keys refused, but not
    Bitcoin bytes, no scripts, no sequences, no locktime, no witness,
    vout capped at 10,000, and its txid (`item_id`, `chains.py:183`)
    is the double-SHA256 in **internal** order while every Bitcoin
-   txid in the repository is display order (D11). A bridge lock and
+   txid in the repository is display order (D11; stored order kept
+   on purpose 2026-12-18w, the boundary now typed and guarded). A bridge lock and
    the regtest vault transaction it stands for are therefore two
    different objects with two different names; nothing translates
    between them.
@@ -41,14 +47,14 @@ Wire parsers (9):
 
 | Parser | Reads | Strictness, in one line |
 | --- | --- | --- |
-| `funding/confirmation_tracking.py:188` `parse_tx_any` | witness + legacy | canonical varints, flag exactly 1, no empty lists, 4,000,000-byte cap; witness discarded |
-| `cli/satd.py:1376` `_raw_tx_txid` | witness + legacy, txid only | the strictest: canonical, version 1..3, no coinbase, no duplicate outpoint, no superfluous witness, money supply, 100,000-byte cap, signature material required |
+| `funding/confirmation_tracking.py` `parse_tx_any` | witness + legacy | canonical varints, flag exactly 1, no empty lists, consensus shape since 2026-12-18w (no duplicate outpoint, no superfluous witness, values inside the money supply), 4,000,000-byte cap; witness discarded; coinbase/version caller policy |
+| `cli/satd.py:1376` `_raw_tx_txid` | witness + legacy, txid only | the strictest: canonical, version 1..3, no coinbase, no duplicate outpoint, no superfluous witness, money supply, 100,000-byte cap, signature material required except one declared, exactly-empty P2A anchor input (`--anchor-input`, D4) |
 | `judges/contracts/src/BitcoinSPV.sol:302` `parseTx` | witness + legacy | canonical, flag exactly 1, non-empty lists, counts bounded by length, trailing refused; no size cap beyond gas |
-| `regtest/btc_proof.py:84` `parse_tx_at` | witness + legacy, blocks | the loosest: see D1, D3, D5, D7, D9 |
-| `funding/verify_funding.py:85` `parse_tx` | frozen legacy only | canonical, trailing refused; empty transaction accepted (D5, D6) |
-| `coverage/guard_crypto.py:192` `_parse_tx` | non-witness CET only | canonical, marker refused by name; outputless accepted |
-| `coverage/buffered_coverage.py:362` `_parse_outputs` | non-witness CET only | non-canonical varints accepted by the reader; exact-byte equality downstream saves the verifier |
-| `funding/funding_cpfp.py:238` `verify_anchor_cpfp` (inline) | non-witness child | non-canonical varints accepted **end to end** (D2) |
+| `regtest/btc_proof.py` `parse_tx_at` | witness + legacy, blocks | canonical varints, flag exactly 1, counts bounded before any loop, consensus shape, named `ValueError`s since 2026-12-18w; signed version and D9 remain |
+| `funding/verify_funding.py:85` `parse_tx` | frozen legacy only | canonical, trailing refused; empty and outputless accepted (D5 residue, D6) |
+| `coverage/guard_crypto.py:192` `_parse_tx` | non-witness CET only | canonical, marker refused by name; outputless accepted (D5/D8 residue) |
+| `coverage/buffered_coverage.py:362` `_parse_outputs` | non-witness CET only | non-canonical varints accepted by the reader; exact-byte equality downstream saves the verifier (D1 reader residue) |
+| `funding/funding_cpfp.py` `verify_anchor_cpfp` (inline) | non-witness child | canonical varints since 2026-12-18w (D2 closed end to end) |
 | Rust `bitcoin` crate 0.32 | builds, never deserializes | `satd-vault` constructs `Transaction` values and serializes; no wire bytes are ever parsed back in Rust |
 
 Wire producers (Python): `funding_v2.FundingPlan.raw`,
@@ -92,46 +98,66 @@ seven modules; all agree on honest bytes.
 
 Severity is about consequence inside this design, not style.
 
-- **D1 — high. `btc_proof` accepts non-canonical varints and
-  reassigns the txid.** `_varint` (`btc_proof.py:71`) never checks
-  canonicity, and `stripped_tx` (`:129`) re-encodes instead of
-  slicing, so a long-form input count parses and reports the
-  *canonical* transaction's txid — two serializations, one txid, in
-  the theft tribunal's own reader, while the Solidity tribunal and
-  Bitcoin refuse those bytes outright. Its hostile-input refusals
-  are also crashes (`struct.error`, `OverflowError`, `IndexError`),
-  which no caller catching `ValueError` will hold.
-- **D2 — high. The CPFP verifier blesses a non-canonical child end
-  to end.** `verify_anchor_cpfp`'s inline varint (`funding_cpfp.py:254`)
-  accepts the long form and the verifier compares parsed fields, not
-  bytes, so bent bytes verify as "the one honest child" under a txid
-  no node would relay them with. The buffered CET verifier has the
-  same loose reader but exact-byte equality downstream; the CPFP
-  verifier does not.
-- **D3 — medium. `btc_proof` accepts any non-zero segwit flag**
-  (`btc_proof.py:90`); tracker, CLI and Solidity require exactly 1.
-- **D4 — medium, interoperability. The CLI refuses the anchor child
-  it should broadcast.** The P2A anchor input carries empty scriptSig
-  and empty stack by design; `_raw_tx_txid` reads that as an unsigned
-  draft. The CPFP path and the CLI broadcast path cannot be used
-  together today.
-- **D5 — low. Empty and outputless transactions.** `btc_proof` and
-  `verify_funding` accept a zero-input zero-output transaction;
-  four parsers accept outputless ones. Callers mostly re-check;
-  the parsers do not say so.
+
+- **D1 — closed at the owner 2026-12-18w; one reader residue.**
+  `btc_proof` now refuses non-canonical varints, bounds counts by
+  the bytes present before any loop, and raises named `ValueError`s
+  instead of `struct.error`/`OverflowError`/`IndexError` crashes;
+  with canonicity enforced, `stripped_tx` re-encoding is the
+  identity on parsed bytes, so no txid is reassigned. Residue:
+  `buffered_coverage`'s reader alone still accepts the long form --
+  exact-byte equality downstream saves its verifier, which is not
+  the same as a canonical reader.
+
+
+- **D2 — closed 2026-12-18w.** The CPFP verifier's inline reader is
+  canonical at every varint position; bent bytes refuse by name end
+  to end and the honest child still verifies under its own txid.
+
+
+- **D3 — closed 2026-12-18w.** `btc_proof` requires segwit flag
+  exactly 1, like tracker, CLI and Solidity.
+
+
+- **D4 — settled by layering 2026-12-18w.** The bytes do not show
+  the previous output, so signature material is caller policy for
+  exactly one declared input (`--anchor-input`): that input must be
+  exactly empty, every other input still needs material, and
+  `--expect-txid` still binds the hex. Undeclared still refuses as
+  an unsigned draft. The declaration is not proof the coin is an
+  anchor -- the node judges that, and a misdeclared draft is refused
+  there, never confirmed by this gate.
+
+
+- **D5 — chain half closed 2026-12-18w; frozen residue.**
+  `btc_proof` and the tracker refuse empty and outputless bytes.
+  `verify_funding`, `guard_crypto` and `buffered_coverage` still
+  accept outputless ones, two of them the empty transaction;
+  callers mostly re-check, the parsers do not say so.
+
 - **D6 — low. `verify_funding` misreads the segwit marker as zero
   inputs** on a crafted shape (marker, flag-as-output-count),
   returning a plausible empty-input transaction instead of refusing
   the marker by name as `guard_crypto` does.
-- **D7 — low. Signed versus unsigned.** `btc_proof` reports version
-  and value signed (-1); every other parser unsigned (2^32-1,
-  2^64-1). Same bytes, different numbers in logs and comparisons.
-- **D8 — medium. Consensus-shape checks live in one parser only.**
-  Duplicate outpoints, superfluous witness (BIP 144), coinbase
-  shape, over-supply values and version zero are refused by the CLI
-  and accepted by every wire parser, the chain-evidence tracker
-  included. Some callers re-check some of them; no table said which,
-  until this one.
+
+- **D7 — value half settled 2026-12-18w; signed version remains.**
+  The all-ones value is refused by `btc_proof` and the tracker as
+  outside the money supply instead of reported -1 versus 2^64-1
+  (the frozen-form parsers still accept it, D8 residue). Version is
+  still signed in `btc_proof` (-1) against unsigned elsewhere:
+  caller policy, a named wart in logs and comparisons.
+
+
+- **D8 — consensus shape at the chain parsers 2026-12-18w; frozen
+  residue.** Duplicate outpoints, superfluous witness (BIP 144) and
+  over-supply values (per output and summed) are refused by
+  `btc_proof`, the tracker and the CLI. Coinbase shape and version
+  stay caller policy on purpose -- the tribunal needs coinbases,
+  version is relay policy -- refused only by the CLI gate. The
+  frozen-form parsers (`verify_funding`, `guard_crypto`,
+  `buffered_coverage`) still accept duplicates and over-supply
+  values; that is the named residue, not a silent pass.
+
 - **D9 — low. Witness commitment length.** `btc_proof.py:173`
   requires exactly 38 bytes; Bitcoin and `BitcoinSPV.sol` accept
   38 or more. A 39-byte commitment is a commitment on chain and in
@@ -142,11 +168,19 @@ Severity is about consequence inside this design, not style.
   but the CLI). Two of six compact-size encoders
   (`buffered_guard._varint`, `guard_crypto._compact`) cannot write
   the 8-byte form and raise `OverflowError` past 2^32-1.
-- **D11 — medium, naming. The bridge txid is not display order**
-  (`chains.py:183`): same double-SHA256, opposite byte order from
-  every Bitcoin txid in the repository. Any future bridge-to-wire
-  translation that copies an id across will name the wrong
-  transaction silently.
+- **D11 — stored order kept, boundary guarded 2026-12-18w**
+  (`bridge/ID_ORDER_DECISION.md`). Stored item ids do not flip:
+  they sit inside hashed transaction inputs, judge-signed
+  authorized sets, nullifiers and checkpoints, so a flip breaks
+  every existing chain and signature while canonical JSON still
+  names no Bitcoin transaction. `BridgeItemId` and `DisplayOrderId`
+  are distinct types with explicit conversion and a labelled data
+  form; `require_bridge_item` and `proof_for` refuse a display-order
+  copy -- typed, smuggled or bare -- as a named byte-order mismatch
+  instead of the silent `None` measured before. Bridge-to-wire
+  unification remains stated, not taken: a display-order bridge id
+  is still the name of a JSON item printed the other way, not of any
+  Bitcoin transaction.
 
 Also recorded, below defect grade: `assemble_child_witness` splices
 by offset without parsing (anchor-only garbage returns unchanged),
@@ -170,13 +204,15 @@ parser would have to say — a description, not an adoption:
   where the design carries one; locktime 0 except refunds.
 - Txid: double-SHA256 of the stripped bytes **as serialized**,
   display order in text, internal order only in fields that say so.
-- Refusals a shared parser should own, because today only the CLI
-  does: non-canonical varints, trailing bytes, empty lists,
-  duplicate outpoints, superfluous witness, over-supply values, a
-  declared size cap. Coinbase shape and signature material are
-  caller policy (the tribunal needs coinbases; the anchor child has
-  no signature), which is exactly why D4 and D8 should be settled by
-  layering, not by copying the CLI everywhere.
+- Refusals a shared parser should own: non-canonical varints,
+  trailing bytes, empty lists, duplicate outpoints, superfluous
+  witness, over-supply values, a declared size cap. Since
+  2026-12-18w the chain-evidence parsers own all of those except a
+  common size cap (D10); the frozen-form parsers are the residue.
+  Coinbase shape and signature material are caller policy (the
+  tribunal needs coinbases; the anchor child has no signature),
+  which is how D4 and D8 were in fact settled -- by layering, not
+  by copying the CLI everywhere.
 
 The bridge JSON cannot join this format by renaming: it has no
 scripts, sequences, locktime or witness, and its ids run the other
@@ -209,5 +245,8 @@ not fast (D10).
   is proved, script and signature validity are not claimed.
 - Divergence tests assert current behaviour under each defect name;
   fixing a defect breaks its test on purpose, and the fix finishes
-  by updating test and table together.
+  by updating test and table together -- done 2026-12-18w for the
+  items above, parity suite green after. Measured-cost numbers
+  predate that round's added checks; the hostile-cost bounds still
+  pass in suite, an uncontended re-measurement is owed.
 - No network, no real money, no mainnet bytes anywhere in this area.
