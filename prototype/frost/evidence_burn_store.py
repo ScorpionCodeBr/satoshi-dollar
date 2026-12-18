@@ -218,6 +218,19 @@ class EvidenceBurnStore:
                           {"evidence_root": evidence_root,
                            "price_usd_cents": price_usd_cents})
 
+    def burn_window_agreement(self, agreement_id, decision_root,
+                              window_seconds, breaker_active):
+        """One window decision per slot, across restarts.
+
+        Same namespace as Round 0 acceptances: the agreement id is
+        domain-separated from every session id, so no store format
+        change and no key can collide with a price acceptance.
+        """
+        return self._burn("acceptances", agreement_id,
+                          {"decision_root": decision_root,
+                           "window_seconds": window_seconds,
+                           "breaker_active": breaker_active})
+
     def burn_nonce_commitment(self, commitment_bytes):
         """One use per nonce commitment, however the pair was supplied."""
         digest = hashlib.sha256(
