@@ -113,7 +113,8 @@ import sys
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from chains import (ChainError, IssuanceChain, L1Chain, canonical,  # noqa: E402
-                    check_hex, check_id, check_int, decode_tx, item_id)
+                    check_hex, check_id, check_int, decode_tx, item_id,
+                    load_store_json, store_bytes)
 
 # BIP340 Schnorr from the oracle prototype: one curve implementation
 # in the repository, not a second one copied here.
@@ -337,14 +338,13 @@ class Bridge:
                     "checksum": hashlib.sha256(canonical(state)).hexdigest()}
         tmp = self.path + ".tmp"
         with open(tmp, "wb") as fh:
-            fh.write(canonical(envelope))
+            fh.write(store_bytes(envelope, BridgeError))
             fh.flush()
             os.fsync(fh.fileno())
         os.replace(tmp, self.path)
 
     def _load(self):
-        with open(self.path, "rb") as fh:
-            envelope = json.loads(fh.read())
+        envelope = load_store_json(self.path, BridgeError)
         state = envelope["state"]
         if hashlib.sha256(canonical(state)).hexdigest() != envelope["checksum"]:
             raise BridgeError("bridge state checksum mismatch; refusing")

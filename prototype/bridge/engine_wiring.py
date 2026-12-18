@@ -233,7 +233,6 @@ from __future__ import annotations
 import copy
 import hashlib
 import importlib.util
-import json
 import os
 import sys
 import time
@@ -252,7 +251,8 @@ import price_consensus  # noqa: E402
 import threshold_policy  # noqa: E402
 from attestation_v3 import tier_oracle_set_id_v3  # noqa: E402
 from bridge import Bridge, BridgeError  # noqa: E402
-from chains import ChainError, canonical, decode_tx  # noqa: E402
+from chains import (ChainError, MAX_CHAIN_BLOCKS, canonical,  # noqa: E402
+                    decode_tx, load_store_json, store_bytes)
 from stake_coverage import (MAX_PRICE_AGE_SECONDS,  # noqa: E402
                             CoverageRefused, exposure_sats)
 from token_ledger import TokenLedger, TokenLedgerError  # noqa: E402
@@ -290,7 +290,7 @@ _BODY_FIELDS = ("version", "kind", "seq", "outpoint", "terms_hash",
 _RECORD_FIELDS = frozenset(_BODY_FIELDS) | {
     "proposals", "acceptances", "consents", "breaker_reference",
     "tribunal_blocks"}
-MAX_TRIBUNAL_BLOCKS = 100_000   # whole-chain re-validation stays bounded
+MAX_TRIBUNAL_BLOCKS = MAX_CHAIN_BLOCKS   # one ceiling, chains.py
 _HEX = frozenset("0123456789abcdef")
 
 
@@ -692,14 +692,13 @@ class WiredBridgeEngine:
                     "checksum": hashlib.sha256(canonical(state)).hexdigest()}
         tmp = self._path + ".tmp"
         with open(tmp, "wb") as fh:
-            fh.write(canonical(envelope))
+            fh.write(store_bytes(envelope, WiringRefused))
             fh.flush()
             os.fsync(fh.fileno())
         os.replace(tmp, self._path)
 
     def _load(self):
-        with open(self._path, "rb") as fh:
-            envelope = json.loads(fh.read())
+        envelope = load_store_json(self._path, WiringRefused)
         if not isinstance(envelope, dict) or \
                 envelope.get("format") != FORMAT or \
                 envelope.get("version") != VERSION:

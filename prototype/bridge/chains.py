@@ -33,15 +33,142 @@ from __future__ import annotations
 import copy
 import hashlib
 import json
+import os
 
 EMULATION_BITS = 8            # leading zero bits; a test parameter
 MAX_SATS = 21_000_000 * 100_000_000
 COINBASE_CAP_SATS = 500_000_000  # per block, emulation subsidy cap
 ZERO32 = "00" * 32
 
+# Declared size bounds (CHAIN_CAP_DECISION.md).  An input with no
+# declared ceiling is unbounded, not fast: before these, the birth
+# record capped tribunal blocks at 100,000 but chain validation
+# itself capped nothing -- a 200,000-item block and a 20 MB item
+# both validated, and every store loader read the whole file and
+# let deeply nested JSON escape as RecursionError.  Each number is
+# derived from a bound already published in this repository:
+# - blocks: the birth record's published tribunal ceiling, now the
+#   ceiling of every emulated chain, so no chain this system can
+#   use is longer than a record may carry;
+# - item bytes: the CLI's Phase 1 raw-transaction cap
+#   (prototype/cli/satd.py _MAX_RAW_TX_BYTES).  The largest
+#   legitimate item here is a pooled payout -- at most 64 coins
+#   and 257 outputs by engine_exits policy, roughly 33 KB of
+#   canonical JSON -- so the cap keeps about 3x headroom;
+# - items per block: engine_wiring.MAX_MEMPOOL_TXS, the bounded
+#   mempool snapshot; producers here mine one item per block;
+# - item bytes per block: ten maximum items, the CLI's 1 MB
+#   evidence ceiling, so the per-item and per-block counts cannot
+#   multiply into a gigabyte block;
+# - store bytes: a declared emulation ceiling, not a proof about
+#   legitimate maxima.  An empty block is 262 bytes of canonical
+#   JSON (measured), so a maximum-length empty chain is about
+#   26 MB and this ceiling holds about ten such copies -- the
+#   whole-chain-in-every-birth shape.  Saving past it refuses
+#   before the atomic replace, so the last loadable store stands;
+#   production needs the state proof THEFT_WIRING_DECISION.md
+#   already names, not a larger number here;
+# - JSON depth: prototype/engine/engine_store.py's 64.
+MAX_CHAIN_BLOCKS = 100_000
+MAX_ITEM_BYTES = 100_000
+MAX_ITEMS_PER_BLOCK = 10_000
+MAX_BLOCK_ITEM_BYTES = 10 * MAX_ITEM_BYTES
+MAX_STORE_BYTES = 256_000_000
+MAX_STORE_JSON_DEPTH = 64
+
 
 class ChainError(ValueError):
     pass
+
+
+def check_chain_length(blocks):
+    if not isinstance(blocks, list) or not blocks:
+        raise ChainError("empty chain")
+    if len(blocks) > MAX_CHAIN_BLOCKS:
+        raise ChainError(
+            f"chain of {len(blocks)} blocks, past the declared "
+            f"{MAX_CHAIN_BLOCKS}-block emulation ceiling; refused "
+            "before any header or item is hashed")
+
+
+def check_block_items(items, hex_encoded=True):
+    """Refuse a pathological block by its lengths alone, before
+    hex decoding, Merkle hashing or duplicate scanning."""
+    if not isinstance(items, list):
+        raise ChainError("block items must be a list")
+    if len(items) > MAX_ITEMS_PER_BLOCK:
+        raise ChainError(
+            f"block of {len(items)} items, past the declared "
+            f"{MAX_ITEMS_PER_BLOCK}-item ceiling")
+    unit = 2 if hex_encoded else 1
+    total = 0
+    for raw in items:
+        if hex_encoded and not isinstance(raw, str):
+            raise ChainError("item is not hex")
+        if not hex_encoded and not isinstance(raw, (bytes, bytearray)):
+            raise ChainError("item is not bytes")
+        if len(raw) > unit * MAX_ITEM_BYTES:
+            raise ChainError(
+                f"item past the declared {MAX_ITEM_BYTES}-byte "
+                "ceiling; no legitimate transaction or record "
+                "here is that large")
+        total += len(raw)
+        if total > unit * MAX_BLOCK_ITEM_BYTES:
+            raise ChainError(
+                f"block items past the declared "
+                f"{MAX_BLOCK_ITEM_BYTES}-byte ceiling")
+
+
+def load_store_json(path, error):
+    """Read one bridge store, bounded before it is read.
+
+    Size is refused from fstat, so a giant file is never loaded;
+    malformed, non-UTF-8, giant-integer and deeply nested JSON are
+    the caller's named refusal, never a RecursionError or a bare
+    ValueError escaping the load."""
+    with open(path, "rb") as fh:
+        size = os.fstat(fh.fileno()).st_size
+        if size > MAX_STORE_BYTES:
+            raise error(
+                f"store of {size} bytes, past the declared "
+                f"{MAX_STORE_BYTES}-byte emulation ceiling; "
+                "refusing to read it")
+        raw = fh.read(MAX_STORE_BYTES + 1)
+    if len(raw) > MAX_STORE_BYTES:
+        raise error("store grew past the declared ceiling while "
+                    "being read; refusing")
+    try:
+        envelope = json.loads(raw)
+    except (ValueError, UnicodeDecodeError, RecursionError) as exc:
+        raise error(f"store is not bounded JSON: {exc}") from exc
+    stack = [(envelope, 1)]
+    while stack:
+        node, depth = stack.pop()
+        if depth > MAX_STORE_JSON_DEPTH:
+            raise error(
+                f"store JSON nested past the declared "
+                f"{MAX_STORE_JSON_DEPTH} levels; refusing")
+        if isinstance(node, dict):
+            stack.extend((v, depth + 1) for v in node.values()
+                         if isinstance(v, (dict, list)))
+        elif isinstance(node, list):
+            stack.extend((v, depth + 1) for v in node
+                         if isinstance(v, (dict, list)))
+    return envelope
+
+
+def store_bytes(envelope, error):
+    """Canonical store bytes, refused past the ceiling the loader
+    enforces -- before the atomic replace, so growth can never
+    brick a store into one this code will not read back."""
+    data = canonical(envelope)
+    if len(data) > MAX_STORE_BYTES:
+        raise error(
+            f"store would be {len(data)} bytes, past the declared "
+            f"{MAX_STORE_BYTES}-byte emulation ceiling; the last "
+            "loadable store stands, and the production shape is a "
+            "state proof, not a larger store")
+    return data
 
 
 def canonical(obj) -> bytes:
@@ -145,6 +272,8 @@ class EmulatedChain:
 
     def __init__(self, bits=EMULATION_BITS, blocks=None):
         self.bits = bits
+        if blocks:
+            check_chain_length(blocks)   # before the deepcopy
         self.blocks = copy.deepcopy(blocks) if blocks else [self._genesis()]
 
     # -- construction (the emulated miner / sequencer) --
@@ -174,6 +303,12 @@ class EmulatedChain:
 
     def add_block(self, items=(), timestamp=None):
         items = list(items)
+        check_block_items(items, hex_encoded=False)
+        if len(self.blocks) >= MAX_CHAIN_BLOCKS:
+            raise ChainError(
+                f"chain already at the declared {MAX_CHAIN_BLOCKS}"
+                "-block emulation ceiling; a producer does not "
+                "mine what no verifier will read")
         prev = self.blocks[-1]["header"]
         ts = prev["timestamp"] + 600 if timestamp is None else timestamp
         block = {"header": self._mine(prev["height"] + 1,
@@ -212,8 +347,7 @@ class EmulatedChain:
     # -- verification (never trusts the presenter) --
     def validate(self, blocks=None):
         blocks = self.blocks if blocks is None else blocks
-        if not isinstance(blocks, list) or not blocks:
-            raise ChainError("empty chain")
+        check_chain_length(blocks)
         prev_hash, prev_ts = ZERO32, -1
         for height, block in enumerate(blocks):
             if not isinstance(block, dict) or set(block) != {"header", "items"}:
@@ -234,6 +368,7 @@ class EmulatedChain:
                 raise ChainError("timestamps must increase in the emulation")
             if not self._pow_ok(h):
                 raise ChainError("insufficient proof of work")
+            check_block_items(block["items"])
             items = []
             for raw in block["items"]:
                 try:

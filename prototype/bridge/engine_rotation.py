@@ -164,7 +164,6 @@ from __future__ import annotations
 import copy
 import hashlib
 import importlib.util
-import json
 import os
 import sys
 
@@ -177,7 +176,7 @@ import engine_wiring  # noqa: E402
 import threshold_policy  # noqa: E402
 from attestation_v3 import tier_oracle_set_id_v3  # noqa: E402
 from bridge import BridgeError  # noqa: E402
-from chains import ChainError, canonical  # noqa: E402
+from chains import ChainError, canonical, load_store_json, store_bytes  # noqa: E402
 from engine_exits import WiredExitsEngine, replay_exit_log  # noqa: E402
 from engine_wiring import WiringRefused  # noqa: E402
 from issuance_state import (HALTED_ADJUDICATED_THEFT,  # noqa: E402
@@ -375,7 +374,7 @@ class WiredRotationEngine(WiredExitsEngine):
                         canonical(state)).hexdigest()}
         tmp = self._path + ".tmp"
         with open(tmp, "wb") as fh:
-            fh.write(canonical(envelope))
+            fh.write(store_bytes(envelope, WiringRefused))
             fh.flush()
             os.fsync(fh.fileno())
         os.replace(tmp, self._path)
@@ -383,8 +382,7 @@ class WiredRotationEngine(WiredExitsEngine):
     def _load(self):
         genesis_set = self.oracle_set_id
         genesis_roster = self._genesis_roster()
-        with open(self._path, "rb") as fh:
-            envelope = json.loads(fh.read())
+        envelope = load_store_json(self._path, WiringRefused)
         if not isinstance(envelope, dict) or \
                 envelope.get("format") != engine_wiring.FORMAT or \
                 envelope.get("version") not in (1, 2, 3, VERSION):

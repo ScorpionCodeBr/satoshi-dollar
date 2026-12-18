@@ -340,7 +340,6 @@ from __future__ import annotations
 import copy
 import hashlib
 import importlib.util
-import json
 import os
 import sys
 
@@ -355,7 +354,8 @@ import threshold_policy  # noqa: E402
 from bridge import (ESCROW_SCRIPT, FORCED_EXIT_WINDOW_BLOCKS,  # noqa: E402
                     L1_CONFIRMATIONS, BridgeError, allocate_pro_rata,
                     escrow_commitment, exit_request_commitment)
-from chains import ChainError, L1Chain, canonical, decode_tx, item_id  # noqa: E402
+from chains import (ChainError, L1Chain, canonical, decode_tx,  # noqa: E402
+                    item_id, load_store_json, store_bytes)
 from engine_wiring import WiredBridgeEngine, WiringRefused  # noqa: E402
 from stake_coverage import exposure_sats  # noqa: E402
 from token_ledger import (FUND_SHARE_STABILITY_BPS, TokenLedger,  # noqa: E402
@@ -1087,14 +1087,13 @@ class WiredExitsEngine(WiredBridgeEngine):
                     "checksum": hashlib.sha256(canonical(state)).hexdigest()}
         tmp = self._path + ".tmp"
         with open(tmp, "wb") as fh:
-            fh.write(canonical(envelope))
+            fh.write(store_bytes(envelope, WiringRefused))
             fh.flush()
             os.fsync(fh.fileno())
         os.replace(tmp, self._path)
 
     def _load(self):
-        with open(self._path, "rb") as fh:
-            envelope = json.loads(fh.read())
+        envelope = load_store_json(self._path, WiringRefused)
         if not isinstance(envelope, dict) or \
                 envelope.get("format") != engine_wiring.FORMAT or \
                 envelope.get("version") not in (1, 2, VERSION):
