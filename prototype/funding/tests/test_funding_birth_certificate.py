@@ -13,11 +13,10 @@ regimes, keys, depths and accounts refused whole; tampered, replayed
 and other-outpoint certificates refused by the engine's own
 re-derivation.  The signature oracle below is this file's own
 secp256k1 arithmetic over the canonical digest, not the engine's
-verifier agreeing with itself.  One seam is pinned as a seam: the
-certificate carries no ledger identity, so a copy is refused by this
-ledger's nullifier and accepted by a second ledger that pinned the
-same key; when the engine binds a genesis id, that test is the one
-that must change.
+verifier agreeing with itself.  The seam this file once pinned --
+no ledger identity, a copy accepted by a second ledger pinning the
+same key -- closed with format v2 (2026-12-18): that test now proves
+the refusal, and the resolved mint fee is signed too.
 """
 import hashlib, inspect, json, sys, threading, unittest
 from pathlib import Path
@@ -127,7 +126,9 @@ class OneSignedBirth(Signing):
         # Exactly the resolved birth, field by field, by hand.
         self.assertEqual(
             {k: cert[k] for k in cert if k not in ("verifier", "signature")},
-            {"version": 1, "domain": "satd-engine-birth-proof-v1",
+            {"version": 2, "domain": "satd-engine-birth-proof-v2",
+             "ledger_id": self.ledger.birth_proof_state()["ledger_id"],
+             "mint_fee_bps": 10,
              "kind": "mint", "vault_id": terms.vault_id.hex(),
              "old_vault_id": None, "user": USER_PK, "hp_of_record": HP_PK,
              "mint_cents": 1_000_000,
@@ -216,9 +217,16 @@ class NoLiveNoSignature(Signing):
         self.assertEqual(ledger.satd_supply(), 1_000_000)
 
     def test_a_ledger_refusal_hands_out_no_certificate(self):
-        with self.assertRaises(TokenLedgerError) as caught:
+        # Format v2 signs the fee: an impossible one dies before any
+        # signature, so the ledger-refusal path is provoked with
+        # coverage decoration instead -- refused after signing.
+        with self.assertRaises(mw.MintRefused):
             self.mint(self.funded_chain(6), [self.plan.raw],
                       mint_fee_bps=10_000)
+        self.assertEqual(self.signatures.call_count, 0)
+        with self.assertRaises(TokenLedgerError) as caught:
+            self.mint(self.funded_chain(6), [self.plan.raw],
+                      coverage={"shard_id": "s1"})
         self.assertNotIn("signature", repr(caught.exception.args))
         self.assertEqual(self.ledger.satd_supply(), 0)
         # The retry re-observes and re-signs at its own instant; the
@@ -311,14 +319,19 @@ class TheEngineRefusesTheRest(Signing):
                     ledger.activate_vault(*args, lock_proof=cert)
                 self.assertEqual(ledger.satd_supply(), 0)
 
-    def test_named_seam_a_copy_births_on_a_second_ledger(self):
-        # No ledger identity in the format and no genesis id in the
-        # regime to bind: this ledger's nullifier cannot speak for
-        # another ledger that pinned the same key.  Pinned so the
-        # engine round that binds a genesis id has to change it here.
+    def test_a_copy_is_refused_by_a_second_ledger(self):
+        # Changed 2026-12-18, not weakened: this test pinned the seam
+        # (the copy minted a second 1,000,000 on a ledger pinning the
+        # same key) so the engine round binding a genesis identity
+        # would have to change it here.  Format v2 is that round; the
+        # same copy, same key, independently declared ledger, now
+        # refuses whole, and an unsigned fee refuses on this one.
         other = self.declared()
-        other.activate_vault(*self.args, lock_proof=dict(self.cert))
-        self.assertEqual(other.satd_supply(), 1_000_000)
+        with self.assertRaisesRegex(TokenLedgerError, "another"):
+            other.activate_vault(*self.args, lock_proof=dict(self.cert))
+        self.assertEqual(other.satd_supply(), 0)
+        self.assertEqual(self.cert["ledger_id"],
+                         self.ledger.birth_proof_state()["ledger_id"])
 
 
 
@@ -327,9 +340,13 @@ class AdversarialEdges(Signing):
         # The traceback is the leak a local does not close: walk the
         # whole chain, contexts included, for a signed dict.
         try:
+            # Coverage decoration on an uncovered ledger: refused by
+            # the ledger after the certificate is signed.  (An
+            # impossible fee no longer reaches the ledger at all --
+            # format v2 signs the fee, so it dies before signing.)
             self.mint(self.funded_chain(6), [self.plan.raw],
-                      mint_fee_bps=10_000)
-            self.fail("an impossible fee booked")
+                      coverage={"shard_id": "s1"})
+            self.fail("coverage decoration booked")
         except TokenLedgerError as caught:
             exc = caught
         seen = []
@@ -354,7 +371,9 @@ class AdversarialEdges(Signing):
                   {"required": True, "verifiers": [pinned],
                    "min_confirmations": True},
                   {"required": True, "verifiers": [],
-                   "min_confirmations": 6}]
+                   "min_confirmations": 6},
+                  {"required": True, "verifiers": [pinned],
+                   "min_confirmations": 6, "ledger_id": "this-ledger"}]
         for shape in shapes:
             with self.subTest(shape=repr(shape)[:60]):
                 ledger = type("Lookalike", (), {

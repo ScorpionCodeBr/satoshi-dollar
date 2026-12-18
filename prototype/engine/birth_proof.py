@@ -61,6 +61,27 @@ but exact exposure and the funding plan freezes its satoshis, while
 the engine's cents buffer is ceiling arithmetic that would make an
 equality check here refuse honest dust.
 
+Ledger identity (v2, 2026-12-18).  Measured before it: one signed
+certificate minted 1,000,000 cents on the ledger it was signed for and
+the identical dict minted another 1,000,000 on a second ledger that
+pinned the same key, at a 500 bps mint fee nobody had signed -- the
+nullifier cannot speak for another ledger, and the fee was not in the
+format at all.  The declaration now pins a genesis: the deployment
+block, the verifier keys, the floored depth and a 32-byte nonce the
+engine itself generates at declaration (never a label the presenter
+types; an explicit nonce exists only so the event log can replay and
+a serialized ledger can restore, and whoever copies a whole genesis
+has cloned that ledger's identity by construction -- no code can tell
+identical state apart, stated rather than hidden).  ``ledger_id`` is
+the hash of exactly that pinned genesis, re-derived by the engine on
+every verify, and a certificate naming any other identity is refused
+whole.  ``mint_fee_bps`` is bound the same way (zero on a roll, which
+charges none).  A v1 certificate -- no identity, old domain -- is
+refused, never accepted in silence; there is no production state to
+migrate.  Still unbound, named: stake coverage and the oracle set
+(the verifier checked a lock, not a stake or a price source), rolls
+on the funding side, and key custody.
+
 Crypto: pure-Python secp256k1 ECDSA, standard library only, low-s,
 the same constants and ``pk:`` naming as ``signed_intents.py``.  The
 primitives are restated rather than imported because that module
@@ -77,20 +98,22 @@ import hashlib
 import json
 import secrets
 
-PROOF_VERSION = 1
-PROOF_DOMAIN = "satd-engine-birth-proof-v1"
+PROOF_VERSION = 2
+PROOF_DOMAIN = "satd-engine-birth-proof-v2"
+GENESIS_DOMAIN = "satd-ledger-genesis-v1"
 MIN_CONFIRMATIONS_FLOOR = 6   # what the bridge and the funding minter require
 MAX_COLLATERAL_SATS = 21_000_000 * 100_000_000
 
 _FIELDS = frozenset({
-    "version", "domain", "kind", "vault_id", "old_vault_id", "user",
-    "hp_of_record", "mint_cents", "outpoint", "collateral_sats",
+    "version", "domain", "ledger_id", "kind", "vault_id", "old_vault_id",
+    "user", "hp_of_record", "mint_cents", "mint_fee_bps", "outpoint",
+    "collateral_sats",
     "terms_hash", "stability_bps_annual", "stability_cycle_days",
     "stability_buffer_cents", "confirmations", "verified_at",
     "verifier", "signature"})
 # The fields the ledger resolves and the certificate must match exactly.
 BOUND_FIELDS = ("kind", "vault_id", "old_vault_id", "user",
-                "hp_of_record", "mint_cents", "outpoint",
+                "hp_of_record", "mint_cents", "mint_fee_bps", "outpoint",
                 "stability_bps_annual", "stability_cycle_days",
                 "stability_buffer_cents")
 
@@ -216,6 +239,12 @@ def _validate_fields(proof, signed):
     if proof["old_vault_id"] is not None and \
             not isinstance(proof["old_vault_id"], str):
         raise BirthProofRefused("old_vault_id must be a string or None")
+    lid = proof["ledger_id"]
+    if not isinstance(lid, str) or len(lid) != 64 \
+            or any(ch not in _HEX for ch in lid):
+        raise BirthProofRefused("ledger_id must be 64 lower-hex, the "
+                                "identity derived from the pinned genesis")
+    _int(proof["mint_fee_bps"], "mint_fee_bps", 0, 9_999)
     _check_outpoint(proof["outpoint"])
     _int(proof["mint_cents"], "mint_cents", 1, 10 ** 18)
     _int(proof["collateral_sats"], "collateral_sats", 1,
@@ -281,8 +310,29 @@ class BirthProofRegime:
         self.required = False
         self.verifiers = []
         self.min_confirmations = MIN_CONFIRMATIONS_FLOOR
+        self.genesis_block = None
+        self.genesis_nonce = None
 
-    def declare(self, verifier_pubkeys, min_confirmations):
+    @property
+    def ledger_id(self):
+        """Hash of the pinned genesis, or ``None`` undeclared.
+
+        Re-derived, never stored as a claim: a serialized identity
+        that does not re-derive from block, keys, depth and nonce
+        fails the round trip below."""
+        if not self.required:
+            return None
+        return hashlib.sha256(json.dumps(
+            {"domain": GENESIS_DOMAIN,
+             "genesis_block": self.genesis_block,
+             "verifiers": list(self.verifiers),
+             "min_confirmations": self.min_confirmations,
+             "genesis_nonce": self.genesis_nonce},
+            sort_keys=True, separators=(",", ":"),
+            ensure_ascii=True).encode("ascii")).hexdigest()
+
+    def declare(self, verifier_pubkeys, min_confirmations,
+                genesis_block=0, genesis_nonce=None):
         if self.required:
             raise BirthProofRefused("the birth-proof regime is already "
                                     "declared; pinned keys do not rotate "
@@ -298,13 +348,28 @@ class BirthProofRegime:
             raise BirthProofRefused("verifier keys must be distinct")
         _int(min_confirmations, "min_confirmations",
              MIN_CONFIRMATIONS_FLOOR, 10 ** 9)
+        _int(genesis_block, "genesis_block", 0, 2 ** 63 - 1)
+        if genesis_nonce is None:
+            genesis_nonce = secrets.token_hex(32)
+        if not isinstance(genesis_nonce, str) or len(genesis_nonce) != 64 \
+                or any(ch not in _HEX for ch in genesis_nonce):
+            raise BirthProofRefused("genesis_nonce must be 64 lower-hex")
         self.required = True
         self.verifiers = sorted(verifier_pubkeys)
         self.min_confirmations = min_confirmations
+        self.genesis_block = genesis_block
+        self.genesis_nonce = genesis_nonce
 
     def verify(self, proof, expected):
         """Re-derive and check one certificate against the resolved birth."""
         _validate_fields(proof, signed=True)
+        if proof["ledger_id"] != self.ledger_id:
+            raise BirthProofRefused(
+                f"certificate was signed for ledger "
+                f"{proof['ledger_id']}, this ledger's pinned genesis "
+                f"is {self.ledger_id}; a lock verified for one ledger "
+                "births no supply on another, however many keys they "
+                "share")
         if proof["verifier"] not in self.verifiers:
             raise BirthProofRefused(
                 f"verifier {proof['verifier']!r} is not pinned at genesis; "
@@ -339,13 +404,17 @@ class BirthProofRegime:
                 "certificate signature does not verify over these exact "
                 "terms; an opaque or tampered proof births nothing")
         return {k: proof[k] for k in
-                ("kind", "outpoint", "collateral_sats", "terms_hash",
+                ("kind", "ledger_id", "mint_fee_bps", "outpoint",
+                 "collateral_sats", "terms_hash",
                  "confirmations", "verified_at", "verifier")}
 
     def to_dict(self):
         return {"required": self.required,
                 "verifiers": list(self.verifiers),
                 "min_confirmations": self.min_confirmations,
+                "genesis_block": self.genesis_block,
+                "genesis_nonce": self.genesis_nonce,
+                "ledger_id": self.ledger_id,
                 "label": ("births require a genesis-pinned verifier's "
                           "certificate, re-derived by the engine"
                           if self.required else
@@ -355,13 +424,19 @@ class BirthProofRegime:
     @classmethod
     def from_dict(cls, data):
         if not isinstance(data, dict) or set(data) != {
-                "required", "verifiers", "min_confirmations", "label"}:
+                "required", "verifiers", "min_confirmations",
+                "genesis_block", "genesis_nonce", "ledger_id", "label"}:
             raise BirthProofRefused("serialized birth-proof regime has "
                                     "wrong shape")
         regime = cls()
         if data["required"] is True:
-            regime.declare(data["verifiers"], data["min_confirmations"])
+            regime.declare(data["verifiers"], data["min_confirmations"],
+                           genesis_block=data["genesis_block"],
+                           genesis_nonce=data["genesis_nonce"])
         elif data["required"] is not False or data["verifiers"] != [] \
+                or data["genesis_block"] is not None \
+                or data["genesis_nonce"] is not None \
+                or data["ledger_id"] is not None \
                 or data["min_confirmations"] != MIN_CONFIRMATIONS_FLOOR:
             raise BirthProofRefused("undeclared regime carries keys or a "
                                     "moved floor; refused")

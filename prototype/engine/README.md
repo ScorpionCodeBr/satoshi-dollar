@@ -369,12 +369,18 @@ mismatched field, a mint certificate in roll costume and a shallow
 lock are refused whole, by name. The lock nullifier is unconditional:
 one proof, one birth, even undeclared. An undeclared ledger says so
 and refuses a certificate as decoration. What remains integration,
-not claimed: the bridge's `_birth` and the funding `LiveMinter`
-still book on the bare outpoint, so their ledgers are undeclared
-until they pin keys at construction and sign with
-`build_birth_proof`/`sign_birth_proof` after their own live checks --
-every field is already in their verified record and frozen plan.
-Tests: `tests/test_birth_proof.py` (9 tests; engine suite 237).
+not claimed: the bridge's `_birth` still books on the bare outpoint,
+so its ledger is undeclared until it pins a key and signs after its
+own live check (the funding `LiveMinter` now does). Format v2
+(2026-12-18) binds the ledger identity derived from the pinned
+genesis -- deployment block, keys, floored depth and an
+engine-generated nonce, never a caller label -- and the resolved
+mint fee: measured before it, one certificate minted 1,000,000 cents
+on each of two ledgers pinning the same key, the second at an unsigned
+500 bps. A copy now refuses whole, a v1 certificate refuses, and a
+genesis cloned entire shares the identity by construction, stated.
+Coverage and the oracle set remain unbound, named.
+Tests: `tests/test_birth_proof.py` (12 tests).
 
 ## The wired path, where the regime is mandatory
 
