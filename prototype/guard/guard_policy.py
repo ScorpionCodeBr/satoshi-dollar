@@ -121,7 +121,8 @@ __all__ = [
     "statement_digest", "redeem_fee_cents", "ANCHOR_SATS",
     "P2TR_DUST_SATS", "REFUND_UPDATES",
     "ESCROW_FALLBACK_AFTER_MATURITY_SECONDS",
-    "GUARD_THRESHOLD",
+    "GUARD_THRESHOLD", "PIN_SHARDS", "backup_guard_state",
+    "restore_guard_state",
 ]
 
 # Mirrored from Rust (terms.rs / guarded.rs); a test parses those
@@ -423,13 +424,52 @@ def bundle_digest(vault_id, entries):
 # whoever holds the disk.  The v3 manifest now pins the file counts
 # and a digest chain over acts, so deletion, planting and a
 # rolled-back manifest beside newer files are named at audit
-# (snapshot/compact) instead of invisible; what stays open, named
-# in SPEED.md, is a same-count rollback of one file between audits
+# (snapshot/compact) instead of invisible; what stayed open, named
+# in SPEED.md, was a same-count rollback of one file between audits
 # and rollback of manifest and store together -- per-file pins
 # would price every act by the whole store or need a sharded tree
-# of their own, and the whole-store case needs an external
+# of their own, and the whole-store case needed an external
 # monotonic witness, not this emulation.
+#
+# The sharded tree now exists (2026-12-18, v4).  Every state file
+# -- vault, decision, marker, refusal ledger or legacy segment,
+# migration marker -- is pinned by the sha256 of its exact bytes in
+# one of 256 pin shards, and the manifest pins each shard's exact
+# bytes, so an act is priced by the shards it touches, never the
+# store.  A file is verified against its pin before it is parsed
+# (size ceiling first, then hash, then JSON), an unpinned file
+# where memory could stand is a named refusal, and opening a guard
+# verifies every pin whole, fail-closed: a flipped byte, a
+# re-checksummed edit (the per-file checksum is unkeyed, so before
+# pins whoever held the disk could edit a record, recompute its
+# checksum, and be believed -- reproduced), a truncation, a swap
+# between files, a same-count rollback of one file, a deletion and
+# a plant are all named before anything signs.  Containment inside
+# a live process stays: acts verify the files they touch, so a
+# vault corrupted mid-session refuses its own acts and no other
+# vault's, and a corrupt ledger still never stops signing; the
+# whole-store price is paid at open, snapshot, compact and backup,
+# by name.  Beside the manifest a watermark file records the
+# newest (generation, head) this guard ever committed, advanced
+# inside every commit, so manifest and store rolled back together
+# are refused as long as the watermark survives.  What pins cannot
+# do, exactly: they are unkeyed, so whoever rewrites files, shards,
+# manifest and watermark consistently has rewritten the memory --
+# only a head pinned outside the disk (``snapshot()["head"]``, the
+# backup tool's ``--expect-head``) closes that, and no sentence
+# here claims otherwise.  State written before pins (v1/v2/v3)
+# upgrades trust-on-first-use, named, once: its files must first
+# pass their own checksums and the manifest's counts, then what is
+# on disk at that open is what gets pinned, because nothing
+# earlier pinned it; a v4 manifest with no watermark is refused,
+# never silently re-witnessed.  ``guard_backup.py`` is the backup
+# and restore tool this store lacked; its rules are with the code
+# below.
 _MAX_ID_CHARS = 256
+#: Pin shards: enough that a touched shard stays small at any store
+#: this emulation reaches, few enough that the manifest's shard
+#: hashes stay a few kilobytes rewritten per act.
+PIN_SHARDS = 256
 #: A journal carries at most one act: two vault records at the
 #: per-file ceiling, its decisions, refusals and markers.
 MAX_JOURNAL_BYTES = 40_000_000
@@ -442,6 +482,26 @@ def _no_duplicate_keys(pairs):
             raise ValueError(f"duplicate key {key!r} in guard state")
         record[key] = value
     return record
+
+
+def _pin_shard(relative):
+    return f"{hashlib.sha256(relative.encode()).digest()[0] % PIN_SHARDS:03d}"
+
+
+def _valid_pin_path(relative):
+    """A store-relative path a pin may name; never a traversal."""
+    if relative == "migrated.json":
+        return True
+    parts = relative.split("/") if isinstance(relative, str) else []
+    return len(parts) == 2 and parts[0] in (
+        "vaults", "decisions", "index", "refusals") \
+        and parts[1].endswith(".json") and not parts[1].startswith(".") \
+        and len(parts[1]) <= 128
+
+
+def _is_hex64(value):
+    return isinstance(value, str) and len(value) == 64 and all(
+        c in "0123456789abcdef" for c in value)
 
 
 def _store_name(kind, key):
@@ -729,26 +789,44 @@ class _State:
     """One guard's durable memory; the evidence-burn discipline."""
 
     _FORMAT = "satd-guard-state"
-    _SUBDIRS = ("vaults", "decisions", "refusals", "index")
+    _SUBDIRS = ("vaults", "decisions", "refusals", "index", "pins")
 
-    def __init__(self, path, guard_id):
+    def _init_paths(self, path, guard_id):
         self._path = Path(path)
         self._guard_id = guard_id
         self._store = self._path.with_name(self._path.name + ".store")
+        self._pin_hashes = {}
+        self._shard_cache = {}
+        self._bypass_pins = False
+
+    def __init__(self, path, guard_id):
+        self._init_paths(path, guard_id)
         if self._path.is_symlink() or self._store.is_symlink():
             raise GuardError("symlink at guard state path")
         self._path.parent.mkdir(parents=True, exist_ok=True)
         with self._locked():
+            self._finish_restore()    # an interrupted restore, whole
             if not self._path.exists():
                 if self._store.exists():
                     raise GuardError(
                         f"guard store {self._store} exists with no "
                         "manifest; refusing to guess whose memory it is")
+                if self._read_watermark() is not None:
+                    raise GuardError(
+                        "a watermark stands with no guard state; this "
+                        "guard had memory and it is gone -- restore "
+                        "the backup that meets the watermark, never "
+                        "a fresh amnesia")
                 self._make_dirs(self._store)
+                self._write_watermark(0, self._genesis_head())
                 self._write_manifest(0, self._genesis_head(),
                                      {"vaults": 0, "decisions": 0,
-                                      "index": 0})
-            self._open()
+                                      "index": 0}, {})
+            _, _, counts, pins = self._open()
+            # Opening is the whole-store audit, fail-closed: every
+            # pin, before this guard signs anything.  Acts after it
+            # verify only what they touch.
+            self._verify_pins(self._store, pins, counts)
 
     # -- files ----------------------------------------------------------
     def _locked(self):
@@ -801,8 +879,8 @@ class _State:
             os.close(fd)
         os.replace(tmp, path)
 
-    def _read_file(self, path, what, ceiling=MAX_STATE_BYTES):
-        """One checksummed envelope, or None; ceiling before the read."""
+    def _read_raw(self, path, what, ceiling=MAX_STATE_BYTES):
+        """Exact bytes, or None; ceiling judged before the read."""
         try:
             info = os.lstat(path)
         except FileNotFoundError:
@@ -812,19 +890,36 @@ class _State:
         if info.st_size > ceiling:
             raise GuardError(
                 f"{what} exceeds {ceiling} bytes; refusing to read it")
+        fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW)
         try:
-            fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW)
-            try:
-                raw = os.read(fd, ceiling + 1)
-            finally:
-                os.close(fd)
-            if len(raw) > ceiling:
-                raise GuardError(
-                    f"{what} exceeds {ceiling} bytes; refusing to read it")
+            raw = os.read(fd, ceiling + 1)
+        finally:
+            os.close(fd)
+        if len(raw) > ceiling:
+            raise GuardError(
+                f"{what} exceeds {ceiling} bytes; refusing to read it")
+        return raw
+
+    def _read_file(self, path, what, ceiling=MAX_STATE_BYTES,
+                   expected_sha256=None):
+        """One checksummed envelope, or None.
+
+        Order is the ceiling, then the pin, then JSON: a hostile
+        file is refused by its size or its hash, never parsed first
+        (a 100,000-deep plant costs one hash, not a parser).
+        """
+        raw = self._read_raw(path, what, ceiling)
+        if raw is None:
+            return None
+        if expected_sha256 is not None and hashlib.sha256(
+                raw).hexdigest() != expected_sha256:
+            raise GuardError(
+                f"{what} does not meet its pin; the file was edited, "
+                "truncated, swapped or rolled back since the "
+                "manifest pinned it -- refusing to sign from it")
+        try:
             record = json.loads(raw, object_pairs_hook=_no_duplicate_keys)
-        except GuardError:
-            raise
-        except (OSError, ValueError, RecursionError) as exc:
+        except (ValueError, RecursionError) as exc:
             # RecursionError: 100,000-deep JSON used to escape as a
             # crash, not the named unreadable-state refusal.
             raise GuardError(f"unreadable {what}: {exc}") from exc
@@ -835,9 +930,7 @@ class _State:
         if hashlib.sha256(_canonical(body)).hexdigest() != record["sha256"]:
             raise GuardError(
                 f"{what} checksum mismatch; refusing to sign from "
-                "edited memory (a rolled-back or deleted valid file "
-                "is the named limit an external monotonic witness "
-                "would close)")
+                "edited memory")
         return body
 
     def _envelope(self, body, what, fields, **pinned):
@@ -847,6 +940,259 @@ class _State:
                 or any(body.get(k) != v for k, v in pinned.items()):
             raise GuardError(f"malformed {what} envelope")
         return body
+
+    # -- per-file pins, watermark -----------------------------------------
+    def _pin_shard_blob(self, shard, files):
+        return self._blob({"format": "satd-guard-pins", "version": 1,
+                           "guard_id": self._guard_id, "shard": shard,
+                           "files": files})
+
+    def _shard_files(self, store, shard, pin_hashes):
+        """One shard's pins, verified against the manifest's hash."""
+        expected = pin_hashes.get(shard)
+        if expected is None:
+            return {}
+        key = (str(store), shard, expected)
+        if key not in self._shard_cache:
+            body = self._envelope(
+                self._read_file(store / "pins" / f"{shard}.json",
+                                "guard pin shard",
+                                expected_sha256=expected),
+                "guard pin shard",
+                {"format", "version", "guard_id", "shard", "files"},
+                format="satd-guard-pins", version=1, shard=shard)
+            if body is None:
+                raise GuardError(
+                    f"guard pin shard {shard} is gone; a file was "
+                    "deleted or planted -- refusing the store whole")
+            files = body["files"]
+            if not isinstance(files, dict) or not files or not all(
+                    _valid_pin_path(rel) and _pin_shard(rel) == shard
+                    and _is_hex64(digest)
+                    for rel, digest in files.items()):
+                raise GuardError("malformed guard pin shard")
+            self._shard_cache[key] = files
+        return self._shard_cache[key]
+
+    def _pin_for(self, relative, store=None, pin_hashes=None):
+        store = self._store if store is None else store
+        pin_hashes = self._pin_hashes if pin_hashes is None else pin_hashes
+        return self._shard_files(
+            store, _pin_shard(relative), pin_hashes).get(relative)
+
+    def _read_pinned(self, store, relative, what):
+        """One state file against its pin, or None if never pinned.
+
+        A file where no pin stands is a plant, a pin where no file
+        stands is a deletion; both are named, neither is merged.
+        Only journal apply bypasses this, for the files the journal
+        itself is writing, whose resulting pins the journal carries.
+        """
+        path = store / relative
+        if self._bypass_pins:
+            return self._read_file(path, what)
+        expected = self._pin_for(relative, store)
+        if expected is None:
+            if path.exists() or path.is_symlink():
+                raise GuardError(
+                    f"unpinned {what} at {relative}; a file was "
+                    "deleted or planted since the manifest pinned "
+                    "this store -- refusing it, never merging it")
+            return None
+        body = self._read_file(path, what, expected_sha256=expected)
+        if body is None:
+            raise GuardError(
+                f"pinned {what} at {relative} is gone; a file was "
+                "deleted or planted -- refusing to sign from the gap")
+        return body
+
+    def _store_files(self, store):
+        """Every state file on disk, store-relative; plants named."""
+        found = []
+        for sub in ("vaults", "decisions", "index", "refusals"):
+            directory = store / sub
+            if directory.is_symlink() or not directory.is_dir():
+                raise GuardError(f"guard store directory is gone: {sub}")
+            for name in sorted(os.listdir(directory)):
+                if name.startswith("."):
+                    continue    # an atomic write's temporary
+                if not _valid_pin_path(f"{sub}/{name}"):
+                    raise GuardError(
+                        f"unexpected file in guard store: {sub}/{name}")
+                found.append(f"{sub}/{name}")
+        for name in sorted(os.listdir(store)):
+            if name.startswith(".") or name in self._SUBDIRS:
+                continue
+            if name == "migrated.json":
+                found.append(name)
+            elif name != "journal.json":
+                raise GuardError(f"unexpected file in guard store: {name}")
+        return found
+
+    def _verify_pins(self, store, pin_hashes, counts=None):
+        """Every pin against every file, whole; the open-time audit."""
+        if (store / "pins").is_symlink() \
+                or not (store / "pins").is_dir():
+            raise GuardError("guard pin directory is gone")
+        on_disk = {name[:-5] for name in os.listdir(store / "pins")
+                   if not name.startswith(".")}
+        if on_disk != set(pin_hashes) or any(
+                not (store / "pins" / f"{shard}.json").is_file()
+                for shard in on_disk):
+            raise GuardError(
+                "guard pin shards do not meet the manifest; a file "
+                "was deleted or planted -- refusing the store whole")
+        pinned = {}
+        for shard in sorted(pin_hashes):
+            pinned.update(self._shard_files(store, shard, pin_hashes))
+        actual = set(self._store_files(store))
+        if actual != set(pinned):
+            gone = sorted(set(pinned) - actual)
+            planted = sorted(actual - set(pinned))
+            raise GuardError(
+                f"guard store does not meet its pins ({len(gone)} "
+                f"pinned files gone{': ' + gone[0] if gone else ''}, "
+                f"{len(planted)} unpinned"
+                f"{': ' + planted[0] if planted else ''}); a file was "
+                "deleted or planted -- named, never merged or "
+                "signed over")
+        if counts is not None:
+            held = {sub: sum(rel.startswith(sub + "/") for rel in pinned)
+                    for sub in ("vaults", "decisions", "index")}
+            if held != counts:
+                raise GuardError(
+                    f"guard pins hold {held} where the manifest pins "
+                    f"{counts}; refusing a store that disagrees with "
+                    "itself")
+        for relative, expected in sorted(pinned.items()):
+            raw = self._read_raw(store / relative, "guard state file")
+            if raw is None or hashlib.sha256(raw).hexdigest() != expected:
+                raise GuardError(
+                    f"guard state file {relative} does not meet its "
+                    "pin; it was edited, truncated, swapped or "
+                    "rolled back -- refusing the store whole")
+        return pinned
+
+    def _write_pin_shards(self, store, shards):
+        """Resulting shard files; None empties a shard.  Idempotent."""
+        for shard, files in shards.items():
+            path = store / "pins" / f"{shard}.json"
+            if files is None:
+                if path.exists() and not path.is_symlink():
+                    os.unlink(path)
+                continue
+            self._write_file(path, self._pin_shard_blob(shard, files))
+        if shards:
+            self._fsync_dir(store / "pins")
+
+    def _pins_from_disk(self, store, counts=None):
+        """Trust-on-first-use pins for pre-pin state, checksums first.
+
+        Nothing earlier pinned these files, so the upgrade pins
+        what stands at that open -- but only files that pass their
+        own checksum, and only a store that meets its manifest's
+        counts; corruption is refused, never pinned into trust.
+        """
+        shards = {}
+        files = self._store_files(store)
+        if counts is not None:
+            held = {sub: sum(rel.startswith(sub + "/") for rel in files)
+                    for sub in ("vaults", "decisions", "index")}
+            if held != counts:
+                raise GuardError(
+                    f"pre-pin guard store holds {held} where its "
+                    f"manifest pins {counts}; refusing to pin a "
+                    "store that already disagrees with itself")
+        for relative in files:
+            self._read_file(store / relative, "guard state file")
+            raw = self._read_raw(store / relative, "guard state file")
+            shards.setdefault(_pin_shard(relative), {})[relative] = \
+                hashlib.sha256(raw).hexdigest()
+        self._write_pin_shards(store, shards)
+        return {shard: hashlib.sha256(
+                    self._pin_shard_blob(shard, held)).hexdigest()
+                for shard, held in shards.items()}
+
+    def _updated_pins(self, pin_hashes, deltas):
+        """(touched shards, resulting manifest hashes) for one act.
+
+        ``deltas`` maps a store-relative path to its new bytes'
+        hash, or None where the act removes the file.  Only touched
+        shards are read or rewritten.
+        """
+        touched, resulting = {}, dict(pin_hashes)
+        for shard in {_pin_shard(rel) for rel in deltas}:
+            files = dict(self._shard_files(self._store, shard, pin_hashes))
+            for relative, digest in deltas.items():
+                if _pin_shard(relative) != shard:
+                    continue
+                if digest is None:
+                    files.pop(relative, None)
+                else:
+                    files[relative] = digest
+            touched[shard] = files or None
+            if files:
+                blob = self._pin_shard_blob(shard, files)
+                if len(blob) > MAX_STATE_BYTES:
+                    raise GuardError(
+                        "guard pin shard past its ceiling; refusing "
+                        "to write memory no loader would read back")
+                resulting[shard] = hashlib.sha256(blob).hexdigest()
+            else:
+                resulting.pop(shard, None)
+        return touched, resulting
+
+    def _watermark_path(self):
+        return self._path.with_name(self._path.name + ".watermark.json")
+
+    def _read_watermark(self):
+        body = self._envelope(
+            self._read_file(self._watermark_path(), "guard watermark"),
+            "guard watermark",
+            {"format", "version", "guard_id", "generation", "head"},
+            format="satd-guard-watermark", version=1)
+        if body is not None and (not _is_int(body["generation"])
+                                 or body["generation"] < 0
+                                 or not _is_hex64(body["head"])):
+            raise GuardError("malformed guard watermark")
+        return body
+
+    def _write_watermark(self, generation, head):
+        self._write_file(self._watermark_path(), self._blob(
+            {"format": "satd-guard-watermark", "version": 1,
+             "guard_id": self._guard_id, "generation": generation,
+             "head": head}))
+        self._fsync_dir(self._path.parent)
+
+    def _check_watermark(self, generation, head, create=False):
+        """The newest commit this disk witnessed, or a named refusal.
+
+        Behind the manifest is the crash window inside a commit and
+        advances; ahead of it, or beside it with another head, is a
+        rollback or a divergent history, refused whole.  Missing
+        beside pinned state is refused too: re-witnessing in
+        silence is exactly the ambiguity a deletion wants.
+        """
+        mark = self._read_watermark()
+        if mark is None:
+            if not create:
+                raise GuardError(
+                    "guard watermark is gone beside pinned state; "
+                    "refusing to re-witness memory in silence -- "
+                    "restore a backup against an externally pinned "
+                    "head, or move the state aside deliberately")
+            self._write_watermark(generation, head)
+        elif mark["generation"] > generation or (
+                mark["generation"] == generation
+                and mark["head"] != head):
+            raise GuardError(
+                f"guard state stands at generation {generation} "
+                f"where its watermark witnessed "
+                f"{mark['generation']}; manifest and store were "
+                "rolled back or diverged -- refusing to sign from "
+                "forgotten acts")
+        elif mark["generation"] < generation:
+            self._write_watermark(generation, head)
 
     # -- manifest, journal, migration ------------------------------------
     def _genesis_head(self):
@@ -866,42 +1212,63 @@ class _State:
                           if n.endswith(".json") and not n.startswith(".")])
                 for sub in ("vaults", "decisions", "index")}
 
-    def _write_manifest(self, generation, head, counts):
+    @staticmethod
+    def _valid_pin_hashes(pins):
+        return isinstance(pins, dict) and len(pins) <= PIN_SHARDS \
+            and all(isinstance(shard, str) and len(shard) == 3
+                    and shard.isdigit() and int(shard) < PIN_SHARDS
+                    and f"{int(shard):03d}" == shard and _is_hex64(digest)
+                    for shard, digest in pins.items())
+
+    def _write_manifest(self, generation, head, counts, pins):
         self._write_file(self._path, self._blob(
-            {"format": self._FORMAT, "version": 3,
+            {"format": self._FORMAT, "version": 4,
              "guard_id": self._guard_id, "generation": generation,
-             "head": head, "counts": counts}))
+             "head": head, "counts": counts, "pins": pins}))
         self._fsync_dir(self._path.parent)
 
     def _open(self):
-        """(generation, head, counts); journal re-applied, v1/v2 upgraded.
+        """(generation, head, counts, pins); journal first, then trust.
 
         A v2 manifest (per-vault, before counts and the act chain)
-        upgrades trust-on-first-use, named: its counts are what is on
-        disk at that open, because nothing earlier pinned them, and
-        its head hashes that fact -- every later act is chained and
-        counted, so the window is the upgrade, not the future.
+        and a v3 one (counts and chain, before per-file pins)
+        upgrade trust-on-first-use, named, once: counts and pins
+        are what is on disk at that open, because nothing earlier
+        pinned them, files that fail their own checksum or a store
+        that misses its counts are refused rather than pinned, and
+        every later act is chained, counted and pinned, so the
+        window is the upgrade, not the future.  This is the cheap
+        open every act pays -- manifest, journal, watermark; the
+        whole-store pin audit is construction, snapshot, compact
+        and backup, and an act verifies the files it touches.
         """
+        self._shard_cache = {}
         body = self._read_file(self._path, "guard state")
         if body is None:
             raise GuardError("guard state manifest is gone")
         if body.get("version") == 1:
             self._migrate(body)
             body = self._read_file(self._path, "guard state")
-        if body.get("version") == 2:
+        version = body.get("version")
+        if version == 2:
             self._envelope(body, "guard state",
                            {"format", "version", "guard_id", "generation"},
                            format=self._FORMAT, version=2)
-            head = counts = None
-        else:
-            self._envelope(body, "guard state",
-                           {"format", "version", "guard_id", "generation",
-                            "head", "counts"},
-                           format=self._FORMAT, version=3)
+            head = counts = pins = None
+        elif version in (3, 4):
+            fields = {"format", "version", "guard_id", "generation",
+                      "head", "counts"} | ({"pins"} if version == 4
+                                           else set())
+            self._envelope(body, "guard state", fields,
+                           format=self._FORMAT, version=version)
             head, counts = body["head"], body["counts"]
-            if not isinstance(head, str) or len(head) != 64 \
-                    or not self._valid_counts(counts):
+            pins = body.get("pins")
+            if not _is_hex64(head) or not self._valid_counts(counts) \
+                    or (pins is not None
+                        and not self._valid_pin_hashes(pins)):
                 raise GuardError("malformed guard state head or counts")
+        else:
+            raise GuardError("malformed guard state envelope")
         if not _is_int(body["generation"]) or body["generation"] < 0:
             raise GuardError("malformed guard state generation")
         if not self._store.is_dir() or self._store.is_symlink():
@@ -909,49 +1276,82 @@ class _State:
                 f"guard store {self._store} is gone; the manifest "
                 "alone is not memory")
         self._make_dirs(self._store)
+        generation = body["generation"]
         journal = self._read_file(self._store / "journal.json",
                                   "guard journal", MAX_JOURNAL_BYTES)
         if journal is not None:
-            if journal.get("version") == 2:
-                if head is not None:
-                    raise GuardError(
-                        "a v2 journal beside a v3 manifest; refusing "
-                        "a downgrade no act of this guard wrote")
-                self._envelope(journal, "guard journal",
-                               {"format", "version", "guard_id",
-                                "generation", "vaults", "decisions",
-                                "refusals", "index"},
-                               format="satd-guard-journal", version=2)
-            else:
-                self._envelope(journal, "guard journal",
-                               {"format", "version", "guard_id",
-                                "generation", "vaults", "decisions",
-                                "refusal_ledger", "index", "head",
-                                "counts"},
-                               format="satd-guard-journal", version=3)
-                if not isinstance(journal["head"], str) \
-                        or len(journal["head"]) != 64 \
-                        or not self._valid_counts(journal["counts"]):
-                    raise GuardError("malformed guard journal head")
-            if journal["generation"] not in (body["generation"],
-                                             body["generation"] + 1):
-                raise GuardError(
-                    "guard journal generation does not meet the "
-                    "manifest; refusing to guess which act it was")
-            self._apply(journal, self._store)
-            if journal["version"] == 3:
-                head, counts = journal["head"], journal["counts"]
-            generation = journal["generation"]
+            generation, head, counts, pins = self._replay(
+                journal, version, generation, head, counts, pins)
+        else:
             if head is None:
                 head, counts = self._upgraded(generation)
-            self._write_manifest(generation, head, counts)
-            os.unlink(self._store / "journal.json")
-            self._fsync_dir(self._store)
-            return generation, head, counts
+            if pins is None:    # the one named trust-on-first-use
+                pins = self._pins_from_disk(self._store, counts)
+                self._write_manifest(generation, head, counts, pins)
+                self._check_watermark(generation, head, create=True)
+            else:
+                self._check_watermark(generation, head)
+        self._pin_hashes = pins
+        return generation, head, counts, pins
+
+    def _replay(self, journal, version, generation, head, counts, pins):
+        """A journal a crash left, applied whole before anything reads."""
+        shapes = {
+            2: {"format", "version", "guard_id", "generation", "vaults",
+                "decisions", "refusals", "index"},
+            3: {"format", "version", "guard_id", "generation", "vaults",
+                "decisions", "refusal_ledger", "index", "head", "counts"},
+            4: {"format", "version", "guard_id", "generation", "vaults",
+                "decisions", "refusal_ledger", "index", "head", "counts",
+                "pin_shards", "pins"}}
+        journal_version = journal.get("version")
+        if journal_version not in shapes or journal_version < version \
+                or (journal_version == 4) != (version == 4):
+            raise GuardError(
+                "a journal of another state version beside this "
+                "manifest; refusing a downgrade no act of this "
+                "guard wrote")
+        self._envelope(journal, "guard journal", shapes[journal_version],
+                       format="satd-guard-journal",
+                       version=journal_version)
+        if journal_version >= 3 and (
+                not _is_hex64(journal["head"])
+                or not self._valid_counts(journal["counts"])):
+            raise GuardError("malformed guard journal head")
+        if journal_version == 4 and (
+                not self._valid_pin_hashes(journal["pins"])
+                or not isinstance(journal["pin_shards"], dict)
+                or not all(shard in
+                           {f"{n:03d}" for n in range(PIN_SHARDS)}
+                           and (files is None or (
+                               isinstance(files, dict) and files and all(
+                                   _valid_pin_path(rel)
+                                   and _pin_shard(rel) == shard
+                                   and _is_hex64(digest)
+                                   for rel, digest in files.items())))
+                           for shard, files
+                           in journal["pin_shards"].items())):
+            raise GuardError("malformed guard journal pins")
+        if journal["generation"] not in (generation, generation + 1):
+            raise GuardError(
+                "guard journal generation does not meet the "
+                "manifest; refusing to guess which act it was")
+        self._apply(journal, self._store)
+        generation = journal["generation"]
+        if journal_version >= 3:
+            head, counts = journal["head"], journal["counts"]
+        if journal_version == 4:
+            pins = journal["pins"]
         if head is None:
-            head, counts = self._upgraded(body["generation"])
-            self._write_manifest(body["generation"], head, counts)
-        return body["generation"], head, counts
+            head, counts = self._upgraded(generation)
+        upgraded = pins is None
+        if upgraded:
+            pins = self._pins_from_disk(self._store, counts)
+        self._write_manifest(generation, head, counts, pins)
+        self._check_watermark(generation, head, create=upgraded)
+        os.unlink(self._store / "journal.json")
+        self._fsync_dir(self._store)
+        return generation, head, counts, pins
 
     def _upgraded(self, generation):
         counts = self._counts_on_disk()
@@ -1003,7 +1403,23 @@ class _State:
                     "state it did not migrate; the v1 file is intact "
                     "and nothing was merged -- move the store aside "
                     "to migrate")
-            self._write_manifest(body["generation"], head, counts)
+            # Finished after a crash: shards the migration wrote
+            # are trusted as they stand (the open-time audit judges
+            # the files against them); a store an older version
+            # migrated has none, and pins trust-on-first-use like
+            # any pre-pin state.
+            self._make_dirs(self._store)
+            shards = [name for name in os.listdir(self._store / "pins")
+                      if not name.startswith(".")]
+            pins = {name[:-5]: hashlib.sha256(self._read_raw(
+                        self._store / "pins" / name,
+                        "guard pin shard")).hexdigest()
+                    for name in shards} if shards else \
+                self._pins_from_disk(self._store, counts)
+            if not self._valid_pin_hashes(pins):
+                raise GuardError("malformed guard pin shards")
+            self._write_manifest(body["generation"], head, counts, pins)
+            self._check_watermark(body["generation"], head, create=True)
             return
         for vault_id, record in payload["vaults"].items():
             if not 1 <= len(vault_id) <= _MAX_ID_CHARS \
@@ -1035,6 +1451,7 @@ class _State:
                 {"format": "satd-guard-migrated", "version": 2,
                  "guard_id": self._guard_id, "source_sha256": source,
                  "generation": body["generation"]}))
+            pins = self._pins_from_disk(staging, counts)
             self._fsync_dir(staging)
             os.replace(staging, self._store)
         except BaseException:
@@ -1044,14 +1461,31 @@ class _State:
                 os.rmdir(directory)
             raise
         self._fsync_dir(self._path.parent)
-        self._write_manifest(body["generation"], head, counts)
+        self._write_manifest(body["generation"], head, counts, pins)
+        self._check_watermark(body["generation"], head, create=True)
 
     # -- records ----------------------------------------------------------
+    def _vault_blob(self, vault_id, record):
+        return self._blob({"format": "satd-guard-vault", "version": 2,
+                           "guard_id": self._guard_id,
+                           "vault_id": vault_id, "record": record})
+
+    def _decision_blob(self, digest, decision):
+        return self._blob({"format": "satd-guard-decision", "version": 2,
+                           "guard_id": self._guard_id, "digest": digest,
+                           "decision": decision})
+
+    def _index_blob(self, kind, key, vault_id):
+        return self._blob({"format": "satd-guard-index", "version": 2,
+                           "guard_id": self._guard_id, "kind": kind,
+                           "key": key, "vault_id": vault_id})
+
     def _read_vault(self, vault_id, root=None):
         root = root or self._store
         body = self._envelope(
-            self._read_file(root / "vaults" / _store_name("vault", vault_id),
-                            "guard vault state"),
+            self._read_pinned(
+                root, "vaults/" + _store_name("vault", vault_id),
+                "guard vault state"),
             "guard vault state",
             {"format", "version", "guard_id", "vault_id", "record"},
             format="satd-guard-vault", version=2, vault_id=vault_id)
@@ -1061,9 +1495,9 @@ class _State:
 
     def _read_decision(self, digest):
         body = self._envelope(
-            self._read_file(self._store / "decisions"
-                            / _store_name("decision", digest),
-                            "guard decision"),
+            self._read_pinned(
+                self._store, "decisions/" + _store_name("decision", digest),
+                "guard decision"),
             "guard decision",
             {"format", "version", "guard_id", "digest", "decision"},
             format="satd-guard-decision", version=2, digest=digest)
@@ -1072,9 +1506,9 @@ class _State:
     def _read_index(self, kind, key, root=None):
         root = root or self._store
         body = self._envelope(
-            self._read_file(root / "index"
-                            / _store_name(f"index:{kind}", key),
-                            "guard index marker"),
+            self._read_pinned(
+                root, "index/" + _store_name(f"index:{kind}", key),
+                "guard index marker"),
             "guard index marker",
             {"format", "version", "guard_id", "kind", "key", "vault_id"},
             format="satd-guard-index", version=2, kind=kind, key=key)
@@ -1109,8 +1543,8 @@ class _State:
         """
         root = root or self._store
         ledger = self._envelope(
-            self._read_file(root / "refusals" / "ledger.json",
-                            "guard refusal ledger"),
+            self._read_pinned(root, "refusals/ledger.json",
+                              "guard refusal ledger"),
             "guard refusal ledger",
             {"format", "version", "guard_id", "absorbed_through",
              "total", "buckets", "overflow"},
@@ -1130,8 +1564,8 @@ class _State:
             self._guard_id, max((g for g, _ in segments), default=0))
         for generation, name in segments:
             body = self._envelope(
-                self._read_file(root / "refusals" / name,
-                                "guard refusal segment"),
+                self._read_pinned(root, f"refusals/{name}",
+                                  "guard refusal segment"),
                 "guard refusal segment",
                 {"format", "version", "guard_id", "generation",
                  "refusals"},
@@ -1152,12 +1586,27 @@ class _State:
         return removed
 
     def _apply(self, changes, root):
-        """Idempotent: the same journal applied twice is one act."""
+        """Idempotent: the same journal applied twice is one act.
+
+        Pins are bypassed inside, for exactly the files this journal
+        writes: mid-apply they meet neither the old pins nor the new
+        ones the journal carries, and the journal's own content is
+        what each existing file is judged against.  The resulting
+        shards land last, the manifest after them.
+        """
+        was = self._bypass_pins
+        self._bypass_pins = True
+        try:
+            self._apply_files(changes, root)
+        finally:
+            self._bypass_pins = was
+        if changes.get("pin_shards"):
+            self._write_pin_shards(root, changes["pin_shards"])
+
+    def _apply_files(self, changes, root):
         touched = set()
         for vault_id, record in changes["vaults"].items():
-            blob = self._blob({"format": "satd-guard-vault", "version": 2,
-                               "guard_id": self._guard_id,
-                               "vault_id": vault_id, "record": record})
+            blob = self._vault_blob(vault_id, record)
             if len(blob) > MAX_STATE_BYTES:
                 raise GuardError(
                     f"guard vault state would exceed {MAX_STATE_BYTES} "
@@ -1177,10 +1626,7 @@ class _State:
                 if body["decision"] != decision:
                     raise GuardError("a burned decision was restated")
                 continue
-            self._write_file(path, self._blob(
-                {"format": "satd-guard-decision", "version": 2,
-                 "guard_id": self._guard_id, "digest": digest,
-                 "decision": decision}))
+            self._write_file(path, self._decision_blob(digest, decision))
             touched.add("decisions")
         for kind, key, vault_id in changes["index"]:
             owner = self._read_index(kind, key, root)
@@ -1192,9 +1638,7 @@ class _State:
                 continue
             self._write_file(
                 root / "index" / _store_name(f"index:{kind}", key),
-                self._blob({"format": "satd-guard-index", "version": 2,
-                            "guard_id": self._guard_id, "kind": kind,
-                            "key": key, "vault_id": vault_id}))
+                self._index_blob(kind, key, vault_id))
             touched.add("index")
         if changes.get("refusal_ledger") is not None:
             # The whole resulting ledger, so applying twice is one
@@ -1228,7 +1672,7 @@ class _State:
         for sub in touched:
             self._fsync_dir(root / sub)
 
-    def _commit(self, generation, payload, prev_head, counts):
+    def _commit(self, generation, payload, prev_head, counts, pins):
         changed = payload["vaults"].changed()
         # Claims deduped and judged against each other, not only the
         # disk: two vaults changed in one act claiming one bundle
@@ -1253,33 +1697,62 @@ class _State:
             ledger = self._load_ledger()
             for refusal in payload["refusals"].new:
                 _ledger_add(ledger, refusal)
-        new_index = 0
+        # Pin deltas for exactly the files this act writes or
+        # removes, judged against the pins, not mere existence: a
+        # plant where a new vault would stand is named, never
+        # counted as the vault it pretends to be.
+        deltas, new_index = {}, 0
         for kind, key, vault_id in index:
             owner = self._read_index(kind, key)
             if owner is not None and owner != vault_id:
                 raise GuardError(
                     f"guard {kind} claim already held by another "
                     "vault; refusing to store it twice")
-            new_index += owner is None
-        for digest in payload["decisions"].new:
+            if owner is None:
+                new_index += 1
+                deltas["index/" + _store_name(f"index:{kind}", key)] = \
+                    hashlib.sha256(
+                        self._index_blob(kind, key, vault_id)).hexdigest()
+        for digest, decision in payload["decisions"].new.items():
             if self._read_decision(digest) is not None:
                 raise GuardError("a burned decision was restated")
-        counts = {"vaults": counts["vaults"] + sum(
-                      not (self._store / "vaults"
-                           / _store_name("vault", v)).exists()
-                      for v in changed),
+            deltas["decisions/" + _store_name("decision", digest)] = \
+                hashlib.sha256(
+                    self._decision_blob(digest, decision)).hexdigest()
+        new_vaults = 0
+        for vault_id, record in changed.items():
+            relative = "vaults/" + _store_name("vault", vault_id)
+            if self._pin_for(relative) is None:
+                if (self._store / relative).exists() \
+                        or (self._store / relative).is_symlink():
+                    raise GuardError(
+                        f"unpinned guard vault state at {relative}; "
+                        "a file was planted where this act would "
+                        "write -- refusing it whole")
+                new_vaults += 1
+            deltas[relative] = hashlib.sha256(
+                self._vault_blob(vault_id, record)).hexdigest()
+        if ledger is not None:
+            deltas["refusals/ledger.json"] = hashlib.sha256(
+                self._blob(ledger)).hexdigest()
+            for segment, name in self._segments(self._store):
+                if segment <= ledger["absorbed_through"]:
+                    deltas[f"refusals/{name}"] = None
+        counts = {"vaults": counts["vaults"] + new_vaults,
                   "decisions": counts["decisions"]
                   + len(payload["decisions"].new),
                   "index": counts["index"] + new_index}
-        changes = {"format": "satd-guard-journal", "version": 3,
+        pin_shards, pins = self._updated_pins(pins, deltas)
+        changes = {"format": "satd-guard-journal", "version": 4,
                    "guard_id": self._guard_id, "generation": generation,
                    "vaults": changed,
                    "decisions": payload["decisions"].new,
                    "refusal_ledger": ledger, "index": index,
-                   "counts": counts}
-        # The chain pins this act to every act before it: a manifest
-        # rolled back beside newer files meets counts that no longer
-        # match, and two histories never share a head by accident.
+                   "counts": counts, "pin_shards": pin_shards,
+                   "pins": pins}
+        # The chain pins this act to every act before it, pins
+        # included: two histories never share a head by accident,
+        # and a head witnessed outside the disk witnesses the files.
         changes["head"] = hashlib.sha256(
             b"SATD-GUARD-HEAD-v1\x00" + prev_head.encode() + b"\x00"
             + _canonical(changes)).hexdigest()
@@ -1294,10 +1767,7 @@ class _State:
                 "bytes; refusing to write memory no loader would "
                 "read back")
         for vault_id, record in changed.items():
-            if len(self._blob({"format": "satd-guard-vault", "version": 2,
-                               "guard_id": self._guard_id,
-                               "vault_id": vault_id,
-                               "record": record})) > MAX_STATE_BYTES:
+            if len(self._vault_blob(vault_id, record)) > MAX_STATE_BYTES:
                 raise GuardError(
                     f"guard vault state would exceed {MAX_STATE_BYTES} "
                     "bytes; refusing to write memory no loader would "
@@ -1307,10 +1777,19 @@ class _State:
             raise GuardError(
                 "guard refusal ledger past its own ceilings; "
                 "refusing to write it")
-        self._write_file(self._store / "journal.json", blob)
+        self._journal(changes, blob)
+
+    def _journal(self, changes, blob=None):
+        """Journal, apply, manifest, watermark: one whole act."""
+        self._write_file(self._store / "journal.json",
+                         self._blob(changes) if blob is None else blob)
         self._fsync_dir(self._store)
         self._apply(changes, self._store)
-        self._write_manifest(generation, changes["head"], counts)
+        self._write_manifest(changes["generation"], changes["head"],
+                             changes["counts"], changes["pins"])
+        self._write_watermark(changes["generation"], changes["head"])
+        self._pin_hashes = changes["pins"]
+        self._shard_cache = {}
         # No fsync after the unlink: a journal a crash resurrects
         # re-applies idempotently at the same generation.
         os.unlink(self._store / "journal.json")
@@ -1318,11 +1797,11 @@ class _State:
     def transact(self, work):
         """Open under lock, let ``work`` touch its vaults, commit whole."""
         with self._locked():
-            generation, head, counts = self._open()
+            generation, head, counts, pins = self._open()
             payload = _Payload(self)
             result, dirty = work(payload)
             if dirty:
-                self._commit(generation + 1, payload, head, counts)
+                self._commit(generation + 1, payload, head, counts, pins)
             return result
 
     # -- snapshot: the one reader of everything, by name -----------------
@@ -1340,8 +1819,8 @@ class _State:
         vaults = {}
         for name in self._entries("vaults"):
             body = self._envelope(
-                self._read_file(self._store / "vaults" / name,
-                                "guard vault state"),
+                self._read_pinned(self._store, f"vaults/{name}",
+                                  "guard vault state"),
                 "guard vault state",
                 {"format", "version", "guard_id", "vault_id", "record"},
                 format="satd-guard-vault", version=2)
@@ -1354,21 +1833,12 @@ class _State:
             vaults[body["vault_id"]] = body["record"]
         return vaults
 
-    def _audit_counts(self, counts):
-        disk = self._counts_on_disk()
-        if disk != counts:
-            raise GuardError(
-                f"guard store holds {disk} files where the manifest "
-                f"pins {counts}; a file was deleted or planted, or "
-                "the manifest was rolled back beside newer files -- "
-                "named at audit, never merged or signed over")
-
     def _all_decisions(self):
         decisions = {}
         for name in self._entries("decisions"):
             body = self._envelope(
-                self._read_file(self._store / "decisions" / name,
-                                "guard decision"),
+                self._read_pinned(self._store, f"decisions/{name}",
+                                  "guard decision"),
                 "guard decision",
                 {"format", "version", "guard_id", "digest", "decision"},
                 format="satd-guard-decision", version=2)
@@ -1378,18 +1848,18 @@ class _State:
         return decisions
 
     def snapshot(self):
-        """Everything, audited against the manifest's counts.
+        """Everything, audited against every pin the manifest holds.
 
         ``refusals`` is the verbatim refusals the bounded ledger
         keeps (first and last of each reason); ``refusal_summary``
         is the exact account -- totals, counts, chains, ceilings.
         ``head`` is the act chain an operator can pin outside the
-        disk, which is the only thing that closes whole-store
-        rollback.
+        disk, which is the only thing that closes a rewrite of
+        files, pins, manifest and watermark together.
         """
         with self._locked():
-            generation, head, counts = self._open()
-            self._audit_counts(counts)
+            generation, head, counts, pins = self._open()
+            self._verify_pins(self._store, pins, counts)
             ledger = self._load_ledger()
             return {"generation": generation, "head": head,
                     "vaults": self._all_vaults(),
@@ -1402,9 +1872,10 @@ class _State:
 
         Logical state is unchanged -- same generation, head, vaults,
         decisions, markers and refusal account -- and a crash at any
-        point leaves the old segments, the new ledger naming them as
-        absorbed, or the ledger alone, never a mixture counted
-        twice.  Decisions, vaults and markers are audited (counts
+        point leaves the journal to finish it whole on the next
+        open, never a mixture counted twice and never files their
+        pins do not name.  Decisions, vaults and markers are
+        audited (every pin,
         against the manifest, markers against what the records
         claim) and never rewritten, merged or dropped: there is no
         superseded copy of any of them to compact, and an orphan
@@ -1412,15 +1883,15 @@ class _State:
         inconsistency is a named refusal, not a repair.
         """
         with self._locked():
-            generation, head, counts = self._open()
-            self._audit_counts(counts)
+            generation, head, counts, pins = self._open()
+            self._verify_pins(self._store, pins, counts)
             vaults = self._all_vaults()
             decisions = self._all_decisions()
             markers = set()
             for name in self._entries("index"):
                 body = self._envelope(
-                    self._read_file(self._store / "index" / name,
-                                    "guard index marker"),
+                    self._read_pinned(self._store, f"index/{name}",
+                                      "guard index marker"),
                     "guard index marker",
                     {"format", "version", "guard_id", "kind", "key",
                      "vault_id"}, format="satd-guard-index", version=2)
@@ -1447,12 +1918,26 @@ class _State:
             absorbed = 0
             if segments or (ledger["total"] and not (
                     self._store / "refusals" / "ledger.json").exists()):
-                self._write_file(self._store / "refusals" / "ledger.json",
-                                 self._blob(ledger))
-                self._fsync_dir(self._store / "refusals")
-                absorbed = self._remove_absorbed_segments(
-                    self._store, ledger["absorbed_through"])
-                self._fsync_dir(self._store / "refusals")
+                # Through the journal, like an act, at the same
+                # generation and head: the ledger, the segments it
+                # absorbs and their pins move whole or not at all,
+                # and a crash inside the deletions is finished by
+                # the next open instead of met as a mixture.
+                deltas = {"refusals/ledger.json": hashlib.sha256(
+                    self._blob(ledger)).hexdigest()}
+                for segment, name in segments:
+                    if segment <= ledger["absorbed_through"]:
+                        deltas[f"refusals/{name}"] = None
+                        absorbed += 1
+                pin_shards, pins = self._updated_pins(pins, deltas)
+                self._journal(
+                    {"format": "satd-guard-journal", "version": 4,
+                     "guard_id": self._guard_id,
+                     "generation": generation, "vaults": {},
+                     "decisions": {}, "refusal_ledger": ledger,
+                     "index": [], "counts": counts,
+                     "pin_shards": pin_shards, "pins": pins,
+                     "head": head})
             temporaries = 0
             # Atomic writes' temporaries, under the lock that every
             # writer holds, so none of them is a write in flight.
@@ -1470,6 +1955,293 @@ class _State:
                     "segments_absorbed": absorbed,
                     "temporaries_removed": temporaries,
                     "bytes_before": before, "bytes_after": store_bytes()}
+
+    # -- backup and restore ------------------------------------------------
+    # A backup is a directory: the manifest, the store exactly as
+    # its pins name it, and a descriptor written last, built in a
+    # staging directory under the state lock and renamed in whole,
+    # so no crash or concurrent act leaves a torn backup under the
+    # name an operator would restore.  Restore verifies the backup
+    # whole -- descriptor, manifest hash, every pin -- before the
+    # target is touched, then swaps through a restore marker the
+    # next open finishes, so an interrupted restore is the old
+    # state or the new one, never a mixture.
+    #
+    # Replay is the hard part, and the rule is exact.  A burned
+    # decision forgotten is a signature that can be made twice, so
+    # a backup older than anything this disk witnessed is refused,
+    # and so is a newer or divergent one: locally, a head cannot
+    # prove ancestry, and a backup from a history that forked
+    # forgets the acts this one burned however large its generation
+    # is.  Where a watermark stands, only the backup that meets it
+    # exactly -- same generation, same head -- restores, which is
+    # the repair of corrupted or deleted files.  Where nothing
+    # stands, no local evidence exists and none is invented: a
+    # fresh restore accepts the backup as the operator's word,
+    # ``expect_head`` (a head pinned outside the disk) and
+    # ``min_generation`` are the witness the operator can bring,
+    # and the report names which witness decided.  There is no
+    # force flag; moving a watermark aside is a deliberate act
+    # outside this tool, not an option inside it.
+    def _restore_paths(self):
+        name = self._path.name
+        return (self._path.with_name(name + ".restore.json"),
+                self._path.with_name(name + ".restore-staging"),
+                self._path.with_name(name + ".store.replaced"))
+
+    @staticmethod
+    def _remove_tree(path):
+        if path.is_symlink() or path.is_file():
+            os.unlink(path)
+            return
+        if not path.exists():
+            return
+        for directory, _, names in os.walk(path, topdown=False):
+            for entry in names:
+                os.unlink(Path(directory) / entry)
+            os.rmdir(directory)
+
+    def _copy_store(self, source, target, pinned, pins):
+        """Pinned files and shards only, each hash judged as copied."""
+        self._make_dirs(target)
+        for relative, expected in sorted(pinned.items()):
+            raw = self._read_raw(source / relative, "guard state file")
+            if raw is None or hashlib.sha256(raw).hexdigest() != expected:
+                raise GuardError(
+                    f"guard state file {relative} does not meet its "
+                    "pin; refusing to copy it")
+            self._write_file(target / relative, raw)
+        for shard, expected in sorted(pins.items()):
+            raw = self._read_raw(source / "pins" / f"{shard}.json",
+                                 "guard pin shard")
+            if raw is None or hashlib.sha256(raw).hexdigest() != expected:
+                raise GuardError("guard pin shard does not meet the "
+                                 "manifest; refusing to copy it")
+            self._write_file(target / "pins" / f"{shard}.json", raw)
+        for sub in ("",) + self._SUBDIRS:
+            self._fsync_dir(target / sub if sub else target)
+
+    def backup(self, destination):
+        """One consistent backup, or a named refusal; never torn."""
+        destination = Path(destination)
+        if destination.exists() or destination.is_symlink():
+            raise GuardError(f"backup destination {destination} exists")
+        destination.parent.mkdir(parents=True, exist_ok=True)
+        staging = destination.with_name(
+            f"{destination.name}.tmp.{os.getpid()}")
+        if staging.exists() or staging.is_symlink():
+            raise GuardError(f"backup staging {staging} already exists")
+        with self._locked():
+            generation, head, counts, pins = self._open()
+            pinned = self._verify_pins(self._store, pins, counts)
+            manifest = self._read_raw(self._path, "guard state")
+            staging.mkdir()
+            try:
+                self._copy_store(self._store, staging / "store",
+                                 pinned, pins)
+                self._write_file(staging / "manifest.json", manifest)
+                # The descriptor last: a staging directory without
+                # one is a crash, not a backup.
+                self._write_file(staging / "backup.json", self._blob(
+                    {"format": "satd-guard-backup", "version": 1,
+                     "guard_id": self._guard_id,
+                     "generation": generation, "head": head,
+                     "counts": counts, "files": len(pinned),
+                     "manifest_sha256":
+                         hashlib.sha256(manifest).hexdigest()}))
+                self._fsync_dir(staging)
+                os.replace(staging, destination)
+            except BaseException:
+                self._remove_tree(staging)
+                raise
+            self._fsync_dir(destination.parent)
+            return {"guard_id": self._guard_id, "generation": generation,
+                    "head": head, "counts": counts,
+                    "files": len(pinned), "backup": str(destination)}
+
+    def _read_backup(self, source):
+        """A backup verified whole, before any target is touched."""
+        source = Path(source)
+        if source.is_symlink() or not source.is_dir():
+            raise GuardError(f"guard backup {source} is not a directory")
+        if sorted(os.listdir(source)) != ["backup.json", "manifest.json",
+                                          "store"]:
+            raise GuardError(
+                "guard backup holds more or less than a descriptor, "
+                "a manifest and a store; refusing it whole")
+        descriptor = self._envelope(
+            self._read_file(source / "backup.json", "guard backup"),
+            "guard backup",
+            {"format", "version", "guard_id", "generation", "head",
+             "counts", "files", "manifest_sha256"},
+            format="satd-guard-backup", version=1)
+        manifest = self._envelope(
+            self._read_file(source / "manifest.json", "guard state",
+                            expected_sha256=descriptor["manifest_sha256"]
+                            if _is_hex64(descriptor["manifest_sha256"])
+                            else ""),
+            "guard state",
+            {"format", "version", "guard_id", "generation", "head",
+             "counts", "pins"}, format=self._FORMAT, version=4)
+        if manifest is None or not _is_int(manifest["generation"]) \
+                or manifest["generation"] < 0 \
+                or not _is_hex64(manifest["head"]) \
+                or not self._valid_counts(manifest["counts"]) \
+                or not self._valid_pin_hashes(manifest["pins"]) \
+                or any(descriptor[k] != manifest[k] for k in
+                       ("generation", "head", "counts")):
+            raise GuardError("guard backup descriptor and manifest "
+                             "disagree; refusing it whole")
+        store = source / "store"
+        if (store / "journal.json").exists():
+            raise GuardError("guard backup holds a journal; no backup "
+                             "of this guard was ever torn that way")
+        self._shard_cache = {}
+        pinned = self._verify_pins(store, manifest["pins"],
+                                   manifest["counts"])
+        if descriptor["files"] != len(pinned):
+            raise GuardError("guard backup file count disagrees with "
+                             "its pins; refusing it whole")
+        # The verified bytes themselves: re-reading the manifest at
+        # copy time would let a source changed between verification
+        # and swap land a manifest no pin was judged against.
+        raw = self._read_raw(source / "manifest.json", "guard state")
+        if raw is None or hashlib.sha256(
+                raw).hexdigest() != descriptor["manifest_sha256"]:
+            raise GuardError("guard backup changed while it was being "
+                             "verified; refusing it whole")
+        return manifest, pinned, raw
+
+    def _finish_restore(self):
+        """An interrupted restore, finished whole; no marker, no-op."""
+        marker_path, staging, replaced = self._restore_paths()
+        marker = self._envelope(
+            self._read_file(marker_path, "guard restore marker"),
+            "guard restore marker",
+            {"format", "version", "guard_id", "generation", "head",
+             "manifest_sha256"}, format="satd-guard-restore", version=1)
+        if marker is None:
+            return False
+        if (staging / "store").is_dir():
+            if self._store.exists() and replaced.exists():
+                raise GuardError(
+                    "guard restore met a store, a staging store and "
+                    "a replaced store at once; refusing to guess")
+            if self._store.exists():
+                os.replace(self._store, replaced)
+            os.replace(staging / "store", self._store)
+            self._fsync_dir(self._path.parent)
+        if not self._store.is_dir():
+            raise GuardError("guard restore has no store to finish with")
+        staged = staging / "manifest.json"
+        if staged.is_file():
+            raw = self._read_raw(staged, "guard state")
+            if hashlib.sha256(raw).hexdigest() != marker["manifest_sha256"]:
+                raise GuardError("staged guard manifest does not meet "
+                                 "the restore marker")
+            self._write_file(self._path, raw)
+        else:
+            raw = self._read_raw(self._path, "guard state")
+            if raw is None or hashlib.sha256(
+                    raw).hexdigest() != marker["manifest_sha256"]:
+                raise GuardError("guard restore lost its manifest; "
+                                 "refusing to guess")
+        self._write_watermark(marker["generation"], marker["head"])
+        self._remove_tree(staging)
+        self._remove_tree(replaced)
+        os.unlink(marker_path)
+        self._fsync_dir(self._path.parent)
+        return True
+
+    def restore(self, source, expect_head=None, min_generation=None):
+        """Restore a verified backup; the replay rules are above."""
+        manifest, pinned, raw = self._read_backup(source)
+        generation, head = manifest["generation"], manifest["head"]
+        if expect_head is not None and expect_head != head:
+            raise GuardError(
+                "guard backup head does not meet the head pinned "
+                "outside the disk; refusing it whole")
+        if min_generation is not None and generation < min_generation:
+            raise GuardError(
+                f"guard backup stands at generation {generation}, "
+                f"below the {min_generation} the operator witnessed")
+        self._path.parent.mkdir(parents=True, exist_ok=True)
+        with self._locked():
+            self._finish_restore()
+            mark = self._read_watermark()
+            if mark is not None:
+                witness = "watermark"
+                if generation < mark["generation"]:
+                    raise GuardError(
+                        f"guard backup stands at generation "
+                        f"{generation} where this disk witnessed "
+                        f"{mark['generation']}; restoring it would "
+                        "forget burned decisions and spent nonces -- "
+                        "refused, with no force flag")
+                if (generation, head) != (mark["generation"],
+                                          mark["head"]):
+                    raise GuardError(
+                        "guard backup is newer than or divergent from "
+                        "what this disk witnessed, and a head cannot "
+                        "prove ancestry locally; it may forget acts "
+                        "this history burned -- refused whole")
+            elif self._path.exists() or self._store.exists():
+                raise GuardError(
+                    "guard state stands here with no watermark; open "
+                    "it first (an older state upgrades and is "
+                    "witnessed) or move it aside deliberately -- "
+                    "restore never guesses over memory")
+            else:
+                witness = "expected_head" if expect_head else (
+                    "min_generation" if min_generation is not None
+                    else "none_fresh_disk")
+            marker_path, staging, _ = self._restore_paths()
+            self._remove_tree(staging)    # unmarked: never committed
+            staging.mkdir()
+            try:
+                self._copy_store(Path(source) / "store",
+                                 staging / "store", pinned,
+                                 manifest["pins"])
+                self._write_file(staging / "manifest.json", raw)
+                self._shard_cache = {}
+                self._verify_pins(staging / "store", manifest["pins"],
+                                  manifest["counts"])
+                self._fsync_dir(staging)
+            except BaseException:
+                self._remove_tree(staging)
+                raise
+            # The marker is the commit point: before it the target
+            # is untouched, after it any open finishes the swap.
+            self._write_file(marker_path, self._blob(
+                {"format": "satd-guard-restore", "version": 1,
+                 "guard_id": self._guard_id, "generation": generation,
+                 "head": head,
+                 "manifest_sha256": hashlib.sha256(raw).hexdigest()}))
+            self._fsync_dir(self._path.parent)
+            self._finish_restore()
+            opened = self._open()
+            self._verify_pins(self._store, opened[3], opened[2])
+            return {"guard_id": self._guard_id, "generation": generation,
+                    "head": head, "counts": manifest["counts"],
+                    "files": len(pinned), "witness": witness,
+                    "state": str(self._path)}
+
+
+def backup_guard_state(state_path, guard_id, destination):
+    """Open a guard state whole, then back it up; see _State.backup."""
+    return _State(state_path, guard_id).backup(destination)
+
+
+def restore_guard_state(source, state_path, guard_id, expect_head=None,
+                        min_generation=None):
+    """Restore into a state path, witnessed; see _State.restore."""
+    state = _State.__new__(_State)
+    state._init_paths(state_path, guard_id)
+    if state._path.is_symlink() or state._store.is_symlink():
+        raise GuardError("symlink at guard state path")
+    return state.restore(source, expect_head=expect_head,
+                         min_generation=min_generation)
+
 
 
 # ----------------------------------------------------------------- guard
@@ -1547,6 +2319,10 @@ class GuardNode:
     def compact(self):
         """Bounded-ledger compaction and full audit; see _State.compact."""
         return self._state.compact()
+
+    def backup(self, destination):
+        """One consistent, pin-verified backup; see _State.backup."""
+        return self._state.backup(destination)
 
     # -- decision plumbing ---------------------------------------------
     def _run(self, act, now, work):

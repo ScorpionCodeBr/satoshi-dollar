@@ -16,7 +16,6 @@ real, not mocked.
 import copy
 import dataclasses
 import re
-import shutil
 import sys
 import tempfile
 import unittest
@@ -62,17 +61,16 @@ def _base_state():
 def cloned_guard(name):
     """A copy of the approved base state, so attacks cannot leak.
 
-    Test technique only: cloning a real guard's state is the
-    rollback the checksums cannot see, named as a limit.  State is
-    the manifest plus its per-vault store; the manifest alone is
-    refused, as it should be.
+    Test technique only, through the backup tool itself: a hand
+    copy of manifest and store is now refused for the watermark it
+    lacks, and a real guard restored fresh is the operator's word,
+    named as a limit (SPEED.md).  Each clone is a fresh disk.
     """
     path = _TMP / name / "guard-1.json"
     path.parent.mkdir(parents=True, exist_ok=True)
-    base = _base_state()
-    shutil.copy(base, path)
-    shutil.copytree(base.with_name(base.name + ".store"),
-                    path.with_name(path.name + ".store"))
+    backup = _TMP / name / "backup"
+    guard_policy.backup_guard_state(_base_state(), 1, backup)
+    guard_policy.restore_guard_state(backup, path, 1)
     return WORLD.guard(1, path), path
 
 

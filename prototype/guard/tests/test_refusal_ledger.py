@@ -244,33 +244,32 @@ class LegacyAndCompaction(_Store):
         self.assertEqual(state.snapshot(), after)
 
     def test_crash_mid_compaction_is_old_or_new_never_twice(self):
+        # Compaction moves through the journal since per-file pins:
+        # a crash after the ledger or inside the deletions is
+        # finished whole by the next open, never met as a mixture
+        # and never counted twice.
         entries = [refusal(i) for i in range(30)]
-        state = self.make_legacy(entries)
-        real = state._remove_absorbed_segments
-        def crash_after_ledger(root, through):
-            raise OSError("crash with ledger and segments")
-        state._remove_absorbed_segments = crash_after_ledger
-        with self.assertRaises(OSError):
-            state.compact()
-        state._remove_absorbed_segments = real
-        snap = gp._State(self.path, 1).snapshot()   # segments ignored
-        self.assertEqual(snap["refusal_summary"]["total"], 30)
-        # Crash inside the deletions: half the segments gone.
-        def half(root, through):
-            names = state._segments(root)
-            for _, name in names[:len(names) // 2]:
-                os.unlink(root / "refusals" / name)
-            raise OSError("crash mid-deletion")
-        state._remove_absorbed_segments = half
-        with self.assertRaises(OSError):
-            state.compact()
-        state._remove_absorbed_segments = real
-        self.assertEqual(state.snapshot()["refusal_summary"]["total"], 30)
-        state.compact()
-        self.assertEqual(sorted(os.listdir(self.store / "refusals")),
-                         ["ledger.json"])
-        self.assertEqual(state.snapshot()["refusals"],
-                         oracle(entries)["exact"])
+        for crash in ("after_ledger", "mid_deletion"):
+            with self.subTest(crash=crash):
+                self.tearDown()
+                self.setUp()
+                state = self.make_legacy(entries)
+                real = state._remove_absorbed_segments
+                def broken(root, through, crash=crash):
+                    if crash == "mid_deletion":
+                        names = state._segments(root)
+                        for _, name in names[:len(names) // 2]:
+                            os.unlink(root / "refusals" / name)
+                    raise OSError(f"crash {crash}")
+                state._remove_absorbed_segments = broken
+                with self.assertRaises(OSError):
+                    state.compact()
+                state._remove_absorbed_segments = real
+                snap = gp._State(self.path, 1).snapshot()
+                self.assertEqual(snap["refusal_summary"]["total"], 30)
+                self.assertEqual(snap["refusals"], oracle(entries)["exact"])
+                self.assertEqual(sorted(os.listdir(self.store / "refusals")),
+                                 ["ledger.json"])
 
     def test_first_refusal_absorbs_legacy_and_past_segment_is_named(self):
         state = self.make_legacy([refusal(i) for i in range(5)])
@@ -287,7 +286,9 @@ class LegacyAndCompaction(_Store):
                 gp._canonical(body)).hexdigest()}))
         with self.assertRaises(gp.GuardError) as caught:
             state.snapshot()
-        self.assertIn("past the ledger", str(caught.exception))
+        # Unpinned now, before it is even a segment: the pins name
+        # the plant first.
+        self.assertIn("unpinned", str(caught.exception))
 
     def test_v2_journal_replayed_then_upgraded(self):
         state = self.make_legacy([refusal(0)], generation=20)
@@ -342,7 +343,9 @@ class Audit(_Store):
         vault.write_bytes(early)
         with self.assertRaises(gp.GuardError) as caught:
             self.state.compact()
-        self.assertIn("disagree", str(caught.exception))
+        # The pin names it before the markers can: same-count
+        # rollback is a file that does not meet its pin.
+        self.assertIn("does not meet its pin", str(caught.exception))
         # And compaction repaired nothing in silence.
         self.assertEqual(vault.read_bytes(), early)
 

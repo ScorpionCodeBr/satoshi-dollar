@@ -288,11 +288,11 @@ class Store(unittest.TestCase):
         # Crash after applying, before the manifest: same whole act.
         real_manifest = restarted._write_manifest
         calls = []
-        def flaky(generation, head, counts):
+        def flaky(generation, *rest):
             calls.append(generation)
             if len(calls) == 1:
                 raise OSError("crash before manifest")
-            real_manifest(generation, head, counts)
+            real_manifest(generation, *rest)
         restarted._write_manifest = flaky
         with self.assertRaises(OSError):
             restarted.transact(lambda p: _refuse(p, "boom"))
