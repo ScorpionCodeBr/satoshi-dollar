@@ -406,6 +406,83 @@ where minute medians went through the floor -- was the worst case
 the design will meet.
 
 
+## The 20% stress line against its own boundaries: alignment, blindness, and the wrong variable
+
+The question the crash months posed -- is strictly-over-20% the right
+line for shortening the TWAP to 15 minutes -- is now measured on the
+same committed snapshots and no new data
+(`stress_boundaries_backtest.py`). First, the variable: the line
+never read a 15-minute move. It reads the clock hour's endpoint spot
+move, and the 15 minutes are only the window it would attest instead.
+Every qualifier above rides along (three sources, candle closes,
+minute medians are not ticks), plus two new ones: rolling windows
+need exact endpoint samples, so contested minutes stay holes, and
+overlapping windows are a distribution over start instants, never
+independent trials.
+
+**The market did cross 20% in an hour exactly once in five months,
+the clock could not see it, and the gate would have refused it
+anyway.** Of 217,978 rolling 60-minute windows starting on a minute
+sample, one crossed 20%: 2021-05-19 12:10 UTC, **-21.85%** -- a
+crash and partial rebound straddling the clock, whose own attested
+hours that month never moved more than 7.74% endpoint to endpoint.
+The deterministic offset sampler (the non-overlapping hour grid at
+each of the 60 minute offsets) says the same thing without overlap:
+offset 10 is the only grid of 60 with a >20% hour in May 2021, and
+20 of 60 grids hold a >10% hour the clock misses entirely. But that
+extreme window put through the design's own gate has 54 distinct
+samples against the 60 needed: refused. March 2020's extreme rolling
+hour (-19.04%, 2020-03-12 10:01, clock maximum -16.56% in a refused
+hour whose endpoints exist; 20 refused March hours have no endpoint
+pair and no move is invented for them) had 45. Neighbouring windows
+agree: rolling 15 minutes peaked at -12.67% (March) and -11.42%
+(May 2021), 30 minutes at -19.64% (May 2021), and no rolling hour in
+May 2022, June 2022 or November 2022 reached even 10% (extremes
+-7.66%, +8.05%, -7.02%, all three windows attestable). So the line's
+silence is three facts, not one: the clock cancels V-shaped crashes,
+the violent windows are the blind ones, and three of five crashes
+simply never moved that fast in any alignment.
+
+**Priced candidates, on the 3,622 attested hours a line can act on.**
+Strict endpoint lines fire: 3% -- 82 hours (4 where the 15-minute
+TWAP was no closer to the end spot, 13 whose lag was already at most
+1%); 5% -- 14 (1 useless, 1 small-lag); 7.5% -- 5; 10% -- 1; the
+published 20% -- 0. No candidate newly refused an hour, but that is
+a snapshot artifact, not a promise: at most 61 minute samples
+against a gate of 60 means an attested snapshot hour is missing at
+most one minute, while a live sampler could attest an hour whose
+last quarter is sparse. The deeper mismatch is the variable. The
+loss the stress window exists to cut is TWAP lag, and lag is not
+endpoint move: **53 attested hours carried lag over 2% (signed lag
+reached -7.11% in March's +14.57% rebound hour and +5.30% in May
+2022), and a 5% endpoint line misses 40 of them, a 3% line 15** --
+the move landed early, or the hour was a V (June 2022's widest
+attested hour ranged 9.30% inside and moved +2.13% endpoint to
+endpoint). A strict lag line over 2% fires those 53 hours (1.46% of
+attested, 1 useless, mean lag roughly 2.5-3.2% cut to 1.0-1.6% by
+month); lag over 1% fires 276 (7.6%, 4 useless); adding a 5%
+endpoint arm to lag-over-2% adds exactly one hour, and it is
+useless. Endpoint is the wrong variable at any height these months
+can price; lowering 20% to 5% would have fired 14 times and still
+missed three quarters of the bad lag.
+
+**Recommendation recorded for a council, no constant changed here.**
+(1) Source redundancy first: no line at any height attests the
+refused windows above, and they are the crash. (2) If the line
+moves, the evidence favours replacing the variable (lag over about
+2%) over lowering the endpoint number -- but only after two things
+this record cannot supply: a calm month's minutes, because every
+committed snapshot is a crash month and a false-positive rate
+outside crashes is therefore unmeasured, not zero; and a
+manipulation price, because the end spot is one minute median and
+any line read off it lets whoever can move that print choose which
+window attests. (3) Keeping 20% endpoint as a tail defence for a
+sustained, well-sampled crash hour no measured month contains is a
+defensible council choice, provided nobody again calls it the
+defence that covers crashes like these. Five past months prove no
+future one.
+
+
 ## What item 8 still owes
 
 Closed: a real series in the repository with enforced provenance, the
@@ -430,8 +507,12 @@ where the USD pair agreed, remain unmeasured), a live sampler's spot
 samples instead of candle closes, tick-level lows, the TWAP price
 for the months not measured -- in particular the boundary-crossing
 windows (November 2026, July 2024) and partial December 2026, which
-a month-bounded replay truncates -- and whether the 20% stress line
-is the right line, now that five crash months never reached it
+a month-bounded replay truncates -- and the council decision on the 20%
+stress line, whose measurement is closed above (one rolling hour in
+217,978 crossed it and was refused; lag, not endpoint move, is the
+variable that prices the loss) but which still owes a calm month's
+minutes for a false-positive rate and a manipulation price before
+any constant moves
 (the oracle bootstrap's open-time stamp for a candle close, named
 above, was fixed in the oracle on 2026-12-18 to this same close
 instant; no backtest number moved, because this replay already
