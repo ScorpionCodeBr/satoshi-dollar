@@ -98,6 +98,7 @@ COUNT_CHECKS = {
     "prototype/coverage": ("prototype/coverage/tests", None),
     "prototype/funding": ("prototype/funding/tests", None),
     "prototype/bridge": ("prototype/bridge/tests", None),
+    "prototype/guard": ("prototype/guard/tests", None),
 }
 # README component-table row (link target) -> Rust source directory
 # whose #[test] attributes are counted.

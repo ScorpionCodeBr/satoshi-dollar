@@ -168,7 +168,7 @@ One list, so nobody has to reconstruct it from four fronts:
    7/7, full Rust suite green at integration. Distinct transactions:
    **602 buffered against 601 unbuffered** — both true, per form
    (tail-low no longer equals the floor step). Still open, named: fund
-   custody (item 9), guard policy for the roll (item 5), a regtest
+   custody (item 9), guard policy for the buffered roll (item 5's guard checks the unbuffered form), a regtest
    rehearsal of the multi-input roll, engine cents-versus-satoshis
    buffer reconciliation, the funding/coverage verifiers rebuilt
    against the buffered bundle (items 2 and 4), v3 tier/subset wiring,
@@ -230,9 +230,32 @@ One list, so nobody has to reconstruct it from four fronts:
    guard cryptography (item 2), vault-script derivation (supplied, not
    proved to be the guarded leaf), and a regtest rehearsal of this
    builder. Partial, not closed.
-5. **Live guard policy is not a service**: setup verification, refund
-   updates, cooperative-roll checks, and escrow burn-evidence checking
-   are specified; no running guard, keeper, or oracle set exists.
+5. **Live guard policy executable in emulation; still not a running
+   service.** `prototype/guard/` (2026-12-17) is a guard node with its
+   own key and durable, burn-first state that signs or refuses every
+   live act re-deriving it: setup terms (terms rebuilt, entry price
+   exact under the pinned v3 set, vault/escrow/HP scripts re-derived
+   from the guard set, 603 CET splits recomputed, fees capped), the
+   whole 21 x 603 bundle before funding, sequential daily refund
+   slots that cannot be burned early at a clamped attested split, a
+   cooperative roll only when due with the successor verified whole
+   and amounts exact to the satoshi, and escrow distribution
+   sats-native pro-rata against single-use burn evidence, refused
+   inside the CLTV fallback margin. Seven instances, real BIP 340
+   signatures over re-derived statements, five of seven counted: two
+   offline completes, three offline cannot, the pair's theft shapes
+   refused by every honest guard. Open policy numbers (7 slots,
+   180-day fallback, fee caps, canonical roll amounts, sats-native
+   escrow) are decided with reasons there. Still open, so this item
+   is partial: no transport, operators, keeper or oracle set;
+   signatures are over policy statements, not tapscript sighashes;
+   adaptor-signature cryptography is the Rust gate; settlement and
+   burn evidence are observer-signed until wired to the bridge
+   emulation (item 7, built the same day, not yet connected);
+   the buffered splits (item 1, built in Rust the same day) are not
+   in this guard's re-derivation yet, which checks the unbuffered form; scripts
+   are not yet pinned byte-for-byte against a Rust run; a guard
+   offline during a roll has no state catch-up.
 6. **Supply cap and stake gate wired under a declared regime
    (2026-12-17); the regime is not yet the only one.** The autonomous
    tier refuses a mint past it, and the engine now charges mint and
