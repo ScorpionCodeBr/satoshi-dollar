@@ -1,0 +1,25 @@
+{
+  "collected_utc": "2026-12-17",
+  "collection_rule": "paginated public market-data klines, complete bars only (bar close time before the fetch instant), deduplicated by open time, no filling, no interpolation",
+  "columns": [
+    "open_time_ms",
+    "close_usdt"
+  ],
+  "copied_from": "ScorpionCodeBr/btcdown-inverse-token, simulation/data/btcusdt_spot_4h_close.csv, committed snapshot of 2026-12-17 (data commit 3023d9e; copied byte for byte from commit 9fc9f80, which did not change the file); the fetch code and its method record are simulation/real_history.py and docs/REAL_HISTORY.md in that repository",
+  "declared_missing_open_ms": [
+    1582113600000
+  ],
+  "endpoint_constant": "SOURCE_A_KLINES_ENDPOINT in ../historical_backtest.py",
+  "field": "close",
+  "file": "btcusdt_spot_4h_close.csv",
+  "first_open_ms": 1577836800000,
+  "interval": "4h",
+  "last_open_ms": 1797508800000,
+  "market": "spot",
+  "notes": "One venue, USDT-quoted, 4h closes only: not the four-source median, not a TWAP, not BTC/USD, and intra-bar extremes are absent by construction. The single missing bar (2020-02-19 12:00 UTC open) was absent from the source response; it is declared here, never filled.",
+  "pair": "BTCUSDT",
+  "rows": 15255,
+  "sha256": "185c9295329d9a617dcb6e4048d6fb83e5ac08f42dc03e23cde0881b0b2a5cbe",
+  "source_label": "Source A",
+  "step_ms": 14400000
+}
