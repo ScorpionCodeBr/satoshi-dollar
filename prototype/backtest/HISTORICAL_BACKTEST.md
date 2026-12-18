@@ -431,8 +431,11 @@ samples instead of candle closes, tick-level lows, the TWAP price
 for the months not measured -- in particular the boundary-crossing
 windows (November 2026, July 2024) and partial December 2026, which
 a month-bounded replay truncates -- and whether the 20% stress line
-is the right line, now that five crash months never reached it; the oracle bootstrap's open-time stamp
-for a candle close, named above and not fixed from here;
+is the right line, now that five crash months never reached it
+(the oracle bootstrap's open-time stamp for a candle close, named
+above, was fixed in the oracle on 2026-12-18 to this same close
+instant; no backtest number moved, because this replay already
+stamped closes at the close instant);
 roll-execution lag, slippage and
 liquidity; a cleared stability rate instead of the 3% reference; real
 HP behaviour instead of always-present or a labelled walkaway rule;
