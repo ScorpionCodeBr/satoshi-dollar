@@ -366,9 +366,37 @@ alternatives that lost:
   the exported head refuse until the operator re-exports, and
   dropping the pin is deliberate, never a fallback; no head pinned
   is exactly the unkeyed behaviour, a fresh restore with no signed
-  head is still the operator's word, the backup tool's bare
-  `--expect-head` keeps the measured weakness, and custody of the
-  head file, the guard key and export cadence are external.  The
+  head is still the operator's word, and the backup tool's bare
+  `--expect-head` keeps the measured weakness.  Custody and cadence
+  closed in code 2026-12-18 (`head_custody.py`), after reproducing
+  the residue: five signatures released past a pinned head, the
+  disk rolled back whole, the same statement signed again -- no
+  export timer fixes that shape, so the cadence is every act.  A
+  guard with a `HeadCustodian` attached releases no result,
+  signature included, until the off-store witness accepted the
+  signed head of the exact manifest that act committed; staleness
+  is generations, not seconds, and the witness accepts exactly one
+  generation past its last head, refusing rollback, a
+  same-generation fork (compaction under custody included) and a
+  gap of unwitnessed acts, with the identical head the one
+  idempotent replay.  A failed witness withholds the signature and
+  the pending head retries before any later act; a crash in that
+  window halts the guard at the next open, fail-closed, nothing
+  released.  Enrollment is a deliberate named act, never twice.
+  The head is still signed by the guard's own key -- rotating that
+  key is guard-set rotation, designed nowhere here yet -- and the
+  witness countersigns chained receipts under a second key,
+  refused if it is the guard's, rotatable inside the mechanism
+  (retiring key signs the successor at the last witnessed sequence,
+  successor proves possession, epochs sequential and bounded at
+  64, receipts verifiable standalone from the genesis key).
+  External, named: the custodian really running off the guard's
+  disk under another operator (here one process, labelled test
+  keys, secrets in memory only), the operator's enrollment word
+  and recovery of a halted guard, and a rollback of the custody
+  file itself between processes -- in-session it is caught by
+  digest, across a restart it is the custody failure the second
+  disk exists to prevent.  The
   store also has a declared ceiling, `MAX_STORE_FILES` = 262,144
   pinned files (256 shards x 1,024), refused by count at open and
   at commit; inside it the open audit stays linear by design.  Refusals are a bounded ledger, not a

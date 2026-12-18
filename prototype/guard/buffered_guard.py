@@ -1148,7 +1148,7 @@ class BufferedGuardNode(gp.GuardNode):
                 return ({"accepted": False, "guard_id": self.guard_id,
                          "reason": refusal.reason,
                          "detail": refusal.detail}, True)
-        return self._state.transact(transact)
+        return self._witnessed_transact(transact, now)
 
     def buffered_escrow_distribution(self, request, *, now):
         """Pay one leg's burns pro-rata in satoshis, each nonce once.
