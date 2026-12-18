@@ -121,8 +121,10 @@ __all__ = [
     "statement_digest", "redeem_fee_cents", "ANCHOR_SATS",
     "P2TR_DUST_SATS", "REFUND_UPDATES",
     "ESCROW_FALLBACK_AFTER_MATURITY_SECONDS",
-    "GUARD_THRESHOLD", "PIN_SHARDS", "backup_guard_state",
-    "restore_guard_state",
+    "GUARD_THRESHOLD", "PIN_SHARDS", "MAX_STORE_FILES",
+    "MAX_EXTERNAL_HEAD_BYTES", "backup_guard_state",
+    "restore_guard_state", "verify_external_head",
+    "load_external_head",
 ]
 
 # Mirrored from Rust (terms.rs / guarded.rs); a test parses those
@@ -465,6 +467,37 @@ def bundle_digest(vault_id, entries):
 # never silently re-witnessed.  ``guard_backup.py`` is the backup
 # and restore tool this store lacked; its rules are with the code
 # below.
+#
+# The head pinned outside the disk now exists as a signed object
+# (2026-12-18), and reproducing the rewrite first showed the bare
+# head was not enough: whoever held the disk edited a vault record
+# (counter 1 to 999), re-checksummed it, updated its pin shard and
+# the manifest's shard hash, and kept generation, head and
+# watermark byte-identical, because nothing at open recomputes the
+# act chain from the manifest -- so even a head witnessed outside
+# the disk, or the backup tool's ``--expect-head``, would have
+# believed the rewrite.  ``export_external_head`` therefore signs,
+# with the guard's own BIP 340 key, a digest of the whole audited
+# manifest -- guard, generation, head, counts and every pin-shard
+# hash -- into a small file meant to live off this disk; opening
+# with that head pinned verifies the signature against the pinned
+# guard set before the store is touched, audits every pin, and
+# then refuses by name a consistent rewrite (same generation and
+# head included), a rollback behind the pin, a store past a stale
+# pin, and a forged, truncated, oversized or other-guard head.
+# The match is exact, deliberately: a head cannot prove ancestry,
+# so a guard that legitimately advanced past its exported head is
+# refused until the operator re-exports -- dropping the pin to do
+# so is a deliberate operator act, never a silent fallback.  With
+# no head pinned the behaviour is exactly the unkeyed one above,
+# and nothing here claims otherwise.  Who holds the head file and
+# the guard key, and how often the head is exported, are custody
+# outside this emulation: a signer who also holds the disk, or a
+# head left on it, closes nothing.  The file count gained the
+# declared ceiling it lacked (``MAX_STORE_FILES``), judged by
+# counting directory entries with an early stop before any file is
+# sorted, hashed or parsed, and refused at commit before a guard
+# can write memory its own open would refuse.
 _MAX_ID_CHARS = 256
 #: Pin shards: enough that a touched shard stays small at any store
 #: this emulation reaches, few enough that the manifest's shard
@@ -473,6 +506,18 @@ PIN_SHARDS = 256
 #: A journal carries at most one act: two vault records at the
 #: per-file ceiling, its decisions, refusals and markers.
 MAX_JOURNAL_BYTES = 40_000_000
+#: Declared ceiling on pinned store files, derived from the pin
+#: tree: 256 shards at an average 1,024 pins each (a shard blob of
+#: roughly 150 KB, two orders under the per-file ceiling, so an act
+#: rewriting its touched shards stays cheap) -- tens of thousands
+#: of vaults with their decisions and markers, far past any store
+#: this emulation reaches, and a number instead of "the store's own
+#: history".  Past it the open audit refuses by counting entries,
+#: never by hashing them; inside it the audit is linear by design.
+MAX_STORE_FILES = PIN_SHARDS * 1_024
+#: An external head is one small signed statement (the manifest is
+#: digested, never carried); past this it is refused unread.
+MAX_EXTERNAL_HEAD_BYTES = 4_096
 
 
 def _no_duplicate_keys(pairs):
@@ -502,6 +547,101 @@ def _valid_pin_path(relative):
 def _is_hex64(value):
     return isinstance(value, str) and len(value) == 64 and all(
         c in "0123456789abcdef" for c in value)
+
+
+def _manifest_digest(guard_id, generation, head, counts, pins):
+    """The whole manifest in one digest: pins and counts included.
+
+    The act-chain head alone cannot witness the files at open,
+    because a consistent rewrite keeps it byte-identical (measured
+    in the store comment above); the pin-shard hashes are what the
+    rewrite must move, so they are what the signature covers.
+    """
+    return _digest("SATD-GUARD-MANIFEST-v1",
+                   {"guard_id": guard_id, "generation": generation,
+                    "head": head, "counts": counts,
+                    "pins": pins}).hex()
+
+
+_EXTERNAL_HEAD_FIELDS = {
+    "format", "version", "guard_id", "guard_xonly", "generation",
+    "head", "counts", "files", "manifest_digest", "signature"}
+
+
+def verify_external_head(statement, guard_xonly, guard_id=None):
+    """One signed external head against a pinned guard key, or refusal.
+
+    Verifiable anywhere, with no store in reach: exact fields and
+    types first, then the guard's BIP 340 signature over the
+    domain-separated statement.  A head signed by another guard, or
+    edited in any field, is refused by name, never repaired.
+    """
+    if not isinstance(statement, dict) \
+            or set(statement) != _EXTERNAL_HEAD_FIELDS \
+            or statement.get("format") != "satd-guard-external-head" \
+            or statement.get("version") != 1 \
+            or not _is_int(statement.get("guard_id")) \
+            or statement["guard_id"] not in range(1, GUARD_COUNT + 1) \
+            or not _is_int(statement.get("generation")) \
+            or statement["generation"] < 0 \
+            or not _is_int(statement.get("files")) \
+            or not 0 <= statement["files"] <= MAX_STORE_FILES \
+            or not _is_hex64(statement.get("head")) \
+            or not _is_hex64(statement.get("manifest_digest")) \
+            or not _State._valid_counts(statement.get("counts")):
+        raise GuardError("malformed external head; refusing it whole")
+    if guard_id is not None and statement["guard_id"] != guard_id:
+        raise GuardError(
+            f"external head names guard {statement['guard_id']}, not "
+            f"guard {guard_id}; another guard's memory witnesses "
+            "nothing here")
+    if statement.get("guard_xonly") != bytes(guard_xonly).hex():
+        raise GuardError(
+            "external head names another guard key; refusing a head "
+            "this guard never signed")
+    signature = statement.get("signature")
+    if not isinstance(signature, str) or len(signature) != 128 \
+            or any(c not in "0123456789abcdef" for c in signature):
+        raise GuardError("malformed external head signature")
+    body = {k: v for k, v in statement.items() if k != "signature"}
+    if not bip340.schnorr_verify(
+            bytes(guard_xonly),
+            _digest("SATD-GUARD-EXTERNAL-HEAD-v1", body),
+            bytes.fromhex(signature)):
+        raise GuardError(
+            "external head signature does not verify under the "
+            "pinned guard key; a forged or edited head is refused, "
+            "never weighed")
+    return statement
+
+
+def load_external_head(path, guard_xonly, guard_id=None):
+    """Read one external-head file, ceiling first, then verify it."""
+    path = Path(path)
+    try:
+        info = os.lstat(path)
+    except FileNotFoundError:
+        raise GuardError(
+            f"externally pinned head {path} is gone; refusing to "
+            "open unpinned in silence") from None
+    if path.is_symlink() or not path.is_file():
+        raise GuardError("symlink or non-file at external head path")
+    if info.st_size > MAX_EXTERNAL_HEAD_BYTES:
+        raise GuardError(
+            f"external head exceeds {MAX_EXTERNAL_HEAD_BYTES} bytes; "
+            "refusing to read it")
+    fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW)
+    try:
+        raw = os.read(fd, MAX_EXTERNAL_HEAD_BYTES + 1)
+    finally:
+        os.close(fd)
+    if len(raw) > MAX_EXTERNAL_HEAD_BYTES:
+        raise GuardError("external head grew past its ceiling")
+    try:
+        statement = json.loads(raw, object_pairs_hook=_no_duplicate_keys)
+    except (ValueError, RecursionError) as exc:
+        raise GuardError(f"unreadable external head: {exc}") from exc
+    return verify_external_head(statement, guard_xonly, guard_id)
 
 
 def _store_name(kind, key):
@@ -799,7 +939,9 @@ class _State:
         self._shard_cache = {}
         self._bypass_pins = False
 
-    def __init__(self, path, guard_id):
+    def __init__(self, path, guard_id, external_head=None):
+        # ``external_head`` arrives signature-verified against the
+        # pinned guard set (GuardNode); this class holds no key.
         self._init_paths(path, guard_id)
         if self._path.is_symlink() or self._store.is_symlink():
             raise GuardError("symlink at guard state path")
@@ -807,6 +949,12 @@ class _State:
         with self._locked():
             self._finish_restore()    # an interrupted restore, whole
             if not self._path.exists():
+                if external_head is not None:
+                    raise GuardError(
+                        "an externally pinned head stands with no "
+                        "guard state; this guard had witnessed "
+                        "memory and it is gone -- restore the backup "
+                        "that meets the head, never a fresh amnesia")
                 if self._store.exists():
                     raise GuardError(
                         f"guard store {self._store} exists with no "
@@ -822,11 +970,55 @@ class _State:
                 self._write_manifest(0, self._genesis_head(),
                                      {"vaults": 0, "decisions": 0,
                                       "index": 0}, {})
-            _, _, counts, pins = self._open()
+            generation, head, counts, pins = self._open()
             # Opening is the whole-store audit, fail-closed: every
             # pin, before this guard signs anything.  Acts after it
             # verify only what they touch.
-            self._verify_pins(self._store, pins, counts)
+            pinned = self._verify_pins(self._store, pins, counts)
+            if external_head is not None:
+                self._check_external_head(external_head, generation,
+                                          head, counts, pins,
+                                          len(pinned))
+
+    def _check_external_head(self, statement, generation, head,
+                             counts, pins, files):
+        """The audited store against the signed head, exact or refused."""
+        if generation < statement["generation"]:
+            raise GuardError(
+                f"guard state stands at generation {generation} "
+                f"behind the externally pinned head at "
+                f"{statement['generation']}; manifest, store and "
+                "watermark were rolled back together -- refusing to "
+                "sign from forgotten acts")
+        if generation > statement["generation"]:
+            raise GuardError(
+                f"guard state stands at generation {generation} past "
+                f"the externally pinned head at "
+                f"{statement['generation']}; the head is stale or "
+                "these acts were never witnessed, and a head cannot "
+                "prove ancestry -- re-export deliberately, never a "
+                "silent advance")
+        if _manifest_digest(self._guard_id, generation, head, counts,
+                            pins) != statement["manifest_digest"] \
+                or files != statement["files"]:
+            same = "the same generation and act-chain head" \
+                if head == statement["head"] else "the same generation"
+            raise GuardError(
+                f"guard store was consistently rewritten under {same} "
+                "the externally pinned head witnessed; files, pins "
+                "and manifest agree with each other and not with the "
+                "signed head -- refusing the rewritten memory whole")
+
+    def audited_manifest(self):
+        """(generation, head, counts, pins, files), every pin verified.
+
+        The only fields an external head may sign: signing an
+        unaudited manifest would bless whatever the disk claimed.
+        """
+        with self._locked():
+            generation, head, counts, pins = self._open()
+            pinned = self._verify_pins(self._store, pins, counts)
+            return generation, head, counts, pins, len(pinned)
 
     # -- files ----------------------------------------------------------
     def _locked(self):
@@ -1006,6 +1198,29 @@ class _State:
                 "deleted or planted -- refusing to sign from the gap")
         return body
 
+    @staticmethod
+    def _count_entries(directories):
+        """Entries across directories, early-stopped past the ceiling.
+
+        Counting is the refusal: a store planted with files past
+        ``MAX_STORE_FILES`` costs directory entries, never a sort,
+        a hash or a parser per file.
+        """
+        total = 0
+        for directory in directories:
+            with os.scandir(directory) as entries:
+                for entry in entries:
+                    if entry.name.startswith("."):
+                        continue
+                    total += 1
+                    if total > MAX_STORE_FILES + PIN_SHARDS + 8:
+                        raise GuardError(
+                            f"guard store holds more than "
+                            f"{MAX_STORE_FILES} files, the declared "
+                            "ceiling; refusing it by count, never "
+                            "auditing an unbounded store")
+        return total
+
     def _store_files(self, store):
         """Every state file on disk, store-relative; plants named."""
         found = []
@@ -1034,6 +1249,12 @@ class _State:
         if (store / "pins").is_symlink() \
                 or not (store / "pins").is_dir():
             raise GuardError("guard pin directory is gone")
+        for sub in ("vaults", "decisions", "index", "refusals"):
+            if (store / sub).is_symlink() or not (store / sub).is_dir():
+                raise GuardError(f"guard store directory is gone: {sub}")
+        self._count_entries([store / sub for sub in
+                             ("vaults", "decisions", "index",
+                              "refusals", "pins")] + [store])
         on_disk = {name[:-5] for name in os.listdir(store / "pins")
                    if not name.startswith(".")}
         if on_disk != set(pin_hashes) or any(
@@ -1045,6 +1266,11 @@ class _State:
         pinned = {}
         for shard in sorted(pin_hashes):
             pinned.update(self._shard_files(store, shard, pin_hashes))
+            if len(pinned) > MAX_STORE_FILES:
+                raise GuardError(
+                    f"guard pins name more than {MAX_STORE_FILES} "
+                    "files, the declared ceiling; refusing the "
+                    "store whole")
         actual = set(self._store_files(store))
         if actual != set(pinned):
             gone = sorted(set(pinned) - actual)
@@ -1742,6 +1968,11 @@ class _State:
                   "decisions": counts["decisions"]
                   + len(payload["decisions"].new),
                   "index": counts["index"] + new_index}
+        if sum(counts.values()) + 2 > MAX_STORE_FILES:
+            raise GuardError(
+                f"guard act would pass {MAX_STORE_FILES} store "
+                "files, the declared ceiling; refusing to write "
+                "memory its own open would refuse")
         pin_shards, pins = self._updated_pins(pins, deltas)
         changes = {"format": "satd-guard-journal", "version": 4,
                    "guard_id": self._guard_id, "generation": generation,
@@ -2278,7 +2509,7 @@ class GuardNode:
 
     def __init__(self, guard_id, secret, state_path, *, guard_xonly,
                  tier_pubkeys, chain_observer_xonly,
-                 burn_observer_xonly):
+                 burn_observer_xonly, external_head=None):
         if guard_id not in range(1, GUARD_COUNT + 1):
             raise GuardError("guard_id must be 1..7")
         self.guard_id = guard_id
@@ -2307,7 +2538,15 @@ class GuardNode:
         h.update(self._chain_observer)
         h.update(self._burn_observer)
         self.policy_set_id = h.hexdigest()
-        self._state = _State(state_path, guard_id)
+        # A pinned head is signature-verified against the pinned
+        # set before the store is touched; no head is the declared
+        # unkeyed behaviour, never a silent claim of this one.
+        self.external_head = None if external_head is None else (
+            verify_external_head(external_head, self.pubkey, guard_id)
+            if isinstance(external_head, dict) else
+            load_external_head(external_head, self.pubkey, guard_id))
+        self._state = _State(state_path, guard_id,
+                             external_head=self.external_head)
 
     @property
     def pubkey(self):
@@ -2323,6 +2562,53 @@ class GuardNode:
     def backup(self, destination):
         """One consistent, pin-verified backup; see _State.backup."""
         return self._state.backup(destination)
+
+    def export_external_head(self, path=None):
+        """Sign the audited manifest whole; optionally write it off-store.
+
+        The statement covers generation, act-chain head, counts,
+        pinned-file count and a digest of every pin-shard hash, so
+        the consistent rewrite that keeps generation and head
+        byte-identical still moves what was signed.  Written only
+        outside the store and never over the state itself: a head
+        whoever holds the disk can also rewrite witnesses nothing,
+        and where the operator then keeps it is custody this
+        emulation does not run.
+        """
+        generation, head, counts, pins, files = \
+            self._state.audited_manifest()
+        body = {"format": "satd-guard-external-head", "version": 1,
+                "guard_id": self.guard_id,
+                "guard_xonly": self.pubkey.hex(),
+                "generation": generation, "head": head,
+                "counts": counts, "files": files,
+                "manifest_digest": _manifest_digest(
+                    self.guard_id, generation, head, counts, pins)}
+        statement = {**body, "signature": bip340.schnorr_sign(
+            self._secret,
+            _digest("SATD-GUARD-EXTERNAL-HEAD-v1", body)).hex()}
+        if path is not None:
+            path = Path(path)
+            store = self._state._store.resolve()
+            if path.resolve() == store \
+                    or store in path.resolve().parents \
+                    or path.resolve() == self._state._path.resolve() \
+                    or path.is_symlink():
+                raise GuardError(
+                    "external head must live outside the guard "
+                    "store; a head on the disk it witnesses closes "
+                    "nothing")
+            path.parent.mkdir(parents=True, exist_ok=True)
+            tmp = path.with_name(f".{path.name}.tmp.{os.getpid()}")
+            fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL
+                         | os.O_NOFOLLOW, 0o600)
+            try:
+                os.write(fd, _canonical(statement))
+                os.fsync(fd)
+            finally:
+                os.close(fd)
+            os.replace(tmp, path)
+        return statement
 
     # -- decision plumbing ---------------------------------------------
     def _run(self, act, now, work):

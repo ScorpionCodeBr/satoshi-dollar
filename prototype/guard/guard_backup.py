@@ -24,7 +24,12 @@ prove ancestry locally.  On a fresh disk no local evidence exists
 and none is invented: ``--expect-head`` (a head pinned outside the
 disk, printed by every backup and snapshot) and
 ``--min-generation`` are the witness the operator can bring, and
-the report names which witness decided.  There is no force flag.
+the report names which witness decided.  There is no force flag.  Measured 2026-12-18: the bare
+``--expect-head`` cannot see a consistent rewrite that keeps
+generation and head byte-identical (files, pins and manifest moved
+together); the signed external head (``export_external_head``,
+SPEED.md) covers the pin hashes too, so open a restored state with
+that head pinned before trusting it.
 
 Reports are one JSON object on stdout; a refusal is its named
 reason on stderr and exit 2.  Test state only, like the guard
