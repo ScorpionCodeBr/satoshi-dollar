@@ -155,6 +155,14 @@ PRESIGNED_FEE_CAP_BPS = 25
 LIVE_FEE_CAP_BPS = 100
 MIN_SETTLEMENT_CONFIRMATIONS = 6
 MAX_BURNS_PER_BATCH = 64
+#: Declared ceilings, checked before the work they bound (response
+#: speed is quality; SPEED.md in this directory has the numbers).
+#: State: thousands of vault records fit; past this the guard
+#: refuses to load or to write rather than parse an unbounded file
+#: on every act.  Hex without a pinned length is a holder or
+#: destination script, capped at 64 bytes by policy downstream.
+MAX_STATE_BYTES = 16_000_000
+MAX_HEX_FIELD_BYTES = 64
 #: Every act of the retired form.  ``observe_settlement`` is intake,
 #: not a signing act, and is refused at its own door; the other five
 #: all pass the one signing chokepoint, ``GuardNode._run``.
@@ -184,15 +192,27 @@ def _require(condition, reason, detail=""):
 
 
 def _is_int(value):
-    return isinstance(value, int) and not isinstance(value, bool)
+    # Magnitude ceiling: every sat, cent, timestamp and index here
+    # fits far inside 128 bits.  An unbounded caller integer is not
+    # a bigger refusal, it is a crash -- formatting 10**5000 into a
+    # refusal detail raised ValueError (the 4,300-digit conversion
+    # limit) instead of refusing by name, and arithmetic on
+    # million-bit values is caller-priced work.
+    return (isinstance(value, int) and not isinstance(value, bool)
+            and value.bit_length() <= 128)
 
 
 def _exact_keys(mapping, keys, what):
     _require(isinstance(mapping, dict), "malformed_request",
              f"{what} must be an object")
-    _require(set(mapping) == set(keys), "malformed_request",
-             f"{what} fields must be exactly {sorted(keys)}, "
-             f"got {sorted(mapping)}")
+    # Count first, never enumerate the caller's keys: the detail
+    # used to sort and format every one of them (300,000 keys made a
+    # 3.2 MB detail, and refusal details are burned into durable
+    # state, so one request bloated every later act; mixed-type
+    # keys crashed with TypeError instead of a named refusal).
+    _require(len(mapping) == len(keys) and set(mapping) == set(keys),
+             "malformed_request",
+             f"{what} fields must be exactly {sorted(keys)}")
 
 
 def _int(mapping, field, *, low=None, high=None):
@@ -209,6 +229,11 @@ def _hex(mapping, field, nbytes=None):
     value = mapping[field]
     _require(isinstance(value, str), "malformed_request",
              f"{field} must be hex")
+    # Length before decoding: a 10 MB string for a 33-byte key was
+    # fully decoded and re-encoded before its size was judged.
+    ceiling = 2 * (nbytes if nbytes is not None else MAX_HEX_FIELD_BYTES)
+    _require(len(value) <= ceiling, "malformed_request",
+             f"{field} must be at most {ceiling // 2} bytes")
     try:
         raw = bytes.fromhex(value)
     except ValueError:
@@ -398,6 +423,14 @@ class _State:
                 "payload": payload}
         blob = _canonical({**body, "sha256":
                            hashlib.sha256(_canonical(body)).hexdigest()})
+        if len(blob) > MAX_STATE_BYTES:
+            # Never write a state the loader would refuse: the last
+            # readable memory stays on disk.  No rotation or refusal
+            # rate limit exists in this emulation -- a guard driven
+            # to the ceiling stops signing, it does not forget.
+            raise GuardError(
+                f"guard state would exceed {MAX_STATE_BYTES} bytes; "
+                "refusing to write memory no loader would read back")
         tmp = self._path.with_name(f".{self._path.name}.tmp.{os.getpid()}")
         fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
         try:
@@ -414,8 +447,22 @@ class _State:
 
     def _load(self):
         try:
-            record = json.loads(self._path.read_bytes())
-        except (OSError, ValueError) as exc:
+            if self._path.stat().st_size > MAX_STATE_BYTES:
+                raise GuardError(
+                    f"guard state exceeds {MAX_STATE_BYTES} bytes; "
+                    "refusing to read it")
+            with self._path.open("rb") as handle:
+                raw = handle.read(MAX_STATE_BYTES + 1)
+            if len(raw) > MAX_STATE_BYTES:
+                raise GuardError(
+                    f"guard state exceeds {MAX_STATE_BYTES} bytes; "
+                    "refusing to read it")
+            record = json.loads(raw)
+        except GuardError:
+            raise
+        except (OSError, ValueError, RecursionError) as exc:
+            # RecursionError: 100,000-deep JSON used to escape as a
+            # crash, not the named unreadable-state refusal.
             raise GuardError(f"unreadable guard state: {exc}") from exc
         if not isinstance(record, dict) or set(record) != {
                 "format", "version", "guard_id", "generation",
@@ -423,6 +470,7 @@ class _State:
                 or record["format"] != self._FORMAT \
                 or record["version"] != 1 \
                 or record["guard_id"] != self._guard_id \
+                or not isinstance(record["payload"], dict) \
                 or set(record["payload"]) != {"vaults", "decisions",
                                               "refusals"}:
             raise GuardError("malformed guard state envelope")
@@ -689,6 +737,15 @@ class GuardNode:
         return self._run("setup_terms", now, work)
 
     def _verify_bundle(self, payload, vault_id, entries):
+        # Count before any scan: the committed bundle is exactly
+        # 21 subsets x 603 outcomes, and 200,000 distinct entries
+        # cost ~1.7 s of verification before the set comparison
+        # refused them.  At or under the count the original
+        # verifier judges, with its original reasons.
+        _require(not isinstance(entries, (list, tuple))
+                 or len(entries) <= 21 * 603,
+                 "bundle_refused",
+                 "more entries than the committed 21 x 603 bundle")
         _require(isinstance(entries, (list, tuple))
                  and all(isinstance(e, combined_coverage.BundleEntry)
                          for e in entries),

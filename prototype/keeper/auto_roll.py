@@ -171,7 +171,14 @@ class Decision:
 
 def _is_int(value: object) -> bool:
     # bool is a subclass of int; True is not a price or a timestamp.
-    return isinstance(value, int) and not isinstance(value, bool)
+    # Magnitude ceiling: every sat, cent, timestamp and index here
+    # fits far inside 128 bits.  An unbounded caller integer is not
+    # a bigger refusal, it is a crash -- formatting 10**5000 into a
+    # refusal detail raised ValueError (the 4,300-digit conversion
+    # limit) instead of refusing by name, and arithmetic on
+    # million-bit values is caller-priced work.
+    return (isinstance(value, int) and not isinstance(value, bool)
+            and value.bit_length() <= 128)
 
 
 def roll_trigger_fires(p0_cents: int, price_cents: int) -> bool:
