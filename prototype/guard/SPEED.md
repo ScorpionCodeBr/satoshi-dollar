@@ -50,10 +50,8 @@ Honest limits, named rather than called fast:
 
 - Guard state was one JSON file loaded and rewritten whole on
   every act, and a guard driven to the 16 MB ceiling stopped
-  signing.  Closed 2026-12-18 (below): per-vault storage.  There
-  is still no compaction or refusal rate limit in this emulation;
-  refusal segments and decision files accumulate on disk, they
-  just no longer price or stop an act.
+  signing.  Closed 2026-12-18 (below): per-vault storage, then the bounded
+  refusal ledger and compaction.
 - One CET's raw bytes inside the 603 are parsed by the coverage
   verifier, outside this module; their size ceiling belongs there.
 - `now` on the guard is the node's own clock by design, never a
@@ -108,12 +106,78 @@ the corrupt one reads in ~1.8 ms -- corruption contained, where
 one file refused everything.  A list as a vault id crashed the old
 dict with `TypeError`; it is now simply unknown.
 
-Limits, named: deletion or rollback of a whole file by whoever
-holds the disk is still invisible (the single file's limit, now
-per file; an external monotonic witness closes it, not this
-emulation); one vault's own record still grows with its own burns
-(nullifiers live in the record and as markers) under the per-file
-ceiling; `snapshot()` reads everything, by name, and no act calls
-it; there is no compaction, refusal rate limit, or backup tool --
-copying state means manifest and store together, under the lock
-or stopped.
+Limits then named, since narrowed below: deletion or rollback of
+a whole file; no compaction or refusal ceiling.  Still standing:
+one vault's own record grows with its own burns (nullifiers live in
+the record and as markers, and a changed vault re-checks its
+markers) under the per-file ceiling; `snapshot()` reads everything,
+by name, and no act calls it; no backup tool -- copying state means
+manifest and store together, under the lock or stopped.
+
+## Bounded refusal ledger, compaction, manifest pins, 2026-12-18
+
+Confirmed in the code before building: refusals were one segment
+file per refusing act with no ceiling; there was no compaction; and
+there is nothing else to compact -- no superseded decision exists
+(one file per digest, restatement refused), vaults are overwritten,
+the journal is deleted per act.  Decisions, vaults and markers are
+replay and claims, forever, so compaction audits them and touches
+none.  A real defect fell out: two vaults changed in one act
+claiming one bundle passed the disk check (neither marker existed),
+reached the journal, and refused in apply -- a journal every later
+open re-refused, the store unopenable for good, reproduced before
+the fix.  Claims are now judged against each other before the
+journal, like every other conflict.
+
+A refusal is audit, not security state (no act reads one back to
+decide), so it gets declared ceilings instead of forever: one
+ledger file, per (act, reason) bucket the exact count, first/last
+time, a digest chain over every refusal of the bucket, and the
+first four and last four verbatim; 256 keys, then one overflow
+bucket; detail past 512 chars stored as prefix, length and sha256;
+malformed shapes bounded, never crashes.  A flood of one reason
+evicts no other reason's evidence and no decision or claim, and
+the ledger is read only by an act that refused, so a corrupt ledger
+stops bookkeeping by name, never signing.  There is still no
+time-based rate limit, by decision: each act costs its caller the
+same fsyncs, volume no longer grows the store, and lock contention
+is the transport's to price.
+
+`compact()` absorbs legacy segments (the ledger names the last
+generation absorbed; a crash after the ledger write or inside the
+deletions leaves segments already named, ignored and removed next
+time, never counted twice -- a segment past that name is a named
+refusal) and crash temporaries, under the lock, logical state
+identical, proved against an oracle recomputed from the original
+refusal list with the security files byte-identical.  The v3
+manifest pins vault/decision/marker counts and a digest chain over
+acts (`head`, in every snapshot for an operator to pin elsewhere);
+v2 stores and v2 journals upgrade trust-on-first-use, named, since
+nothing earlier pinned their counts.  Audit names deletion,
+planting, a rolled-back manifest, and a record rolled back past
+its markers.  Not closed, with the why: a same-count rollback of
+one file between audits needs per-file pins, which price every act
+by the whole store or need a sharded tree of their own -- a named
+slice, not a detail to smuggle in -- and manifest-plus-store
+rollback needs the external witness.  No backup tool, unchanged.
+
+Measured, shared 1.5-CPU machine under heavy parallel load (load
+average 7-11 during the after runs, so wall times are orders of
+magnitude; bytes and files are exact).  Real disk, 300 same-reason
+refusals: before +102,215 bytes and +300 files at both 100 and
+1,000 vaults (340 bytes and one inode per refusal, forever); after
++571 bytes and +0 files, the ledger then stable.  tmpfs, 1,000
+vaults, 2,000 refusals: before 4,032 files / 3,696,293 bytes and a
+~2,200 ms snapshot holding 2,024 verbatim refusals; after 2,018
+files / 3,048,429 bytes, snapshot ~630-690 ms, 8 verbatim and the
+exact account.  Honest trade: a refusing act now reads and rewrites
+the small ledger (tmpfs median ~3-4 ms after a flood against
+~0.8 ms for appending a segment nobody read; on real disk both are
+fsync-priced, 55-200 ms with load), and at the synthetic worst
+ledger (256 keys x 8 x 400-char details, 976,318 bytes -- more keys
+and longer details than the policy can reach) a refusing act took
+~310-480 ms under that load while a signing act beside it took
+~1.4-1.9 ms: bounded, and signing never pays it.  Lookup stayed
+~0.3-0.7 ms at 1,000 vaults; signing acts flat in vaults and in
+refusal volume.  Compacting 5,000 legacy segments: ~3.4-5.3 s under
+load, 1,280,849 to 4,267 bytes, total and chains exact.

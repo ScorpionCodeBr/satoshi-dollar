@@ -24,6 +24,19 @@ import guard_policy as gp  # noqa: E402
 A, B, C = "aa" * 32, "bb" * 32, "cc" * 32
 
 
+def logical(test, snap):
+    """Snapshot minus the v3 pins, after asserting them: a 64-hex
+    act-chain head, and a refusal summary whose exact total is the
+    verbatim list while every reason is under the ledger ceilings
+    (the ceilings themselves are test_refusal_ledger.py)."""
+    test.assertRegex(snap.pop("head"), r"^[0-9a-f]{64}$")
+    summary = snap.pop("refusal_summary")
+    test.assertEqual(summary["total"], len(snap["refusals"]))
+    test.assertEqual(sum(b["count"] for b in summary["buckets"]),
+                     summary["total"])
+    return snap
+
+
 def record(vault_id, **extra):
     base = {"form": "buffered", "terms": {"vault_id": vault_id},
             "bundle_content_digest": None, "funding": None,
@@ -180,9 +193,10 @@ class Store(unittest.TestCase):
         for index, work in enumerate(corpus()):
             self.assertEqual(self.state.transact(work),
                              reference.transact(work), f"act {index}")
-        self.assertEqual(self.state.snapshot(), reference.snapshot())
+        self.assertEqual(logical(self, self.state.snapshot()),
+                         reference.snapshot())
         # And after a restart, from disk alone.
-        self.assertEqual(gp._State(self.path, 1).snapshot(),
+        self.assertEqual(logical(self, gp._State(self.path, 1).snapshot()),
                          reference.snapshot())
 
     def test_act_touches_only_its_vault(self):
@@ -274,11 +288,11 @@ class Store(unittest.TestCase):
         # Crash after applying, before the manifest: same whole act.
         real_manifest = restarted._write_manifest
         calls = []
-        def flaky(generation):
+        def flaky(generation, head, counts):
             calls.append(generation)
             if len(calls) == 1:
                 raise OSError("crash before manifest")
-            real_manifest(generation)
+            real_manifest(generation, head, counts)
         restarted._write_manifest = flaky
         with self.assertRaises(OSError):
             restarted.transact(lambda p: _refuse(p, "boom"))
@@ -301,9 +315,10 @@ class Store(unittest.TestCase):
         self.seed(A)
         for _ in range(30):
             self.state.transact(lambda p: _refuse(p, "noise"))
-        segment = next((self.root / "guard-1.json.store" / "refusals")
-                       .glob("*.json"))
-        segment.write_bytes(b"corrupt")   # no act reads segments back
+        ledger = (self.root / "guard-1.json.store" / "refusals"
+                  / "ledger.json")
+        self.assertTrue(ledger.exists())   # 30 refusals, one file
+        ledger.write_bytes(b"corrupt")   # signing never reads it
         self.assertEqual(self.state.transact(
             lambda p: (p["vaults"][A]["counter"], False)), 0)
         with self.assertRaises(gp.GuardError):
@@ -338,7 +353,7 @@ class Migration(unittest.TestCase):
     def test_migration_without_loss_and_generation_continues(self):
         self.path.write_bytes(v1_bytes(self.payload))
         state = gp._State(self.path, 1)
-        self.assertEqual(state.snapshot(),
+        self.assertEqual(logical(self, state.snapshot()),
                          {"generation": 7, **self.payload})
         # The migrated claims still bind: content, outpoint, nonce,
         # and the burned decision.

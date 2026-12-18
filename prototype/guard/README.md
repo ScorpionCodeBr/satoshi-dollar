@@ -334,9 +334,17 @@ alternatives that lost:
 - **Privacy:** guards see every vault's terms, scripts and burns.
   That was the design's declared cost and this service is where it
   is paid.
-- **State rollback:** a checksum refuses edited memory, not an old
-  valid file restored whole. An external monotonic witness is the
-  same named limit as the evidence burn store.
+- **State rollback:** a checksum refuses edited memory. The v3
+  manifest pins file counts and a digest chain over acts, so a
+  deleted or planted file, a manifest rolled back beside newer
+  files, and a record rolled back past its own claims are named at
+  audit (`snapshot()`/`compact()`); a same-count rollback of one
+  file between audits, and manifest and store rolled back together,
+  stay open — pin `snapshot()["head"]` outside the disk (an external
+  monotonic witness) to close the second. Refusals are a bounded
+  ledger, not a file per act, and `compact()` absorbs legacy
+  segments crash-safely while auditing, never rewriting, decisions,
+  vaults and markers (`SPEED.md`).
 - **Breaker and clock are inputs.** Deriving the breaker from the
   hour-over-hour TWAP is keeper work this emulation does not run.
 - Pure-Python crypto, not constant-time, not audited. No keeper or
