@@ -1,0 +1,183 @@
+# SATD guard policy — executable service, labelled emulation
+
+Gap 5 of [AUDIT_REMEDIATION_2026-12-17.md](../../AUDIT_REMEDIATION_2026-12-17.md)
+was that live guard policy existed as specification only: setup
+verification, refund updates, cooperative-roll checks and escrow
+burn-evidence checking, with no running guard. This directory is the
+guard's half made executable. It is **emulation**: seven guard
+instances in one process with deterministic test keys and separate
+durable state, no network, no operators, no mainnet, no real funds,
+no token. The design it enforces is
+[GUARDED_VAULT.md](../remediation/GUARDED_VAULT.md); the bundle it
+verifies whole is the [coverage decision](../coverage/DECISION.md).
+
+```bash
+python3 prototype/guard/demo_guard.py
+python3 -m unittest discover -s prototype/guard/tests -v
+```
+
+Pure-Python BIP 340 makes both slow (minutes, not seconds).
+Signatures are real, not mocked, and that is the price.
+
+## What a guard does
+
+`guard_policy.GuardNode` holds one key, the pinned guard set and tier
+keys, and durable memory (flock, checksum, atomic rename, fsync —
+the evidence-burn discipline). Decisions and refusals are persisted
+before a signature is returned; a restart re-signs nothing; an exact
+replay is refused rather than re-issued. `now` and `breaker_active`
+are the guard's own clock and observation, never request fields.
+Every act is re-derived from the guard's own state and the pinned
+keys; a vault this guard never approved gets no signature from terms
+a request carries in.
+
+1. **Setup terms**, before the guard would adaptor-sign anything:
+   terms rebuilt from primitive fields (vault id, collateral,
+   maturity), entry price authenticated exact under the pinned v3
+   set (`attestation_v3.verify_entry_price`), vault, escrow and HP
+   scripts re-derived from the guard set and party keys
+   (`taproot_scripts.py`: NUMS key, one vault leaf, escrow guard leaf
+   plus CLTV fallback — a declared escrow that is really the pair's
+   address is refused), all 603 CET splits and the initial refund
+   recomputed with the Rust integer waterfall, fees capped, schedule
+   and fallback pinned by policy.
+2. **Setup bundle**, before funding: `combined_coverage.verify_bundle`
+   over all 21 subsets × 603 outcomes, guard signatures distinct,
+   bundle digest bound to this vault and refused if the same content
+   was bound to another. Two phases on purpose — terms must be judged
+   before the guard's own adaptor signatures exist, the whole bundle
+   after everyone's do.
+3. **Refund update**: sequential daily slot, never before its due
+   time, attested price under the pinned set, exact split clamped to
+   the committed 0.5x–8.0x range, decrementing locktime from the
+   schedule pinned at setup.
+4. **Cooperative roll**: actually due (maturity or the keeper's ±30%
+   trigger), attested price inside the committed range, successor
+   verified whole (terms, entry price, scripts, bundle) with the same
+   mint and P0 equal to the attested price, amounts exactly the
+   attested split rolled forward — new vault, HP change to the pinned
+   HP script, top-up and fee to the satoshi. The expensive bundle
+   check runs last, so a diverting roll is refused cheaply.
+5. **Escrow**: settlement first observed against the re-derived
+   CET/refund escrow amount (the observer signs, the guard computes),
+   then burns paid sats-native pro-rata at the rate fixed at
+   settlement, burn evidence single-use durably, distribution refused
+   inside the CLTV fallback margin.
+
+`emulation.GuardEmulation` asks the online guards, verifies every
+signature under the pinned key, refuses to count divergent
+statements, and approves only at five of seven. Proved by the tests
+and the demo: honest acts complete, two guards offline still
+completes, three offline cannot reach the threshold, and the pair's
+shapes — refund one satoshi better for the HP, roll diverting change,
+fake burn, inflated P0, self-made oracle, escrow script swap, fee
+theft, partial bundle, reused burn after restart, future refund slot
+burned today — are refused by every honest guard with a reason.
+
+## What the signature proves, and does not
+
+A guard signature here is a real BIP 340 Schnorr signature by the
+guard's own key over the digest of the statement the guard
+re-derived. It proves that guard judged that exact act under this
+policy and set. It is **not** a tapscript sighash signature and
+spends nothing: transaction construction and sighash live in Rust
+(`sighash_v2`, `sign_plain`), and wiring this policy to them is the
+named next step. Bundle verification is structural plus distinctness;
+cryptographic `verify_guard_adaptor` over all 63,315 adaptor
+signatures is the Rust gate named in the coverage decision, and every
+bundle statement says so in its own body.
+
+## Decisions the specification left open
+
+Recorded as internal technical decisions, reversible, with the
+alternatives that lost:
+
+- **Refund slots: exactly 7, slot k due at creation + k days,
+  sequential.** The specification said "daily" and "finite". Without
+  a due time a pair burns every slot on day one at a favourable price
+  and the crash update no longer exists; with it, a missed slot can
+  be caught up but a future one cannot be pre-signed. Initial refund
+  unlocks maturity + 14 days, the last update maturity + 7 days.
+- **Refund price clamped to 0.5x–8.0x.** Rust `refund_tx_v2` accepts
+  any price; at 16x its split pays the escrow 694,444 sats on the
+  canonical vault against the committed tail-high CET's 1,388,888, so
+  the HP would prefer the refund to the CET. Guards sign only the
+  clamp. Inside the range the exact split may differ from the nearest
+  grid CET by the half-step quantization; timelock ordering is the
+  design's named protection there, not a second clamp. No `refund`
+  attestation type exists in v3, so policy requires the vault-bound
+  live `roll_check`.
+- **CLTV fallback: maturity + 180 days, distributions stop 7 days
+  before it.** "Long" had no number. 180 days is far past any dispute
+  or distribution window and still bounds dead-guard loss; the margin
+  means a distribution and the fallback to the original user never
+  race. A shorter fallback (30 days) bounds loss sooner and strands
+  slow holders; that trade is the owner's to revisit with real
+  holder behaviour, which nobody has.
+- **Fee caps: 25 bps of the vault pre-signed, 100 bps live.** An
+  uncapped fee is a theft channel to a colluding miner. 25 bps of the
+  canonical 22,222,222-sat vault is 55,555 sats, about 157 sats/vB at
+  the measured 352 vB, and the P2A anchor lets anyone CPFP past it;
+  live acts have no anchor to lean on. Past the live cap in congestion
+  the honest path is the anchored CET, not a blank cheque.
+- **Roll amounts, canonical.** "The attested split rolled forward"
+  was the whole specification. Same mint, successor P0 equal to the
+  attested price; inside the committed range the user leg is exactly
+  the new collateral, the HP leg covers its side plus change when the
+  price rose and tops up when it fell, the miner fee comes from HP
+  excess or top-up and never from successor collateral or a SATD fee
+  (rolls are free in the engine), change pays only the pinned HP
+  script, dust change is refused rather than folded. Rolls below
+  0.5x settle instead; above 8.0x the clamp CET pays holders more
+  than a roll would lock. The successor's entry attestation is
+  checked with the breaker off only because the roll price already
+  passed breaker policy at the same price — the breaker pauses
+  minting, never exits.
+- **Escrow accounting is sats-native.** The engine books a cents pool
+  with socialized loss; the escrow holds satoshis; no document fixes
+  the conversion. The rate is fixed at settlement (escrow satoshis
+  per cent of obligation), a burn's claim is gross minus the engine's
+  10 bps redeem fee, payout is the floor of claim times rate — a short
+  escrow haircuts everyone alike, order buys nothing beyond a satoshi
+  of rounding (tested both orders), the fee share and rounding stay
+  as a named residual this act never distributes, and the miner fee
+  is an external keeper input so early redeemers cannot spend later
+  holders' collateral on fees. Unifying this with the engine cents
+  pool is bridge wiring, not a sentence to paper over.
+- **Settlement and burn evidence are observer-signed.** Pinned test
+  keys, 6 confirmations, amounts re-derived by the guard. This is the
+  gap 7 seam, labelled everywhere it appears: a real bridge replaces
+  the observer signature with an inclusion proof and keeps this
+  policy. What is proved here is arithmetic, single-use and refusal
+  over evidence, never that a burn happened on any rollup.
+
+## Honest limits
+
+- **No service exists.** One process, instances not machines, no
+  transport, discovery, retry, timeout, coordinator replacement or
+  state gossip. A guard offline during a roll does not know the
+  successor when it returns; catching a guard up from signed
+  statements is designed by nobody here yet.
+- **No sighash, no adaptor crypto, no funding.** The 2C shape only:
+  the stability buffer, HP-leg escrow and fee outputs of gap 1 are
+  not in this policy, and when they land in Rust the splits here must
+  move with them. Top-up inputs are amounts, not verified outpoints.
+- **Scripts not yet pinned against a Rust run.** The leaves follow
+  `guarded.rs` and BIP 341, but this round had no Rust toolchain; the
+  wiring round must add the byte-for-byte vector before any guard
+  signs a real sighash from this derivation.
+- **Threshold custody stays threshold custody.** Five guards alone
+  can take escrow proceeds; this policy is what honest guards run,
+  not a script constraint. Five guards plus the pair can take a
+  vault. The CLTV fallback pays the original user, not the holders.
+- **Privacy:** guards see every vault's terms, scripts and burns.
+  That was the design's declared cost and this service is where it
+  is paid.
+- **State rollback:** a checksum refuses edited memory, not an old
+  valid file restored whole. An external monotonic witness is the
+  same named limit as the evidence burn store.
+- **Breaker and clock are inputs.** Deriving the breaker from the
+  hour-over-hour TWAP is keeper work this emulation does not run.
+- Pure-Python crypto, not constant-time, not audited. No keeper or
+  oracle set runs; the keeper-side request builders in
+  `emulation.py` are fixtures, not a keeper service.

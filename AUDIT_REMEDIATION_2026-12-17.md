@@ -212,9 +212,30 @@ One list, so nobody has to reconstruct it from four fronts:
    funded) is specified, not implemented. v1 remains the bilateral
    prototype; migration is at the roll, nothing retrofits a funded v1
    vault.
-5. **Live guard policy is not a service**: setup verification, refund
-   updates, cooperative-roll checks, and escrow burn-evidence checking
-   are specified; no running guard, keeper, or oracle set exists.
+5. **Live guard policy executable in emulation; still not a running
+   service.** `prototype/guard/` (2026-12-17) is a guard node with its
+   own key and durable, burn-first state that signs or refuses every
+   live act re-deriving it: setup terms (terms rebuilt, entry price
+   exact under the pinned v3 set, vault/escrow/HP scripts re-derived
+   from the guard set, 603 CET splits recomputed, fees capped), the
+   whole 21 x 603 bundle before funding, sequential daily refund
+   slots that cannot be burned early at a clamped attested split, a
+   cooperative roll only when due with the successor verified whole
+   and amounts exact to the satoshi, and escrow distribution
+   sats-native pro-rata against single-use burn evidence, refused
+   inside the CLTV fallback margin. Seven instances, real BIP 340
+   signatures over re-derived statements, five of seven counted: two
+   offline completes, three offline cannot, the pair's theft shapes
+   refused by every honest guard. Open policy numbers (7 slots,
+   180-day fallback, fee caps, canonical roll amounts, sats-native
+   escrow) are decided with reasons there. Still open, so this item
+   is partial: no transport, operators, keeper or oracle set;
+   signatures are over policy statements, not tapscript sighashes;
+   adaptor-signature cryptography is the Rust gate; settlement and
+   burn evidence are observer-signed until the bridge (item 7);
+   buffer and HP-leg outputs (item 1) are not in the splits; scripts
+   are not yet pinned byte-for-byte against a Rust run; a guard
+   offline during a roll has no state catch-up.
 6. **Supply cap: tier wired to mint (2026-12-17), the rest open.**
    The autonomous tier now refuses a mint past it, with a monotonic
    block clock and internally booked losses dirtying the clean clock

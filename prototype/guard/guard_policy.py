@@ -1,0 +1,1018 @@
+"""Live guard policy as an executable service, in labelled emulation.
+
+Gap 5 of ``AUDIT_REMEDIATION_2026-12-17.md``: "setup verification,
+refund updates, cooperative-roll checks, and escrow burn-evidence
+checking are specified; no running guard, keeper, or oracle set
+exists."  This module is the guard's half of that sentence made
+executable: one guard node with its own key and durable state that
+decides SIGN or REFUSE for every live policy act of
+``prototype/remediation/GUARDED_VAULT.md``, re-deriving every
+condition itself and never trusting the request.
+
+The acts, and what the guard re-derives before signing any of them:
+
+1. **Setup terms** (before it would adaptor-sign anything): terms
+   rebuilt from the primitive fields (vault id, collateral, maturity
+   must match the claim), entry price authenticated by the v3 check
+   under the *pinned* tier keys (``attestation_v3.verify_entry_price``,
+   exact, no band), vault/escrow/HP scripts re-derived from the guard
+   set and party keys (``taproot_scripts.py`` -- a declared escrow
+   that is really the pair's address is refused), all 603 CET splits
+   and the initial refund recomputed with the Rust integer waterfall,
+   fee capped, refund schedule and CLTV fallback pinned by policy.
+2. **Setup bundle** (before funding): the whole 21-subset x
+   603-outcome bundle verified by ``combined_coverage.verify_bundle``
+   (reused, not re-implemented), guard signatures distinct, bundle
+   digest bound to this vault and refused if it was already bound to
+   another.  Two phases on purpose: a guard must judge the terms
+   *before* its own adaptor signatures exist, and the whole bundle
+   *after* everyone's do; one act cannot honestly be both.
+3. **Refund update**: sequential daily slot, never before its due
+   time (a pair cannot burn future slots at a favourable price),
+   attested price under the pinned set, split recomputed exactly and
+   clamped to the committed 0.5x-8.0x range, decrementing locktime
+   from the schedule the guard pinned at setup.
+4. **Cooperative roll**: roll actually due (maturity or the keeper's
+   +-30% trigger), attested price inside the committed range,
+   successor verified whole (terms, entry price, scripts, bundle)
+   with the same mint and ``P0`` equal to the attested price, and the
+   amounts exactly the attested split rolled forward -- new vault,
+   HP change to the pinned HP script, top-up and fee to the satoshi.
+5. **Escrow distribution**: settlement first observed against the
+   re-derived CET/refund escrow amount, then burns paid sats-native
+   pro-rata at the rate fixed at settlement (order cannot improve a
+   payout), burn evidence single-use durably, distribution refused
+   inside the CLTV fallback margin.
+
+State is per guard, durable, and burn-first: decisions and refusals
+are persisted (flock, checksum, atomic rename, fsync -- the
+``evidence_burn_store.py`` discipline) before a signature is
+returned, a restart re-signs nothing, and an exact replay is refused
+rather than re-issued (the coordinator keeps signatures; a guard
+that re-issues on request is a signing oracle with a memory hole).
+
+What the signature is, exactly: a real BIP 340 Schnorr signature
+(``prototype/satd-oracle/bip340.py``) by the guard's own key over the
+digest of the statement the guard re-derived.  It is **not** a
+tapscript sighash signature: transaction construction and sighash
+live in Rust, and wiring this policy to ``sign_plain`` over
+``sighash_v2`` -- plus cryptographic ``verify_guard_adaptor`` over
+every bundle signature, which structural bundle verification does
+not do -- is the named next wiring, not claimed here.  Settlement
+and burn evidence arrive signed by pinned observer keys because the
+bridge (gap 7) does not exist; the arithmetic, replay and refusal
+policy over that evidence is what is proved, the observers are the
+labelled seam a real inclusion proof replaces.
+
+Policy numbers the specification left open are decided below with
+reasons, and listed as decisions in ``README.md`` beside this file.
+Test keys only: no mainnet, no real funds, no token, no operators.
+"""
+
+from __future__ import annotations
+
+import fcntl
+import hashlib
+import json
+import os
+import sys
+from pathlib import Path
+
+_HERE = Path(__file__).resolve().parent
+for _path in (_HERE, _HERE.parent / "coverage", _HERE.parent / "frost",
+              _HERE.parent / "keeper", _HERE.parent / "satd-oracle"):
+    if str(_path) not in sys.path:
+        sys.path.insert(0, str(_path))
+
+import attestation_v3  # noqa: E402
+import auto_roll  # noqa: E402
+import bip340  # noqa: E402
+import combined_coverage  # noqa: E402
+import taproot_scripts  # noqa: E402
+
+__all__ = [
+    "GuardError", "GuardNode", "settle_sats", "split_outputs",
+    "refund_schedule", "derive_terms", "bundle_digest",
+    "settlement_evidence_digest", "burn_evidence_digest",
+    "statement_digest", "ANCHOR_SATS", "P2TR_DUST_SATS",
+    "REFUND_UPDATES", "ESCROW_FALLBACK_AFTER_MATURITY_SECONDS",
+    "GUARD_THRESHOLD",
+]
+
+# Mirrored from Rust (terms.rs / guarded.rs); a test parses those
+# files and fails if any of these drift.
+MATURITY_SECONDS = 604_800
+ANCHOR_SATS = 240
+P2TR_DUST_SATS = 330
+MIN_COLLATERAL_V2_SATS = 8 * (P2TR_DUST_SATS + 1)
+GUARD_THRESHOLD = 5
+GUARD_COUNT = 7
+SATS_PER_BTC = 100_000_000
+REDEEM_FEE_BPS = 10            # engine token_ledger.REDEEM_FEE_BPS
+
+# -- policy decisions the specification left open (README.md) -------
+#: One update per day of the 7-day vault, slot k due at creation + k
+#: days.  The specification says "daily" and "finite", no count.
+REFUND_UPDATES = 7
+#: "CLTV long fallback" had no number.  180 days after maturity:
+#: far past any dispute or distribution window, still a bound on
+#: dead-guard loss.  Distributions stop 7 days before it, so a
+#: distribution transaction and the fallback never race.
+ESCROW_FALLBACK_AFTER_MATURITY_SECONDS = 180 * 86_400
+DISTRIBUTION_MARGIN_SECONDS = 7 * 86_400
+#: A fee is a theft channel to a colluding miner, so it is capped.
+#: Pre-signed CETs carry a P2A anchor anyone can CPFP, so their fee
+#: need not be generous: 25 bps of the canonical 22.2M-sat vault is
+#: 55,555 sats, about 157 sats/vB at the measured 352 vB.  Live acts
+#: have no anchor to lean on and get 100 bps; past that, the honest
+#: path in congestion is the anchored CET, not a blank cheque.
+PRESIGNED_FEE_CAP_BPS = 25
+LIVE_FEE_CAP_BPS = 100
+MIN_SETTLEMENT_CONFIRMATIONS = 6
+MAX_BURNS_PER_BATCH = 64
+
+
+class GuardError(ValueError):
+    """The guard cannot be constructed, or its state cannot be trusted."""
+
+
+class _Refuse(Exception):
+    def __init__(self, reason, detail=""):
+        super().__init__(reason)
+        self.reason = reason
+        self.detail = detail
+
+
+def _refuse(reason, detail=""):
+    raise _Refuse(reason, detail)
+
+
+def _require(condition, reason, detail=""):
+    if not condition:
+        _refuse(reason, detail)
+
+
+def _is_int(value):
+    return isinstance(value, int) and not isinstance(value, bool)
+
+
+def _exact_keys(mapping, keys, what):
+    _require(isinstance(mapping, dict), "malformed_request",
+             f"{what} must be an object")
+    _require(set(mapping) == set(keys), "malformed_request",
+             f"{what} fields must be exactly {sorted(keys)}, "
+             f"got {sorted(mapping)}")
+
+
+def _int(mapping, field, *, low=None, high=None):
+    value = mapping[field]
+    _require(_is_int(value), "malformed_request", f"{field} must be an integer")
+    if low is not None:
+        _require(value >= low, "malformed_request", f"{field} below {low}")
+    if high is not None:
+        _require(value <= high, "malformed_request", f"{field} above {high}")
+    return value
+
+
+def _hex(mapping, field, nbytes=None):
+    value = mapping[field]
+    _require(isinstance(value, str), "malformed_request",
+             f"{field} must be hex")
+    try:
+        raw = bytes.fromhex(value)
+    except ValueError:
+        _refuse("malformed_request", f"{field} is not hex")
+    _require(raw.hex() == value, "malformed_request",
+             f"{field} must be lowercase hex")
+    if nbytes is not None:
+        _require(len(raw) == nbytes, "malformed_request",
+                 f"{field} must be {nbytes} bytes")
+    return raw
+
+
+def _canonical(value):
+    return json.dumps(value, sort_keys=True, separators=(",", ":")).encode()
+
+
+def _digest(domain, value):
+    return hashlib.sha256(domain.encode() + b"\x00" + _canonical(value)).digest()
+
+
+def statement_digest(statement):
+    """The 32 bytes a guard signs for one re-derived statement."""
+    return _digest("SATD-GUARD-POLICY-STATEMENT-v1", statement)
+
+
+def settlement_evidence_digest(fields):
+    """Digest the pinned chain observer signs (gap 7 seam)."""
+    return _digest("SATD-GUARD-SETTLEMENT-EVIDENCE-v1", fields)
+
+
+def burn_evidence_digest(fields):
+    """Digest the pinned burn observer signs (gap 7 seam)."""
+    return _digest("SATD-GUARD-BURN-EVIDENCE-v1", fields)
+
+
+# --------------------------------------------------------- Rust mirrors
+def derive_terms(user_pubkey, hp_pubkey, p0_cents, mint_cents, created_at):
+    """Rust ``VaultTerms::new`` derivations, or refusal."""
+    _require(p0_cents > 0 and mint_cents > 0, "bad_terms",
+             "price and notional must be positive")
+    _require(user_pubkey[1:] != hp_pubkey[1:], "bad_terms",
+             "user and HP keys share an x-coordinate; one secret "
+             "controls both parties")
+    collateral = mint_cents * SATS_PER_BTC // p0_cents
+    _require(collateral >= MIN_COLLATERAL_V2_SATS, "bad_terms",
+             f"collateral {collateral} below the v2 minimum "
+             f"{MIN_COLLATERAL_V2_SATS}: the 8.0x user share would be dust")
+    _require(collateral <= 21_000_000 * SATS_PER_BTC // 2, "bad_terms",
+             "collateral exceeds half the money supply")
+    h = hashlib.sha256()
+    h.update(user_pubkey)
+    h.update(hp_pubkey)
+    for value in (p0_cents, mint_cents, created_at):
+        h.update(value.to_bytes(8, "big"))
+    return {
+        "vault_id": h.hexdigest(),
+        "user_pubkey": user_pubkey.hex(),
+        "hp_pubkey": hp_pubkey.hex(),
+        "p0_cents": p0_cents,
+        "mint_cents": mint_cents,
+        "collateral_sats": collateral,
+        "created_at": created_at,
+        "maturity": created_at + MATURITY_SECONDS,
+    }
+
+
+def settle_sats(terms, price_cents):
+    """Rust ``cet::settle_sats``: floor, capped, HP by subtraction."""
+    total = 2 * terms["collateral_sats"]
+    user = min(total, terms["mint_cents"] * SATS_PER_BTC // price_cents)
+    return user, total - user
+
+
+def split_outputs(terms, user_sats, hp_sats, fee_sats):
+    """Rust ``guarded::split_outputs`` with anchor, or refusal.
+
+    Cost (fee + anchor) comes from the HP leg first, a dust HP leg
+    folds into the effective fee, and conservation is strict:
+    escrow + HP + anchor + effective fee == 2C.
+    """
+    total = 2 * terms["collateral_sats"]
+    cost = fee_sats + ANCHOR_SATS
+    hp_after = hp_sats - min(cost, hp_sats)
+    from_user = max(0, cost - hp_sats)
+    if hp_after <= P2TR_DUST_SATS:
+        hp_after = 0
+    _require(from_user < user_sats
+             and user_sats - from_user > P2TR_DUST_SATS,
+             "unrelayable_split",
+             "fee+anchor leaves the escrow leg at or below dust")
+    escrow = user_sats - from_user
+    return {"escrow_sats": escrow, "hp_sats": hp_after,
+            "anchor_sats": ANCHOR_SATS,
+            "effective_fee_sats": total - escrow - hp_after - ANCHOR_SATS}
+
+
+def refund_schedule(maturity, updates=REFUND_UPDATES):
+    """Rust ``guarded::refund_schedule``: initial last, newest first."""
+    day = 86_400
+    return [maturity + 7 * day + (updates - i) * day
+            for i in range(updates + 1)]
+
+
+def _grid_price_cents(p0_cents, bps):
+    return (p0_cents * bps + 5_000) // 10_000
+
+
+def bundle_digest(vault_id, entries):
+    """Order-independent digest of the whole bundle, bound to a vault."""
+    h = hashlib.sha256(b"SATD-GUARD-BUNDLE-v1\x00" + bytes.fromhex(vault_id))
+    for entry in sorted(entries,
+                        key=lambda e: (tuple(e.subset), e.outcome_index)):
+        h.update(bytes(entry.subset))
+        h.update(entry.outcome_index.to_bytes(4, "big"))
+        h.update(bytes(entry.adaptor_point))
+        h.update(bytes(entry.guard_ids))
+        for signature in entry.guard_signatures:
+            h.update(bytes(signature))
+    return h.hexdigest()
+
+
+# ------------------------------------------------------------ state file
+class _State:
+    """One guard's durable memory; the evidence-burn discipline."""
+
+    _FORMAT = "satd-guard-state"
+
+    def __init__(self, path, guard_id):
+        self._path = Path(path)
+        self._guard_id = guard_id
+        if self._path.is_symlink():
+            raise GuardError("symlink at guard state path")
+        self._path.parent.mkdir(parents=True, exist_ok=True)
+        if not self._path.exists():
+            with self._locked():
+                if not self._path.exists():
+                    self._write(0, {"vaults": {}, "decisions": {},
+                                    "refusals": []})
+        with self._locked():
+            self._load()
+
+    def _locked(self):
+        lock_path = self._path.with_name(self._path.name + ".lock")
+        if lock_path.is_symlink():
+            raise GuardError("symlink at guard state lock path")
+        fd = os.open(lock_path, os.O_RDWR | os.O_CREAT, 0o600)
+
+        class _Lock:
+            def __enter__(_self):
+                fcntl.flock(fd, fcntl.LOCK_EX)
+                return _self
+
+            def __exit__(_self, *exc):
+                fcntl.flock(fd, fcntl.LOCK_UN)
+                os.close(fd)
+                return False
+        return _Lock()
+
+    def _write(self, generation, payload):
+        body = {"format": self._FORMAT, "version": 1,
+                "guard_id": self._guard_id, "generation": generation,
+                "payload": payload}
+        blob = _canonical({**body, "sha256":
+                           hashlib.sha256(_canonical(body)).hexdigest()})
+        tmp = self._path.with_name(f".{self._path.name}.tmp.{os.getpid()}")
+        fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+        try:
+            os.write(fd, blob)
+            os.fsync(fd)
+        finally:
+            os.close(fd)
+        os.replace(tmp, self._path)
+        dir_fd = os.open(self._path.parent, os.O_RDONLY)
+        try:
+            os.fsync(dir_fd)
+        finally:
+            os.close(dir_fd)
+
+    def _load(self):
+        try:
+            record = json.loads(self._path.read_bytes())
+        except (OSError, ValueError) as exc:
+            raise GuardError(f"unreadable guard state: {exc}") from exc
+        if not isinstance(record, dict) or set(record) != {
+                "format", "version", "guard_id", "generation",
+                "payload", "sha256"} \
+                or record["format"] != self._FORMAT \
+                or record["version"] != 1 \
+                or record["guard_id"] != self._guard_id \
+                or set(record["payload"]) != {"vaults", "decisions",
+                                              "refusals"}:
+            raise GuardError("malformed guard state envelope")
+        body = {k: v for k, v in record.items() if k != "sha256"}
+        if hashlib.sha256(_canonical(body)).hexdigest() != record["sha256"]:
+            raise GuardError(
+                "guard state checksum mismatch; refusing to sign from "
+                "edited memory (a rolled-back valid file is the named "
+                "limit an external monotonic witness would close)")
+        return record["generation"], record["payload"]
+
+    def transact(self, work):
+        """Load under lock, let ``work`` decide, persist, return result."""
+        with self._locked():
+            generation, payload = self._load()
+            result, dirty = work(payload)
+            if dirty:
+                self._write(generation + 1, payload)
+            return result
+
+    def snapshot(self):
+        with self._locked():
+            generation, payload = self._load()
+        return {"generation": generation, **payload}
+
+
+# ----------------------------------------------------------------- guard
+class GuardNode:
+    """One guard: own key, pinned set, durable memory, no trust.
+
+    ``now`` and ``breaker_active`` are the guard's own clock and
+    observation, parameters of the node and never fields of a
+    request -- a requester who could state the time or the breaker
+    could state away the policy.  Deriving the breaker from the
+    hour-over-hour TWAP itself is keeper work this emulation does
+    not run; the input is labelled, not hidden.
+    """
+
+    def __init__(self, guard_id, secret, state_path, *, guard_xonly,
+                 tier_pubkeys, chain_observer_xonly,
+                 burn_observer_xonly):
+        if guard_id not in range(1, GUARD_COUNT + 1):
+            raise GuardError("guard_id must be 1..7")
+        self.guard_id = guard_id
+        self._secret = bytes(secret)
+        self._guards = tuple(bytes(k) for k in guard_xonly)
+        if len(self._guards) != GUARD_COUNT \
+                or bip340.pubkey_from_secret(self._secret) \
+                != self._guards[guard_id - 1]:
+            raise GuardError(
+                "the guard's secret is not the pinned key for its id")
+        taproot_scripts.guard_fragment(self._guards)   # seven real keys
+        self._tiers = dict(tier_pubkeys)
+        attestation_v3.tier_oracle_set_id_v3(self._tiers)
+        self._chain_observer = bytes(chain_observer_xonly)
+        self._burn_observer = bytes(burn_observer_xonly)
+        for what, key in (("chain observer", self._chain_observer),
+                          ("burn observer", self._burn_observer)):
+            if len(key) != 32 or bip340._lift_x(
+                    int.from_bytes(key, "big")) is None:
+                raise GuardError(f"{what} key is not a curve point")
+        h = hashlib.sha256(b"SATD-GUARD-POLICY-SET-v1\x00")
+        for key in self._guards:
+            h.update(key)
+        for tier in attestation_v3.TIER_ORDER_V3:
+            h.update(self._tiers[tier])
+        h.update(self._chain_observer)
+        h.update(self._burn_observer)
+        self.policy_set_id = h.hexdigest()
+        self._state = _State(state_path, guard_id)
+
+    @property
+    def pubkey(self):
+        return self._guards[self.guard_id - 1]
+
+    def snapshot(self):
+        return self._state.snapshot()
+
+    # -- decision plumbing ---------------------------------------------
+    def _run(self, act, now, work):
+        """Verify, burn the decision durably, only then return a signature."""
+        def transact(payload):
+            try:
+                body, apply = work(payload)
+            except _Refuse as refusal:
+                payload["refusals"].append(
+                    {"act": act, "at": now, "reason": refusal.reason,
+                     "detail": refusal.detail})
+                return ({"signed": False, "guard_id": self.guard_id,
+                         "act": act, "reason": refusal.reason,
+                         "detail": refusal.detail}, True)
+            statement = {"act": act, "policy_set_id": self.policy_set_id,
+                         "body": body}
+            digest = statement_digest(statement).hex()
+            if digest in payload["decisions"]:
+                payload["refusals"].append(
+                    {"act": act, "at": now, "reason": "replay_refused",
+                     "detail": digest})
+                return ({"signed": False, "guard_id": self.guard_id,
+                         "act": act, "reason": "replay_refused",
+                         "detail": "this exact statement was already "
+                                   "signed; signatures are not re-issued"},
+                        True)
+            apply(payload)
+            signature = bip340.schnorr_sign(
+                self._secret, bytes.fromhex(digest))
+            payload["decisions"][digest] = {"act": act, "at": now}
+            return ({"signed": True, "guard_id": self.guard_id,
+                     "act": act, "statement": statement,
+                     "signature": signature.hex()}, True)
+        return self._state.transact(transact)
+
+    def _vault(self, payload, vault_id):
+        record = payload["vaults"].get(vault_id)
+        _require(record is not None, "unknown_vault",
+                 "this guard never approved that vault's setup; it "
+                 "signs nothing from terms a request carries in")
+        return record
+
+    def _check_fee(self, fee, total, cap_bps, what):
+        _require(1 <= fee <= total * cap_bps // 10_000, "fee_out_of_policy",
+                 f"{what} fee {fee} sats outside 1.."
+                 f"{total * cap_bps // 10_000} ({cap_bps} bps of the "
+                 "vault); an uncapped fee is a theft channel to a "
+                 "colluding miner")
+
+    def _attested_price(self, attestation, vault_id, types, now, breaker):
+        _require(isinstance(attestation, dict)
+                 and attestation.get("attestation_type") in types,
+                 "attestation_refused",
+                 f"attestation type must be one of {sorted(types)}")
+        verdict = attestation_v3.verify_attestation_v3(
+            attestation, tier_pubkeys=self._tiers,
+            breaker_active=breaker, now=now, expected_vault_id=vault_id)
+        _require(verdict.accepted, "attestation_refused",
+                 f"{verdict.reason}: {verdict.detail}")
+        return attestation["price_usd_cents"]
+
+    # -- setup ----------------------------------------------------------
+    def _verify_setup(self, request, now, breaker):
+        """The whole terms check, shared by setup and the roll successor."""
+        _exact_keys(request, {"terms", "scripts", "cet_fee_sats",
+                              "refund_updates",
+                              "escrow_fallback_locktime",
+                              "entry_attestation"}, "setup request")
+        claimed = request["terms"]
+        _exact_keys(claimed, {"vault_id", "user_pubkey", "hp_pubkey",
+                              "p0_cents", "mint_cents",
+                              "collateral_sats", "created_at",
+                              "maturity"}, "terms")
+        for field in ("p0_cents", "mint_cents", "collateral_sats",
+                      "created_at", "maturity"):
+            _int(claimed, field)
+        user = _hex(claimed, "user_pubkey", 33)
+        hp = _hex(claimed, "hp_pubkey", 33)
+        terms = derive_terms(
+            user, hp, _int(claimed, "p0_cents"), _int(claimed, "mint_cents"),
+            _int(claimed, "created_at", low=0))
+        _require(claimed == terms, "terms_do_not_rederive",
+                 "claimed vault id, collateral or maturity is not what "
+                 "the primitive fields derive")
+        _require(terms["created_at"] <= now + 600, "vault_from_the_future")
+        _require(now < terms["maturity"], "setup_after_maturity",
+                 "a vault whose life is over cannot be set up")
+        verdict = attestation_v3.verify_entry_price(
+            request["entry_attestation"], tier_pubkeys=self._tiers,
+            vault_id=terms["vault_id"], p0_cents=terms["p0_cents"],
+            funding_at=terms["created_at"], breaker_active=breaker)
+        _require(verdict.accepted, "entry_price_refused",
+                 f"{verdict.reason}: {verdict.detail}")
+        _require(request["refund_updates"] == REFUND_UPDATES,
+                 "refund_schedule_out_of_policy",
+                 f"policy is exactly {REFUND_UPDATES} daily updates")
+        fallback = (terms["maturity"]
+                    + ESCROW_FALLBACK_AFTER_MATURITY_SECONDS)
+        _require(request["escrow_fallback_locktime"] == fallback,
+                 "fallback_out_of_policy",
+                 "the CLTV fallback is maturity + 180 days by policy, "
+                 "not a number the pair chooses")
+        fee = _int(request, "cet_fee_sats")
+        self._check_fee(fee, 2 * terms["collateral_sats"],
+                        PRESIGNED_FEE_CAP_BPS, "CET")
+        try:
+            scripts = {
+                "vault": taproot_scripts.vault_script(
+                    self._guards, user, hp).hex(),
+                "escrow": taproot_scripts.escrow_script(
+                    self._guards, user, fallback).hex(),
+                "hp": taproot_scripts.hp_payout_script(hp).hex(),
+            }
+        except taproot_scripts.ScriptError as exc:
+            _refuse("bad_terms", str(exc))
+        _require(request["scripts"] == scripts, "scripts_do_not_rederive",
+                 "a declared script is not the guarded script this "
+                 "set and these parties derive; the escrow is not an "
+                 "address the requester gets to name")
+        # Every CET the bundle will lock to, recomputed: 603 outcomes,
+        # tails included, each relayable and conserving exactly.
+        cet_hash = hashlib.sha256(b"SATD-GUARD-CET-SET-v1\x00")
+        for outcome in combined_coverage.outcomes():
+            price = _grid_price_cents(terms["p0_cents"], outcome.price_bps)
+            outputs = split_outputs(terms, *settle_sats(terms, price), fee)
+            cet_hash.update(_canonical(
+                [outcome.index, outcome.kind, price, outputs]))
+        schedule = refund_schedule(terms["maturity"])
+        initial = split_outputs(
+            terms, *settle_sats(terms, terms["p0_cents"]), fee)
+        record = {
+            "terms": terms, "scripts": scripts, "cet_fee_sats": fee,
+            "escrow_fallback_locktime": fallback,
+            "refund_schedule": schedule,
+            "cet_set_digest": cet_hash.hexdigest(),
+            "bundle_digest": None, "bundle_content_digest": None,
+            "bundle_guard_set": None,
+            "refunds": {"0": {"slot": 0, "price_cents": terms["p0_cents"],
+                              "locktime": schedule[0], "fee_sats": fee,
+                              "outputs": initial}},
+            "rolled_to": None, "escrow": None,
+        }
+        body = {"vault_id": terms["vault_id"], "terms": terms,
+                "scripts": scripts, "cet_fee_sats": fee,
+                "escrow_fallback_locktime": fallback,
+                "refund_schedule": schedule,
+                "cet_set_digest": record["cet_set_digest"],
+                "entry_attestation": request["entry_attestation"]}
+        return record, body
+
+    def setup_terms(self, request, *, now, breaker_active=False):
+        def work(payload):
+            record, body = self._verify_setup(request, now, breaker_active)
+            vault_id = record["terms"]["vault_id"]
+            _require(vault_id not in payload["vaults"],
+                     "vault_already_approved",
+                     "one vault id, one setup; a second set of scripts "
+                     "or fees under it is refused, not merged")
+            return body, lambda p: p["vaults"].__setitem__(vault_id, record)
+        return self._run("setup_terms", now, work)
+
+    def _verify_bundle(self, payload, vault_id, entries):
+        _require(isinstance(entries, (list, tuple))
+                 and all(isinstance(e, combined_coverage.BundleEntry)
+                         for e in entries),
+                 "malformed_request", "bundle entries must be BundleEntry "
+                 "objects (transport encoding is not implemented)")
+        try:
+            summary = combined_coverage.verify_bundle(entries)
+        except combined_coverage.CoverageBundleError as exc:
+            _refuse("bundle_refused", str(exc))
+        signatures = [bytes(s) for e in entries for s in e.guard_signatures]
+        _require(len(set(signatures)) == len(signatures),
+                 "bundle_refused",
+                 "a guard adaptor signature is reused across entries")
+        digest = bundle_digest(vault_id, entries)
+        # Reuse is judged on the unbound content: the bound digest of
+        # the same entries under another vault differs by construction.
+        content = bundle_digest("00" * 32, entries)
+        for other_id, other in payload["vaults"].items():
+            _require(other["bundle_content_digest"] != content
+                     or other_id == vault_id,
+                     "bundle_refused",
+                     "this bundle is already bound to another vault")
+        return digest, content, summary
+
+    def setup_bundle(self, request, *, now):
+        def work(payload):
+            _exact_keys(request, {"vault_id", "entries"}, "bundle request")
+            record = self._vault(payload, request["vault_id"])
+            _require(record["bundle_digest"] is None,
+                     "bundle_already_approved")
+            _require(now < record["terms"]["maturity"],
+                     "setup_after_maturity")
+            digest, content, summary = self._verify_bundle(
+                payload, request["vault_id"], request["entries"])
+            body = {"vault_id": request["vault_id"],
+                    "cet_set_digest": record["cet_set_digest"],
+                    "bundle_digest": digest,
+                    "entries": summary["entries"],
+                    "subsets": summary["subsets"],
+                    "outcomes": summary["outcomes"],
+                    "guard_set": list(summary["guard_set"]),
+                    "guard_signatures": summary["guard_signatures"],
+                    "cryptographic_adaptor_verification":
+                        "not done here: Rust verify_guard_adaptor wiring"}
+            def apply(p):
+                kept = p["vaults"][request["vault_id"]]
+                kept["bundle_digest"] = digest
+                kept["bundle_content_digest"] = content
+                kept["bundle_guard_set"] = list(summary["guard_set"])
+            return body, apply
+        return self._run("setup_bundle", now, work)
+
+    # -- refund update ----------------------------------------------------
+    def refund_update(self, request, *, now, breaker_active=False):
+        """One daily slot at an attested price, decrementing locktime.
+
+        No ``refund`` attestation type exists in v3; the live price
+        check is ``roll_check``, and that is what policy requires,
+        vault-bound and fresh.  The split is the exact attested-price
+        split of Rust ``refund_tx_v2`` -- with one policy correction:
+        the builder accepts any price, so at 16x a refund would pay
+        the escrow half the committed tail-high CET and the HP would
+        prefer the refund to the CET.  Guards sign only the price
+        clamped to the committed 0.5x-8.0x range.  Inside the range
+        the exact split may differ from the nearest grid CET by at
+        most the half-step quantization; the timelock ordering (CET
+        now, refund at maturity + 7 days at the earliest) is the
+        protection the design names, not a second clamp.
+        """
+        def work(payload):
+            _exact_keys(request, {"vault_id", "slot", "attestation",
+                                  "fee_sats", "outputs", "locktime"},
+                        "refund request")
+            record = self._vault(payload, request["vault_id"])
+            terms = record["terms"]
+            _require(record["bundle_digest"] is not None,
+                     "vault_not_funded_shape",
+                     "no whole bundle, no funded vault, no refund")
+            _require(record["rolled_to"] is None and record["escrow"] is None,
+                     "vault_already_spent")
+            slot = _int(request, "slot")
+            signed = sorted(int(s) for s in record["refunds"])
+            _require(slot == signed[-1] + 1 and slot <= REFUND_UPDATES,
+                     "refund_slot_out_of_order",
+                     f"slots are sequential; next is {signed[-1] + 1} "
+                     f"of {REFUND_UPDATES}")
+            due = terms["created_at"] + slot * 86_400
+            _require(now >= due, "refund_slot_not_due",
+                     "a future slot signed today at a favourable price "
+                     "is how the pair burns the crash update")
+            locktime = record["refund_schedule"][slot]
+            _require(now < locktime, "refund_slot_stale")
+            _require(request["locktime"] == locktime,
+                     "refund_locktime_mismatch",
+                     "the locktime is the schedule pinned at setup")
+            price = self._attested_price(
+                request["attestation"], terms["vault_id"],
+                {"roll_check"}, now, breaker_active)
+            clamped = min(max(price, _grid_price_cents(terms["p0_cents"],
+                                                       5_000)),
+                          _grid_price_cents(terms["p0_cents"], 80_000))
+            fee = _int(request, "fee_sats")
+            self._check_fee(fee, 2 * terms["collateral_sats"],
+                            LIVE_FEE_CAP_BPS, "refund")
+            outputs = split_outputs(terms, *settle_sats(terms, clamped), fee)
+            _require(request["outputs"] == outputs,
+                     "refund_split_mismatch",
+                     f"the attested split is {outputs}; one satoshi "
+                     "better for either party is a different refund")
+            body = {"vault_id": terms["vault_id"], "slot": slot,
+                    "attested_price_cents": price,
+                    "clamped_price_cents": clamped, "locktime": locktime,
+                    "fee_sats": fee, "outputs": outputs,
+                    "scripts": record["scripts"],
+                    "attestation": request["attestation"]}
+            def apply(p):
+                p["vaults"][terms["vault_id"]]["refunds"][str(slot)] = {
+                    "slot": slot, "price_cents": clamped,
+                    "locktime": locktime, "fee_sats": fee,
+                    "outputs": outputs}
+            return body, apply
+        return self._run("refund_update", now, work)
+
+    # -- cooperative roll -------------------------------------------------
+    def cooperative_roll(self, request, *, now, breaker_active=False):
+        """Old vault into a whole-verified successor, amounts exact.
+
+        Canonical amounts (the specification says "the attested split
+        rolled forward" and no more): same mint, ``P0`` of the
+        successor equal to the attested price, ``C2`` its collateral.
+        The user leg of the attested split is exactly ``C2`` inside
+        the committed range, so the HP leg covers its new side plus
+        change when the price rose, and tops up the shortfall when it
+        fell; the miner fee comes from the HP excess or the top-up,
+        never from the successor's collateral and never as a SATD
+        fee (rolls are free in the engine).  A dust change output is
+        refused -- adjust the fee, do not fold holder money silently.
+        The successor's entry attestation is checked with the breaker
+        off only because the roll price attestation already passed
+        breaker policy at the same price: an ``entry`` check under a
+        breaker would refuse every roll in one, and the breaker
+        pauses minting, never exits.
+        """
+        def work(payload):
+            _exact_keys(request, {"old_vault_id", "price_attestation",
+                                  "new_setup", "new_bundle_entries",
+                                  "new_vault_sats", "hp_change_sats",
+                                  "hp_change_script", "topup_sats",
+                                  "fee_sats"}, "roll request")
+            record = self._vault(payload, request["old_vault_id"])
+            terms = record["terms"]
+            _require(record["bundle_digest"] is not None,
+                     "vault_not_funded_shape")
+            _require(record["rolled_to"] is None and record["escrow"] is None,
+                     "vault_already_spent")
+            _require(now < terms["maturity"] + 7 * 86_400,
+                     "roll_in_refund_era",
+                     "the earliest refund is live; a roll now races it")
+            price = self._attested_price(
+                request["price_attestation"], terms["vault_id"],
+                {"roll_check", "maturity"}, now, breaker_active)
+            _require(now >= terms["maturity"]
+                     or auto_roll.roll_trigger_fires(terms["p0_cents"],
+                                                     price),
+                     "roll_not_due",
+                     "neither maturity nor the +-30% trigger; repeated "
+                     "undue rolls would defer maturity forever")
+            _require(terms["p0_cents"] * 5_000 <= price * 10_000
+                     <= terms["p0_cents"] * 80_000,
+                     "roll_outside_committed_range",
+                     "below 0.5x the vault is short and settles, above "
+                     "8.0x the clamp CET pays the escrow more than a "
+                     "roll at the exact price would lock")
+            new_record, new_body = self._verify_setup(
+                request["new_setup"], now, False)
+            new = new_record["terms"]
+            _require(new["vault_id"] not in payload["vaults"],
+                     "vault_already_approved")
+            _require(new["mint_cents"] == terms["mint_cents"],
+                     "roll_changes_mint",
+                     "a roll touches no SATD: same mint, to the cent")
+            _require(new["p0_cents"] == price, "roll_entry_not_attested",
+                     "the successor's P0 is the attested price exactly")
+            fee = _int(request, "fee_sats")
+            self._check_fee(fee, 2 * terms["collateral_sats"],
+                            LIVE_FEE_CAP_BPS, "roll")
+            _user, hp_leg = settle_sats(terms, price)
+            c2 = new["collateral_sats"]
+            excess = hp_leg - c2
+            if excess >= fee:
+                topup, change = 0, excess - fee
+            else:
+                topup, change = fee - excess, 0
+            _require(change == 0 or change > P2TR_DUST_SATS,
+                     "dust_change", "adjust the fee; dust change is "
+                     "not folded anywhere silently")
+            expected = {"new_vault_sats": 2 * c2, "hp_change_sats": change,
+                        "hp_change_script": record["scripts"]["hp"],
+                        "topup_sats": topup, "fee_sats": fee}
+            claimed = {k: request[k] for k in expected}
+            _require(claimed == expected, "roll_amounts_mismatch",
+                     f"the attested split rolled forward is {expected}; "
+                     "any other change, top-up or destination diverts "
+                     "collateral")
+            # The expensive whole-bundle check runs last: a roll that
+            # diverts a satoshi is refused without burning the guard
+            # on 12,663 entries first.
+            digest, content, summary = self._verify_bundle(
+                payload, new["vault_id"], request["new_bundle_entries"])
+            body = {"old_vault_id": terms["vault_id"],
+                    "attested_price_cents": price,
+                    "new_vault_id": new["vault_id"],
+                    "new_setup": new_body, "new_bundle_digest": digest,
+                    "new_bundle_guard_set": list(summary["guard_set"]),
+                    "amounts": expected,
+                    "old_scripts": record["scripts"],
+                    "price_attestation": request["price_attestation"]}
+            def apply(p):
+                new_record["bundle_digest"] = digest
+                new_record["bundle_content_digest"] = content
+                new_record["bundle_guard_set"] = list(summary["guard_set"])
+                p["vaults"][new["vault_id"]] = new_record
+                p["vaults"][terms["vault_id"]]["rolled_to"] = new["vault_id"]
+            return body, apply
+        return self._run("cooperative_roll", now, work)
+
+    # -- escrow -------------------------------------------------------------
+    def observe_settlement(self, evidence, *, now):
+        """Intake, not a signing act: the escrow is funded, exactly.
+
+        The observer signature is the gap 7 seam; the amount is not
+        taken from it.  A CET settlement must pay the escrow the
+        re-derived split of the named outcome, a refund settlement
+        the split this guard signed for that slot -- an observation
+        of any other amount is refused, however well signed.
+        """
+        def transact(payload):
+            try:
+                _exact_keys(evidence, {"vault_id", "source", "escrow_sats",
+                                       "obligation_cents", "txid",
+                                       "confirmations", "signature"},
+                            "settlement evidence")
+                fields = {k: v for k, v in evidence.items()
+                          if k != "signature"}
+                _require(bip340.schnorr_verify(
+                    self._chain_observer,
+                    settlement_evidence_digest(fields),
+                    _hex(evidence, "signature", 64)),
+                    "evidence_not_from_pinned_observer")
+                record = self._vault(payload, evidence["vault_id"])
+                terms = record["terms"]
+                _require(record["bundle_digest"] is not None,
+                         "vault_not_funded_shape")
+                _require(record["rolled_to"] is None, "vault_already_spent",
+                         "a rolled vault has no escrow to fund")
+                _require(record["escrow"] is None, "settlement_already_observed")
+                _hex(evidence, "txid", 32)
+                _require(_int(evidence, "confirmations")
+                         >= MIN_SETTLEMENT_CONFIRMATIONS,
+                         "settlement_unconfirmed")
+                obligation = _int(evidence, "obligation_cents")
+                _require(0 < obligation <= terms["mint_cents"],
+                         "obligation_out_of_range",
+                         "remaining obligation is positive and never "
+                         "above the mint")
+                source = evidence["source"]
+                _require(isinstance(source, dict)
+                         and source.get("kind") in ("cet", "refund"),
+                         "malformed_request", "source kind cet or refund")
+                if source["kind"] == "cet":
+                    _exact_keys(source, {"kind", "outcome_index"}, "source")
+                    index = _int(source, "outcome_index", low=0, high=602)
+                    outcome = combined_coverage.outcomes()[index]
+                    price = _grid_price_cents(terms["p0_cents"],
+                                              outcome.price_bps)
+                    expected = split_outputs(
+                        terms, *settle_sats(terms, price),
+                        record["cet_fee_sats"])["escrow_sats"]
+                else:
+                    _exact_keys(source, {"kind", "slot"}, "source")
+                    slot = str(_int(source, "slot"))
+                    _require(slot in record["refunds"],
+                             "refund_never_signed",
+                             "this guard signed no such refund slot")
+                    _require(now >= record["refunds"][slot]["locktime"],
+                             "refund_before_locktime")
+                    expected = record["refunds"][slot]["outputs"]["escrow_sats"]
+                _require(evidence["escrow_sats"] == expected,
+                         "escrow_amount_mismatch",
+                         f"the committed split pays the escrow {expected} "
+                         "sats; an observation of another amount is "
+                         "another transaction")
+                record["escrow"] = {
+                    "source": source, "txid": evidence["txid"],
+                    "total_sats": expected, "current_sats": expected,
+                    "obligation_cents": obligation,
+                    "remaining_cents": obligation, "burned_ids": []}
+                return ({"accepted": True, "guard_id": self.guard_id,
+                         "vault_id": terms["vault_id"],
+                         "escrow_sats": expected,
+                         "obligation_cents": obligation}, True)
+            except _Refuse as refusal:
+                payload["refusals"].append(
+                    {"act": "observe_settlement", "at": now,
+                     "reason": refusal.reason, "detail": refusal.detail})
+                return ({"accepted": False, "guard_id": self.guard_id,
+                         "reason": refusal.reason,
+                         "detail": refusal.detail}, True)
+        return self._state.transact(transact)
+
+    def escrow_distribution(self, request, *, now):
+        """Pay burns pro-rata in satoshis, each burn exactly once.
+
+        Sats-native by decision: the engine books a cents pool with a
+        socialized loss, the escrow holds satoshis, and no document
+        fixes the conversion.  Here the rate is fixed at settlement
+        (escrow satoshis per cent of obligation), a burn's claim is
+        its gross minus the engine's 10 bps redeem fee, and the
+        payout is the floor of claim times that rate -- so a short
+        escrow haircuts every holder alike, redeeming first buys
+        nothing beyond a satoshi of rounding, and the fee share plus
+        rounding stays in the escrow as a named residual this act
+        never distributes.  The miner fee is an external keeper
+        input, not escrow money: early redeemers cannot spend later
+        holders' collateral on fees.  Unifying this with the engine
+        cents pool is bridge wiring (gap 7), named in the README.
+        """
+        def work(payload):
+            _exact_keys(request, {"vault_id", "burns", "outputs",
+                                  "change_sats", "fee_sats",
+                                  "fee_input_sats"}, "distribution request")
+            record = self._vault(payload, request["vault_id"])
+            terms, escrow = record["terms"], record["escrow"]
+            _require(escrow is not None, "escrow_not_funded",
+                     "no observed settlement, no distribution")
+            _require(now < record["escrow_fallback_locktime"]
+                     - DISTRIBUTION_MARGIN_SECONDS,
+                     "inside_fallback_margin",
+                     "distributions stop 7 days before the CLTV "
+                     "fallback to the original user; the two spends "
+                     "never race")
+            burns = request["burns"]
+            _require(isinstance(burns, list)
+                     and 1 <= len(burns) <= MAX_BURNS_PER_BATCH,
+                     "malformed_request", "1..64 burns per batch")
+            outputs, gross_total, burn_ids = [], 0, []
+            for burn in burns:
+                _exact_keys(burn, {"burn_id", "holder_script",
+                                   "gross_cents", "signature"}, "burn")
+                _hex(burn, "burn_id", 32)
+                script = _hex(burn, "holder_script")
+                _require(1 <= len(script) <= 64
+                         and burn["holder_script"]
+                         not in (record["scripts"]["escrow"],
+                                 record["scripts"]["vault"]),
+                         "bad_holder_script")
+                gross = _int(burn, "gross_cents", low=1)
+                fields = {"vault_id": terms["vault_id"],
+                          "burn_id": burn["burn_id"],
+                          "holder_script": burn["holder_script"],
+                          "gross_cents": gross}
+                _require(bip340.schnorr_verify(
+                    self._burn_observer, burn_evidence_digest(fields),
+                    _hex(burn, "signature", 64)),
+                    "burn_evidence_not_from_pinned_observer",
+                    "a burn nobody pinned attested pays nobody")
+                _require(burn["burn_id"] not in escrow["burned_ids"]
+                         and burn["burn_id"] not in burn_ids,
+                         "burn_evidence_reused",
+                         "single-use durably: a restart, a second batch "
+                         "or a duplicate in this one re-pays nothing")
+                claim = gross - gross * REDEEM_FEE_BPS // 10_000
+                payout = (claim * escrow["total_sats"]
+                          // escrow["obligation_cents"])
+                _require(payout > P2TR_DUST_SATS, "dust_payout",
+                         "accumulate the claim; dust does not relay")
+                outputs.append({"burn_id": burn["burn_id"],
+                                "script": burn["holder_script"],
+                                "sats": payout})
+                burn_ids.append(burn["burn_id"])
+                gross_total += gross
+            _require(gross_total <= escrow["remaining_cents"],
+                     "burns_exceed_obligation")
+            outputs.sort(key=lambda o: o["burn_id"])
+            _require(request["outputs"] == outputs,
+                     "distribution_outputs_mismatch",
+                     f"pro-rata at the settlement rate is {outputs}")
+            change = escrow["current_sats"] - sum(o["sats"] for o in outputs)
+            _require(request["change_sats"] == change and change >= 0,
+                     "distribution_change_mismatch",
+                     "change returns to the escrow to the satoshi")
+            _require(change == 0 or change > P2TR_DUST_SATS, "dust_change")
+            fee = _int(request, "fee_sats", low=1)
+            _require(request["fee_input_sats"] == fee,
+                     "fee_not_external",
+                     "the miner fee is a keeper input equal to the fee, "
+                     "never escrow collateral")
+            body = {"vault_id": terms["vault_id"], "outputs": outputs,
+                    "change_sats": change,
+                    "change_script": record["scripts"]["escrow"],
+                    "fee_sats": fee, "gross_cents": gross_total,
+                    "escrow_total_sats": escrow["total_sats"],
+                    "obligation_cents": escrow["obligation_cents"]}
+            def apply(p):
+                kept = p["vaults"][terms["vault_id"]]["escrow"]
+                kept["current_sats"] = change
+                kept["remaining_cents"] -= gross_total
+                kept["burned_ids"] = sorted(kept["burned_ids"] + burn_ids)
+            return body, apply
+        return self._run("escrow_distribution", now, work)
