@@ -13,8 +13,11 @@ real funds.**
 
 Reproduce everything: `python3 prototype/backtest/historical_backtest.py`,
 `python3 prototype/backtest/intrabar_backtest.py`,
-`python3 prototype/backtest/twap_backtest.py` and
-`python3 prototype/backtest/crash_months_backtest.py` (no network; they
+`python3 prototype/backtest/twap_backtest.py`,
+`python3 prototype/backtest/crash_months_backtest.py`,
+`python3 prototype/backtest/stress_boundaries_backtest.py` and
+`python3 prototype/backtest/stress_false_positives_backtest.py`
+(no network; they
 read the committed snapshots) and
 `python3 -m unittest discover -s prototype/backtest/tests`, which pins
 the series hash and every headline number, so a changed series, engine,
@@ -483,6 +486,147 @@ defence that covers crashes like these. Five past months prove no
 future one.
 
 
+## Calm false positives and the manipulation price: what the locked data can and cannot say
+
+The boundaries round owed two things before a council moves the
+line: a calm-month false-positive rate and a manipulation price
+(`stress_false_positives_backtest.py`). The first cannot be
+measured as named, and this section does not pretend otherwise:
+**no calm month's minutes are committed**, and none were fetched.
+What exists is measured instead, in two pieces that must not be
+quoted as the missing rate: exact minute measurement on calm
+*days* inside the five crash months, and exact impossibility
+bounds over the calm *months* of the pinned 4h series. Definitions
+were fixed in the module docstring before measuring. Calm is a
+volatility rank (RMS adjacent log return), never a range cap -- a
+day whose range is under 5% cannot contain a 5% endpoint hour by
+arithmetic, so a range cap would measure a tautology. A false
+positive is a fired attested hour whose hour-TWAP lag was at most
+1%, the oracle's own discard tolerance and the boundaries round's
+small-lag line; lag over 2% is material, between is grey, reported
+as grey. And the tautology on the other side is stated: a
+lag-over-2% line has zero false positives by construction, so its
+costs are read in the other columns -- useless firings, weak
+firings (under half a point of lag bought), refused quarters,
+firing frequency, and manipulation.
+
+**On calm days, nothing the council is weighing fires at all.**
+151 UTC days of the minute months had at least 90% of their
+adjacent minute returns (the two excluded days are crash days,
+2020-03-13 with 677 of 1,440 returns and 2022-05-12 with 1,075,
+holding 20 attested hours; excluding them only tames the top
+quartile). The calmest quartile -- 37 days, 885 attested hours,
+RMS minute log return 0.00025..0.00071 against 0.00165..0.00461
+in the wildest, and 22 of its 37 days from November 2022, a
+concentration that rides on every number -- fired **zero** hours
+at the published 20% endpoint line, at 10/7.5/5/3% endpoint, at
+lag over 2%, and at the combined line. No hour there even carried
+material lag (876 of 885 at most 1%). Only lag over 1% spoke: 9
+firings (1.02%), all grey, 1 weak. The gradient is the evidence
+that the ranking means something: material-lag hours by quartile
+are 0, 0, 7, 44 (2 more in the excluded days), and lag over 2%
+fires 0.00%, 0.00%, 0.77%, 4.93%. These hours are dependent and
+selected from crash months, so no independence-based confidence
+interval is attached; a calm month could still contain a violent
+hour these days do not.
+
+**Over all 3,622 crash-month hours, false positives are not the
+candidates' problem; missing and frequency are.** Endpoint 5%:
+14 firings, 1 false positive (0.03% of the 3,346 no-material
+hours), 40 of 53 material hours missed. Endpoint 3%: 82 firings,
+13 false positives (0.39%), 31 grey, 4 useless, 10 weak, still 15
+missed. Lag over 2%: 53 firings (1.46%), 0 false positives by
+construction, 1 useless, 2 weak, none missed by the same
+construction. Lag over 1%: 276 firings (7.62%), 223 of them grey,
+36 weak -- it buys the grey zone at five times the shortened
+hours. No candidate newly refused a quarter, with the snapshot
+artifact already named above (at most 61 minute samples against
+a gate of 60).
+
+**The calm months themselves, as bounds and only as bounds.**
+83 complete calendar months of the 4h OHLC twin (December 2026
+partial, excluded by name), calmest quartile 20 months, 3,690
+bars, 14,760 clock hours, none unmeasured. A clock hour nests in
+a 4h bar, so OHLC alone proves how many hours *could* have fired
+on source A's path: **published 20% -- 0; endpoint 5% -- at most
+28 (0.19%); endpoint 3% -- at most 241 (1.63%); lag over 2% -- at
+most 1,089 (7.38%); lag over 1% -- at most 5,092 (34.50%)**. The
+endpoint bounds are informative, the lag bounds are loose, and
+the crash months calibrate how loose: there the same arithmetic
+allows 465 endpoint-5% and 1,969 lag-2% hours where the minutes
+measured 14 and 53, because OHLC knows extremes and no duration.
+A bound quoted as a rate would be a fabrication; what is proved
+is that in twenty calm months the published line could not have
+fired on that venue at all, and a 5% endpoint line almost never.
+The design's median can in principle print outside source A's
+bar, so even the zero is a one-venue proxy.
+
+**Manipulation, priced in shape because the locked data has no
+volume and no order book.** No dollar cost of moving a venue is
+measurable here and none is invented; the model (labelled in the
+module, honest sources equal, TWAPs held fixed with the end
+sample's own weight bounded at about 0.034% of price, prize per
+unit of notional actually settling that hour, before fees and CET
+quantization) prices venues, push, duration and prize. The
+discard rule is the cap: one bad source moves the minute median
+not at all, two bad sources have a drag supremum of **1.0101% up
+/ 0.9901% down** -- not the round 1.00% the spec's corner table
+states, a small correction recorded here and not edited there --
+whether three or four sources are present, and past the cap the
+minute refuses instead of moving. Three bad sources of four own
+the median outright; no line choice fixes that.
+
+Against that cap, on every real attested hour, painting only the
+end minute to flip which window attests: the **published 20%
+line is unflippable** (0 of 3,622 hours inducible or suppressible,
+median flip push 19.62%) -- and also never fired, which is the
+same fact read twice. **Endpoint 5%** can be induced in 22 hours
+and suppressed in 6, best feasible prize 3.203% of settling
+notional for a 0.525% push. **Lag over 2%** can be induced in 226
+and suppressed in 39 of its 53 natural firings, 114 of the
+feasible flips worth over 1% of settling notional; the best is a
+suppression, 0.509% up ending 2021-05-20 01:00 UTC, prize 3.319%
+($33,195 per $1M settling; break-even $301,252 settling per
+$10,000 of attack cost, a break-even and not a cost claim). On
+calm days the same attack mostly evaporates: endpoint 5% has no
+feasible flip, lag over 2% has 9 inducible hours of 885. The
+discriminating result is **lag over 1%: 3,345 of its 3,346 silent
+hours can be induced within the cap** (875 of 876 on calm days).
+A line set at the discard tolerance is attacker-choosable almost
+every hour; the prize is usually small (102 feasible flips over
+1%), but which window attests stops being the market's choice.
+One measured hour also fires the combined line at every possible
+end print, its silent intervals not overlapping -- unsuppressible,
+and a reminder that "or" lines have geometry single lines do not.
+
+Two duration prices complete the shape. Moving the attested TWAP
+itself by 0.5% needs the capped two-venue drag held 29.7 minutes
+of a 60-minute window or **7.425 minutes of a 15-minute one**:
+every firing is an hour whose price is four times cheaper to
+paint in duration, which is what firing frequency costs in
+security -- 53 such hours for lag over 2% in these months, 276
+for lag over 1%, 0 for the published line. And blindness can be
+cheaper than distortion: two venues pushed past the discard
+delete the minute rather than move it, and two consecutive
+deleted minutes break the density gate on a minute grid (executed
+against the oracle's own gates; a live sampler reading oftener
+changes that arithmetic, and the spec requires only once a
+minute).
+
+What this proves, narrowly: the false-positive fear is not
+supported for endpoint 5% or lag over 2% on calm days or in calm
+months' bounds, lag over 1% is disqualified by choosability
+rather than by false positives, and the real trade a council
+faces is lag coverage against flippable volatile hours and
+cheaper-to-paint shortened windows. It does not prove a
+calm-month minute rate (the minutes do not exist here), a dollar
+attack cost (no volume, book, spread, fees, reversion or
+arbitrage in the locked data), the four-source price, an honest
+spread's effect on the cap, or that any vault settles in the
+hours priced. No constant was changed; source redundancy first
+still stands, because no line at any height attests a refused
+hour.
+
 ## What item 8 still owes
 
 Closed: a real series in the repository with enforced provenance, the
@@ -510,9 +654,12 @@ windows (November 2026, July 2024) and partial December 2026, which
 a month-bounded replay truncates -- and the council decision on the 20%
 stress line, whose measurement is closed above (one rolling hour in
 217,978 crossed it and was refused; lag, not endpoint move, is the
-variable that prices the loss) but which still owes a calm month's
-minutes for a false-positive rate and a manipulation price before
-any constant moves
+variable that prices the loss) whose calm false positives and manipulation
+shape are measured above (calm days exact at minutes, calm months
+as 4h bounds, flips priced against the discard cap) but which
+still owes a calm month's minutes for the exact rate and any
+volume or order-book data for a dollar attack cost before any
+constant moves
 (the oracle bootstrap's open-time stamp for a candle close, named
 above, was fixed in the oracle on 2026-12-18 to this same close
 instant; no backtest number moved, because this replay already
