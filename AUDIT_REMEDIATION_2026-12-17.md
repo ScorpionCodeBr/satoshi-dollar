@@ -896,6 +896,140 @@ open decisions are unchanged: rollup/L2 and wrapped-BTC direction, and
 who decides a roster successor plus any recovery rule below five signing
 keys. Nothing deployed, no real funds, no mainnet.
 
+
+**Update 2026-12-18 (fifteenth parallel round).** (1) Theft wiring
+(`prototype/bridge/THEFT_WIRING_DECISION.md`): genesis declares the
+verified coverage regime, a shard is registered by the engine from the
+tribunal evidence itself, every mint and roll carries that evidence into
+the booking with the engine's re-derivation required to equal the
+bridge's, no attested top-up, withdrawal or bond number is an argument
+anywhere in the path, and the genesis fingerprint moved to v3 so a store
+whose ledger took synced numbers is refused, never upgraded by loading
+it; on top, three unsequenced doors, because a sequencer that could order
+a theft proof could censor it -- registration terms re-derived from the
+charge and signed by every shard judge, a proof checked against the
+canonical chain this node follows and live against the operator's pinned
+clock, then re-derived whole, seized and halted in the engine's one
+atomic step and persisted in the same step, and compensation and bounty
+claims carrying no amount, open under the terminal halt, all of it
+re-derived on restart through the audit replay. Measured before: a wired
+vault's 2,000,580-satoshi lock spent and buried six deep, no registration,
+proof or claim door at all, the ledger still attested so its own theft
+gate refused by name, every 400,000,000-satoshi bond untouched and
+issuance NORMAL; after, 800,000,000 units seized from the two signers on a
+proof presented past the liability end, 8,000,000 bounty, compensation
+capped at the signed 3,000,870, 788,999,130 to mutual reserve, claims paid
+once, replay a no-op (bridge 151 by loader). Two places where the obvious
+wiring was not honest, with numbers: the gate's single clock made the
+published birth boundary an empty intersection (operator at L1+7,200
+seconds, a fresh tribunal tip necessarily in [L1+3,600, L1+7,200], the gate
+requiring it at or before the L1 tip), so an optional bond-observed
+instant bounded to the same window is the minimal engine edit, defaulting
+to the old clock; and this emulation presigns nothing, so the authorized
+set is judge-signed rather than enumerated at birth, with a spend the
+books already booked legitimate -- a roll successor, a booked settlement
+-- refused as a theft whatever the set forgot. Residues named:
+registration not mandatory at birth, an unbooked legitimate spend outside
+the signed set indistinguishable from a theft, seizure prices dated
+caller attestations moving only the pool-versus-reserve split, no SPV
+relay, challenge window or collective slashing, six emulated confirmations
+are not the contract's 144 and 18 days, no custody of tribunal units,
+static beneficiaries, whole tribunal chains in the event log with store
+and replay unbounded in chain length (response cost measured under shared
+CPU: world mint 40.5 s before, 41.1 s after, load noise and not a parity
+proof; seizure 0.81 s), guard custody, censorship and the author's
+rollup/L2 decision unchanged. (2) Funding-side rolls
+(`prototype/funding/roll_tracking.py`, `LiveMinter.roll`): the frozen
+cooperative roll is the guard's own `roll_shares`/`roll_transaction`
+imported, never a second implementation -- the successor's `p0_cents` is
+the roll price, a short holder, a price past 8.0x, a changed notional or
+user, underfunding, dust change, an uncapped fee and repeated, dust or
+non-P2TR top-ups refused at construction -- tracked on the funding
+tracker's shared chain proof, exact bytes and successor, depth derived
+from verified headers, inside the six-hour window (an unconfirmed roll is
+the funder's free option against the successor price), successor neither
+spent nor leaving, a rival spend of the predecessor or a revoked top-up a
+conflict, terminal at depth, reorgs demoting and replayed tips refused;
+and only after live is re-derived at the roll instant, never a cached
+verdict, with the tip fresh and the predecessor read from the ledger and
+required to be the vault its signed birth commits to, is a v4 certificate
+signed over exactly the resolved successor, fee zero by construction
+(there is no fee argument), coverage and verified bonds as the ledger
+derives them beside the predecessor's standing charge, one outpoint one
+birth, a provoked refusal leaking no certificate in any traceback frame.
+Measured before: a genuinely confirmed six-confirmation maturity roll
+(22,228,615 sats into a 20,207,832-sat successor at 9,900,000) was refused
+outright by a declared ledger because no funding caller existed, the old
+vault `ACTIVE` against a lock the chain had already spent, while an
+undeclared ledger booked an `ACTIVE` successor for the whole 1,000,000
+cents on an invented lock string with no chain at all; after, that roll
+books with exposure 20,207,839 sats reaching the lock by 7, charge
+15,155,880 beside the predecessor's 16,671,468, verified bonds 45,454,545
+sats a judge re-derived from fresh tribunal evidence, twelve not-live or
+stale neighbours signing nothing, counted, a mint certificate replayed as
+a roll and a pinned-key 500 bps roll fee both dead (funding 131 by loader;
+response cost under shared CPU: plan plus bytes 0.49 ms, a 13-block chain
+observe 2.91 ms, observe plus 5,000 mempool transactions 2.01 s, linear
+with no evidence-size cap, named). Residues named: the attested price,
+whether the roll was due, the successor bundle and its CET bytes, entry
+attestations and guard signatures are the guard's check, not re-checked
+here -- this caller proves the frozen transaction confirmed and the
+successor stands, not that anyone was entitled to sign it; the bridge
+caller still does not pin a key or sign a birth certificate, a direct roll
+on an undeclared ledger still takes an opaque string, no user rotation
+(the engine has no such door), key custody this process, top-up prevouts
+claimed amounts a sighash and a validating node commit to, a late roll
+booking nothing and leaving the operator the alarm, labelled emulation
+with no regtest of this caller. (3) Watchdog for a live but stuck node
+(`prototype/frost/`): measured before, a supervised child that simply hung
+was still running four seconds later -- one spawn, no result, supervision
+not returned -- and only a manual SIGKILL let the restart policy act; now
+the child checkpoints progress atomically (per-spawn token, pid, advancing
+sequence, stage, no timestamp) only from the thread doing the work --
+gossip rounds, coordinator waits sliced by retry_wait with the result
+deadline unchanged, epoch and connection steps, never a timer thread, so a
+hung main thread cannot look alive and moving reader threads cannot beat
+for it -- the supervisor reads only its own monotonic clock, a previous
+life's file, wrong token or pid, replayed sequence or torn write are all no
+progress, and the derived stall deadline is the longest legitimate
+checkpoint gap in the pinned policy (one handshake at five io timeouts, a
+coordinator wait plus a frame each way, or a gossip interval plus one
+peer's send) plus 60 seconds of pure-Python crypto and shared-CPU slack,
+135 seconds at the default socket policy, so derived numbers never kill
+legitimate slow work at the stated price of detecting a hang in minutes, an
+explicit deadline being the operator's own claim; a stuck child gets
+SIGTERM, a grace, then SIGKILL and re-enters the existing restart policy
+whole -- full re-validation before any socket, the same finite cap, a hang
+loop declared, operator intent and declared endings never restarted, a
+child that declared then hangs on the way out killed after the grace with
+the declaration standing -- proved by a scripted child (hang, finite hang
+loop, slow-but-moving never killed, forged/replayed/torn checkpoints,
+SIGTERM ignored, declared-then-hung, corrupted store refusing the restart
+with its bytes untouched) and a real node frozen with SIGSTOP mid-gossip
+while holding the single-copy lock, killed by nobody but the watchdog,
+restarted, exactly one proposal across both lives (frost 560 by loader;
+200 atomic checkpoints with fsync in 82 ms). Honest residue: loopback on
+one machine, no next-session scheduler, the supervisor does not survive
+its own death, an explicit stall deadline below the legitimate gaps will
+kill slow honest work, a hang inside one checkpoint gap shorter than the
+deadline is the child's own deadlines' bound, a same-user local process
+reading the token from the child's environment can forge checkpoints
+(liveness on one operator's machine, not a security boundary), and the
+watchdog numbers are policy, not measurements. Verification at integration,
+stated rather than assumed: the new test files green on the integrated tree
+between merges (bridge theft wiring 3, funding roll 16 -- after the engine
+clock edit had already merged -- frost watchdog 11) and `check_docs` run;
+each front also ran its directly affected neighbours before merge; the full
+bridge, frost, engine and funding suites, cargo and regtest were not rerun
+on the integrated tree under shared-CPU load -- counts above are by loader.
+Denominator unchanged: **0 of 8 closed without qualification**, 8 partial
+with smaller named remainders; items 9-11 honest external limits, never a
+denominator. No new percentage is claimed; "100%" remains only the declared
+v1.0 scope (design plus prototypes), never a deployable stablecoin. The
+author's open decisions are unchanged: rollup/L2 and wrapped-BTC direction,
+and who decides a roster successor plus any recovery rule below five
+signing keys. Nothing deployed, no real funds, no mainnet.
+
 1. **Stability buffer and HP-leg escrow: transaction half built and
    regtest-proved (2026-12-17); wiring remains.** Rust
    `satd-vault/src/buffered.rs`: 2C + buffer in one joint UTXO, five
