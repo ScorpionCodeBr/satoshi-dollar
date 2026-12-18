@@ -13,7 +13,8 @@ from pathlib import Path
 HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE.parent))
 sys.path.insert(0, str(HERE.parent.parent / "coverage"))
-import combined_coverage as cc, funding_v2 as fv, verify_funding as vf
+import buffered_coverage as bc, combined_coverage as cc
+import funding_v2 as fv, verify_funding as vf
 
 def H(*parts):
     h = hashlib.sha256()
@@ -168,7 +169,11 @@ class BundleAttacks(unittest.TestCase):
 
 class BuilderAndIndependentVerifier(unittest.TestCase):
     def test_builder_refusals(self):
-        with self.assertRaisesRegex(fv.FundingError, "item 1"): make_terms(buffer_sats=1)
+        # A buffer without committed scripts/fee is refused; the wired
+        # form is the Buffered class below (the old blanket refusal is
+        # gone because the whole-bundle verifier now exists).
+        with self.assertRaisesRegex(fv.FundingError, "settlement"):
+            make_terms(buffer_sats=6_393)
         with self.assertRaises(fv.FundingError): make_terms(vault_id=H("edited"))
         with self.assertRaises(fv.FundingError): make_terms(mint_cents=100)  # dust grid
         with self.assertRaises(fv.FundingError): make_plan(extra_user=0)     # short
@@ -221,5 +226,102 @@ class MigrationAndConstants(unittest.TestCase):
         self.assertEqual((fv.ANCHOR_SATS, vf.ANCHOR_SATS, fv.MIN_COLLATERAL_V2_SATS,
                           vf.MIN_COLLATERAL_SATS), (240, 240, 2648, 2648))
         self.assertEqual(len(cc.grid_bps()), fv.DISTINCT_CETS)
+
+SCRIPTS = bc.SettlementScripts(P2TR("holder-escrow"), P2TR("hp-leg-escrow"),
+                               P2TR("hp-fee"), P2TR("fund"))
+def buffered_terms(**kw):
+    base = dict(buffer_sats=6_393, settlement_scripts=SCRIPTS, cet_fee_sats=1_000)
+    base.update(kw); return make_terms(**base)
+def buffered_envelope(plan, **kw):
+    # CET bytes from buffered_coverage: the FORM is locked to the Rust
+    # vectors in coverage/tests; what is tested here is the wiring --
+    # terms, amounts, order, and that tampering is refused.
+    t = plan.terms
+    cets = bc.expected_cets(bc.BufferedTerms(t.p0_cents, t.mint_cents,
+                                             t.buffer_sats),
+                            t.settlement_scripts, t.cet_fee_sats,
+                            plan.txid_hex, 0)
+    base = dict(cet_txs=tuple((c.outcome_index, c.raw) for c in cets),
+                cet_txids_hex=tuple(sorted({c.txid_hex for c in cets})))
+    base.update(kw); return envelope(plan, **base)
+
+class Buffered(unittest.TestCase):
+    def test_terms_gate(self):
+        with self.assertRaisesRegex(fv.FundingError, "pre-signed CET"):
+            buffered_terms(cet_fee_sats=0)
+        with self.assertRaisesRegex(fv.FundingError, "without a buffer"):
+            make_terms(settlement_scripts=SCRIPTS, cet_fee_sats=1_000)
+        with self.assertRaises(fv.FundingError):
+            buffered_terms(buffer_sats=2**63)          # past the supply
+        t = buffered_terms()
+        self.assertEqual(t.vault_sats, 22_228_615)     # Rust canonical total
+        # Scripts and CET fee are inside what both parties sign.
+        self.assertNotEqual(t.terms_hash, buffered_terms(cet_fee_sats=1_001).terms_hash)
+        other = bc.SettlementScripts(SCRIPTS.holder_escrow, SCRIPTS.hp_leg_escrow,
+                                     SCRIPTS.hp_fee, P2TR("other-fund"))
+        self.assertNotEqual(t.terms_hash,
+                            buffered_terms(settlement_scripts=other).terms_hash)
+        self.assertNotEqual(t.terms_hash, make_terms().terms_hash)
+    def test_whole_order_buffered(self):
+        plan = make_plan(terms=buffered_terms())
+        tx = vf.parse_tx(plan.raw)
+        self.assertEqual(tx["outputs"][0][0], 22_228_615)   # 2C + buffer, one UTXO
+        # Issuer pre-funds the buffer: user change alone shrinks by it.
+        self.assertEqual(tx["outputs"][1][0], 500_000 - 1_121 - 6_393)
+        self.assertEqual(tx["outputs"][2][0], 400_000 - 1_120)
+        s = session(plan)
+        env = buffered_envelope(plan)
+        summary = s.verify_bundle(env, sigs(plan))
+        self.assertEqual((summary["entries"], summary["cet_outcomes"],
+                          summary["distinct_cet_transactions"],
+                          summary["cet_transactions"], summary["vault_sats"]),
+                         (12_663, 603, 602, 602, 22_228_615))
+        self.assertEqual(summary["output_shapes"], {2: 1, 4: 1, 5: 601})
+        s.publish(lambda d, e: {"digest": d})
+        out = s.fund(lambda raw: plan.txid_hex)
+        self.assertEqual(out["vault_sats"], 22_228_615)
+        self.assertEqual(out["independent_check"]["buffer_sats"], 6_393)
+        # The published digest commits the CET bytes, not just txids.
+        tampered = list(env.cet_txs); raw = bytearray(tampered[9][1]); raw[-6] ^= 1
+        tampered[9] = (9, bytes(raw))
+        self.assertNotEqual(env.digest,
+                            replace(env, cet_txs=tuple(tampered)).digest)
+        # Independent verifier: a satoshi of declared buffer is a refusal.
+        d = plan.declaration()
+        with self.assertRaises(vf.FundingTxError):
+            vf.verify_funding_tx(plan.raw, {**d, "buffer_sats": 6_394})
+        with self.assertRaises(vf.FundingTxError):
+            vf.verify_funding_tx(plan.raw, {**d, "buffer_sats": 0})
+    def test_buffered_attacks_refused_before_funding(self):
+        plan = make_plan(terms=buffered_terms()); env = buffered_envelope(plan)
+        def refuse(e, pattern=None):
+            s = session(plan)
+            with self.assertRaisesRegex(fv.FundingError, pattern or "."):
+                s.verify_bundle(e, sigs(plan))
+            self.assertEqual(s.state, "frozen")
+        refuse(replace(env, cet_txs=()), "not txids alone")
+        raw = bytearray(env.cet_txs[300][1]); raw[4 + 1 + 41 + 1] ^= 1  # 1 sat
+        refuse(replace(env, cet_txs=env.cet_txs[:300] + ((300, bytes(raw)),)
+                       + env.cet_txs[301:]))
+        refuse(replace(env, cet_txs=env.cet_txs[1:]), "missing")  # no tail-low
+        # Verified transactions beside a different named set (601 garbage).
+        refuse(replace(env, cet_txids_hex=tuple(H("cet", k).hex()
+                                                for k in range(601))),
+               "not the 602")
+        # Unchecked contents must not ride the unbuffered label.
+        plain = make_plan(); s = session(plain)
+        with self.assertRaisesRegex(fv.FundingError, "unbuffered"):
+            s.verify_bundle(envelope(plain, cet_txs=env.cet_txs), sigs(plain))
+    def test_collapsed_form_is_refused_not_funded_smaller(self):
+        # A 100,000-sat pre-signed CET fee eats the 6,393-sat buffer:
+        # floor collapses into tail-low, 601 distinct.  Refused by name.
+        plan = make_plan(terms=buffered_terms(cet_fee_sats=100_000))
+        s = session(plan)
+        with self.assertRaisesRegex(fv.FundingError, "601 distinct"):
+            s.verify_bundle(buffered_envelope(plan), sigs(plan))
+        self.assertEqual(s.state, "frozen")
+    def test_user_inputs_must_cover_the_buffer(self):
+        with self.assertRaisesRegex(fv.FundingError, "buffer 6393"):
+            make_plan(terms=buffered_terms(), extra_user=1_121 + 6_392)
 
 if __name__ == "__main__": unittest.main()

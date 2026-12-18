@@ -20,9 +20,12 @@ funded" therefore means, exactly:
    locktime, sequences).  SegWit inputs only, so witnesses added at
    signing time cannot change the txid the CETs point at.
 2. Verify the whole bundle *bound to that txid, vout and terms hash*
-   -- all 21 subsets x 603 outcomes through the coverage module's own
-   ``verify_bundle`` (imported, not reimplemented), 601 distinct CET
-   txids, at least one refund, both parties' signatures over the
+   -- all 21 subsets x 603 outcomes through the coverage modules' own
+   verifiers (imported, not reimplemented): unbuffered, 601 distinct
+   CET txids; buffered, the 603 CET transactions themselves, byte for
+   byte against the Rust form, 602 distinct
+   (``coverage/buffered_coverage.py``).  At least one refund, both
+   parties' signatures over the
    terms hash, and every guard signature through an injected
    cryptographic verifier.  No verifier injected means no
    verification, not a weaker one: the session fails closed.
@@ -66,28 +69,40 @@ Honest limits, named rather than papered over:
   an injected verifier, and the tests inject a labelled test-only
   tag checker -- that proves the gate rejects swapped or forged
   blobs, not that any Schnorr signature was ever checked here.
-* **CET and refund contents are bound by txid, not re-derived.**
-  Guards rebuild every transaction from the terms before signing
-  (``GUARDED_VAULT.md`` step 3); this module checks the bundle names
-  601 distinct CETs and a refund for exactly this outpoint and terms
-  hash.  A bundle of 601 distinct txids of garbage transactions
-  would need the guard signatures to pass the injected verifier, so
-  the residual trust is exactly the item-2 verifier, stated.
+* **Unbuffered CET and all refund contents are bound by txid, not
+  re-derived.**  Buffered CETs are re-derived whole (below); the
+  unbuffered path still checks only that the bundle names 601
+  distinct CETs, and a refund is a txid in both forms -- its contents
+  (Rust ``refund_tx_buffered`` at an attested price, timelocked) are
+  not in the bundle check, named as residue.  Garbage transactions
+  behind those txids would need the guard signatures to pass the
+  injected verifier, so the residual trust is exactly the item-2
+  verifier, stated.
 * **The vault script is supplied, not derived.**  Deriving the NUMS
   + guard-leaf Taproot output is Rust's ``guarded.rs``; here the
   script must be a 34-byte P2TR script and is committed in the terms
   hash both parties sign, so a swapped vault address breaks the
   signatures and the bundle binding -- but nobody in this module
   proves the script *is* the guarded leaf.
-* **Buffer is refused, not ignored.**  Buffered guarded CETs now
-  exist in Rust (``satd-vault/src/buffered.rs``: 2C + buffer in one
-  joint UTXO, five outputs, 602 distinct transactions, proved in
-  regtest), but this builder and its whole-bundle verifier are still
-  bound to the unbuffered coverage oracle (601 distinct CETs, item 1
-  wiring gap).  Funding ``2C + buffer`` through a verifier that
-  cannot check the buffered bundle would be a claim, not a check, so
-  ``buffer_sats != 0`` raises, naming item 1, until the verifier is
-  rebuilt against the buffered form.
+* **The buffer is wired, through its verifier or not at all**
+  (2026-12-17, items 1/2/4).  ``coverage/buffered_coverage.py``
+  checks the buffered bundle whole against the Rust form
+  (``satd-vault/src/buffered.rs``): all 21 subsets x 603 outcomes,
+  one CET transaction per outcome index, 602 distinct, up to five
+  outputs exact to the satoshi, conservation ``outputs + fee ==
+  2C + buffer``, dust folded to the holder and reported, a satoshi
+  moved between legs refused.  So the old ``buffer_sats != 0``
+  refusal is gone, replaced by stricter terms: a buffered vault must
+  commit its four settlement scripts and its one declared pre-signed
+  CET fee in the terms hash both parties sign, the envelope must
+  carry the 603 CET transactions (txids alone cannot be checked),
+  and terms whose form collapses below 602 distinct transactions --
+  a pre-signed fee that eats the buffer, a vault whose steps or dust
+  folds collide -- are refused with the count named.  The issuer
+  pre-funds the buffer with the lock (the ``simulate.py`` AUD-01
+  decision: no holder balance is ever billed), so the user side owes
+  ``C + buffer`` and the hedge provider ``C``; the independent
+  verifier restates that arithmetic itself.
 * **Entry-price attestation is not checked here.**  Rust
   ``verify_p0`` / v3 ``verify_entry_price`` own that gate; the terms
   hash commits ``p0_cents`` so the checked price and the funded price
@@ -115,6 +130,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "coverage"))
+import buffered_coverage as bc  # noqa: E402
 import combined_coverage as cc  # noqa: E402
 
 __all__ = [
@@ -135,8 +151,9 @@ ANCHOR_SCRIPT = bytes.fromhex("51024e73")  # OP_1 <0x4e73>, P2A
 VAULT_VOUT = 0
 FINAL_SEQUENCE = 0xFFFFFFFF
 DISTINCT_CETS = 601  # UNBUFFERED form: tails pay the grid ends
-# (combined_coverage). The buffered Rust form has 602 distinct
-# transactions (buffered.rs); the two numbers are both true, per form.
+# (combined_coverage). The buffered form has 602 distinct
+# transactions (buffered.rs / buffered_coverage); both numbers are
+# true, per form, and each path enforces its own.
 
 
 class FundingError(ValueError):
@@ -176,6 +193,13 @@ class VaultTermsV2:
     created_at: int
     vault_script: bytes
     buffer_sats: int = 0
+    # Buffered form only, and then mandatory: the four settlement
+    # scripts (buffered_coverage.SettlementScripts) and the one
+    # declared pre-signed CET fee, committed in the terms hash so the
+    # bundle the guards signed and the vault being funded cannot
+    # disagree about where a CET pays or what it leaves for miners.
+    settlement_scripts: object = None
+    cet_fee_sats: int = 0
 
     def __post_init__(self):
         for name in ("user_pubkey", "hp_pubkey"):
@@ -186,11 +210,30 @@ class VaultTermsV2:
         _int("mint_cents", self.mint_cents, minimum=1)
         _int("created_at", self.created_at, minimum=1)
         _int("buffer_sats", self.buffer_sats)
+        _int("cet_fee_sats", self.cet_fee_sats)
         if self.buffer_sats:
+            if not isinstance(self.settlement_scripts, bc.SettlementScripts):
+                raise FundingError(
+                    "a buffered vault must commit its four settlement "
+                    "scripts (buffered_coverage.SettlementScripts): "
+                    "without them no CET output can be checked")
+            if self.cet_fee_sats < 1:
+                raise FundingError(
+                    "a buffered vault must declare its pre-signed CET "
+                    "fee (at least 1 sat; the anchor and CPFP, not a "
+                    "fat pre-signed fee, are the fee-market path)")
+            # The Rust buffered terms gate, whole: grid minimum, u64
+            # grid prices, 2C + buffer inside the money supply.
+            try:
+                bc.BufferedTerms(self.p0_cents, self.mint_cents,
+                                 self.buffer_sats)
+            except bc.BufferedBundleError as exc:
+                raise FundingError(str(exc)) from exc
+        elif self.settlement_scripts is not None or self.cet_fee_sats:
             raise FundingError(
-                "buffered Rust CETs exist but this builder/verifier "
-                "still check only the unbuffered 601-CET form (gap "
-                "item 1 wiring); funding 2C+buffer unverified is refused")
+                "settlement scripts / a CET fee without a buffer: the "
+                "unbuffered path checks txids, not contents, and terms "
+                "must not claim a check nobody runs")
         if not (isinstance(self.vault_script, (bytes, bytearray))
                 and len(self.vault_script) == 34
                 and self.vault_script[0] == 0x51 and self.vault_script[1] == 32):
@@ -219,6 +262,11 @@ class VaultTermsV2:
         return self.mint_cents * 100_000_000 // self.p0_cents
 
     @property
+    def vault_sats(self):
+        """What vout 0 pays: ``2C``, or ``2C + buffer`` in one UTXO."""
+        return 2 * self.collateral_sats + self.buffer_sats
+
+    @property
     def maturity(self):
         return self.created_at + MATURITY_SECONDS
 
@@ -232,6 +280,14 @@ class VaultTermsV2:
                   self.collateral_sats, self.buffer_sats):
             h.update(v.to_bytes(8, "big"))
         h.update(bytes(self.vault_script))
+        if self.buffer_sats:
+            # Own trailer, so unbuffered hashes are byte-identical to
+            # before the wiring and no buffered terms can collide
+            # with an unbuffered signature.
+            h.update(b"\x00BUFFERED\x00")
+            h.update(self.cet_fee_sats.to_bytes(8, "big"))
+            for script in self.settlement_scripts.ordered():
+                h.update(script)
         return h.digest()
 
 
@@ -317,11 +373,16 @@ class FundingPlan:
         changes = {}
         for owner, share in zip(("user", "hp"), self.extra_shares):
             have = sum(i.value_sats for i in self.inputs if i.owner == owner)
-            need = self.terms.collateral_sats + share
+            # The issuer pre-funds the buffer with the lock
+            # (simulate.py, AUD-01); the hedge provider owes C alone.
+            buffer = self.terms.buffer_sats if owner == "user" else 0
+            need = self.terms.collateral_sats + buffer + share
             if have < need:
                 raise FundingError(
                     f"{owner} inputs {have} sats do not cover collateral "
-                    f"{self.terms.collateral_sats} + fee/anchor share {share}")
+                    f"{self.terms.collateral_sats}"
+                    + (f" + buffer {buffer}" if buffer else "")
+                    + f" + fee/anchor share {share}")
             change = have - need
             if 0 < change <= P2TR_DUST_SATS:
                 raise FundingError(
@@ -334,7 +395,7 @@ class FundingPlan:
     @property
     def outputs(self):
         changes = self._changes()
-        out = [(2 * self.terms.collateral_sats, bytes(self.terms.vault_script))]
+        out = [(self.terms.vault_sats, bytes(self.terms.vault_script))]
         if changes["user"]:
             out.append((changes["user"], bytes(self.user_change_script)))
         if changes["hp"]:
@@ -373,6 +434,7 @@ class FundingPlan:
             "p0_cents": t.p0_cents, "mint_cents": t.mint_cents,
             "created_at": t.created_at,
             "vault_script": bytes(t.vault_script).hex(),
+            "buffer_sats": t.buffer_sats,
             "fee_sats": self.fee_sats,
             "user_change_script": bytes(self.user_change_script).hex(),
             "hp_change_script": bytes(self.hp_change_script).hex(),
@@ -393,6 +455,11 @@ class BundleEnvelope:
     entries: tuple            # combined_coverage.BundleEntry
     cet_txids_hex: tuple
     refund_txids_hex: tuple
+    # Buffered form only, and then mandatory: (outcome_index,
+    # raw_bytes) for all 603 CETs.  Txids alone cannot be checked
+    # against the terms, which is exactly the claim the old refusal
+    # existed to prevent.
+    cet_txs: tuple = ()
 
     @property
     def digest(self):
@@ -409,6 +476,10 @@ class BundleEnvelope:
                 h.update(bytes(s))
         for txid in list(self.cet_txids_hex) + [None] + list(self.refund_txids_hex):
             h.update(b"\x00" if txid is None else bytes.fromhex(txid))
+        for index, raw in sorted(self.cet_txs):
+            h.update(index.to_bytes(4, "big"))
+            h.update(len(raw).to_bytes(4, "big"))
+            h.update(bytes(raw))
         return h.digest()
 
 
@@ -484,15 +555,42 @@ class FundingSession:
             raise FundingError("CET/refund txids must be hex")
         if any(len(x) != 64 for x in cets + refunds):
             raise FundingError("CET/refund txids must be 32 bytes")
-        if len(cets) != DISTINCT_CETS or len(set(cets)) != DISTINCT_CETS:
-            raise FundingError(f"bundle must name {DISTINCT_CETS} distinct "
-                               f"CET transactions, got {len(cets)} "
-                               f"({len(set(cets))} distinct)")
         if not refunds or set(refunds) & set(cets) or \
                 len(set(refunds)) != len(refunds):
             raise FundingError("bundle needs at least one refund, distinct "
                                "from every CET")
-        summary = cc.verify_bundle(list(envelope.entries))  # the coverage oracle
+        if t.buffer_sats:
+            if not envelope.cet_txs:
+                raise FundingError(
+                    "a buffered bundle must carry its 603 CET "
+                    "transactions, not txids alone: contents are the "
+                    "check that replaced the buffer refusal")
+            try:
+                summary = bc.verify_buffered_bundle(
+                    list(envelope.entries),
+                    bc.BufferedTerms(t.p0_cents, t.mint_cents, t.buffer_sats),
+                    t.settlement_scripts, t.cet_fee_sats,
+                    self.plan.txid_hex, VAULT_VOUT, envelope.cet_txs)
+            except bc.BufferedBundleError as exc:
+                raise FundingError(str(exc)) from exc
+            if sorted(cets) != list(summary["cet_txids_hex"]):
+                raise FundingError(
+                    "the CET txids the bundle names are not the "
+                    f"{bc.DISTINCT_BUFFERED_CETS} transactions that were "
+                    "verified byte for byte; a verified set beside a "
+                    "different named set funds neither")
+        else:
+            if envelope.cet_txs:
+                raise FundingError(
+                    "CET transactions in an unbuffered envelope: that "
+                    "path checks txids only, and unchecked contents "
+                    "must not ride a verified label")
+            if len(cets) != DISTINCT_CETS or len(set(cets)) != DISTINCT_CETS:
+                raise FundingError(
+                    f"bundle must name {DISTINCT_CETS} distinct CET "
+                    f"transactions, got {len(cets)} "
+                    f"({len(set(cets))} distinct)")
+            summary = cc.verify_bundle(list(envelope.entries))
         for entry in envelope.entries:
             if not self.guard_signature_verifier(entry, envelope):
                 raise FundingError(
@@ -551,7 +649,7 @@ class FundingSession:
                                "the frozen transaction; outcome uncertain")
         self.state = "funded"
         return {"txid": self.plan.txid_hex, "vault_vout": VAULT_VOUT,
-                "vault_sats": 2 * self.plan.terms.collateral_sats,
+                "vault_sats": self.plan.terms.vault_sats,
                 "fee_sats": self.plan.fee_sats,
                 "bundle_digest": self._envelope.digest.hex(),
                 "independent_check": checked}

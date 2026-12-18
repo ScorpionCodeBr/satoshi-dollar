@@ -31,9 +31,14 @@ rule, mint pause, audit trail) and gets no CET grid.
    the UNBUFFERED form this decision enumerated. The buffered Rust
    CETs (`satd-vault/src/buffered.rs`) have **602** distinct
    transactions, because tail-low no longer equals the floor step.
-   Both numbers are true, per form; a buffered bundle verifier and
-   any buffered authorized-txid set must enumerate 602, and that
-   rewiring is open, named in the remediation record.
+   Both numbers are true, per form. **Update (same day, items
+   1/2/4):** `buffered_coverage.py` in this directory is that
+   verifier — 21 subsets x 603 outcomes plus the 603 CET
+   transactions byte for byte against the Rust form, 602 distinct
+   enforced as an admissibility gate — and the funding builder calls
+   it, so `2C + buffer` funds through the check or not at all. A
+   buffered authorized-txid set elsewhere must still enumerate 602,
+   never reuse 601; the Rust/FROST wiring below remains open.
 2. **A stress CET grid buys no L1 security.** `threshold_policy.py`
    already proves the point: the normal grid exists for every funded
    vault, so five colluding operators can confirm a normal CET during a
