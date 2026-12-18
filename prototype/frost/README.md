@@ -1610,3 +1610,53 @@ burn store's atomic-replace claim, not separately timed here;
 rolling back store and anchor together still un-learns; restart,
 window, quiet and cap numbers are policy. Signet/test design only:
 no mainnet, no real funds.
+
+## Watchdog for a live but stuck node (2026-12-18)
+
+The "watches a node alive yet hung" residue above is closed for the
+wired node, in labelled loopback emulation. Measured before: a
+supervised child that simply hung was still running four seconds
+later -- one spawn, no result, supervision not returned -- and only
+a manual SIGKILL let the restart policy act. Now the child
+checkpoints progress atomically (per-spawn token, pid, advancing
+sequence, stage, no timestamp) only from the thread doing the work
+-- gossip rounds, coordinator waits sliced by `retry_wait` with the
+result deadline unchanged, epoch and connection steps -- never from
+a timer thread, so a hung main thread cannot look alive and moving
+reader threads cannot beat for it; the supervisor reads only its
+own monotonic clock, and a previous life's file, wrong token or
+pid, replayed sequence or torn write are all "no progress". The
+derived stall deadline is the longest legitimate checkpoint gap in
+the pinned policy (one handshake at five io timeouts, a coordinator
+wait plus a frame each way, or a gossip interval plus one peer's
+send) plus 60 seconds of pure-Python crypto and shared-CPU slack --
+135 seconds at the default socket policy -- so derived numbers
+never kill legitimate slow work, at the stated price of detecting a
+hang in minutes; an explicit deadline is the operator's own claim,
+and `watchdog=None` is an explicit unwatched choice. Checkpoints
+are throttled to one fsynced write per 0.25 seconds per stage
+(measured: 200 forced atomic writes in 82 ms, 10,000 throttled
+calls in 9 ms). A stuck child gets SIGTERM, a grace, then SIGKILL,
+and re-enters the existing restart policy whole: full re-validation
+of pins, high-water mark and burn store before any socket, the same
+finite cap, a hang loop declared with its watchdog events, operator
+intent and declared endings never restarted, and a child that
+declared a result then hangs on the way out killed after the grace
+with the declaration standing. Proof:
+`tests/test_round0_watchdog.py` -- a scripted child (hang, hang
+loop, slow-but-moving never killed, forged/replayed/torn
+checkpoints, SIGTERM ignored, declared-then-hung, corrupted store
+refusing the restart, bad numbers refused, derived deadline checked
+against the pinned policy) and a real node frozen with SIGSTOP
+mid-gossip while holding the lock, killed by nobody but the
+watchdog, restarted, and judged from the burn-store file with
+signatures checked: exactly one proposal across both lives. Honest
+residue: loopback on one machine; no next-session scheduler; the
+supervisor does not survive its own death; an explicit stall
+deadline below the legitimate gaps will kill slow honest work; a
+hang inside one checkpoint gap shorter than the deadline is the
+child's own deadlines' bound; a same-user local process reading the
+token from the child's environment can forge checkpoints -- liveness
+on one operator's machine, not a security boundary; watchdog
+numbers are policy, not measurements. Signet/test design only: no
+mainnet, no real funds.

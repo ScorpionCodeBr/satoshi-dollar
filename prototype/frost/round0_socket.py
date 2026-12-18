@@ -365,15 +365,26 @@ class _Server:
 class _Client:
     """One connection, with exact-frame retransmission while waiting."""
 
-    def __init__(self, adapter, policy):
+    def __init__(self, adapter, policy, progress=None):
+        # ``progress(stage)``, when given, is called from this
+        # thread at every checkpoint below -- never from a timer
+        # thread, so a main thread stuck anywhere stops reporting
+        # and a supervisor's watchdog can tell (round0_node.py).
         self._adapter = adapter
         self._policy = policy
+        self._progress = progress
         self._conn = None
         self.retransmissions = 0
 
+    def beat(self, stage):
+        if self._progress is not None:
+            self._progress(stage)
+
     def connect(self, address, **handshake):
+        self.beat("connecting")
         self._conn = _connect_adapter(self._adapter, address,
                                       self._policy, **handshake)
+        self.beat("connected")
         return self
 
     @property
@@ -394,6 +405,7 @@ class _Client:
         deadline = time.monotonic() + self._policy.phase_deadline
         attempts = 0
         while True:
+            self.beat("waiting-for-coordinator")
             remaining = deadline - time.monotonic()
             if remaining <= 0:
                 raise Round0SocketError(
@@ -472,9 +484,9 @@ class SocketRound0Coordinator:
 class SocketRound0Oracle:
     """``rt.Round0Oracle`` over TCP: propose, judge, accept, verify."""
 
-    def __init__(self, oracle, policy=SocketPolicy()):
+    def __init__(self, oracle, policy=SocketPolicy(), progress=None):
         self.oracle = oracle
-        self._client = _Client(oracle, policy)
+        self._client = _Client(oracle, policy, progress)
 
     @property
     def retransmissions(self):
@@ -518,11 +530,22 @@ class SocketRound0Oracle:
 
     def _receive_result_frame(self):
         conn = self._client.connection
-        if not conn.readable(self._client._policy.phase_deadline):
-            raise Round0SocketError(
-                "coordinator silent past the phase deadline; "
-                "no result is invented")
-        return conn.conn.receive_frame()
+        # The same phase deadline, waited in retry_wait slices so
+        # progress is reported while legitimately waiting: one
+        # unbroken select would look exactly like a hung process
+        # to any watchdog, and the deadline itself is unchanged.
+        deadline = time.monotonic() \
+            + self._client._policy.phase_deadline
+        while True:
+            self._client.beat("waiting-for-result")
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                raise Round0SocketError(
+                    "coordinator silent past the phase deadline; "
+                    "no result is invented")
+            if conn.readable(min(self._client._policy.retry_wait,
+                                 remaining)):
+                return conn.conn.receive_frame()
 
     def close(self):
         self._client.close()
@@ -581,9 +604,10 @@ class SocketSigningCoordinator:
 class SocketSigningParticipant:
     """``auth.AuthenticatedParticipant`` over TCP."""
 
-    def __init__(self, participant, policy=SocketPolicy()):
+    def __init__(self, participant, policy=SocketPolicy(),
+                 progress=None):
         self.participant = participant
-        self._client = _Client(participant, policy)
+        self._client = _Client(participant, policy, progress)
 
     @property
     def retransmissions(self):
@@ -643,7 +667,8 @@ class ReplacingRound0Oracle:
     so the phases can never be split across two relays.
     """
 
-    def __init__(self, oracle, identity, roster, policy=SocketPolicy()):
+    def __init__(self, oracle, identity, roster, policy=SocketPolicy(),
+                 progress=None):
         if identity.participant_id != oracle.oracle_id:
             raise Round0SocketError(
                 "signing identity is not this oracle's identity")
@@ -651,6 +676,7 @@ class ReplacingRound0Oracle:
         self._identity = identity
         self._roster = roster
         self._policy = policy
+        self._progress = progress
         self.failures = ()      # ((epoch, reason), ...), in order
         self._ran = False
 
@@ -720,7 +746,10 @@ class ReplacingRound0Oracle:
 
     def _attempt(self, epoch, addresses, policy, *, closes_cents,
                  sources, breaker_active, now, public, signer):
-        client = SocketRound0Oracle(self.oracle, policy)
+        if self._progress is not None:
+            self._progress(f"epoch-{epoch}")
+        client = SocketRound0Oracle(self.oracle, policy,
+                                    progress=self._progress)
         try:
             client.connect(addresses.round0, epoch=epoch)
             client.propose_or_resend(closes_cents, sources)
@@ -743,7 +772,8 @@ class ReplacingRound0Oracle:
             self.oracle.signing_participant(public, signer),
             self._identity, self._roster,
             coordinator_id=self.oracle.succession.id_at(epoch))
-        participant = SocketSigningParticipant(adapter, policy)
+        participant = SocketSigningParticipant(
+            adapter, policy, progress=self._progress)
         try:
             participant.connect(addresses.signing)
             participant.commit()

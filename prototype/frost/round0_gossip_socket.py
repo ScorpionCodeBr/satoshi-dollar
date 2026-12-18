@@ -185,7 +185,7 @@ class SocketGossipNode:
 
     def __init__(self, node, listen_address, policy=rs.SocketPolicy(),
                  *, oracle, interval=0.25, quiet=2.0, judge=None,
-                 acceptance_target=None):
+                 acceptance_target=None, progress=None):
         # Required, keyword-only, and the real thing: an optional
         # callback measured as a silent hole (no callback, or a
         # no-op one, and verified evidence died with the process),
@@ -219,6 +219,7 @@ class SocketGossipNode:
         self._judge = judge
         self._acceptance_target = acceptance_target
         self._judged = False
+        self._progress = progress   # main-thread checkpoint, or None
         for name, value in (("interval", interval), ("quiet", quiet)):
             if isinstance(value, bool) \
                     or not isinstance(value, (int, float)) or value <= 0:
@@ -598,9 +599,20 @@ class SocketGossipNode:
                                 # mid-send, measured under load).
                                 self._drop(peer, "channel closed")
                                 continue
+                            if self._progress is not None:
+                                # One peer's send is bounded by the
+                                # io timeout; six slow peers in a
+                                # row must not sum into a false stall.
+                                self._progress("gossip-window")
                             self._send(peer, [frame])
                             self._inventories += 1
                     self._require_persisted()
+                if self._progress is not None:
+                    # Once per window round, from the thread that
+                    # owns the window and outside its lock: reader
+                    # threads still moving cannot report progress
+                    # for a stuck main thread.
+                    self._progress("gossip-window")
                 if settled or time.monotonic() >= deadline:
                     break
                 self._stop.wait(min(self._interval,

@@ -140,6 +140,36 @@ and a record a peer learned while the node was down arrives by
 re-gossip in the new window.  An operator ``stop`` is intent, not
 a crash, and ends supervision even mid-backoff.
 
+A live but stuck node is the watchdog's (``WatchdogPolicy``;
+measured before it, a hung supervised child was still running four
+seconds later and only a manual SIGKILL let the restart policy
+act).  The child checkpoints progress atomically -- token, pid,
+advancing sequence, stage, no timestamp -- only from the thread
+doing the work: gossip rounds, coordinator waits sliced by
+``retry_wait`` (the result wait included, its deadline unchanged),
+epoch and connection steps.  No timer thread beats, so a hung main
+thread cannot look alive and moving reader threads cannot beat for
+it.  The supervisor's monotonic clock is the only clock read; a
+previous life's file, a wrong token or pid, a replayed sequence or
+a torn write are all "no progress".  The derived stall deadline is
+the longest legitimate checkpoint gap in the pinned policy (one
+handshake at five io timeouts, a coordinator wait plus a frame each
+way, or a gossip interval plus one peer's send) plus 60 seconds of
+pure-Python crypto and shared-CPU slack -- 135 seconds at the
+default socket policy -- so the derived numbers never kill
+legitimate slow work, at the stated price of detecting a hang
+minutes, not seconds, later; an explicit deadline is the
+operator's own claim.  A stuck child gets SIGTERM, a grace, then
+SIGKILL, and re-enters the existing restart policy whole: full
+re-validation before any socket, the same finite cap, a hang loop
+declared with its watchdog events, operator intent and declared
+endings never restarted -- a child that declared a result and then
+hangs on the way out is killed after the grace with the declaration
+standing.  Killing mid-write is bounded by the atomic writes
+already everywhere here (result, progress, burn store): a
+checkpoint or declaration is whole or absent, and a store torn or
+corrupted anyway refuses the restart instead of starting clean.
+
 Honest limits.  Loopback only, by construction: this is labelled
 local emulation, not a live network -- no discovery (pinned roster,
 by design), no NAT, no DNS, no independent machines, and a non-loopback endpoint
@@ -166,11 +196,16 @@ are not wired into the node, so a rotated roster means a new
 deployment state, deliberately.  One job per process and no
 scheduler, log rotation or metrics: supervision restarts a
 crashed job on the capped policy above, but nothing schedules
-the next session, watches a node that is alive yet hung (the
-child's own windows and deadlines are the bound there), or
-survives the supervisor itself dying -- a supervisor of the
-supervisor is the operating system's job, and the restart numbers
-are policy, not measurements.  A declared transient failure (a
+the next session or survives the supervisor itself dying -- a
+supervisor of the supervisor is the operating system's job, the
+restart and watchdog numbers are policy, not measurements, an
+explicit stall deadline below the legitimate gaps will kill slow
+honest work, a child stuck inside one checkpoint gap shorter than
+the deadline (a deadlock the deadlines then end as a declared
+failure, say) is the child's own windows' bound, and a same-user
+local process that reads the progress token from the child's
+environment can forge checkpoints: liveness on one operator's
+machine, not a security boundary.  A declared transient failure (a
 coordinator unreachable for every pinned epoch) ends the job
 rather than being retried on a guess; submitting it again is the
 operator's decision.  POSIX only
@@ -187,10 +222,12 @@ import hashlib
 import json
 import math
 import os
+import secrets
 import stat
 import subprocess
 import sys
 import threading
+import time
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -212,7 +249,7 @@ import threshold_policy  # noqa: E402
 __all__ = [
     "NodeConfigError", "DeploymentConfig", "GossipConfig",
     "load_config", "config_digest", "NodeSupervisor", "run_node",
-    "RestartPolicy", "SupervisionOutcome",
+    "RestartPolicy", "SupervisionOutcome", "WatchdogPolicy",
 ]
 
 CONFIG_FORMAT = "satd-round0-deployment"
@@ -637,6 +674,63 @@ class RestartPolicy:
 
 
 @dataclass(frozen=True)
+class WatchdogPolicy:
+    """A live but stuck node, detected by absent progress.
+
+    The child reports progress only from the thread doing the work
+    -- gossip rounds, coordinator waits in ``retry_wait`` slices,
+    epoch and connection checkpoints -- never from a timer thread,
+    so a hung main thread cannot keep beating and reader threads
+    still moving cannot beat for it.  ``stall_timeout=None`` (the
+    default) derives the deadline from the pinned configuration:
+    the longest legitimate gap between checkpoints is one
+    handshake (five io timeouts), a coordinator wait plus a frame
+    each way, or a gossip interval plus one peer's send, plus 60
+    seconds of pure-Python crypto and shared-CPU slack -- 135
+    seconds at the default socket policy (io 15, retry 5).  That
+    is deliberately slower than a heartbeat purist would like and
+    is the price of never killing legitimate slow work on the
+    derived numbers; an explicit ``stall_timeout`` is the
+    operator's own claim about their machine and can be wrong in
+    both directions.  Policy numbers, not measurements.
+    """
+
+    stall_timeout: object = None    # seconds, or None to derive
+    poll_interval: float = 0.25     # seconds between checks
+    kill_grace: float = 5.0         # SIGTERM to SIGKILL, seconds
+
+    def __post_init__(self):
+        for name in ("stall_timeout", "poll_interval", "kill_grace"):
+            value = getattr(self, name)
+            if name == "stall_timeout" and value is None:
+                continue
+            if isinstance(value, bool) \
+                    or not isinstance(value, (int, float)) \
+                    or not math.isfinite(value) or value <= 0:
+                raise NodeConfigError(
+                    f"{name} must be positive finite seconds"
+                    + (" or None" if name == "stall_timeout" else "")
+                    + "; a watchdog that never fires, fires at "
+                    "once or spins is refused, not offered")
+        if self.stall_timeout is not None \
+                and self.poll_interval > self.stall_timeout:
+            raise NodeConfigError(
+                "poll_interval above stall_timeout would detect "
+                "every stall late by design")
+
+    def deadline_for(self, config):
+        """Seconds without progress that mean stuck, for ``config``."""
+        if self.stall_timeout is not None:
+            return float(self.stall_timeout)
+        policy = config.policy
+        gap = max(5 * policy.io_timeout,
+                  policy.retry_wait + 2 * policy.io_timeout,
+                  (config.gossip.interval + policy.io_timeout)
+                  if config.gossip is not None else 0.0)
+        return gap + 60.0
+
+
+@dataclass(frozen=True)
 class SupervisionOutcome:
     """How one supervised job ended, and every death on the way.
 
@@ -655,6 +749,7 @@ class SupervisionOutcome:
     delays: tuple                 # backoff actually waited
     pids: tuple
     error: object = None          # the declaration, when there is one
+    watchdog_kills: tuple = ()    # one named event per stuck kill
 
 
 
@@ -668,6 +763,9 @@ class NodeSupervisor:
         self._process = None
         self._log = None
         self._stopping = threading.Event()
+        self._config = None           # last validated configuration
+        self._progress_path = None
+        self._progress_token = None
 
     @property
     def running(self):
@@ -742,6 +840,13 @@ class NodeSupervisor:
         state["sha256"] = hashlib.sha256(_canonical(state)).hexdigest()
         _atomic_json(config.paths["supervisor_state"], state)
         Path(result_path).unlink(missing_ok=True)
+        self._config = config
+        # One progress file and one token per spawn: a previous
+        # life's last checkpoint, or any file not carrying this
+        # spawn's token and pid, is not this child's progress.
+        self._progress_path = Path(str(result_path) + ".progress")
+        self._progress_path.unlink(missing_ok=True)
+        self._progress_token = secrets.token_hex(16)
         if hasattr(self._log, "close"):
             self._log.close()
         self._log = open(log_path, "ab") if log_path else subprocess.DEVNULL
@@ -749,8 +854,11 @@ class NodeSupervisor:
         self._process = subprocess.Popen(
             [self._python, str(Path(__file__).resolve()),
              "--config", str(self._config_path), "--pin", self._pin,
-             "--job", str(job_path), "--result", str(result_path)],
-            stdout=self._log, stderr=self._log)
+             "--job", str(job_path), "--result", str(result_path),
+             "--progress", str(self._progress_path)],
+            stdout=self._log, stderr=self._log,
+            env={**os.environ,
+                 "SATD_NODE_PROGRESS_TOKEN": self._progress_token})
         return self._process.pid
 
     def wait(self, timeout=None):
@@ -790,8 +898,82 @@ class NodeSupervisor:
         self.stop()
         return self.start(job_path, result_path, log_path=log_path)
 
+    def _progress_seen(self, last_sequence):
+        """(sequence, stage) of a newer checkpoint, or None.
+
+        Absent, malformed, a previous life's token, another pid, a
+        sequence that did not advance: all "no progress".  No child
+        clock is read at all -- the supervisor's monotonic clock and
+        an advancing sequence are the whole signal, so a skewed or
+        forged timestamp buys nothing.  (A same-user local process
+        that reads the token from the child's environment can still
+        forge checkpoints; this is liveness on one operator's
+        machine, not a security boundary, and is named as such.)
+        """
+        try:
+            value = json.loads(self._progress_path.read_bytes())
+        except (OSError, ValueError, AttributeError):
+            return None
+        if not isinstance(value, dict) \
+                or value.get("token") != self._progress_token \
+                or value.get("pid") != self.pid \
+                or not _is_int(value.get("sequence")) \
+                or value["sequence"] <= last_sequence \
+                or not isinstance(value.get("stage"), str):
+            return None
+        return value["sequence"], value["stage"]
+
+    def _wait_watched(self, result_path, watchdog):
+        """Reap the child; kill it first if it is live but stuck.
+
+        Returns (exit code, watchdog event or None).  A stuck child
+        gets SIGTERM, the grace, then SIGKILL -- a process that
+        ignores or never reaches its handlers does not keep the
+        identity.  A child that declared a result but then hangs
+        on the way out is killed after the same grace, and the
+        declaration still wins in the caller, exactly as a signal
+        landing after the atomic result always did.
+        """
+        stall = watchdog.deadline_for(self._config)
+        sequence, stage = 0, "spawned"
+        last_progress = time.monotonic()
+        declared_since = None
+        while self._process.poll() is None:
+            now = time.monotonic()
+            seen = self._progress_seen(sequence)
+            if seen is not None:
+                sequence, stage = seen
+                last_progress = now
+            if _declared_result(result_path) is not None:
+                declared_since = declared_since or now
+                if now - declared_since > watchdog.kill_grace:
+                    self._process.kill()
+                    return self.wait(), (
+                        f"declared a result at {stage!r} but did "
+                        f"not exit within {watchdog.kill_grace}s; "
+                        "killed, the declaration standing")
+            elif now - last_progress > stall \
+                    and not self._stopping.is_set():
+                self._process.terminate()
+                try:
+                    code = self._process.wait(
+                        timeout=watchdog.kill_grace)
+                except subprocess.TimeoutExpired:
+                    self._process.kill()
+                    code = self._process.wait()
+                if hasattr(self._log, "close"):
+                    self._log.close()
+                    self._log = None
+                return code, (
+                    f"live but stuck: no progress past checkpoint "
+                    f"{sequence} ({stage!r}) for over {stall}s; "
+                    "terminated, then killed if it would not go")
+            time.sleep(watchdog.poll_interval)
+        return self.wait(), None
+
     def run_supervised(self, job_path, result_path, *, log_path=None,
-                       policy=RestartPolicy(), sleep=None):
+                       policy=RestartPolicy(), sleep=None,
+                       watchdog=WatchdogPolicy()):
         """One job, restarted on crash alone, or a named ending.
 
         The classification is the child's own atomic result file,
@@ -805,23 +987,27 @@ class NodeSupervisor:
         wait wakes at once on an operator ``stop``.
         """
         if not isinstance(policy, RestartPolicy) \
-                or sleep is not None and not callable(sleep):
+                or sleep is not None and not callable(sleep) \
+                or watchdog is not None \
+                and not isinstance(watchdog, WatchdogPolicy):
             raise NodeConfigError(
-                "policy must be a RestartPolicy and sleep callable "
-                "or None; supervision on an unexamined shape is "
+                "policy must be a RestartPolicy, sleep callable "
+                "or None and watchdog a WatchdogPolicy or None "
+                "(None being the operator's explicit choice to run "
+                "unwatched); supervision on an unexamined shape is "
                 "refused, not improvised")
         if self.running:
             raise NodeConfigError(
                 "a node is already running; supervision owns the "
                 "process it starts, not one started around it")
         wait = sleep or self._stopping.wait
-        codes, delays, pids = [], [], []
+        codes, delays, pids, kills = [], [], [], []
 
         def outcome(status, error=None):
             return SupervisionOutcome(
                 status, len(pids), max(0, len(pids) - 1),
                 tuple(codes),
-                tuple(delays), tuple(pids), error)
+                tuple(delays), tuple(pids), error, tuple(kills))
 
         while True:
             try:
@@ -833,7 +1019,13 @@ class NodeSupervisor:
                                        log_path=log_path))
             except NodeConfigError as exc:
                 return outcome("start_refused", str(exc))
-            codes.append(self.wait())   # reaped before any restart
+            if watchdog is None:
+                codes.append(self.wait())
+            else:
+                code, event = self._wait_watched(result_path, watchdog)
+                codes.append(code)      # reaped before any restart
+                if event is not None:
+                    kills.append(event)
             declared = _declared_result(result_path)
             if declared is not None:
                 if declared["ok"]:
@@ -853,7 +1045,8 @@ class NodeSupervisor:
                     f"{tuple(codes)}) and the restart cap of "
                     f"{policy.max_restarts} is spent; it is not "
                     "restarted again -- a fault to look at, not a "
-                    "loop to feed")
+                    "loop to feed"
+                    + (f"; watchdog: {list(kills)}" if kills else ""))
             delays.append(policy.delay_for(len(delays) + 1))
             wait(delays[-1])
             if self._stopping.is_set():
@@ -908,7 +1101,38 @@ def _load_job(path, config):
     return session, closes, record
 
 
-def _run_gossip(config, session, oracle, closes, sources):
+class _Progress:
+    """The child's checkpoints: atomic, sequenced, throttled.
+
+    Called only from the thread doing the work.  At most one
+    fsynced write per 0.25 seconds unless the stage changed, so a
+    fast gossip interval cannot turn liveness into disk load; a
+    write that fails is dropped rather than ending a session --
+    the watchdog then judges a node that cannot write beside its
+    own result file, which is a fault either way.  No timestamp:
+    the supervisor trusts only its own monotonic clock.
+    """
+
+    def __init__(self, path, token):
+        self._path, self._token = Path(path), token
+        self._sequence, self._stage, self._written = 0, None, 0.0
+
+    def __call__(self, stage):
+        now = time.monotonic()
+        if stage == self._stage and now - self._written < 0.25:
+            return
+        self._sequence += 1
+        self._stage, self._written = stage, now
+        try:
+            _atomic_json(self._path,
+                         {"token": self._token, "pid": os.getpid(),
+                          "sequence": self._sequence, "stage": stage})
+        except OSError:
+            pass
+
+
+def _run_gossip(config, session, oracle, closes, sources,
+                progress=None):
     """One version 2 window; judge only a complete set (see header).
 
     Returns the outcome.  A complete set with no coherent quorum
@@ -942,7 +1166,8 @@ def _run_gossip(config, session, oracle, closes, sources):
     driver = rgs.SocketGossipNode(
         node, pinned.listen, config.policy,
         interval=pinned.interval, quiet=pinned.quiet, judge=judge,
-        acceptance_target=quorum_in_hand, oracle=oracle)
+        acceptance_target=quorum_in_hand, oracle=oracle,
+        progress=progress)
     outcome = driver.run(pinned.peers, pinned.window)
     # No backstop call: the driver holds the oracle itself, made
     # the seeded store durable before binding and every change as
@@ -971,8 +1196,10 @@ def _run_gossip(config, session, oracle, closes, sources):
     return outcome
 
 
-def run_node(config_path, pinned_digest, job_path):
+def run_node(config_path, pinned_digest, job_path, progress=None):
     """One session, in this process; the verified attestation."""
+    beat = progress or (lambda stage: None)
+    beat("validating")
     config = load_config(config_path, pinned_digest)
     store = config.paths["burn_store"]
     lock_path = store.with_name(store.name + ".node.lock")
@@ -995,12 +1222,15 @@ def run_node(config_path, pinned_digest, job_path):
                 anchor_path=config.paths["burn_anchor"],
                 create_if_absent=False),
             succession=config.succession)
+        beat("locked")
         if config.gossip is not None:
             _run_gossip(config, session, oracle, closes,
-                        job["sources"])
+                        job["sources"], progress=progress)
+        beat("coordinator")
         public = config.tiers[session.tier]
         return rs.ReplacingRound0Oracle(
-            oracle, config.identity, config.roster, config.policy).run(
+            oracle, config.identity, config.roster, config.policy,
+            progress=progress).run(
                 config.endpoints, closes_cents=closes,
                 sources=job["sources"],
                 breaker_active=job["breaker_active"], now=job["now"],
@@ -1013,13 +1243,18 @@ def run_node(config_path, pinned_digest, job_path):
 
 def main(argv):
     args = dict(zip(argv[::2], argv[1::2]))
-    if set(args) != {"--config", "--pin", "--job", "--result"}:
+    if set(args) not in ({"--config", "--pin", "--job", "--result"},
+                         {"--config", "--pin", "--job", "--result",
+                          "--progress"}):
         print("usage: round0_node.py --config P --pin HEX "
-              "--job P --result P", file=sys.stderr)
+              "--job P --result P [--progress P]", file=sys.stderr)
         return 64
+    progress = _Progress(args["--progress"],
+                         os.environ.get("SATD_NODE_PROGRESS_TOKEN", "")) \
+        if "--progress" in args else None
     try:
         attestation = run_node(args["--config"], args["--pin"],
-                               args["--job"])
+                               args["--job"], progress=progress)
     except Exception as exc:            # noqa: BLE001 - the result file
         _atomic_json(args["--result"],
                      {"ok": False,
