@@ -27,7 +27,13 @@ rule, mint pause, audit trail) and gets no CET grid.
    multiply off-chain adaptor points and signatures only. The earlier
    "8,428 CETs per vault" phrasing counted grids of points as
    transactions; on the tailed grid that shape would be 16,884 points
-   over 601 transactions.
+   over 601 transactions. **Form note (same day, item 1):** 601 is
+   the UNBUFFERED form this decision enumerated. The buffered Rust
+   CETs (`satd-vault/src/buffered.rs`) have **602** distinct
+   transactions, because tail-low no longer equals the floor step.
+   Both numbers are true, per form; a buffered bundle verifier and
+   any buffered authorized-txid set must enumerate 602, and that
+   rewiring is open, named in the remediation record.
 2. **A stress CET grid buys no L1 security.** `threshold_policy.py`
    already proves the point: the normal grid exists for every funded
    vault, so five colluding operators can confirm a normal CET during a

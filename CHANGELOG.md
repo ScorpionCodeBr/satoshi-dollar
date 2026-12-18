@@ -6,6 +6,29 @@ contract exists, and no real funds have ever been involved. Dates
 are commit dates; details live in the linked documents and in git
 history.
 
+## 2026-12-17 — Buffer in the CETs, funding builder, bridge emulation, stake gate
+
+- **Buffered guarded CETs** (gap 1, transaction half): 2C + buffer in
+  one joint UTXO, five outputs, 602 distinct transactions against the
+  unbuffered 601 (both true, per form), computed multi-input roll,
+  438 vB CET / 525 vB roll, regtest 7/7, full Rust suite 106 green at
+  integration. Fund custody, guard roll policy, multi-input roll
+  rehearsal and cents-versus-satoshis reconciliation remain open.
+- **Funding v2 builder** (gap 4): freeze, verify the whole bundle,
+  publish, fund — unbuffered form only; the buffer is refused by name
+  until the verifier is rebuilt against the buffered bundle. No fake
+  wiring.
+- **Bridge protocol in emulation** (gap 7): verified L1 inclusion,
+  double mint excluded, escrow/burn/forced exit, rollup-agnostic. No
+  L2 chosen; not wired to the engine; censorship and threshold
+  custody open.
+- **Stake-coverage gate in the engine** (gap 6): mint and roll charged
+  against disjoint bonded shards under a genesis-declared regime;
+  negative-cycle roll bug reproduced and fixed. Regime not yet
+  mandatory; pause/rotation open.
+- Items 1, 4, 6 and 7 are partial with named remainders, not closed;
+  limits 9-11 unchanged. Nothing deployed, no real funds.
+
 ## 2026-12-17 — History replayed, coverage decided, v3 on the wire (emulation)
 
 - **Historical backtest** (remediation gap 8, data half): a real 4h

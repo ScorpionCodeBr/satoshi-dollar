@@ -155,17 +155,25 @@ not restated counts.
 
 One list, so nobody has to reconstruct it from four fronts:
 
-1. **Stability buffer and HP-leg escrow are not in the Rust guarded
-   CETs.** The regtest-proved vault locks 2C and pays escrow + HP
-   script + anchor; the simulated/emulated system locks 2C + buffer
-   and needs, per CET, holder escrow, an HP-leg escrow (BULL2 holders
-   of record), the HP fee to the hedge provider of record (the engine
-   deliberately does not move that entitlement when BULL2 trades),
-   the fund share, and the anchor — with dust rules for small buffers,
-   the buffer committed in the signed terms/entry attestation, refund
-   and roll shapes to match, and re-measured weights. Exact design in
-   [prototype/remediation/GUARDED_VAULT.md](prototype/remediation/GUARDED_VAULT.md).
-   Until then, guarded weights and minimum-vault figures are floors.
+1. **Stability buffer and HP-leg escrow: transaction half built and
+   regtest-proved (2026-12-17); wiring remains.** Rust
+   `satd-vault/src/buffered.rs`: 2C + buffer in one joint UTXO, five
+   outputs per CET (holder escrow, HP-leg escrow for BULL2 holders of
+   record, HP fee, fund share, anchor), buffer inside the signed entry
+   attestation and outcome messages, dust folded to the holder and
+   reported, tail-low subordinating the buffer at a declared 5,153-sat
+   floor discontinuity on the canonical vault, refund and
+   computed-amount multi-input roll shapes, weights re-measured on
+   signed transactions (438 vB CET, 525 vB roll), Bitcoin Core regtest
+   7/7, full Rust suite green at integration. Distinct transactions:
+   **602 buffered against 601 unbuffered** — both true, per form
+   (tail-low no longer equals the floor step). Still open, named: fund
+   custody (item 9), guard policy for the roll (item 5), a regtest
+   rehearsal of the multi-input roll, engine cents-versus-satoshis
+   buffer reconciliation, the funding/coverage verifiers rebuilt
+   against the buffered bundle (items 2 and 4), v3 tier/subset wiring,
+   and minimum-vault figures re-derived from the new weights. This
+   item is partial, not closed.
 2. **Subset coverage decided and enumerated; wiring not done.**
    The tailed price was computed first
    (`subset_coverage.guarded_tailed_plan`, objects not bytes, seven
@@ -206,26 +214,56 @@ One list, so nobody has to reconstruct it from four fronts:
    TCP sockets, no live oracle set, discovery, retry/timeout
    policy or coordinator replacement, and the 10 bps coherence
    band remains policy, not measured venue behaviour.
-4. **No v2 funding builder.** Guarded spends, refunds, and the roll
-   shape are implemented and measured; building and verifying the joint
-   funding transaction (bundle verified whole, then published, then
-   funded) is specified, not implemented. v1 remains the bilateral
-   prototype; migration is at the roll, nothing retrofits a funded v1
-   vault.
+4. **v2 funding builder built for the unbuffered form (2026-12-17);
+   buffered wiring open.** `prototype/funding/`, labelled emulation:
+   freeze the canonical joint funding transaction (SegWit-only inputs
+   so the txid cannot move, final sequences so no RBF orphans the
+   bundle, P2A anchor as the surviving CPFP path), verify the whole
+   21 x 603 bundle through the coverage oracle imported, not
+   reimplemented, publish digest-checked, then fund; independent
+   byte-level re-verification, replay registry claimed before
+   broadcast, uncertain broadcasts never blindly retried, migration at
+   the roll only. Honest seam, kept as a refusal instead of fake
+   wiring: `buffer_sats != 0` raises, because this verifier checks
+   only the unbuffered 601-CET form while the buffered Rust form (602,
+   five outputs) needs its own whole-bundle verifier. Also open: real
+   guard cryptography (item 2), vault-script derivation (supplied, not
+   proved to be the guarded leaf), and a regtest rehearsal of this
+   builder. Partial, not closed.
 5. **Live guard policy is not a service**: setup verification, refund
    updates, cooperative-roll checks, and escrow burn-evidence checking
    are specified; no running guard, keeper, or oracle set exists.
-6. **Supply cap: tier wired to mint (2026-12-17), the rest open.**
-   The autonomous tier now refuses a mint past it, with a monotonic
-   block clock and internally booked losses dirtying the clean clock
-   by themselves. Still open: the stake-coverage gate is not checked
-   by this engine (it knows no shards, bonds or price), oracle
-   rotation and pause conditions are not an on-chain state machine,
-   and the depeg input is an attested event.
-7. **The bridge is not a protocol.** The engine books attested proof
-   ids; it does not verify Bitcoin transactions, rollup burns, or L1
-   inclusion. Double-mint exclusion, forced exit on a real rollup, and
-   escrow distribution against real burns are undemonstrated.
+6. **Supply cap and stake gate wired under a declared regime
+   (2026-12-17); the regime is not yet the only one.** The autonomous
+   tier refuses a mint past it, and the engine now charges mint and
+   roll against disjoint bonded shards by the tribunal contract's
+   summed rule (ceil(coverage / threshold) per judge, one bond
+   promised once, equal passes, one satoshi over refused),
+   parity-pinned by test to both the Solidity source and the security
+   profile; exposure is the whole lock, 2C plus buffer, at a dated
+   price attestation refused when stale, future or backwards; a roll
+   after a crash is charged beside its predecessor; bonds do not leave
+   from under live coverage. A never-validated roll cycle (negative
+   days, negative buffer) was reproduced and fixed. Still open: the
+   regime is declared at genesis or absent — making coverage mandatory
+   waits on bridge records carrying shard and price; bonds and prices
+   are attestations, not verified locks; an adjudicated theft does not
+   halt issuance here; oracle rotation and pause conditions are not a
+   state machine; depeg is an attested event. Partial, not closed.
+7. **Bridge protocol demonstrated in rollup-agnostic emulation
+   (2026-12-17); not wired, no L2 chosen.** `prototype/bridge/`:
+   verified L1 inclusion instead of attested proof ids (pinned
+   genesis, canonical-chain tracking, Merkle branch, confirmations,
+   lock commitment, unspent outpoint); permanent outpoint and vault
+   nullifiers exclude double mint across replay, restart and reorg
+   re-inclusion; escrow booked only from verified L1 outputs;
+   (account, nonce) burn nullifier with exact pro-rata conservation
+   and no first-come advantage; forced-exit lock-and-window over 1008
+   L1 blocks. No rollup or L2 is chosen here — that direction is the
+   author's decision, untouched. Still open: wiring to the engine
+   (which still books attested proof ids), lock censorship, deep-reorg
+   bounds, and threshold custody of escrow proceeds. Partial, not
+   closed.
 8. **Historical backtest: data half closed, limits named.**
    [prototype/backtest/HISTORICAL_BACKTEST.md](prototype/backtest/HISTORICAL_BACKTEST.md)
    (2026-12-17): a real 4h spot series, 2020-01-01 to 2026-12-17,
