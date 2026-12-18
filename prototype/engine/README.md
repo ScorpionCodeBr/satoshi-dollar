@@ -379,8 +379,22 @@ mint fee: measured before it, one certificate minted 1,000,000 cents
 on each of two ledgers pinning the same key, the second at an unsigned
 500 bps. A copy now refuses whole, a v1 certificate refuses, and a
 genesis cloned entire shares the identity by construction, stated.
-Coverage and the oracle set remain unbound, named.
-Tests: `tests/test_birth_proof.py`.
+Format v3 (2026-12-18) binds coverage and the oracle set: measured
+before it, one v2 certificate over a 22,228,615-sat lock, refused at
+the honest price (charge 33,342,935 sats against a 4,000,000 bond),
+minted 1,000,000 cents at a presenter-typed ten-times price (charge
+3,334,295), and a certificate signed under oracle set A booked under
+set B after rotation. V3 signs the gate's own derived charge record
+(shard, judges, threshold, exposure/coverage/charge satoshis, price,
+instants, liability) and the issuing set id and epoch, re-derived in
+the same atomic booking; signed exposure must reach the signed lock,
+so no price prices the lock smaller than itself, and v2 refuses
+whole. Limits, exact: no oracle keys exist here (pinned id and epoch
+only), the price is the signer's attestation bounded by the lock, not
+a venue check, shard bonds in this gate are attested numbers (the
+verified-bond door is not this door), a cloned genesis is that ledger,
+custody and funding-side rolls remain.
+Tests: `tests/test_birth_proof.py`, `tests/test_birth_coverage_oracle.py`.
 
 ## The wired path, where the regime is mandatory
 

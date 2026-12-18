@@ -169,10 +169,13 @@ signatures and the initial refund (11,111,111 / 11,109,871 / 5,115 /
   (`pk:` or `xonly:`), never a caller-typed label. Residue, exact:
   the bridge caller does not pin a key or sign yet, so an undeclared
   ledger still takes an opaque string; rolls are not tracked here;
-  the certificate carries no ledger identity, so a copy refused by
-  this ledger's nullifier births on a second ledger that pinned the
-  same key (an engine-format seam, pinned by test); key custody is
-  this process, test keys only, no HSM or signing service.
+  key custody is this process, test keys only, no HSM or signing
+  service. (Since: format v2 bound the genesis ledger identity and
+  the resolved fee, and v3, 2026-12-18, the gate-derived coverage
+  record and the issuing oracle set and epoch -- this minter reads
+  both from the ledger and signs them, exposure required to reach
+  the frozen lock's satoshis; the price stays the operator's
+  co-signed attestation, not a venue check.)
 - Entry-price attestation (`verify_p0` / v3) and UTXO existence
   before broadcast are not done. The builder's regtest rehearsal
   ran (above) with its seams: no witness in the builder, guard

@@ -652,6 +652,49 @@ class TokenLedger:
         except CoverageRefused as exc:
             raise TokenLedgerError(str(exc)) from exc
 
+    @staticmethod
+    def _coverage_commitment(charged, coverage):
+        """The v3 certificate's coverage: the gate's derived record
+        plus the attested now, or None where no regime stands."""
+        if charged is None:
+            return None
+        return {**charged, "judges": list(charged["judges"]),
+                "attested_now": coverage["attested_now"]}
+
+    def birth_coverage_commitment(self, vault_id, mint_cents,
+                                  stability_buffer_cents,
+                                  stability_cycle_days, coverage):
+        """What a birth-certificate signer must sign for coverage.
+
+        Derived from this ledger's standing gate state, no state
+        moved (stake_coverage.py derive); booking derives again in
+        the same atomic step and refuses any certificate whose
+        record is not that derivation, so this preview is a
+        convenience for honest signers, never a promise.  None
+        where coverage was never declared (a record offered anyway
+        is refused, as at booking) or where none is offered -- a
+        required regime then refuses the booking itself."""
+        if not self._coverage.required:
+            if coverage is not None:
+                raise TokenLedgerError(
+                    "coverage supplied to a ledger that never declared "
+                    "the stake-coverage regime; uncovered is stated, "
+                    "never dressed up")
+            return None
+        if coverage is None:
+            return None
+        if isinstance(coverage, dict):
+            for field in ("shard_id", "attestation_id"):
+                if field in coverage:
+                    _check_id(coverage[field], field)
+        try:
+            record = self._coverage.derive(
+                vault_id, mint_cents, stability_buffer_cents,
+                stability_cycle_days, coverage)
+        except CoverageRefused as exc:
+            raise TokenLedgerError(str(exc)) from exc
+        return self._coverage_commitment(record, coverage)
+
     def _check_birth(self, lock_proof_id, lock_proof, expected):
         """One lock, one birth; and under the regime, no opaque door.
 
@@ -759,6 +802,13 @@ class TokenLedger:
                     f"{required} cents required at "
                     f"{stability_bps_annual} bps for "
                     f"{stability_cycle_days} days")
+            # Coverage first, in the same atomic step: the v3
+            # certificate is checked against the record this gate
+            # just derived from standing state, and any refusal
+            # below rolls the charge back whole.
+            charged = self._commit_coverage(
+                vault_id, mint_cents, buffer, stability_cycle_days,
+                coverage)
             verified = self._check_birth(lock_proof_id, lock_proof, {
                 "kind": "mint", "vault_id": vault_id,
                 "old_vault_id": None, "user": user,
@@ -767,10 +817,11 @@ class TokenLedger:
                 "outpoint": lock_proof_id,
                 "stability_bps_annual": stability_bps_annual,
                 "stability_cycle_days": stability_cycle_days,
-                "stability_buffer_cents": buffer})
-            charged = self._commit_coverage(
-                vault_id, mint_cents, buffer, stability_cycle_days,
-                coverage)
+                "stability_buffer_cents": buffer,
+                "oracle_set_id": issuing_set,
+                "oracle_epoch": self._issuance.oracle_epoch,
+                "coverage": self._coverage_commitment(charged,
+                                                       coverage)})
             vault = self._new_vault_record(
                 vault_id, user, hp_of_record, mint_cents, mint_fee_bps,
                 fee_cents, lock_proof_id,
@@ -1043,6 +1094,9 @@ class TokenLedger:
             # a fall the successor lock holds more satoshis, so it is
             # charged beside its predecessor, whose charge stands
             # until its liability has passed (stake_coverage.py).
+            charged = self._commit_coverage(
+                new_vault_id, old["mint_cents"], buffer, cycle_days,
+                coverage)
             verified = self._check_birth(lock_proof_id, lock_proof, {
                 "kind": "roll", "vault_id": new_vault_id,
                 "old_vault_id": old_vault_id, "user": old["user"],
@@ -1051,10 +1105,11 @@ class TokenLedger:
                 "outpoint": lock_proof_id,
                 "stability_bps_annual": bps,
                 "stability_cycle_days": cycle_days,
-                "stability_buffer_cents": buffer})
-            charged = self._commit_coverage(
-                new_vault_id, old["mint_cents"], buffer, cycle_days,
-                coverage)
+                "stability_buffer_cents": buffer,
+                "oracle_set_id": issuing_set,
+                "oracle_epoch": self._issuance.oracle_epoch,
+                "coverage": self._coverage_commitment(charged,
+                                                       coverage)})
             new = self._new_vault_record(
                 new_vault_id, old["user"], hp, old["mint_cents"],
                 mint_fee_bps=0, mint_fee_cents=0,

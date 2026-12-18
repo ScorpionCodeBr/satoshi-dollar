@@ -78,9 +78,55 @@ every verify, and a certificate naming any other identity is refused
 whole.  ``mint_fee_bps`` is bound the same way (zero on a roll, which
 charges none).  A v1 certificate -- no identity, old domain -- is
 refused, never accepted in silence; there is no production state to
-migrate.  Still unbound, named: stake coverage and the oracle set
-(the verifier checked a lock, not a stake or a price source), rolls
-on the funding side, and key custody.
+migrate.  Stake coverage and the oracle set stayed unbound then;
+v3 below binds them.  Still unbound, named: rolls on the funding
+side, and key custody.
+
+Coverage and oracle set (v3, 2026-12-18).  Measured before it, one
+signed v2 certificate over a 22,228,615-sat lock: at the honest
+9,000,000 cents/BTC the coverage gate refused the birth (exposure
+22,228,623 sats, charge 33,342,935 against a 4,000,000-sat bond),
+and the identical certificate presented with a ten-times price
+typed by the presenter minted 1,000,000 cents on a 3,334,295-sat
+charge -- the signature covered the lock and nothing standing
+behind it.  The same shape on the oracle side: a certificate signed
+while set A issued was accepted after rotation to set B, booking
+1,000,000 cents under a set nobody had signed for.  V3 therefore
+signs, and the engine re-derives at booking, fail-closed:
+
+* ``coverage``: the exact charge record the ledger's own gate
+  derives from its standing state (shard, judges, threshold,
+  exposure/coverage/charge satoshis, price and its instant, the
+  attested now, liability end, attestation id), or ``None`` where
+  the regime was never declared -- decoration and absence both
+  refuse.  No satoshi in it is a loose caller number: exposure is
+  the gate's ceiling arithmetic over the signed notional and
+  buffer, coverage its 1.5 margin, the charge the tribunal's
+  threshold share, and the bonds behind it are checked sufficient
+  by the gate itself in the same atomic booking.
+* the cross-check v2 lacked: signed exposure must reach the signed
+  ``collateral_sats``.  The lock's satoshis are what a coalition
+  can actually take, so a price inflated even by a careless signer
+  can shrink exposure only to the lock itself, never under it.
+* ``oracle_set_id`` and ``oracle_epoch``: the set issuing at
+  booking, genesis-declared and rotation-pinned by
+  ``issuance_state.py`` (retired ids never return, the epoch only
+  advances), or ``None``/0 undeclared.  A certificate signed under
+  one set births nothing under its successor.
+
+What this still does not prove, exactly.  The engine holds no
+oracle keys -- the set is a pinned id and epoch, and no oracle
+signature is checked here (issuance_state.py says the same); the
+price inside the coverage record is the signer's attestation,
+bounded below by the signed lock but not verified against a venue;
+shard bonds are attested numbers in this gate, the verified-bond
+door (``verified_bonds.py``) is not the door this certificate
+books through, and a bond topped up or withdrawn between signing
+and booking changes nothing in the record unless sufficiency
+fails, which refuses.  A wholly cloned genesis is still that
+ledger by construction, custody is still custody, and funding-side
+rolls still have no minter.  A v2 certificate is refused whole,
+never upgraded in silence; there is no production state to migrate.
 
 Crypto: pure-Python secp256k1 ECDSA, standard library only, low-s,
 the same constants and ``pk:`` naming as ``signed_intents.py``.  The
@@ -98,8 +144,8 @@ import hashlib
 import json
 import secrets
 
-PROOF_VERSION = 2
-PROOF_DOMAIN = "satd-engine-birth-proof-v2"
+PROOF_VERSION = 3
+PROOF_DOMAIN = "satd-engine-birth-proof-v3"
 GENESIS_DOMAIN = "satd-ledger-genesis-v1"
 MIN_CONFIRMATIONS_FLOOR = 6   # what the bridge and the funding minter require
 MAX_COLLATERAL_SATS = 21_000_000 * 100_000_000
@@ -110,12 +156,21 @@ _FIELDS = frozenset({
     "collateral_sats",
     "terms_hash", "stability_bps_annual", "stability_cycle_days",
     "stability_buffer_cents", "confirmations", "verified_at",
+    "oracle_set_id", "oracle_epoch", "coverage",
     "verifier", "signature"})
+# The coverage commitment: the gate's derived charge record plus the
+# attested now it was derived at, exactly, nothing riding in.
+COVERAGE_FIELDS = frozenset({
+    "shard_id", "judges", "threshold", "exposure_sats",
+    "coverage_sats", "charge_sats", "price_cents_per_btc",
+    "price_attested_at", "attested_now", "liability_end",
+    "attestation_id"})
 # The fields the ledger resolves and the certificate must match exactly.
 BOUND_FIELDS = ("kind", "vault_id", "old_vault_id", "user",
                 "hp_of_record", "mint_cents", "mint_fee_bps", "outpoint",
                 "stability_bps_annual", "stability_cycle_days",
-                "stability_buffer_cents")
+                "stability_buffer_cents", "oracle_set_id",
+                "oracle_epoch", "coverage")
 
 # secp256k1 (same constants as signed_intents.py; see module docstring).
 _P = 0xFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFEFFFFFC2F
@@ -255,6 +310,38 @@ def _validate_fields(proof, signed):
          10 ** 18)
     _int(proof["confirmations"], "confirmations", 0, 10 ** 9)
     _int(proof["verified_at"], "verified_at", 0, 2 ** 63 - 1)
+    if proof["oracle_set_id"] is not None and \
+            (not isinstance(proof["oracle_set_id"], str)
+             or not proof["oracle_set_id"]):
+        raise BirthProofRefused("oracle_set_id must be a non-empty "
+                                "string or None")
+    _int(proof["oracle_epoch"], "oracle_epoch", 0, 10 ** 9)
+    if proof["oracle_set_id"] is None and proof["oracle_epoch"] != 0:
+        raise BirthProofRefused("an undeclared oracle set has epoch 0; "
+                                "an epoch without a set is decoration")
+    cov = proof["coverage"]
+    if cov is not None:
+        if not isinstance(cov, dict) or set(cov) != COVERAGE_FIELDS:
+            raise BirthProofRefused(
+                "coverage must be None or carry exactly "
+                f"{sorted(COVERAGE_FIELDS)}")
+        for field in ("shard_id", "attestation_id"):
+            if not isinstance(cov[field], str) or not cov[field]:
+                raise BirthProofRefused(f"coverage {field} must be a "
+                                        "non-empty string")
+        judges = cov["judges"]
+        if not isinstance(judges, list) or not judges \
+                or any(not isinstance(j, str) or not j for j in judges) \
+                or judges != sorted(set(judges)):
+            raise BirthProofRefused("coverage judges must be a sorted "
+                                    "list of distinct non-empty names")
+        _int(cov["threshold"], "coverage threshold", 1, len(judges))
+        for field in ("exposure_sats", "coverage_sats", "charge_sats",
+                      "price_cents_per_btc"):
+            _int(cov[field], f"coverage {field}", 1, 10 ** 18)
+        for field in ("price_attested_at", "attested_now",
+                      "liability_end"):
+            _int(cov[field], f"coverage {field}", 0, 2 ** 63 - 1)
     terms = proof["terms_hash"]
     if terms is not None and (not isinstance(terms, str)
                               or len(terms) != 64
@@ -379,6 +466,15 @@ class BirthProofRegime:
                 raise BirthProofRefused(
                     f"certificate {field} is {proof[field]!r}, the birth "
                     f"being booked is {expected[field]!r}; refused whole")
+        cov = proof["coverage"]
+        if cov is not None and \
+                cov["exposure_sats"] < proof["collateral_sats"]:
+            raise BirthProofRefused(
+                f"signed coverage exposure {cov['exposure_sats']} sats "
+                f"does not reach the signed lock's "
+                f"{proof['collateral_sats']} sats; the lock is what a "
+                "coalition can take, and a price that prices it "
+                "smaller births nothing, whoever signed it")
         if proof["confirmations"] < self.min_confirmations:
             raise BirthProofRefused(
                 f"certificate depth {proof['confirmations']} is under "
@@ -403,10 +499,14 @@ class BirthProofRegime:
             raise BirthProofRefused(
                 "certificate signature does not verify over these exact "
                 "terms; an opaque or tampered proof births nothing")
-        return {k: proof[k] for k in
-                ("kind", "ledger_id", "mint_fee_bps", "outpoint",
-                 "collateral_sats", "terms_hash",
-                 "confirmations", "verified_at", "verifier")}
+        summary = {k: proof[k] for k in
+                   ("kind", "ledger_id", "mint_fee_bps", "outpoint",
+                    "collateral_sats", "terms_hash",
+                    "confirmations", "verified_at", "verifier",
+                    "oracle_set_id", "oracle_epoch")}
+        summary["coverage"] = None if cov is None else {
+            **cov, "judges": list(cov["judges"])}
+        return summary
 
     def to_dict(self):
         return {"required": self.required,
