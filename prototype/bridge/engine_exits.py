@@ -233,11 +233,18 @@ Limits, kept declared
   pro-rata instructed above every single coin's size is payable;
   which outstanding instructions one payout executes, and from
   which coins, stays the guards' choice -- censorship of execution
-  is open, fee bumping, child-pays-for-parent and an external fee
-  input are not designed (a pool instructed to the last satoshi
-  cannot pay its own fee from these coins, because the fee may
-  only come from satoshis no instruction has claimed), and the fee
-  cap is pinned emulation policy, not a fee market.  Fee accounts
+  is open, and the fee cap is pinned emulation policy, not a fee
+  market.  A pool instructed to the last satoshi still cannot pay
+  its own fee from these coins, because the fee may only come from
+  satoshis no instruction has claimed; what closed the same day
+  (``EXTERNAL_FEE_INPUT_DECISION.md``) is the one earmarked external
+  fee coin beside the pooled coins, each side conserving alone, the
+  payer's change back to the payer.  Replacement fee bumping and
+  package relay are not emulated -- this chain has no sequence
+  numbers, mempool fees or weight, and booking sees only the
+  transaction that confirmed -- though a child may spend the payer's
+  fee change without bricking the holders' books, which is the
+  accounting half of child-pays-for-parent and no more.  Fee accounts
   (fund, keeper and oracle pools) hold SATD no key signs for here,
   so their claim cents and the sats behind them stay in the pool;
   sweeping them is not wired.  Dust is real: a claim whose floored
@@ -281,7 +288,9 @@ Limits, kept declared
   in ``MULTICOIN_PAYOUT_DECISION.md``): one coin alone or two or
   more named whole, exactly the outstanding instructions the payout
   executes plus at most one committed change output, fee capped and
-  paid only from un-claimed pool satoshis, re-books exactly the
+  paid only from un-claimed pool satoshis or from one earmarked
+  external fee coin conserving alone
+  (``EXTERNAL_FEE_INPUT_DECISION.md``), re-books exactly the
   change that exists.  A theft, or any spend that is not exactly that,
   still books nothing and pool records keep refusing -- recovery is
   the tribunal's and the bonds', not an accounting entry.  The
@@ -381,6 +390,26 @@ MAX_CLAIMS_PER_BATCH = 256
 PAYOUT_SCRIPT = "satd-escrow-payout-v1"
 MAX_ESCROW_PAYOUT_FEE_SATS = 1_000
 MAX_ESCROW_COINS_PER_PAYOUT = 64
+# The external fee input (EXTERNAL_FEE_INPUT_DECISION.md).  A pool
+# instructed to the last satoshi cannot pay its own fee, and the fee
+# may never be taken from another holder's instruction, so a payout
+# may instead carry one earmarked fee coin beside the pooled coins.
+# Earmarked, not any foreign coin: inputs in this emulation are
+# unsigned, so the tag is what stands where the payer's signature
+# stands in a real transaction -- a coin somebody deliberately put
+# under this script, committed to one payer, which is exactly why a
+# vault lock, a hedge-provider or fund leg, another escrow coin or a
+# payout can never be swept in and called "external".  The same
+# pinned fee cap binds it: the cap is emulation policy, not a fee
+# market, and while the payer's consent is a tag and not a signature
+# an uncapped difference would burn an earmarked coin to miners at
+# the guards' discretion.  Fee change is either absent (the coin
+# spent to the satoshi) or at least the dust floor, the classic
+# 546-satoshi policy bound; tag scripts have no weight, so a real
+# deployment re-derives cap and dust alike from script and weight,
+# never copies either number.
+FEE_COIN_SCRIPT = "satd-fee-coin-v1"
+FEE_CHANGE_DUST_SATS = 546
 _HEX = frozenset("0123456789abcdef")
 _ESCROW_FIELDS = {"version", "kind", "seq", "vault_id",
                   "obligation_cents", "outpoint", "price_cents_per_btc",
@@ -533,6 +562,24 @@ def escrow_multicoin_change_commitment(parent_outpoints):
             {"parent_outpoints": sorted(parent_outpoints)})).hexdigest()
 
 
+def fee_coin_commitment(payer):
+    """One earmarked fee coin, and whose money it is.
+
+    The payer is a plain id here, as a payout destination is; what
+    the books enforce is not the id but the round trip -- the coin a
+    payout spends and the change it returns carry this one
+    commitment under the fee script, read off the canonical chain,
+    so fee change can go back to the payer and nowhere else: never
+    to the pool, never to a beneficiary, never to the presenter.
+    In a real transaction the payer's input signature over the whole
+    transaction says this; the emulation's unsigned inputs cannot,
+    and the earmark plus the pinned cap are the labelled stand-in."""
+    _check_destination(payer)
+    return hashlib.sha256(
+        b"satd-wired-fee-coin-v1\x00" + canonical(
+            {"payer": payer})).hexdigest()
+
+
 def exit_anchor_commitment(lock_id):
     """The L1 anchor for one applied exit lock.  The Phase 1 bridge
     anchors an issuance header; this path has no issuance chain, so
@@ -560,6 +607,28 @@ def sign_claim(secret, kind, seq, claim):
     claim["sig"] = _bip340.schnorr_sign(
         secret, claim_digest(kind, seq, claim), aux_rand=b"\x00" * 32).hex()
     return claim
+
+
+def _chain_output(blocks, outpoint):
+    """The output one outpoint names on a validated chain, or None.
+
+    History, not the UTXO set: the coin a confirmed payout spent is
+    gone from the tip by construction, and its satoshis, script and
+    commitment are read from the block that made it, never typed by
+    the presenter.  The chain was validated whole before this runs,
+    so a txid names one transaction and an input of a confirmed
+    transaction always names an output that was there."""
+    txid, sep, vout = outpoint.rpartition(":")
+    if not sep or not vout.isdigit():
+        return None
+    for block in blocks:
+        for raw_hex in block["items"]:
+            raw = bytes.fromhex(raw_hex)
+            if item_id(raw) == txid:
+                outputs = decode_tx(raw)["outputs"]
+                return outputs[int(vout)] \
+                    if int(vout) < len(outputs) else None
+    return None
 
 
 def _empty_exits():
@@ -595,10 +664,16 @@ def _replay_exit_log(log, locks):
     pool_sats = pool_claims = 0
     seen, settled, paid, nonces = [], [], [], {}
     coins, outstanding = {}, {}
+    # External fee coins are nobody's pool money, but their outpoints
+    # are still nullifiers: one fee coin pays for one payout, its
+    # change is a new outpoint that may pay for a later one, and no
+    # outpoint is ever both the pool's and a payer's.
+    fee_spent, fee_changes = set(), {}
 
     def book(entry):
         nonlocal pool_sats, pool_claims
         if entry["outpoint"] in seen or \
+                entry["outpoint"] in fee_spent | fee_changes.keys() or \
                 entry["vault_id"] in settled:
             raise WiringRefused("exit log books one escrow twice")
         seen.append(entry["outpoint"])
@@ -711,13 +786,77 @@ def _replay_exit_log(log, locks):
                     entry["change_sats"] + entry["fee_sats"] or \
                     bool(entry["change_sats"]) != \
                     bool(entry["change_outpoint"]) or \
-                    entry["change_outpoint"] in seen:
+                    entry["change_outpoint"] in seen or \
+                    entry["change_outpoint"] in fee_spent | fee_changes.keys():
                 raise WiringRefused(
                     "exit log change does not conserve the parent "
                     "coins: executed plus change plus a capped fee "
                     "paid only from the satoshis no instruction has "
                     "claimed is the parents exactly, or the entry "
                     "is refused")
+            external = entry.get("external_fee")
+            if external is not None:
+                # The pool side above already conserved alone, and
+                # with a fee coin beside it the pool's own fee is
+                # zero to the satoshi: a mixed fee would let an
+                # external coin mask pool satoshis leaking to
+                # miners, or principal quietly donated into the
+                # change, and neither is an accounting anyone can
+                # re-prove.  The coin conserves alone too -- fee
+                # plus the payer's change, capped, no dust change.
+                if not isinstance(external, dict) or \
+                        set(external) != {"outpoint", "sats",
+                                          "commitment", "fee_sats",
+                                          "change_outpoint",
+                                          "change_sats"} or \
+                        entry["fee_sats"] != 0 or \
+                        not isinstance(external["outpoint"], str) or \
+                        not (external["change_outpoint"] is None or
+                             isinstance(external["change_outpoint"],
+                                        str)) or \
+                        external["outpoint"] in seen or \
+                        external["outpoint"] in fee_spent or \
+                        external["outpoint"] in coins or \
+                        (external["outpoint"] in fee_changes and
+                         fee_changes[external["outpoint"]] !=
+                         (external["sats"],
+                          external["commitment"])) or \
+                        not _is_hex(external["commitment"], 64) or \
+                        not _is_int(external["sats"]) or \
+                        not _is_int(external["fee_sats"]) or \
+                        not _is_int(external["change_sats"]) or \
+                        not 1 <= external["fee_sats"] <= \
+                        MAX_ESCROW_PAYOUT_FEE_SATS or \
+                        external["change_sats"] < 0 or \
+                        0 < external["change_sats"] < \
+                        FEE_CHANGE_DUST_SATS or \
+                        external["sats"] != external["fee_sats"] + \
+                        external["change_sats"] or \
+                        bool(external["change_sats"]) != \
+                        bool(external["change_outpoint"]) or \
+                        (external["change_outpoint"] is not None and
+                         (external["change_outpoint"] in seen or
+                          external["change_outpoint"] in
+                          fee_spent | fee_changes.keys() |
+                          {external["outpoint"],
+                           entry["change_outpoint"]})):
+                    raise WiringRefused(
+                        "exit log external fee does not conserve its "
+                        "own coin: a pool fee of zero, one unspent "
+                        "coin the pool never held, a capped positive "
+                        "fee plus change that is absent or above dust, "
+                        "and outpoints nobody has used, or the entry "
+                        "is refused")
+                fee_spent.add(external["outpoint"])
+                if external["change_outpoint"]:
+                    # Tied, not just named: a change coin that pays
+                    # again pays at the satoshis and commitment the
+                    # entry that made it booked, so a hand-edited
+                    # store cannot inflate a payer's coin or hand it
+                    # to another payer between payouts.
+                    fee_changes[external["change_outpoint"]] = (
+                        external["change_sats"],
+                        external["commitment"])
             for q in executed:
                 del outstanding[q["nullifier"]]
             for p in parents:
@@ -748,7 +887,7 @@ def _replay_exit_log(log, locks):
              "escrow_outpoints": sorted(coins),
              "settled_vaults": sorted(settled),
              "paid_nullifiers": sorted(paid), "nonces": nonces},
-            coins, outstanding)
+            coins, outstanding, fee_spent)
 
 
 class WiredExitsEngine(WiredBridgeEngine):
@@ -1741,9 +1880,28 @@ class WiredExitsEngine(WiredBridgeEngine):
         outstanding instruction booked, drove the pool negative
         and bricked the store on its next load.  A pool instructed
         to the last satoshi therefore cannot pay its own fee from
-        these coins at all -- an external fee or child-pays-for-
-        parent, not designed here, never a quiet shorting of the
+        these coins at all, and never by a quiet shorting of the
         instruction that happens to execute last.
+
+        Version 3 is that pool's honest path
+        (EXTERNAL_FEE_INPUT_DECISION.md): the pooled coins -- one
+        or the exact set -- beside one earmarked fee coin, last,
+        read from the canonical chain under the fee script and one
+        payer commitment, so a vault lock, a hedge-provider or fund
+        leg, a pooled coin or a payout can never be swept in as
+        "external" while inputs are unsigned.  Each side conserves
+        alone to the satoshi: parents are the executed instructions
+        plus the escrow change, the pool's fee zero, never shared
+        or topped up; the fee coin is a positive fee under the same
+        pinned cap plus change that is absent or above dust and
+        returns to the coin's own commitment -- the payer, never
+        the pool or a beneficiary.  The payer's change is not
+        booked and not required unspent, so a child spending it
+        cannot brick the holders' books; the fee outpoint is a
+        nullifier in the log, its change may pay for a later
+        payout, and no outpoint is ever both the pool's and a
+        payer's.  Replacement and package relay stay unemulated:
+        booking sees only what confirmed.
 
         What re-books is exactly the change output that exists,
         unspent at the tip and clear of the operator's mempool,
@@ -1775,10 +1933,13 @@ class WiredExitsEngine(WiredBridgeEngine):
         """
         if not isinstance(record, dict) or \
                 not _is_int(record.get("version")) or \
-                record["version"] not in (1, 2):
+                record["version"] not in (1, 2, 3):
             raise WiringRefused(
                 "an escrow_change record is version 1 (one pooled "
-                "coin) or version 2 (the exact set of two or more)")
+                "coin), version 2 (the exact set of two or more) or "
+                "version 3 (pooled coins beside one external fee "
+                "coin)")
+        fee_outpoint = None
         if record["version"] == 1:
             self._check_seq(record, "escrow_change",
                             {"version", "kind", "seq",
@@ -1788,25 +1949,41 @@ class WiredExitsEngine(WiredBridgeEngine):
                     "parent_outpoint must be an outpoint id")
             parents = [record["parent_outpoint"]]
         else:
+            version = record["version"]
             self._check_seq(record, "escrow_change",
                             {"version", "kind", "seq",
-                             "parent_outpoints"}, version=2)
+                             "parent_outpoints"}
+                            | ({"fee_outpoint"} if version == 3
+                               else set()),
+                            version=version)
             parents = record["parent_outpoints"]
+            # Version 3 is distinguished by the fee coin, not the
+            # coin count, so its pooled side may be one coin; a
+            # payout with no fee coin keeps version 1 or 2 exactly.
             if not isinstance(parents, list) or \
-                    not 2 <= len(parents) <= \
+                    not (2 if version == 2 else 1) <= len(parents) <= \
                     MAX_ESCROW_COINS_PER_PAYOUT or \
                     any(not isinstance(o, str) for o in parents) or \
                     parents != sorted(set(parents)):
                 raise WiringRefused(
-                    "parent_outpoints are two or more distinct "
-                    "pooled coins, bounded, in outpoint order: one "
-                    "coin keeps the version 1 record, and a set "
+                    "parent_outpoints are distinct pooled coins, "
+                    "bounded, in outpoint order -- two or more for "
+                    "version 2, one or more beside the fee coin for "
+                    "version 3: one coin with no fee coin keeps the "
+                    "version 1 record, and a set "
                     "nobody can order is refused, never sorted for "
                     "the presenter")
+            if version == 3:
+                fee_outpoint = record["fee_outpoint"]
+                if not isinstance(fee_outpoint, str) or \
+                        fee_outpoint in parents:
+                    raise WiringRefused(
+                        "fee_outpoint is one external coin, never a "
+                        "pooled parent wearing a second name")
         l1_blocks = self._canonical(l1_blocks, mempool)
 
         def apply():
-            books, coins, outstanding = _replay_exit_log(
+            books, coins, outstanding, fee_spent = _replay_exit_log(
                 self._exits["log"], self._exits["locks"])
             if any(o not in coins for o in parents):
                 raise WiringRefused(
@@ -1817,26 +1994,71 @@ class WiredExitsEngine(WiredBridgeEngine):
                 l1_blocks, proof, L1_CONFIRMATIONS)
             tx, txid = decode_tx(raw), item_id(raw)
             if tx["kind"] != "spend" or \
-                    [f"{t}:{v}" for t, v in tx["inputs"]] != parents:
+                    [f"{t}:{v}" for t, v in tx["inputs"]] != \
+                    parents + ([fee_outpoint] if fee_outpoint
+                               else []):
                 raise WiringRefused(
                     "a custody payout spends exactly the named "
-                    "pooled escrow coins, whole, in outpoint order: "
+                    "pooled escrow coins, whole, in outpoint order, "
+                    "beside at most the one named fee coin, last: "
                     "a foreign input inflating the change, a pooled "
-                    "coin hiding inside unnamed, or one named and "
-                    "absent is not an execution anyone can account")
+                    "coin hiding inside unnamed, a second fee coin, "
+                    "or one named and absent is not an execution "
+                    "anyone can account")
+            fee_coin = None
+            if fee_outpoint:
+                fee_coin = _chain_output(l1_blocks, fee_outpoint)
+                if fee_outpoint in coins or \
+                        fee_outpoint in fee_spent or \
+                        fee_coin is None or \
+                        fee_coin["script"] != FEE_COIN_SCRIPT or \
+                        not _is_hex(fee_coin["commitment"], 64):
+                    raise WiringRefused(
+                        "the fee coin is not an earmarked external "
+                        "coin on the canonical chain, unspent in these "
+                    "books (a reorg that resurrects a fee coin an "
+                    "earlier payout already spent does not resurrect "
+                    "it here, or the store would refuse its own "
+                    "replay on the next load): a pooled coin, "
+                        "a vault lock, a hedge-provider or fund leg, "
+                        "a payout or an uncommitted stranger swept "
+                        "in as 'external' books nothing, because "
+                        "unsigned inputs prove nobody's consent and "
+                        "the earmark is the only consent this "
+                        "emulation has")
             outputs = tx["outputs"]
-            if len(outputs) > MAX_CLAIMS_PER_BATCH + 1:
+            if len(outputs) > MAX_CLAIMS_PER_BATCH + \
+                    (2 if fee_coin else 1):
                 raise WiringRefused("a custody payout is bounded, as "
                                     "every batch here is")
             changes = [o for o in outputs
                        if o["script"] == ESCROW_SCRIPT]
-            if len(changes) > 1 or (changes and outputs[-1] is not
-                                    changes[0]):
+            fee_changes = [o for o in outputs
+                           if o["script"] == FEE_COIN_SCRIPT]
+            # One suffix, in one order: the pool's change, then the
+            # payer's, each at most one.  A fee-script output with
+            # no fee coin, two of either, or either out of place is
+            # ambiguity about whose coin is whose.
+            suffix = changes + fee_changes
+            if len(changes) > 1 or len(fee_changes) > 1 or \
+                    (fee_changes and not fee_coin) or \
+                    (suffix and outputs[len(outputs) - len(suffix):]
+                     != suffix):
                 raise WiringRefused(
-                    "two candidate change outputs, or change not "
-                    "last: ambiguity about which coin is the pool's "
-                    "is refused, never resolved by the presenter")
+                    "two candidate change outputs, a fee change "
+                    "with no fee coin, or change out of its place "
+                    "at the end: ambiguity about which coin is the "
+                    "pool's and which the payer's is refused, never "
+                    "resolved by the presenter")
             change = changes[0] if changes else None
+            fee_change = fee_changes[0] if fee_changes else None
+            if fee_change is not None and \
+                    fee_change["commitment"] != fee_coin["commitment"]:
+                raise WiringRefused(
+                    "fee change does not return to the fee coin's "
+                    "own commitment: the payer's remainder goes "
+                    "back to the payer, never to the pool, a "
+                    "beneficiary or whoever presented the record")
             committed = escrow_change_commitment(parents[0]) \
                 if len(parents) == 1 else \
                 escrow_multicoin_change_commitment(parents)
@@ -1856,7 +2078,7 @@ class WiredExitsEngine(WiredBridgeEngine):
                                         "commitment; refusing")
                 by_commitment[key] = q
             executed = []
-            for out in outputs[:-1] if change else outputs:
+            for out in outputs[:len(outputs) - len(suffix)]:
                 q = by_commitment.get(out["commitment"]) \
                     if out["script"] == PAYOUT_SCRIPT else None
                 if q is None or out["sats"] != q["sats"]:
@@ -1877,6 +2099,15 @@ class WiredExitsEngine(WiredBridgeEngine):
             change_sats = change["sats"] if change else 0
             fee = sum(coins[o] for o in parents) \
                 - sum(q["sats"] for q in executed) - change_sats
+            if fee_coin and fee != 0:
+                raise WiringRefused(
+                    f"the pool side is {fee} satoshis from exact "
+                    "beside a fee coin: parents are the executed "
+                    "instructions plus the escrow change to the "
+                    "satoshi, or the external coin is masking pool "
+                    "satoshis leaking to miners or principal donated "
+                    "into the change, and a mixed fee is not an "
+                    "accounting anyone can re-prove")
             if not 0 <= fee <= MAX_ESCROW_PAYOUT_FEE_SATS:
                 raise WiringRefused(
                     f"payout fee {fee} satoshis is outside the pinned "
@@ -1893,11 +2124,56 @@ class WiredExitsEngine(WiredBridgeEngine):
                     "shorts whoever executes last, and a pool "
                     "instructed to the last satoshi needs an "
                     "external fee, not a quiet taking")
+            external = None
+            if fee_coin:
+                # Each side conserves alone, to the satoshi.  The
+                # pool's fee is zero -- not shared, not topped up --
+                # so an external coin too small for the fee cannot
+                # dip into the holders, and one too generous cannot
+                # donate principal into the escrow change and call
+                # it a fee; the coin is its fee plus its payer's
+                # change, the fee positive and under the same pinned
+                # cap, the change absent or above dust.
+                fee_change_sats = fee_change["sats"] \
+                    if fee_change else 0
+                external_fee = fee_coin["sats"] - fee_change_sats
+                if not 1 <= external_fee <= \
+                        MAX_ESCROW_PAYOUT_FEE_SATS:
+                    raise WiringRefused(
+                        f"external fee {external_fee} satoshis is "
+                        "outside the pinned "
+                        f"1..{MAX_ESCROW_PAYOUT_FEE_SATS} policy: a "
+                        "fee coin that pays nothing is a version 1 "
+                        "or 2 payout in costume, and while consent "
+                        "is an earmark and not a signature an "
+                        "uncapped difference burns the payer's coin "
+                        "to miners at the guards' discretion")
+                if 0 < fee_change_sats < FEE_CHANGE_DUST_SATS:
+                    raise WiringRefused(
+                        f"fee change of {fee_change_sats} satoshis "
+                        f"is dust under the {FEE_CHANGE_DUST_SATS}-"
+                        "satoshi policy floor: fold it into a fee "
+                        "still under the cap, spend the coin whole, "
+                        "or bring a coin that leaves a real remainder")
+                # The payer's change is deliberately not required
+                # unspent or mempool-clear: it is not booked, the
+                # payer may already have spent it -- a child paying
+                # for this parent through that output included --
+                # and requiring it would let the payer's own next
+                # transaction brick the holders' books.
+                external = {"outpoint": fee_outpoint,
+                            "sats": fee_coin["sats"],
+                            "commitment": fee_coin["commitment"],
+                            "fee_sats": external_fee,
+                            "change_outpoint":
+                                f"{txid}:{len(outputs) - 1}"
+                                if fee_change else None,
+                            "change_sats": fee_change_sats}
             change_outpoint = None
             if change:
-                change_outpoint = f"{txid}:{len(outputs) - 1}"
-                if (txid, len(outputs) - 1) not in \
-                        L1Chain.utxo_set(l1_blocks):
+                index = len(outputs) - len(suffix)
+                change_outpoint = f"{txid}:{index}"
+                if (txid, index) not in L1Chain.utxo_set(l1_blocks):
                     raise WiringRefused(
                         "change outpoint already spent on L1; booking "
                         "coins that are not there is refused")
@@ -1922,6 +2198,8 @@ class WiredExitsEngine(WiredBridgeEngine):
                      "executed": executed,
                      "change_outpoint": change_outpoint,
                      "change_sats": change_sats, "fee_sats": fee,
+                     **({"external_fee": external} if external
+                        else {}),
                      "l1_height": height,
                      "live_tip": self._live_tip_facts}
             exits["log"].append(entry)

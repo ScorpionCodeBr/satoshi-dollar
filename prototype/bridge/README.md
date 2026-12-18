@@ -354,13 +354,21 @@ measuring that measured a neighbour: a fee inside the cap but paid
 out of another holder's outstanding instruction booked, drove the
 pool to -600 satoshis and bricked the store on its next load. The
 fee cap does not scale with the input count and the fee may only
-come from satoshis no instruction has claimed. Named residues:
-custody is still the guards (tag scripts, unsigned inputs; a stolen
-pool stays frozen until tribunal recovery exists as a path),
-execution censorship, fee bumping, child-pays-for-parent and an
-external fee input not designed -- a pool instructed to the last
-satoshi cannot pay its own fee from these coins -- and a policy fee
-cap a real deployment must re-derive from weight.
+come from satoshis no instruction has claimed. The external fee
+input followed (`EXTERNAL_FEE_INPUT_DECISION.md`,
+`tests/test_escrow_fee_input.py`), because a pool instructed to the
+last satoshi -- the ordinary end of every pool that pays everyone --
+cannot pay its own fee from these coins: one earmarked fee coin
+beside the pooled coins, read from the chain under its own script
+and payer commitment, each side conserving alone (the pool's fee
+zero, never mixed; the coin its capped fee plus change above dust,
+back to the payer), the fee outpoint a nullifier in the log. Named
+residues: custody is still the guards (tag scripts, unsigned inputs;
+a stolen pool stays frozen until tribunal recovery exists as a
+path), execution censorship, replacement fee bumping and package
+relay not emulated (a child may spend the payer's fee change without
+bricking the books, and no more is claimed), and a policy fee cap
+and dust floor a real deployment must re-derive from weight.
 
 ## Run
 
