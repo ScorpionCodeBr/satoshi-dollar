@@ -686,9 +686,10 @@ class WiredBridgeEngine:
 
         The authorized set and the beneficiaries are the supplied
         part, exactly as in the contract: this emulation's future
-        settlements are not presigned, so the bridge cannot
-        enumerate the set itself and does not pretend to
-        (THEFT_WIRING_DECISION.md, with numbers).  The judges'
+        settlements were not presigned when this post-hoc path was
+        built; births now carry the re-derived presigned set
+        (PRESIGNED_SET_DECISION.md), and this helper remains only
+        for a vault booked outside that path.  The judges'
         signatures over the whole terms are the filter, and a spend
         these books booked legitimate is refused at proof time
         whatever the set forgot."""
@@ -736,12 +737,11 @@ class WiredBridgeEngine:
         gate's check) and still live at the birth tip (this
         module's), or a block arriving during the signing ceremony
         would brick every honest birth.  What this does not make
-        true: the authorized set.  This emulation presigns nothing,
-        so the set stays the judge-signed supplied part
-        THEFT_WIRING_DECISION.md states, filtered by every judge's
-        signature and by the books' own legitimate spends at proof
-        time -- mandatory registration closes the unregistered
-        window, it does not enumerate future settlements."""
+        true by itself: the authorized set.  Since record version
+        5 the birth re-derives every authorized txid as a CET from
+        the record's own terms before any chain is hashed
+        (PRESIGNED_SET_DECISION.md) -- no adaptor signature and no
+        grid completeness, exactly as that note states."""
         shard = self._shards.get(record.get("shard_id")) \
             if isinstance(record, dict) else None
         if shard is None or not isinstance(l1_blocks, list) \

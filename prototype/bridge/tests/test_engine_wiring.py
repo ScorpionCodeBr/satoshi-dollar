@@ -305,6 +305,12 @@ class World:
         # predicted from the pinned genesis and this record, signed
         # by every judge of the shard.  Beneficiaries default to two
         # pinned keys, 60/40.
+        if shard not in ("s1", "s2"):
+            # No pinned judges exist to sign theft terms for a ghost
+            # shard; the birth must refuse the shard by name before
+            # any bundle is read, so none is invented here.
+            self.resign(record, consent_judges, skip_consent)
+            return record, tx
         entry = record["price_cents_per_btc"]
         presigned = self.system.birth_presigned_set(
             record, theft_prices or (entry // 2, entry, entry * 2))
@@ -461,7 +467,7 @@ class ShardAndSetTests(unittest.TestCase):
     def test_ghost_wrong_and_missing_shard_consents(self):
         w = World()
         record, tx = w.prepare(shard="ghost")
-        with self.assertRaises(WiringRefused):
+        with self.assertRaisesRegex(WiringRefused, "never pinned"):
             w.system.mint(record, w.l1.blocks, w.proof(tx))
         w2 = World()
         record, tx = w2.prepare()
@@ -506,7 +512,10 @@ class ShardAndSetTests(unittest.TestCase):
 class OrderAndReplayTests(unittest.TestCase):
     def test_reordering_refused_then_order_works(self):
         w = World()
-        first, tx1 = w.prepare(vault=1, seq=1, confirm=0)
+        # Default confirmations: the judges sign theft terms at a
+        # tip where the lock is already buried six deep, so an
+        # honest first record cannot be prepared unconfirmed.
+        first, tx1 = w.prepare(vault=1, seq=1)
         second, tx2 = w.prepare(vault=2, seq=2)
         with self.assertRaises(WiringRefused):
             w.system.mint(second, w.l1.blocks, w.proof(tx2))

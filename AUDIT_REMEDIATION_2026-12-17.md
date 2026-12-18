@@ -1341,6 +1341,123 @@ direction, and who decides a roster successor plus any recovery
 rule below five signing keys. Nothing deployed, no real funds,
 no mainnet.
 
+**Update 2026-12-18 (nineteenth parallel round).** Presigned set,
+agreement over the wire and per-vault guard store; no queue item
+closes here. (1) The authorized set is presigned CETs re-derived
+at birth (`prototype/bridge/PRESIGNED_SET_DECISION.md`): measured
+before, the honest test world itself was born on a bare txid
+nothing showed was a transaction, spent this lock or paid anybody
+the terms promise -- real signatures filtering a claim. Record
+version 5 carries one presigned entry per authorized txid, and
+before any chain is hashed the birth re-derives each transaction
+from the record's own terms (exposure to the satoshi, the
+settlement waterfall now shared unchanged in `cet_terms.py`, this
+vault's leg commitments, this outpoint as the only input) and
+demands the presented bytes match whole and the rebuilt txids
+equal the judge-signed set exactly. Refused by name, nothing
+booked, terms re-signed by every judge where a stale signature
+could have done the refusing: a bare txid beside one honest CET,
+one satoshi moved from holder to hedge provider, another vault's
+CET, a price the CET does not settle, a tail carried twice, the
+version 4 record, a missing judge, an unpinned fourth signer; a
+presigned CET that lands and is presented as a theft is refused
+by the signed set, bonds untouched, expected outputs stated from
+the arithmetic in the test, never read from the producer. The
+qualifications are exact: no adaptor signature (emulated L1
+inputs are unsigned; the spendable signature and one transaction
+format across the regtest vault, FROST and this module remain the
+named residue), no grid completeness (a one-CET set is a true set
+and an insufficient grid; which outcomes a production vault must
+cover is the grid front's decision, the next named slice), the
+continuous settlement path unchanged, rolls and refunds not in
+the set, beneficiaries static, seizure prices caller attestations
+(bridge 174 by loader). Measured on the front, shared CPU: the
+added verification 0.003 s at 3 outcomes, 0.10 s at 603, 1.6 s at
+the 10,000 ceiling, linear; 100,000 entries, a 200,000-digit price
+and a 100 KB transaction each refused by length or bound under
+0.0001 s, caller hex never scanned or decoded. (2) FROST window
+agreement wired to the authenticated channels
+(`prototype/frost/window_agreement_transport.py`,
+`WINDOW_AGREEMENT.md`): observations and acceptances ride the same
+pinned, sequenced channels as Round 0 gossip -- verified store
+only (at most two records per oracle per kind), whole-store frames
+capped at 32 KiB with every bound before the work it bounds,
+per-peer slot budgets that survive reconnection, replay refused by
+the channel, and a named `proposal_outside_agreed_window` gate
+refusing any Round 0 proposal whose window or tier is not the
+agreed one. Seven oracles in a ring at the 19.9/20.1% boundary
+converge to one 900-second decision and a seven-acceptance
+certificate in labelled emulation; a silent oracle plus an
+equivocator still yields one five-acceptance certificate with the
+equivocation in hand; below quorum, forged, other-slot, replayed
+and wrong-agreement records are named refusals; one handshake plus
+records frame over real TCP loopback. Still not built, named: a
+socket driver for the agreement window and
+`scheduled_node.run_slot` running the agreement before building
+its job; the in-memory driver is labelled emulation, not a
+network (frost 610 by loader). Measured: per-node agreement CPU
+14.3-18.1 s on the front and 23.3-33.0 s re-measured at
+integration under heavier shared load, pure-Python BIP 340, of the
+60-second stress budget -- fetch, wide-area rounds and Round 0 are
+not in either number and the deployment budget stays unproven;
+hostile wire refused by length or parser hook (5 MB, a
+30,000-digit integer about 0.14 ms, 5,000 records about 1.3 ms at
+integration). (3) Per-vault guard store (`prototype/guard/SPEED.md`):
+one JSON file loaded and rewritten whole on every act is retired --
+a small manifest plus one checksummed file per vault, burned
+decision, refusal segment and global index marker (bundle content,
+funding outpoint, burn nullifier), a write-ahead journal fsynced
+before any file moves and re-applied idempotently on open, the
+16 MB ceiling per file before the read, v1 migrated whole or not
+at all, the manifest alone refused so a one-file backup fails
+loudly instead of signing from amnesia. Equivalence is a corpus
+run against an independent single-file reference with the retired
+scans, same decisions, refusals and final memory act by act
+(guard 77 by loader). Measured interleaved on the front, median
+of 9: the act flat in vault count (282/254/275 ms at 1/100/1000
+vaults against 79.5/101/473 ms for one file) and the lookup
+209 ms scan to 0.86 ms marker at 1000 -- read honestly, at small
+counts the act is slower, several fsyncs where one file needed
+two, and real signing re-derives CET grids and BIP 340 far above
+either number. Limits named: deletion or rollback of a whole file
+by whoever holds the disk is still invisible (an external
+monotonic witness closes it, not this emulation), no compaction,
+refusal rate limit or backup tool, one vault's record still grows
+with its own burns. Integration found and fixed two stale test
+worlds the eighteenth round's mandatory registration had left
+behind, neither a production defect and no assertion weakened:
+the reordering test prepared its honest first record unconfirmed,
+where the judges now sign theft terms at a tip burying the lock
+six deep (prepared honestly, order still refused then works), and
+the ghost-shard test asked the presenter helper for theft terms no
+pinned judges exist to sign (no bundle invented; the birth's
+"never pinned" refusal is now asserted by name). Two docstrings
+still claiming this emulation presigns nothing were corrected to
+the version 5 truth. Next named residues: grid completeness for
+the presigned set, the agreement socket driver and scheduled-node
+wiring, one transaction format across bridge, funding, regtest
+vault and FROST, guard compaction/refusal policy, and the full
+bridge suite still owed on an integrated tree. Verification at
+integration, stated rather than assumed: on the merged tree the
+new window-agreement transport file 9 tests OK (466.3 s under
+shared load), the per-vault store 11 OK, guard speed ceilings 6 OK
+and guard policy 30 OK (287.0 s), the presigned set 2 OK
+(103.2 s), engine wiring 23 run whole -- 21 OK and the two stale
+worlds above, fixed and re-run 2 OK (101.8 s) -- plus one engine
+exits settlement test OK because the waterfall moved under it;
+`check_docs` green after the loader counts above. The full bridge,
+frost, engine and funding suites, cargo and regtest were NOT rerun
+here under shared-CPU load, and the sample above is not them;
+counts are by loader, confirmed at integration. Denominator
+unchanged: **0 of 8 closed without qualification**, 8 partial with
+smaller named remainders; items 9-11 honest external limits, never
+a denominator. No new percentage is claimed, and "100%" remains
+only the declared v1.0 scope (design plus prototypes), never a
+deployable stablecoin. The author's open decisions are unchanged:
+rollup/L2 and wrapped-BTC direction, and who decides a roster
+successor plus any recovery rule below five signing keys. Nothing
+deployed, no real funds, no mainnet.
+
 1. **Stability buffer and HP-leg escrow: transaction half built and
    regtest-proved (2026-12-17); wiring remains.** Rust
    `satd-vault/src/buffered.rs`: 2C + buffer in one joint UTXO, five
