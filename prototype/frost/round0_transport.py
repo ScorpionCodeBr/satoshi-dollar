@@ -308,7 +308,11 @@ def decode_round0_message(wire):
                              parse_float=refuse, parse_constant=refuse)
     except Round0TransportError:
         raise
-    except (ValueError, UnicodeDecodeError) as exc:
+    except (ValueError, UnicodeDecodeError, RecursionError) as exc:
+        # RecursionError included, measured 2026-12-18: 30,000
+        # nested arrays inside the 64 KiB cap escaped as a traceback
+        # type no caller was told to expect, where every other
+        # decoder in this tree already refuses it by name.
         raise Round0TransportError(f"malformed round0 wire: {exc}") from exc
     _validate_envelope(message)
     if encode_round0_message(message) != bytes(wire):

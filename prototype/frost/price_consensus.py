@@ -113,6 +113,7 @@ __all__ = [
     "ConsensusError",
     "ConsensusRefusal",
     "MAX_PROPOSAL_BYTES",
+    "MAX_RECORDS_PER_ROSTER",
     "EquivocationProof",
     "ConsensusResult",
     "COHERENCE_BAND_BPS",
@@ -145,6 +146,32 @@ COHERENCE_BAND_BPS = 10
 #: judging and disk restore can never disagree about which records
 #: exist.
 MAX_PROPOSAL_BYTES = 4096
+
+#: Records one judgment may be handed, as a multiple of the pinned
+#: roster (28 for seven oracles -- the same cap, for the same reason,
+#: as ``window_agreement.MAX_RECORDS``).  Every wire caller already
+#: bounds its store (two records per oracle; a signing offer unioned
+#: with a peer store reaches exactly this number), but the judgment
+#: itself walked and BIP340-verified a list of any length, so its
+#: cost was the caller's to choose (measured 2026-12-18: each
+#: well-formed forged record costs one pure-Python verification,
+#: about 0.14 CPU seconds, with no ceiling).  Refused by length,
+#: never walked.  Exact retransmissions inside the cap are not
+#: re-verified either.
+MAX_RECORDS_PER_ROSTER = 4
+#: Cents a record may name, refused by comparison before anything
+#: serializes it: a 100,000-digit price used to reach the canonical
+#: JSON dump and raise ``ValueError`` out of a verifier whose
+#: contract is True or False (measured 2026-12-18).  The same bound
+#: the job builder and the window agreement already apply.
+_MAX_CENTS = (1 << 63) - 1
+#: Source names one proposal may carry, and their length, checked
+#: before the canonical dump the byte cap needs: 200,000 names cost
+#: about 416 ms of sorting and serializing to refuse, a 5 MB name
+#: about 87 ms (measured 2026-12-18).  An honest proposal names at
+#: most the four published venues.
+_MAX_SOURCES = 16
+_MAX_SOURCE_CHARS = 64
 
 _PROPOSAL_FIELDS = frozenset({
     "version", "kind", "session_id", "oracle_id", "price_usd_cents",
@@ -201,6 +228,46 @@ class ConsensusResult:
 
 def _is_int(value):
     return isinstance(value, int) and not isinstance(value, bool)
+
+
+def _bounded_records(records, identity_pubkeys, what):
+    """The records, or a refusal by length before any is verified."""
+    cap = MAX_RECORDS_PER_ROSTER * len(identity_pubkeys)
+    if not isinstance(records, (list, tuple)) or len(records) > cap:
+        raise ConsensusRefusal(
+            "too_many_records",
+            f"at most {cap} {what} for this roster; refused by "
+            f"length, not walked or verified")
+    return records
+
+
+def _distinct(records):
+    """Records minus exact retransmissions, order kept.
+
+    Identity is (oracle_id, signature) only when the signature is a
+    128-char string, exactly as in ``window_agreement``: anything
+    else is judged (and refused) by the verifier itself, never
+    deduplicated on a shape nobody checked.  Two records sharing a
+    signature but not content cannot both verify, so keeping the
+    first loses no evidence a verifier would have accepted -- the
+    first is verified, and a forged first copy carrying a copied
+    signature is the one case worth stating: it would shadow the
+    genuine record inside one presented set.  That set is assembled
+    by bounded verified stores on every wire path, so a forged copy
+    never enters it; a caller handing raw records gets refusal or a
+    quorum without that oracle, never a wrong price.
+    """
+    seen, out = set(), []
+    for record in records:
+        if isinstance(record, dict) \
+                and isinstance(record.get("signature"), str) \
+                and len(record["signature"]) == 128:
+            key = (repr(record.get("oracle_id")), record["signature"])
+            if key in seen:
+                continue
+            seen.add(key)
+        out.append(record)
+    return out
 
 
 def _is_hex(value, length):
@@ -384,15 +451,18 @@ def verify_proposal(proposal, *, session_id, twap_start, twap_end,
     if not _is_int(oracle_id) or oracle_id not in identity_pubkeys:
         return False
     if not _is_int(proposal["price_usd_cents"]) \
-            or proposal["price_usd_cents"] <= 0:
+            or not 0 < proposal["price_usd_cents"] <= _MAX_CENTS:
         return False
     if not _is_hex(proposal["samples_hash"], 64) \
             or not _is_hex(proposal["signature"], 128):
         return False
     sources = proposal["sources"]
     if not isinstance(sources, list) or not sources \
-            or sources != sorted(set(sources)) \
-            or not all(isinstance(s, str) and s for s in sources):
+            or len(sources) > _MAX_SOURCES \
+            or not all(isinstance(s, str)
+                       and 0 < len(s) <= _MAX_SOURCE_CHARS
+                       for s in sources) \
+            or sources != sorted(set(sources)):
         return False
     if len(_canonical(proposal)) > MAX_PROPOSAL_BYTES:
         return False          # storage wearing a signature
@@ -446,7 +516,8 @@ def select_consensus(proposals, *, session_id, twap_start, twap_end,
     if not _is_int(band_bps) or band_bps < 0:
         raise ConsensusError("band_bps must be a non-negative integer")
     by_oracle, equivocations = {}, []
-    for proposal in proposals:
+    for proposal in _distinct(
+            _bounded_records(proposals, identity_pubkeys, "proposals")):
         if not verify_proposal(proposal, session_id=session_id,
                                twap_start=twap_start, twap_end=twap_end,
                                identity_pubkeys=identity_pubkeys):
@@ -547,7 +618,8 @@ def verify_acceptance(record, *, session_id, identity_pubkeys):
             or record["oracle_id"] not in identity_pubkeys \
             or not _is_hex(record["evidence_root"], 64) \
             or not _is_hex(record["signature"], 128) \
-            or not _is_int(record["price_usd_cents"]):
+            or not _is_int(record["price_usd_cents"]) \
+            or not 0 < record["price_usd_cents"] <= _MAX_CENTS:
         return False
     return _signature_ok(record, identity_pubkeys[record["oracle_id"]])
 
@@ -564,7 +636,9 @@ def verify_quorum_certificate(acceptances, *, result, identity_pubkeys,
     single-acceptance assumption is visibly broken.
     """
     accepted, roots_by_oracle = {}, {}
-    for record in acceptances:
+    for record in _distinct(
+            _bounded_records(acceptances, identity_pubkeys,
+                             "acceptances")):
         if not verify_acceptance(record, session_id=result.session_id,
                                  identity_pubkeys=identity_pubkeys):
             continue
