@@ -62,12 +62,17 @@ def _base_state():
 def cloned_guard(name):
     """A copy of the approved base state, so attacks cannot leak.
 
-    Test technique only: cloning a real guard's state file is the
-    rollback the state checksum cannot see, named as a limit.
+    Test technique only: cloning a real guard's state is the
+    rollback the checksums cannot see, named as a limit.  State is
+    the manifest plus its per-vault store; the manifest alone is
+    refused, as it should be.
     """
     path = _TMP / name / "guard-1.json"
     path.parent.mkdir(parents=True, exist_ok=True)
-    shutil.copy(_base_state(), path)
+    base = _base_state()
+    shutil.copy(base, path)
+    shutil.copytree(base.with_name(base.name + ".store"),
+                    path.with_name(path.name + ".store"))
     return WORLD.guard(1, path), path
 
 

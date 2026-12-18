@@ -667,13 +667,12 @@ class BufferedGuardNode(gp.GuardNode):
                  "malformed_request",
                  "funding outpoint must be lowercase txid hex and a "
                  "u32 vout, and the CETs a list of pairs")
-        for other_id, other in payload["vaults"].items():
-            _require(other.get("funding") != {"txid": funding_txid,
-                                              "vout": funding_vout}
-                     or other_id == vault_id,
-                     "bundle_refused",
-                     "that funding outpoint already funds another "
-                     "vault in this guard's memory")
+        _require(payload.index_owner(
+                     "funding", f"{funding_txid}:{funding_vout}")
+                 in (None, vault_id),
+                 "bundle_refused",
+                 "that funding outpoint already funds another "
+                 "vault in this guard's memory")
         _require(len(cet_txs) <= 603, "bundle_refused",
                  "more CETs than the 603-outcome grid; counted "
                  "before any transaction is parsed")
@@ -1189,11 +1188,8 @@ class BufferedGuardNode(gp.GuardNode):
             _require(isinstance(burns, list)
                      and 1 <= len(burns) <= gp.MAX_BURNS_PER_BATCH,
                      "malformed_request", "1..64 burns per batch")
-            # One nonce, one payout, anywhere in this guard's memory.
-            spent = {n for other in payload["vaults"].values()
-                     for leg_state in
-                     (other.get("escrow") or {}).get("legs", {}).values()
-                     if leg_state for n in leg_state["nullifiers"]}
+            # One nonce, one payout, anywhere in this guard's memory:
+            # one marker file per nullifier, never a scan of vaults.
             claims, destinations, nullifiers = [], {}, []
             gross_total = 0
             for burn in burns:
@@ -1230,7 +1226,8 @@ class BufferedGuardNode(gp.GuardNode):
                     "or destination -- or from nobody pinned -- pays "
                     "nobody here")
                 nullifier = burn_nullifier(burn["account"], nonce)
-                _require(nullifier not in spent
+                _require(payload.index_owner("nullifier", nullifier)
+                         is None
                          and nullifier not in nullifiers,
                          "burn_evidence_reused",
                          "single-use durably across vaults and legs: a "

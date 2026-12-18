@@ -86,10 +86,17 @@ class Ceilings(unittest.TestCase):
                 gp._State(big, 1)
             self.assertIn("exceeds", str(caught.exception))
             old = path.read_bytes()
+            # Per-vault store: the same ceiling now binds each file,
+            # judged before the journal, so a refused act moves no
+            # byte of the last readable memory.
+            def oversized(payload):
+                payload["vaults"]["ab" * 32] = {
+                    "blob": "x" * gp.MAX_STATE_BYTES}
+                return None, True
             with self.assertRaises(gp.GuardError):
-                state._write(1, {"vaults": {}, "decisions": {},
-                                 "refusals": ["x" * gp.MAX_STATE_BYTES]})
+                state.transact(oversized)
             self.assertEqual(path.read_bytes(), old)  # memory intact
+            self.assertEqual(state.snapshot()["vaults"], {})
 
     def test_honest_terms_unchanged(self):
         terms = gp.derive_terms(b"\x02" + bytes(32),

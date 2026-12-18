@@ -48,12 +48,12 @@ re-derived split compares lengths first.
 
 Honest limits, named rather than called fast:
 
-- Guard state is one JSON file loaded and rewritten whole on every
-  act.  The 16 MB ceiling bounds that cost and the writer refuses
-  to write memory no loader would read back, but there is no
-  rotation, compaction or refusal rate limit in this emulation: a
-  guard driven to the ceiling stops signing, it does not forget.
-  A production guard needs per-vault storage and a refusal policy.
+- Guard state was one JSON file loaded and rewritten whole on
+  every act, and a guard driven to the 16 MB ceiling stopped
+  signing.  Closed 2026-12-18 (below): per-vault storage.  There
+  is still no compaction or refusal rate limit in this emulation;
+  refusal segments and decision files accumulate on disk, they
+  just no longer price or stop an act.
 - One CET's raw bytes inside the 603 are parsed by the coverage
   verifier, outside this module; their size ceiling belongs there.
 - `now` on the guard is the node's own clock by design, never a
@@ -62,3 +62,58 @@ Honest limits, named rather than called fast:
   cent, timestamp and index in the design fits far inside that;
   a value past it was never a bigger amount, only caller-priced
   arithmetic.
+
+## Per-vault guard store, 2026-12-18
+
+The state path is a small manifest; `<name>.store/` beside it holds
+one checksummed file per vault, per burned decision, per refusal
+segment, and per global index marker (bundle content, funding
+outpoint, burn nullifier -- the three questions an act used to
+answer by scanning every vault).  File names are hashes of ids, a
+write-ahead journal fsynced before any file moves keeps the act
+atomic (re-applied idempotently on open; the signature still comes
+only after the commit), and the 16 MB ceiling now binds each file,
+checked before the read and before the journal.  A v1 single file
+migrates whole or not at all, generation preserved; a store beside
+a v1 it did not migrate is a named refusal, v1 intact.  State is
+manifest plus store together: the manifest alone is refused, so a
+backup that copies one file fails loudly instead of signing from
+amnesia.  Equivalence is a corpus run against an independent
+single-file reference with the retired scans -- same decisions,
+refusals and final memory, act by act
+(`tests/test_per_vault_store.py`), beside the whole guard suite.
+
+Measured interleaved, same session, shared machine, median of 9,
+records of ~2.8 KB; an act loads its vault, mutates it and burns a
+decision, a lookup answers the bundle-content question:
+
+| Vaults | Act, one file | Act, per-vault | Lookup, scan | Lookup, marker |
+| --- | --- | --- | --- | --- |
+| 1 | 79.5 ms | 282 ms | 0.62 ms | 0.99 ms |
+| 100 | 101 ms | 254 ms | 10.5 ms | 0.97 ms |
+| 1000 | 473 ms | 275 ms | 209 ms | 0.86 ms |
+
+Read it honestly: the per-vault act is flat in the number of vaults
+and the lookup is ~240x faster at 1000, but at small counts the act
+is slower than one file -- atomicity across files is several
+fsyncs (journal, vault, decision, manifest, directories) where one
+file needed two, and this disk prices an fsync near 25 ms under
+load.  Real signing acts re-derive CET grids and BIP 340 in pure
+Python far above either number; what the store buys is that state
+never again prices an act by every other vault, refusal volume
+cannot stop signing, and no ceiling is shared.  Hostile, at 1000
+vaults: a 100,000-deep vault file refuses by name in ~11 ms, an
+oversized one in ~0.7 ms (size before read), and the vault beside
+the corrupt one reads in ~1.8 ms -- corruption contained, where
+one file refused everything.  A list as a vault id crashed the old
+dict with `TypeError`; it is now simply unknown.
+
+Limits, named: deletion or rollback of a whole file by whoever
+holds the disk is still invisible (the single file's limit, now
+per file; an external monotonic witness closes it, not this
+emulation); one vault's own record still grows with its own burns
+(nullifiers live in the record and as markers) under the per-file
+ceiling; `snapshot()` reads everything, by name, and no act calls
+it; there is no compaction, refusal rate limit, or backup tool --
+copying state means manifest and store together, under the lock
+or stopped.

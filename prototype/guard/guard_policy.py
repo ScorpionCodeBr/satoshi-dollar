@@ -380,26 +380,225 @@ def bundle_digest(vault_id, entries):
     return h.hexdigest()
 
 
-# ------------------------------------------------------------ state file
+# ------------------------------------------------------------ state store
+# Per-vault storage (2026-12-18, closing the limit SPEED.md named:
+# one JSON file loaded and rewritten whole on every act, so a guard
+# driven to the 16 MB ceiling stopped signing).  The state path is
+# now a small manifest; beside it, ``<name>.store/`` holds one
+# checksummed file per vault, one per burned decision, one refusal
+# segment per generation that refused, and one marker per global
+# index entry.  An act reads and rewrites only the vaults it touches
+# (at most two: a roll) plus the markers it checks.
+#
+# The global invariants the single file used to answer by scanning
+# every vault are markers keyed by hash, never scans: a bundle's
+# unbound content digest, a funding outpoint, and a burn nullifier
+# each name the one vault that holds them.  Replay is the decision
+# file itself.  Refusals are append-only segments no act reads back,
+# so refusal volume can no longer price or stop signing; there is
+# still no refusal rate limit and no compaction, named in SPEED.md.
+#
+# Atomicity the single file gave for free is kept with a write-ahead
+# journal: one checksummed journal carrying the whole act is fsynced
+# before any file changes, applying it is idempotent, and a journal
+# found on open is re-applied before anything is read -- a crash
+# mid-act leaves the act whole or not at all, and the signature is
+# still returned only after the commit.  File names are hashes of
+# ids, so a caller-stated vault id is never a path.  Corruption is
+# contained and named: a truncated or edited vault file refuses
+# that vault's acts with a GuardError and no other vault's.  What
+# per-file checksums cannot see is deletion or rollback of a whole
+# file by whoever holds the disk -- the same named limit the single
+# file had (a rolled-back valid file), now per file; an external
+# monotonic witness is what would close it, not this emulation.
+_MAX_ID_CHARS = 256
+#: A journal carries at most one act: two vault records at the
+#: per-file ceiling, its decisions, refusals and markers.
+MAX_JOURNAL_BYTES = 40_000_000
+
+
+def _no_duplicate_keys(pairs):
+    record = {}
+    for key, value in pairs:
+        if key in record:
+            raise ValueError(f"duplicate key {key!r} in guard state")
+        record[key] = value
+    return record
+
+
+def _store_name(kind, key):
+    return hashlib.sha256(
+        f"SATD-GUARD-STORE-v2\0{kind}\0{key}".encode()).hexdigest() + ".json"
+
+
+def _record_indexes(vault_id, record):
+    """The global markers one vault record claims, or a named error.
+
+    Derived from the record alone, at commit and at migration, so a
+    marker can never claim what no record says.  A present but
+    malformed claim is refused, never skipped in silence.
+    """
+    indexes = []
+    content = record.get("bundle_content_digest")
+    if content is not None:
+        if not isinstance(content, str) or not 1 <= len(content) <= _MAX_ID_CHARS:
+            raise GuardError("malformed bundle content digest in vault record")
+        indexes.append(("bundle", content, vault_id))
+    funding = record.get("funding")
+    if funding is not None:
+        if not isinstance(funding, dict) \
+                or not isinstance(funding.get("txid"), str) \
+                or len(funding["txid"]) > _MAX_ID_CHARS \
+                or not _is_int(funding.get("vout")):
+            raise GuardError("malformed funding outpoint in vault record")
+        indexes.append(("funding",
+                        f"{funding['txid']}:{funding['vout']}", vault_id))
+    legs = (record.get("escrow") or {}).get("legs", {}) \
+        if isinstance(record.get("escrow"), (dict, type(None))) else None
+    if legs is None or not isinstance(legs, dict):
+        raise GuardError("malformed escrow in vault record")
+    for leg in legs.values():
+        if not leg:
+            continue
+        nullifiers = leg.get("nullifiers") if isinstance(leg, dict) else None
+        if not isinstance(nullifiers, list) or not all(
+                isinstance(n, str) and 1 <= len(n) <= _MAX_ID_CHARS
+                for n in nullifiers):
+            raise GuardError("malformed burn nullifiers in vault record")
+        indexes.extend(("nullifier", n, vault_id) for n in nullifiers)
+    return indexes
+
+
+class _LazyVaults:
+    """The vaults of one transaction: loaded one by one, on touch."""
+
+    def __init__(self, state):
+        self._state, self.loaded, self._original = state, {}, {}
+
+    def _load(self, vault_id):
+        if not isinstance(vault_id, str) \
+                or not 1 <= len(vault_id) <= _MAX_ID_CHARS:
+            return None    # no vault id is that; unknown, not a crash
+        if vault_id not in self.loaded:
+            record = self._state._read_vault(vault_id)
+            if record is None:
+                return None
+            self.loaded[vault_id] = record
+            self._original[vault_id] = _canonical(record)
+        return self.loaded[vault_id]
+
+    def get(self, vault_id, default=None):
+        record = self._load(vault_id)
+        return default if record is None else record
+
+    def __contains__(self, vault_id):
+        return self._load(vault_id) is not None
+
+    def __getitem__(self, vault_id):
+        record = self._load(vault_id)
+        if record is None:
+            raise KeyError(vault_id)
+        return record
+
+    def __setitem__(self, vault_id, record):
+        if not isinstance(vault_id, str) \
+                or not 1 <= len(vault_id) <= _MAX_ID_CHARS \
+                or not isinstance(record, dict):
+            raise GuardError("vault id or record outside the store's shape")
+        self.loaded[vault_id] = record
+
+    def items(self):
+        # Every vault: snapshot and tests only.  No act calls this;
+        # the global questions an act asks are index markers.
+        for vault_id, record in self._state._all_vaults().items():
+            if vault_id not in self.loaded:
+                self.loaded[vault_id] = record
+                self._original[vault_id] = _canonical(record)
+        return list(self.loaded.items())
+
+    def values(self):
+        return [record for _, record in self.items()]
+
+    def changed(self):
+        return {vault_id: record for vault_id, record in self.loaded.items()
+                if self._original.get(vault_id) != _canonical(record)}
+
+
+class _LazyDecisions:
+    def __init__(self, state):
+        self._state, self.new = state, {}
+
+    def __contains__(self, digest):
+        if digest in self.new:
+            return True
+        return isinstance(digest, str) \
+            and 1 <= len(digest) <= _MAX_ID_CHARS \
+            and self._state._read_decision(digest) is not None
+
+    def __setitem__(self, digest, decision):
+        if not isinstance(digest, str) \
+                or not 1 <= len(digest) <= _MAX_ID_CHARS:
+            raise GuardError("decision digest outside the store's shape")
+        self.new[digest] = decision
+
+
+class _NewRefusals:
+    """Refusals of this act only; past segments are never read back."""
+
+    def __init__(self):
+        self.new = []
+
+    def append(self, refusal):
+        self.new.append(refusal)
+
+
+class _Payload(dict):
+    """What an act sees: lazy vaults/decisions/refusals, and markers."""
+
+    def __init__(self, state):
+        self._state = state
+        super().__init__(vaults=_LazyVaults(state),
+                         decisions=_LazyDecisions(state),
+                         refusals=_NewRefusals())
+
+    def index_owner(self, kind, key):
+        """The vault holding one global claim, or None; no scan.
+
+        Vaults this act already touched answer first, so a claim
+        created earlier in the same transaction is seen; then the
+        one marker file the key hashes to.
+        """
+        for vault_id, record in self["vaults"].loaded.items():
+            if any(k == kind and v == key
+                   for k, v, _ in _record_indexes(vault_id, record)):
+                return vault_id
+        return self._state._read_index(kind, key)
+
+
 class _State:
     """One guard's durable memory; the evidence-burn discipline."""
 
     _FORMAT = "satd-guard-state"
+    _SUBDIRS = ("vaults", "decisions", "refusals", "index")
 
     def __init__(self, path, guard_id):
         self._path = Path(path)
         self._guard_id = guard_id
-        if self._path.is_symlink():
+        self._store = self._path.with_name(self._path.name + ".store")
+        if self._path.is_symlink() or self._store.is_symlink():
             raise GuardError("symlink at guard state path")
         self._path.parent.mkdir(parents=True, exist_ok=True)
-        if not self._path.exists():
-            with self._locked():
-                if not self._path.exists():
-                    self._write(0, {"vaults": {}, "decisions": {},
-                                    "refusals": []})
         with self._locked():
-            self._load()
+            if not self._path.exists():
+                if self._store.exists():
+                    raise GuardError(
+                        f"guard store {self._store} exists with no "
+                        "manifest; refusing to guess whose memory it is")
+                self._make_dirs(self._store)
+                self._write_manifest(0)
+            self._open()
 
+    # -- files ----------------------------------------------------------
     def _locked(self):
         lock_path = self._path.with_name(self._path.name + ".lock")
         if lock_path.is_symlink():
@@ -417,84 +616,426 @@ class _State:
                 return False
         return _Lock()
 
-    def _write(self, generation, payload):
-        body = {"format": self._FORMAT, "version": 1,
-                "guard_id": self._guard_id, "generation": generation,
-                "payload": payload}
-        blob = _canonical({**body, "sha256":
+    @staticmethod
+    def _make_dirs(root):
+        for sub in ("",) + _State._SUBDIRS:
+            directory = root / sub if sub else root
+            if directory.is_symlink():
+                raise GuardError(f"symlink in guard store: {directory}")
+            directory.mkdir(parents=True, exist_ok=True)
+
+    @staticmethod
+    def _fsync_dir(directory):
+        fd = os.open(directory, os.O_RDONLY)
+        try:
+            os.fsync(fd)
+        finally:
+            os.close(fd)
+
+    def _blob(self, body):
+        return _canonical({**body, "sha256":
                            hashlib.sha256(_canonical(body)).hexdigest()})
-        if len(blob) > MAX_STATE_BYTES:
-            # Never write a state the loader would refuse: the last
-            # readable memory stays on disk.  No rotation or refusal
-            # rate limit exists in this emulation -- a guard driven
-            # to the ceiling stops signing, it does not forget.
-            raise GuardError(
-                f"guard state would exceed {MAX_STATE_BYTES} bytes; "
-                "refusing to write memory no loader would read back")
-        tmp = self._path.with_name(f".{self._path.name}.tmp.{os.getpid()}")
-        fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+
+    def _write_file(self, path, blob):
+        if path.is_symlink() or path.parent.is_symlink():
+            raise GuardError(f"symlink in guard store: {path}")
+        tmp = path.with_name(f".{path.name}.tmp.{os.getpid()}")
+        fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL
+                     | os.O_NOFOLLOW, 0o600)
         try:
             os.write(fd, blob)
             os.fsync(fd)
         finally:
             os.close(fd)
-        os.replace(tmp, self._path)
-        dir_fd = os.open(self._path.parent, os.O_RDONLY)
-        try:
-            os.fsync(dir_fd)
-        finally:
-            os.close(dir_fd)
+        os.replace(tmp, path)
 
-    def _load(self):
+    def _read_file(self, path, what, ceiling=MAX_STATE_BYTES):
+        """One checksummed envelope, or None; ceiling before the read."""
         try:
-            if self._path.stat().st_size > MAX_STATE_BYTES:
+            info = os.lstat(path)
+        except FileNotFoundError:
+            return None
+        if not os.path.isfile(path) or os.path.islink(path):
+            raise GuardError(f"symlink or non-file in guard store: {path}")
+        if info.st_size > ceiling:
+            raise GuardError(
+                f"{what} exceeds {ceiling} bytes; refusing to read it")
+        try:
+            fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW)
+            try:
+                raw = os.read(fd, ceiling + 1)
+            finally:
+                os.close(fd)
+            if len(raw) > ceiling:
                 raise GuardError(
-                    f"guard state exceeds {MAX_STATE_BYTES} bytes; "
-                    "refusing to read it")
-            with self._path.open("rb") as handle:
-                raw = handle.read(MAX_STATE_BYTES + 1)
-            if len(raw) > MAX_STATE_BYTES:
-                raise GuardError(
-                    f"guard state exceeds {MAX_STATE_BYTES} bytes; "
-                    "refusing to read it")
-            record = json.loads(raw)
+                    f"{what} exceeds {ceiling} bytes; refusing to read it")
+            record = json.loads(raw, object_pairs_hook=_no_duplicate_keys)
         except GuardError:
             raise
         except (OSError, ValueError, RecursionError) as exc:
             # RecursionError: 100,000-deep JSON used to escape as a
             # crash, not the named unreadable-state refusal.
-            raise GuardError(f"unreadable guard state: {exc}") from exc
-        if not isinstance(record, dict) or set(record) != {
-                "format", "version", "guard_id", "generation",
-                "payload", "sha256"} \
-                or record["format"] != self._FORMAT \
-                or record["version"] != 1 \
-                or record["guard_id"] != self._guard_id \
-                or not isinstance(record["payload"], dict) \
-                or set(record["payload"]) != {"vaults", "decisions",
-                                              "refusals"}:
-            raise GuardError("malformed guard state envelope")
+            raise GuardError(f"unreadable {what}: {exc}") from exc
+        if not isinstance(record, dict) \
+                or not isinstance(record.get("sha256"), str):
+            raise GuardError(f"malformed {what} envelope")
         body = {k: v for k, v in record.items() if k != "sha256"}
         if hashlib.sha256(_canonical(body)).hexdigest() != record["sha256"]:
             raise GuardError(
-                "guard state checksum mismatch; refusing to sign from "
-                "edited memory (a rolled-back valid file is the named "
-                "limit an external monotonic witness would close)")
-        return record["generation"], record["payload"]
+                f"{what} checksum mismatch; refusing to sign from "
+                "edited memory (a rolled-back or deleted valid file "
+                "is the named limit an external monotonic witness "
+                "would close)")
+        return body
+
+    def _envelope(self, body, what, fields, **pinned):
+        if body is None:
+            return None
+        if set(body) != fields or body.get("guard_id") != self._guard_id \
+                or any(body.get(k) != v for k, v in pinned.items()):
+            raise GuardError(f"malformed {what} envelope")
+        return body
+
+    # -- manifest, journal, migration ------------------------------------
+    def _write_manifest(self, generation):
+        self._write_file(self._path, self._blob(
+            {"format": self._FORMAT, "version": 2,
+             "guard_id": self._guard_id, "generation": generation}))
+        self._fsync_dir(self._path.parent)
+
+    def _open(self):
+        """Manifest generation, journal re-applied, v1 migrated."""
+        body = self._read_file(self._path, "guard state")
+        if body is None:
+            raise GuardError("guard state manifest is gone")
+        if body.get("version") == 1:
+            self._migrate(body)
+            body = self._read_file(self._path, "guard state")
+        self._envelope(body, "guard state",
+                       {"format", "version", "guard_id", "generation"},
+                       format=self._FORMAT, version=2)
+        if not _is_int(body["generation"]) or body["generation"] < 0:
+            raise GuardError("malformed guard state generation")
+        if not self._store.is_dir() or self._store.is_symlink():
+            raise GuardError(
+                f"guard store {self._store} is gone; the manifest "
+                "alone is not memory")
+        self._make_dirs(self._store)
+        journal = self._read_file(self._store / "journal.json",
+                                  "guard journal", MAX_JOURNAL_BYTES)
+        if journal is not None:
+            self._envelope(journal, "guard journal",
+                           {"format", "version", "guard_id", "generation",
+                            "vaults", "decisions", "refusals", "index"},
+                           format="satd-guard-journal", version=2)
+            if journal["generation"] not in (body["generation"],
+                                             body["generation"] + 1):
+                raise GuardError(
+                    "guard journal generation does not meet the "
+                    "manifest; refusing to guess which act it was")
+            self._apply(journal, self._store)
+            self._write_manifest(journal["generation"])
+            os.unlink(self._store / "journal.json")
+            self._fsync_dir(self._store)
+            return journal["generation"]
+        return body["generation"]
+
+    def _migrate(self, body):
+        """v1 single file to per-vault store, whole or not at all.
+
+        Built beside the store and renamed in, the v1 file untouched
+        until the v2 manifest replaces it last; a crash between the
+        rename and the manifest is finished on the next open when the
+        store's marker hashes to the v1 file still on disk, and is a
+        named refusal, v1 intact, when it does not.
+        """
+        self._envelope(body, "guard state",
+                       {"format", "version", "guard_id", "generation",
+                        "payload"}, format=self._FORMAT, version=1)
+        payload = body["payload"]
+        if not isinstance(payload, dict) \
+                or set(payload) != {"vaults", "decisions", "refusals"} \
+                or not isinstance(payload["vaults"], dict) \
+                or not isinstance(payload["decisions"], dict) \
+                or not isinstance(payload["refusals"], list) \
+                or not _is_int(body["generation"]) or body["generation"] < 0:
+            raise GuardError("malformed guard state envelope")
+        source = hashlib.sha256(_canonical(body)).hexdigest()
+        if self._store.exists():
+            marker = self._read_file(self._store / "migrated.json",
+                                     "guard migration marker")
+            if marker is None or marker.get("source_sha256") != source \
+                    or marker.get("guard_id") != self._guard_id:
+                raise GuardError(
+                    f"guard store {self._store} stands beside a v1 "
+                    "state it did not migrate; the v1 file is intact "
+                    "and nothing was merged -- move the store aside "
+                    "to migrate")
+            self._write_manifest(body["generation"])
+            return
+        for vault_id, record in payload["vaults"].items():
+            if not 1 <= len(vault_id) <= _MAX_ID_CHARS \
+                    or not isinstance(record, dict):
+                raise GuardError(
+                    "v1 vault outside the store's shape; not migrated, "
+                    "the v1 file is intact")
+        if not all(1 <= len(d) <= _MAX_ID_CHARS
+                   for d in payload["decisions"]):
+            raise GuardError(
+                "v1 decision outside the store's shape; not migrated, "
+                "the v1 file is intact")
+        changes = {"generation": body["generation"],
+                   "vaults": payload["vaults"],
+                   "decisions": payload["decisions"],
+                   "refusals": payload["refusals"],
+                   "index": [list(entry)
+                             for vault_id, record in payload["vaults"].items()
+                             for entry in _record_indexes(vault_id, record)]}
+        staging = self._store.with_name(
+            f"{self._store.name}.migrating.{os.getpid()}")
+        if staging.exists() or staging.is_symlink():
+            raise GuardError(f"migration staging {staging} already exists")
+        self._make_dirs(staging)
+        try:
+            self._apply(changes, staging)
+            self._write_file(staging / "migrated.json", self._blob(
+                {"format": "satd-guard-migrated", "version": 2,
+                 "guard_id": self._guard_id, "source_sha256": source,
+                 "generation": body["generation"]}))
+            self._fsync_dir(staging)
+            os.replace(staging, self._store)
+        except BaseException:
+            for directory, _, names in os.walk(staging, topdown=False):
+                for name in names:
+                    os.unlink(Path(directory) / name)
+                os.rmdir(directory)
+            raise
+        self._fsync_dir(self._path.parent)
+        self._write_manifest(body["generation"])
+
+    # -- records ----------------------------------------------------------
+    def _read_vault(self, vault_id, root=None):
+        root = root or self._store
+        body = self._envelope(
+            self._read_file(root / "vaults" / _store_name("vault", vault_id),
+                            "guard vault state"),
+            "guard vault state",
+            {"format", "version", "guard_id", "vault_id", "record"},
+            format="satd-guard-vault", version=2, vault_id=vault_id)
+        if body is not None and not isinstance(body["record"], dict):
+            raise GuardError("malformed guard vault record")
+        return None if body is None else body["record"]
+
+    def _read_decision(self, digest):
+        body = self._envelope(
+            self._read_file(self._store / "decisions"
+                            / _store_name("decision", digest),
+                            "guard decision"),
+            "guard decision",
+            {"format", "version", "guard_id", "digest", "decision"},
+            format="satd-guard-decision", version=2, digest=digest)
+        return None if body is None else body["decision"]
+
+    def _read_index(self, kind, key, root=None):
+        root = root or self._store
+        body = self._envelope(
+            self._read_file(root / "index"
+                            / _store_name(f"index:{kind}", key),
+                            "guard index marker"),
+            "guard index marker",
+            {"format", "version", "guard_id", "kind", "key", "vault_id"},
+            format="satd-guard-index", version=2, kind=kind, key=key)
+        return None if body is None else body["vault_id"]
+
+    def _apply(self, changes, root):
+        """Idempotent: the same journal applied twice is one act."""
+        touched = set()
+        for vault_id, record in changes["vaults"].items():
+            blob = self._blob({"format": "satd-guard-vault", "version": 2,
+                               "guard_id": self._guard_id,
+                               "vault_id": vault_id, "record": record})
+            if len(blob) > MAX_STATE_BYTES:
+                raise GuardError(
+                    f"guard vault state would exceed {MAX_STATE_BYTES} "
+                    "bytes; refusing to write memory no loader would "
+                    "read back")
+            self._write_file(root / "vaults" / _store_name("vault", vault_id),
+                             blob)
+            touched.add("vaults")
+        for digest, decision in changes["decisions"].items():
+            path = root / "decisions" / _store_name("decision", digest)
+            if path.exists() or path.is_symlink():
+                body = self._envelope(
+                    self._read_file(path, "guard decision"),
+                    "guard decision",
+                    {"format", "version", "guard_id", "digest", "decision"},
+                    format="satd-guard-decision", version=2, digest=digest)
+                if body["decision"] != decision:
+                    raise GuardError("a burned decision was restated")
+                continue
+            self._write_file(path, self._blob(
+                {"format": "satd-guard-decision", "version": 2,
+                 "guard_id": self._guard_id, "digest": digest,
+                 "decision": decision}))
+            touched.add("decisions")
+        for kind, key, vault_id in changes["index"]:
+            owner = self._read_index(kind, key, root)
+            if owner is not None:
+                if owner != vault_id:
+                    raise GuardError(
+                        f"guard {kind} claim already held by another "
+                        "vault; refusing to store it twice")
+                continue
+            self._write_file(
+                root / "index" / _store_name(f"index:{kind}", key),
+                self._blob({"format": "satd-guard-index", "version": 2,
+                            "guard_id": self._guard_id, "kind": kind,
+                            "key": key, "vault_id": vault_id}))
+            touched.add("index")
+        if changes["refusals"]:
+            name = f"{changes['generation']:020d}.json"
+            blob = self._blob({"format": "satd-guard-refusals", "version": 2,
+                               "guard_id": self._guard_id,
+                               "generation": changes["generation"],
+                               "refusals": changes["refusals"]})
+            if len(blob) > MAX_STATE_BYTES:
+                raise GuardError(
+                    f"guard refusal segment would exceed "
+                    f"{MAX_STATE_BYTES} bytes; refusing to write it")
+            path = root / "refusals" / name
+            if path.exists() or path.is_symlink():
+                body = self._read_file(path, "guard refusal segment")
+                if body is None or body.get("refusals") != changes["refusals"]:
+                    raise GuardError("a refusal segment was restated")
+            else:
+                self._write_file(path, blob)
+            touched.add("refusals")
+        for sub in touched:
+            self._fsync_dir(root / sub)
+
+    def _commit(self, generation, payload):
+        changed = payload["vaults"].changed()
+        changes = {"format": "satd-guard-journal", "version": 2,
+                   "guard_id": self._guard_id, "generation": generation,
+                   "vaults": changed,
+                   "decisions": payload["decisions"].new,
+                   "refusals": payload["refusals"].new,
+                   "index": [list(entry)
+                             for vault_id, record in changed.items()
+                             for entry in _record_indexes(vault_id, record)]}
+        blob = self._blob(changes)
+        # Every ceiling judged before the first byte moves, so a
+        # refused commit leaves the last readable memory on disk.
+        if len(blob) > MAX_JOURNAL_BYTES:
+            raise GuardError(
+                f"guard act would exceed {MAX_JOURNAL_BYTES} journal "
+                "bytes; refusing to write memory no loader would "
+                "read back")
+        for vault_id, record in changed.items():
+            if len(self._blob({"format": "satd-guard-vault", "version": 2,
+                               "guard_id": self._guard_id,
+                               "vault_id": vault_id,
+                               "record": record})) > MAX_STATE_BYTES:
+                raise GuardError(
+                    f"guard vault state would exceed {MAX_STATE_BYTES} "
+                    "bytes; refusing to write memory no loader would "
+                    "read back")
+        if changes["refusals"] and len(self._blob(
+                {"format": "satd-guard-refusals", "version": 2,
+                 "guard_id": self._guard_id, "generation": generation,
+                 "refusals": changes["refusals"]})) > MAX_STATE_BYTES:
+            raise GuardError(
+                f"guard refusal segment would exceed {MAX_STATE_BYTES} "
+                "bytes; refusing to write it")
+        # Conflicts too: a journal that cannot apply must never be
+        # written, or every later open would re-refuse the same act.
+        for kind, key, vault_id in changes["index"]:
+            owner = self._read_index(kind, key)
+            if owner is not None and owner != vault_id:
+                raise GuardError(
+                    f"guard {kind} claim already held by another "
+                    "vault; refusing to store it twice")
+        for digest in changes["decisions"]:
+            if self._read_decision(digest) is not None:
+                raise GuardError("a burned decision was restated")
+        self._write_file(self._store / "journal.json", blob)
+        self._fsync_dir(self._store)
+        self._apply(changes, self._store)
+        self._write_manifest(generation)
+        # No fsync after the unlink: a journal a crash resurrects
+        # re-applies idempotently at the same generation.
+        os.unlink(self._store / "journal.json")
 
     def transact(self, work):
-        """Load under lock, let ``work`` decide, persist, return result."""
+        """Open under lock, let ``work`` touch its vaults, commit whole."""
         with self._locked():
-            generation, payload = self._load()
+            generation = self._open()
+            payload = _Payload(self)
             result, dirty = work(payload)
             if dirty:
-                self._write(generation + 1, payload)
+                self._commit(generation + 1, payload)
             return result
+
+    # -- snapshot: the one reader of everything, by name -----------------
+    def _entries(self, sub):
+        names = []
+        for name in sorted(os.listdir(self._store / sub)):
+            if name.startswith("."):
+                continue    # an atomic write's temporary, never memory
+            if not name.endswith(".json"):
+                raise GuardError(f"unexpected file in guard store: {name}")
+            names.append(name)
+        return names
+
+    def _all_vaults(self):
+        vaults = {}
+        for name in self._entries("vaults"):
+            body = self._envelope(
+                self._read_file(self._store / "vaults" / name,
+                                "guard vault state"),
+                "guard vault state",
+                {"format", "version", "guard_id", "vault_id", "record"},
+                format="satd-guard-vault", version=2)
+            if name != _store_name("vault", body["vault_id"]):
+                raise GuardError(
+                    "a vault file stands under another vault's name; "
+                    "duplicates and plants are refused, not merged")
+            if not isinstance(body["record"], dict):
+                raise GuardError("malformed guard vault record")
+            vaults[body["vault_id"]] = body["record"]
+        return vaults
 
     def snapshot(self):
         with self._locked():
-            generation, payload = self._load()
-        return {"generation": generation, **payload}
+            generation = self._open()
+            vaults = self._all_vaults()
+            decisions = {}
+            for name in self._entries("decisions"):
+                body = self._envelope(
+                    self._read_file(self._store / "decisions" / name,
+                                    "guard decision"),
+                    "guard decision",
+                    {"format", "version", "guard_id", "digest", "decision"},
+                    format="satd-guard-decision", version=2)
+                if name != _store_name("decision", body["digest"]):
+                    raise GuardError("a decision stands under another name")
+                decisions[body["digest"]] = body["decision"]
+            refusals = []
+            for name in self._entries("refusals"):
+                body = self._envelope(
+                    self._read_file(self._store / "refusals" / name,
+                                    "guard refusal segment"),
+                    "guard refusal segment",
+                    {"format", "version", "guard_id", "generation",
+                     "refusals"},
+                    format="satd-guard-refusals", version=2)
+                if not _is_int(body["generation"]) \
+                        or name != f"{body['generation']:020d}.json" \
+                        or not isinstance(body["refusals"], list):
+                    raise GuardError("a refusal segment stands out of order")
+                refusals.extend(body["refusals"])
+        return {"generation": generation, "vaults": vaults,
+                "decisions": decisions, "refusals": refusals}
 
 
 # ----------------------------------------------------------------- guard
@@ -763,11 +1304,11 @@ class GuardNode:
         # Reuse is judged on the unbound content: the bound digest of
         # the same entries under another vault differs by construction.
         content = bundle_digest("00" * 32, entries)
-        for other_id, other in payload["vaults"].items():
-            _require(other["bundle_content_digest"] != content
-                     or other_id == vault_id,
-                     "bundle_refused",
-                     "this bundle is already bound to another vault")
+        # One marker file, not a scan of every vault (per-vault store).
+        _require(payload.index_owner("bundle", content)
+                 in (None, vault_id),
+                 "bundle_refused",
+                 "this bundle is already bound to another vault")
         return digest, content, summary
 
     def setup_bundle(self, request, *, now):
