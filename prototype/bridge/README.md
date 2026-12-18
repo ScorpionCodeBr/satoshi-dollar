@@ -108,10 +108,37 @@ lock, and 1,008 L1 blocks. One sequence for births and exits, one
 atomic store (version 2; a version 1 store loads with empty exit
 books), the exit log replayed on load, and no issuance state
 consulted: breaker, failed set and terminal theft halt stop births
-and are tested not trapping money. Funded escrow only -- a direct
-redeem or a compelled settlement of a live vault is not wired, the
-settlement split is bounded rather than re-derived from tag scripts,
-fee accounts' sats stay pooled, and a payout is still an instruction
+and are tested not trapping money.
+
+Live-vault redeem followed (2026-12-18, same module). One
+holder-signed claim is paid from unreserved escrow first, and live
+vaults are compelled only for the shortfall: exactly the FIFO head
+by birth sequence (a roll successor is as young as its own birth),
+whole vaults because the lock is one outpoint, stopping as soon as
+the shortfall is covered, so a skipped, extra, repeated or younger
+vault refuses the record whole and a claim the pool already covers
+settles nothing. Each compelled settlement spends that vault's
+verified lock alone and must carry exactly the outputs re-derived
+from the books and the re-derived Round 0 price -- locked total
+re-checked against the terms, buffer as the residual over 2C, fixed
+pre-signed 212-satoshi CET fee, holder first at floor(M/P1), buffer
+subordinated, 20% of the paid buffer to the fund tag, the rest to
+the hedge-provider tag -- so no leg, fee or obligation is typed by
+the presenter and one satoshi moved is refused. What the claim does
+not consume stays pooled; forced-exit reservations are never spent;
+settlements and payout are one sequence number in one atomic store
+(version 3; versions 1 and 2 load as they were), the log replayed on
+load, exits open under breaker, failed set and terminal halt. What
+that is not: compulsion is verification of a settlement on the
+emulated L1, not force over guards -- tag scripts are not Bitcoin
+Script, the split is the continuous waterfall, not the regtest
+vault's 603 pre-signed outcomes, there is no fee bumping behind the
+fixed fee, and a small shortfall can end a large vault's cycle early
+because a partial redeem with a change lock is not designed here.
+The voluntary escrow booking stays bounded on purpose, as the
+recovery path for a settlement that already happened badly; exactness
+holds for vaults this system compels, not for every coin in escrow.
+Fee accounts' sats stay pooled, and a payout is still an instruction
 the guard threshold must move.
 
 What that does not close: the raw engine and the Phase 1 bridge keep
