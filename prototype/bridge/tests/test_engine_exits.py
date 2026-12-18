@@ -57,9 +57,12 @@ def fee_for(cents):
 class ExitWorld(World):
     def __init__(self, path=None, bonds=10 ** 10):
         self.cfg = config(bonds)
-        self.system = WiredExitsEngine(path=path, **self.cfg)
+        self.now = None
         self.l1 = L1Chain()
         self.l1.add_block(timestamp=BASE)
+        self.system = WiredExitsEngine(path=path,
+                                       clock=self.operator_clock,
+                                       **self.cfg)
         self.nonces = {}
 
     # -- settlement evidence and escrow --
@@ -512,7 +515,7 @@ class PersistenceTests(unittest.TestCase):
             w.burn([{"who": USER, "cents": 10_000}])
             locked, _ = w.lock_exit(cents=20_000)
             seq = w.system.next_seq
-            w.system = WiredExitsEngine(path=path, **w.cfg)
+            w.system = WiredExitsEngine(path=path, clock=w.operator_clock, **w.cfg)
             self.assertEqual(w.system.next_seq, seq)
             self.assertEqual(w.system.exit_state()["reserved_cents"], 20_000)
             replay = w.claim("burn", seq, who=USER, cents=1_000, nonce=0)
@@ -541,7 +544,7 @@ class PersistenceTests(unittest.TestCase):
             path = os.path.join(tmp, "wired.json")
             w = World(path=path)                 # the parent, version 1
             w.mint()
-            system = WiredExitsEngine(path=path, **w.cfg)
+            system = WiredExitsEngine(path=path, clock=w.operator_clock, **w.cfg)
             self.assertEqual(system.next_seq, 2)
             self.assertEqual(system.exit_state()["pool_sats"], 0)
             self.assertEqual(system.state()["satd_supply_cents"], MINT)

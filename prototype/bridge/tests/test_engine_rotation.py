@@ -62,10 +62,12 @@ THIRD = roster(70, 81)
 class RotationWorld(LiveWorld):
     def __init__(self, path=None, rule=QUORUM_CONTINUITY):
         self.cfg = config()
-        self.system = WiredRotationEngine(path=path, rotation_rule=rule,
-                                          **self.cfg)
+        self.now = None
         self.l1 = L1Chain()
         self.l1.add_block(timestamp=BASE)
+        self.system = WiredRotationEngine(path=path, rotation_rule=rule,
+                                          clock=self.operator_clock,
+                                          **self.cfg)
         self.nonces = {}
         self.rosters = {self.system.oracle_set_id: GENESIS}
         self.genesis_set = self.system.oracle_set_id
@@ -449,7 +451,8 @@ class TwiceAndPersistenceTests(unittest.TestCase):
             w.rotate()
             new_set = w.system.oracle_set_id
             w.system = WiredRotationEngine(
-                path=path, rotation_rule=QUORUM_CONTINUITY, **w.cfg)
+                path=path, rotation_rule=QUORUM_CONTINUITY,
+                clock=w.operator_clock, **w.cfg)
             self.assertEqual(w.system.oracle_set_id, new_set)
             self.assertEqual(w.system.rotation_state()["epoch"], 1)
             w.mint(vault=2, seq=w.system.next_seq)        # still the new set
@@ -479,10 +482,11 @@ class TwiceAndPersistenceTests(unittest.TestCase):
             # A version 3 store is one genesis roster, and loads as one.
             old_path = os.path.join(tmp, "v3.json")
             old = RotationWorld()
-            old.system = WiredExitsEngine(path=old_path, **old.cfg)
+            old.system = WiredExitsEngine(path=old_path, clock=old.operator_clock, **old.cfg)
             old.mint(vault=1, seq=1)
             old.system = WiredRotationEngine(
-                path=old_path, rotation_rule=QUORUM_CONTINUITY, **old.cfg)
+                path=old_path, rotation_rule=QUORUM_CONTINUITY,
+                clock=old.operator_clock, **old.cfg)
             self.assertEqual(old.system.rotation_state()["epoch"], 0)
             old.rotate()
             old.mint(vault=2, seq=old.system.next_seq)

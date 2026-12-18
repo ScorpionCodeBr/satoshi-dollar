@@ -103,6 +103,18 @@ What a record must prove, all of it, fail-closed
    coverage beside its predecessor by the engine's existing rule,
    and the breaker still never blocks it.
 
+7. **Live at the birth instant.**  Since 2026-12-18 the verified
+   tip must also be fresh against the operator's clock (pinned at
+   construction, the wall clock by default; 7,200 seconds either
+   way, the funding minter's policy), the birth must precede the
+   consented liability end, and no raw transaction in the operator's
+   mempool snapshot may spend the lock or its inputs.  Before this,
+   an internally consistent chain 1,129 days old minted whole.
+   ``BIRTH_LIVE_DECISION.md`` states with numbers why live is
+   re-derived here rather than read from the funding tracker or its
+   certificate, and names the residues (one transaction format, the
+   raw engine door, exits without a wall-clock gate).
+
 Then, and only then, the engine's own gates run unchanged: supply
 cap, buffer, stake coverage (disjoint shards, summed charges, 1.5
 margin), and the issuance machine (breaker stops mint only, a
@@ -180,6 +192,7 @@ import importlib.util
 import json
 import os
 import sys
+import time
 
 _HERE = os.path.dirname(os.path.abspath(__file__))
 for _path in (_HERE, os.path.join(_HERE, "..", "engine"),
@@ -193,7 +206,7 @@ import price_consensus  # noqa: E402
 import threshold_policy  # noqa: E402
 from attestation_v3 import tier_oracle_set_id_v3  # noqa: E402
 from bridge import Bridge, BridgeError  # noqa: E402
-from chains import ChainError, canonical  # noqa: E402
+from chains import ChainError, canonical, decode_tx  # noqa: E402
 from stake_coverage import exposure_sats  # noqa: E402
 from token_ledger import TokenLedger, TokenLedgerError  # noqa: E402
 
@@ -208,6 +221,15 @@ ORACLE_THRESHOLD = threshold_policy.V3_TIER_THRESHOLDS["normal"]  # 5 of 7
 TWAP_WINDOW_SECONDS = threshold_policy.NORMAL_WINDOW_SECONDS       # 3600
 FRESH_AT_FUNDING_SECONDS = threshold_policy.FRESHNESS_BOUND_SECONDS  # 600
 MIN_COMMON_SOURCES = 3
+# Live-at-birth policy, the funding minter's published figures
+# (prototype/funding/mint_wiring.py): consensus bounds a Bitcoin
+# header at +2 h, and a tip older than two hours is a node behind,
+# eclipsed or replayed at.  Duplicated as constants, not imported:
+# the two emulations share a policy, not a transaction format
+# (BIRTH_LIVE_DECISION.md).  Policy, not measured behaviour.
+MAX_TIP_AGE_SECONDS = 2 * 3600
+MAX_TIP_FUTURE_SECONDS = 2 * 3600
+MAX_MEMPOOL_TXS = 10_000
 _KIND_TYPE = {"mint": "entry", "roll": "roll_check"}
 
 _TERMS_FIELDS = ("vault_id", "old_vault_id", "shard_id", "oracle_set_id",
@@ -283,8 +305,17 @@ class WiredBridgeEngine:
     removes is the caller choosing them per mint."""
 
     def __init__(self, *, tier_pubkeys, oracle_identity_pubkeys, shards,
-                 genesis_block=0, path=None):
+                 genesis_block=0, path=None, clock=None):
         self._path = path
+        # The operator's clock, pinned at construction and never a
+        # per-record argument: a presenter who could type "now"
+        # could make any replayed chain fresh.  Default is the real
+        # wall clock, so an unconfigured system refuses stale
+        # evidence rather than skipping the check.  Not part of the
+        # genesis fingerprint: it is the operator, not the trust pin.
+        if clock is not None and not callable(clock):
+            raise WiringRefused("clock must be callable or None")
+        self._clock = clock or (lambda: int(time.time()))
         self._tier = dict(tier_pubkeys)
         try:
             self.oracle_set_id = tier_oracle_set_id_v3(self._tier).hex()
@@ -651,13 +682,92 @@ class WiredBridgeEngine:
 
     # -- births -----------------------------------------------------------------
 
-    def mint(self, record, l1_blocks, proof, vout=0):
-        return self._birth(record, l1_blocks, proof, vout, "mint")
+    def mint(self, record, l1_blocks, proof, vout=0, mempool=()):
+        return self._birth(record, l1_blocks, proof, vout, "mint", mempool)
 
-    def roll(self, record, l1_blocks, proof, vout=0):
-        return self._birth(record, l1_blocks, proof, vout, "roll")
+    def roll(self, record, l1_blocks, proof, vout=0, mempool=()):
+        return self._birth(record, l1_blocks, proof, vout, "roll", mempool)
 
-    def _birth(self, record, l1_blocks, proof, vout, kind):
+    def _check_live_at_birth(self, record, verified, mempool):
+        """Live, re-derived at the birth instant -- never a verdict.
+
+        ``verify_lock`` has just re-validated the chain whole
+        (canonical work, inclusion, six confirmations, unspent,
+        nullifiers), but an internally consistent chain can be
+        years old: before this check a tip 1,129 days behind the
+        wall clock minted 100,000 cents in the test world, because
+        every freshness rule compared chain times with each other
+        and nothing compared them with now.  This is the bridge
+        half of the funding side's ``require_live()`` gate
+        (BIRTH_LIVE_DECISION.md states why it is a re-derivation
+        here and not a call into that tracker): the verified tip
+        must be fresh against the operator's clock, the birth must
+        precede the liability end the judges consented to, and no
+        transaction in the operator's mempool snapshot may spend
+        the lock outpoint or any input the lock spent.  Mempool
+        entries are raw transactions parsed here; an opaque id, a
+        state string or a cached "live" is a claim, and claims do
+        not mint.  An omitted conflict is undetectable in any
+        evidence format, so the snapshot must be the operator's
+        own node -- the funding tracker's stated boundary, kept.
+        """
+        observed_at = self._clock()
+        if not _is_int(observed_at) or observed_at < 1:
+            raise WiringRefused(
+                "the operator clock did not return an integer time; "
+                "a birth with no trustworthy now is refused whole")
+        tip = verified["tip_timestamp"]
+        if observed_at - tip > MAX_TIP_AGE_SECONDS:
+            raise WiringRefused(
+                f"verified tip is {observed_at - tip} seconds old at "
+                f"the birth instant, past the {MAX_TIP_AGE_SECONDS}-"
+                "second policy: real blocks from hours ago cannot see "
+                "the reorg, spend or refund that followed them")
+        if tip - observed_at > MAX_TIP_FUTURE_SECONDS:
+            raise WiringRefused(
+                f"verified tip claims to be {tip - observed_at} "
+                "seconds in the future, past the consensus slack the "
+                "policy allows; a clock that far off births nothing")
+        if verified["confirmations"] < 6:
+            raise WiringRefused("live needs six confirmations, whole")
+        if observed_at >= record["liability_end"]:
+            raise WiringRefused(
+                f"birth at {observed_at} is at or after the consented "
+                f"liability end {record['liability_end']}; backing "
+                "whose liability is over is not backing for new supply")
+        if not isinstance(mempool, (tuple, list)) or \
+                len(mempool) > MAX_MEMPOOL_TXS:
+            raise WiringRefused(
+                "mempool evidence is a bounded sequence of raw "
+                "transactions, never an opaque verdict")
+        watched = {verified["outpoint"], *verified["inputs"]}
+        for raw in mempool:
+            if not isinstance(raw, (bytes, bytearray)):
+                raise WiringRefused(
+                    "a mempool entry that is not raw transaction bytes "
+                    "is an opaque claim; refused whole")
+            try:
+                tx = decode_tx(bytes(raw))
+            except ChainError as exc:
+                raise WiringRefused(
+                    f"malformed mempool transaction: {exc}; evidence "
+                    "that cannot be parsed cannot clear a birth") from exc
+            spent = {f"{t}:{v}" for t, v in tx["inputs"]}
+            if spent & watched:
+                raise WiringRefused(
+                    f"a mempool transaction spends {sorted(spent & watched)}: "
+                    "the lock output is leaving, or its funding is "
+                    "being double-spent; not live, no birth")
+        return {"observed_at": observed_at, "tip_timestamp": tip,
+                "tip_age_seconds": observed_at - tip,
+                "confirmations": verified["confirmations"],
+                "mempool_txs_checked": len(mempool),
+                "outpoint": verified["outpoint"],
+                "label": "live re-derived at birth in labelled "
+                         "emulation; operator clock and node, no "
+                         "mainnet, no real funds"}
+
+    def _birth(self, record, l1_blocks, proof, vout, kind, mempool=()):
         self._check_shape(record, kind)
         try:
             verified = self._bridge.verify_lock(
@@ -675,6 +785,7 @@ class WiredBridgeEngine:
             if verified["outpoint"] != record["outpoint"]:
                 raise WiringRefused("record outpoint is not the "
                                     "verified lock outpoint")
+            live = self._check_live_at_birth(record, verified, mempool)
             price, breaker = self._check_price(record, verified)
             self._check_consents(record)
             exposure = exposure_sats(
@@ -751,7 +862,8 @@ class WiredBridgeEngine:
                 "breaker_active": breaker["active"],
                 "breaker_reference_price_cents_per_btc":
                     breaker["reference_price_cents_per_btc"],
-                "l1_height": verified["l1_height"]}
+                "l1_height": verified["l1_height"],
+                "live_at_birth": live}
             self._next_seq += 1
             self._save()
         except Exception as exc:
@@ -769,6 +881,7 @@ class WiredBridgeEngine:
                 "price_cents_per_btc": price.price_usd_cents,
                 "oracle_ids": list(price.oracle_ids),
                 "tier": record["tier"], "breaker": breaker,
+                "live_at_birth": live,
                 "engine": booked,
                 "emulation": "verified in labelled emulation; no "
                              "rollup, no Bitcoin, no token"}
