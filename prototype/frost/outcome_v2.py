@@ -1872,9 +1872,10 @@ def _check_nonce_pair(pair, what: str):
             raise OutcomeV2Error(
                 f"{what} {label} nonce must be an integer in [1, n-1]."
             )
-    if hiding == binding:
+    if frost._nonce_scalar_key(hiding) == frost._nonce_scalar_key(binding):
         raise OutcomeV2Error(
-            f"{what} reuses one value as both hiding and binding nonce."
+            f"{what} reuses one value as both hiding and binding nonce "
+            "(a negated scalar is the same nonce with a known sign)."
         )
     return (hiding, binding)
 
@@ -1943,9 +1944,10 @@ def build_outcome_announcement(
     ``{signer_id: frost.NonceCommitment}`` covering exactly the
     designated set (exactly the tier threshold). Every commitment
     point must be a valid compressed point, hiding must differ
-    from binding, and no commitment point may repeat anywhere in
-    the announcement (a repeated point means reused nonce
-    material). Per step the group nonce ``R_m`` and adaptor point
+    from binding, and no commitment x-coordinate may repeat
+    anywhere in the announcement (a repeated x means reused nonce
+    material: the negated point is the same scalar with a known
+    sign, so whole encoded points are never compared). Per step the group nonce ``R_m`` and adaptor point
     ``T(m)`` are derived exactly as in-process announcement
     creation derives them, so for the same nonce pairs the result
     is identical to ``create_outcome_announcement``'s announcement.
@@ -1980,7 +1982,7 @@ def build_outcome_announcement(
     announced_steps = tuple(sorted(announced_steps))
 
     tier_pubkey = tier_pubkeys[tier]
-    seen_points = set()
+    seen_x = set()
     step_announcements = []
     for step in announced_steps:
         injected = commitments_by_step[step]
@@ -2017,14 +2019,15 @@ def build_outcome_announcement(
                     f"{label} commitment of signer {signer_id} "
                     f"at step {step}",
                 )
-                if encoded in seen_points:
+                if frost._nonce_point_key(encoded) in seen_x:
                     raise OutcomeV2Error(
-                        "a nonce commitment point repeats across "
-                        "the announcement; reused nonce material "
+                        "a nonce commitment x-coordinate repeats "
+                        "across the announcement; reused nonce "
+                        "material (the negated point included) "
                         "leaks the signer's share."
                     )
-                seen_points.add(encoded)
-            if commitment.hiding == commitment.binding:
+                seen_x.add(frost._nonce_point_key(encoded))
+            if commitment.hiding[1:] == commitment.binding[1:]:
                 raise OutcomeV2Error(
                     f"signer {signer_id} at step {step} reuses one "
                     "point as both hiding and binding commitment."
@@ -2162,20 +2165,22 @@ def create_outcome_announcement(
                     f"nonce pair of signer {signer_id} at step {step}",
                 )
             else:
-                pair = (
-                    secrets.randbelow(_N - 1) + 1,
-                    secrets.randbelow(_N - 1) + 1,
-                )
-                while pair[0] == pair[1]:
-                    pair = (pair[0], secrets.randbelow(_N - 1) + 1)
+                while True:
+                    pair = (
+                        secrets.randbelow(_N - 1) + 1,
+                        secrets.randbelow(_N - 1) + 1,
+                    )
+                    keys = {frost._nonce_scalar_key(v) for v in pair}
+                    if len(keys) == 2 and not keys & seen_values:
+                        break
             for value in pair:
-                if value in seen_values:
+                if frost._nonce_scalar_key(value) in seen_values:
                     raise OutcomeV2Error(
                         "nonce values must be distinct across every "
-                        "signer and step; a reused nonce pair leaks "
-                        "the signer's share."
+                        "signer and step, negated scalars included; "
+                        "a reused nonce pair leaks the signer's share."
                     )
-                seen_values.add(value)
+                seen_values.add(frost._nonce_scalar_key(value))
             step_pairs[signer_id] = pair
         nonce_pairs[step] = step_pairs
 
@@ -2264,7 +2269,7 @@ def outcome_announcement_from_dict(record) -> OutcomeAnnouncement:
     if not isinstance(raw_steps, list) or not raw_steps:
         raise OutcomeV2Error("steps must be a non-empty list.")
     steps = []
-    seen_commitments = set()
+    seen_commitment_x = set()
     for entry in raw_steps:
         if not isinstance(entry, dict) or not all(
             isinstance(key, str) for key in entry
@@ -2308,14 +2313,15 @@ def outcome_announcement_from_dict(record) -> OutcomeAnnouncement:
                     )
                 encoded = bytes.fromhex(raw[label])
                 _decode_point(encoded, f"{label} commitment")
-                if encoded in seen_commitments:
+                if frost._nonce_point_key(encoded) in seen_commitment_x:
                     raise OutcomeV2Error(
-                        "a nonce commitment point repeats across the "
-                        "announcement; reused nonce material leaks "
+                        "a nonce commitment x-coordinate repeats "
+                        "across the announcement; reused nonce "
+                        "material (the negated point included) leaks "
                         "the signer's share."
                     )
-                seen_commitments.add(encoded)
-            if raw["hiding"].lower() == raw["binding"].lower():
+                seen_commitment_x.add(frost._nonce_point_key(encoded))
+            if raw["hiding"][2:].lower() == raw["binding"][2:].lower():
                 raise OutcomeV2Error(
                     "hiding and binding commitments must differ."
                 )
@@ -2458,13 +2464,14 @@ def restore_outcome_v2_state(
                     f"nonce pair of signer {signer_id} at step {step}",
                 )
                 for value in pair:
-                    if value in seen_values:
+                    if frost._nonce_scalar_key(value) in seen_values:
                         raise OutcomeV2Error(
                             "nonce values must be distinct across "
-                            "every signer and step; a reused nonce "
-                            "pair leaks the signer's share."
+                            "every signer and step, negated scalars "
+                            "included; a reused nonce pair leaks "
+                            "the signer's share."
                         )
-                    seen_values.add(value)
+                    seen_values.add(frost._nonce_scalar_key(value))
                 step_pairs[signer_id] = pair
             nonce_pairs[step] = step_pairs
 

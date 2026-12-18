@@ -154,6 +154,30 @@ def _public_mul(scalar: int, point) -> object:
     return bip340._point_mul(scalar, point)
 
 
+def _nonce_point_key(encoded: bytes) -> bytes:
+    """Reuse key of a validated compressed nonce point: its x.
+
+    A negated point (same x, flipped parity) is the same nonce
+    scalar with a known sign, and known-relation nonce reuse across
+    sessions is share-leak material, so no reuse check may compare
+    whole encoded points.  Call only after ``_decode_point`` has
+    refused malformed encodings; per x there are exactly two curve
+    points, so the x key leaves no third encoding to slip past.
+    """
+    return encoded[1:]
+
+
+def _nonce_scalar_key(value: int) -> int:
+    """Reuse key of a secret nonce scalar in [1, n-1]: min(k, n-k).
+
+    ``k`` and ``n - k`` are the two scalars whose points share one
+    x-coordinate, so this is the secret-side form of
+    ``_nonce_point_key``: exact-value comparison would let a negated
+    scalar through every distinctness check.
+    """
+    return min(value, _N - value)
+
+
 def _random_scalar() -> int:
     return secrets.randbelow(_N - 1) + 1
 
