@@ -137,10 +137,11 @@ recommended 144 confirmations and 18-day window are not these
 numbers.  The engine cannot move a tribunal-chain UTXO, so a seized
 lock may still stand unspent there; the gate counts it at zero
 forever, which is the conservative side, but custody of the units
-is the contract's, not this ledger's.  Compensation pools are
-recorded per vault, not claimed: beneficiaries and shares are not
-pinned in this engine, and inventing them at seizure time would be
-theft with better paperwork.  A plain early spend into the reserve
+is the contract's, not this ledger's.  Compensation pools were
+then recorded per vault, not claimed: beneficiaries and shares were
+not pinned in this engine, and inventing them at seizure time would
+have been theft with better paperwork (closed below, the contract's
+way).  A plain early spend into the reserve
 remains possible on the emulated chain (no input signatures there);
 it destroys a bond, adjudicates nothing, and marks nobody slashed.
 A lock not yet buried at seizure counts for nothing, exactly as at
@@ -157,6 +158,72 @@ An idempotent replay is keyed by vault and theft transaction and
 moves nothing; its evidence is not re-verified, because nothing
 turns on it.  The bridge caller does not register vaults or present proofs yet;
 that wiring is bridge-area work.
+
+Update 2026-12-18 (pool claims): the residue named above --
+"pools recorded without claims" -- is modeled on the contract's
+own answer, not a new one.  Measured before it: a seized vault
+recorded a 166,714,675-unit pool, 3,334,293 units of bounty owed to
+a bare name and 163,380,392 in reserve, and no claim door existed
+at all.  ``TheftTribunal.sol`` already decided the shape, so nothing
+here is invented at seizure time: beneficiaries and shares in basis
+points (at most 256, each positive, summing to 10,000) are fixed at
+registration and now sit inside the terms every shard judge signs,
+exactly as every judge's consent covers them there; compensation
+is paid pro-rata by those shares from the total fixed at sentence
+time, floored, so early claimants cannot dilute late ones, and the
+dust left when the last beneficiary has claimed goes to the mutual
+reserve instead of being locked; the bounty is pulled by the
+presenter, never pushed.  Two engine translations, stated: a
+beneficiary or presenter is a ``pk:`` key, the analogue of the
+contract's address, so a bounty can no longer be owed to a bare
+name nobody can authenticate; and the bounty is claimed per
+sentence rather than as the contract's running total, so every
+claim is bound to one vault and one theft transaction.
+
+A claim carries no amount at all -- that is the point.  The claimant
+signs (contract, kind, vault, theft transaction, claimant) with
+the key the registration or the sentence names, and the gate
+re-derives the entitlement from the signed shares and the sentence
+record: an inflated, partial or repeated amount is not refused, it
+is not expressible.  The whole entitlement moves once, from the
+pool or the bounty owed into the claimant's tribunal-unit balance
+in this engine's accounting; the same authenticated claim again is
+a no-op that pays nothing twice, a third party, a forged signature,
+a signature replayed across vaults, sentences or claim kinds, and a
+vault with no sentence are refused whole.  A shortfall stays a
+shortfall: shares divide the compensation the sentence actually
+booked, never the coverage it could not pay, so a claim creates no
+unit.  The reserve has no claimant, in the contract or here: only a
+later sentence draws it, plus the dust of finished pools.  Claims
+work under the terminal theft halt, deliberately -- the seizure
+itself halts issuance, so a claim the halt blocked would be a claim
+that could never be made, and stopping births was never meant to
+strand the victims the sentence exists for; exits already stay open
+under the halt for the same reason.  Claim state serializes with
+the gate, rides the ledger's event log, and ``audit()`` replay
+re-derives every payment, so a restart resurrects no entitlement.
+
+What this is not, exact: custody, still.  A paid balance here is
+accounting over units this engine cannot move on the tribunal
+chain; the contract's transfer is the real payment and no bridge
+between the two exists.  Beneficiaries are static, the contract's
+own named simplification (THEFT_TRIBUNAL.md): the token trades, the
+victims of a theft are the holders at theft time, and this engine
+does not prove the registered keys are they -- the judges' consent
+is the filter, as there, and a holder snapshot at theft time is the
+production shape nobody has built.  Nothing forbids a judge, even a
+slashed one, from standing in a beneficiary set every judge signed,
+or a thief from presenting their own theft for the 1% bounty; the
+contract forbids neither, and inventing the prohibition here would
+be a second design.  A registration serialized before beneficiaries
+existed keeps its recorded pool unclaimable by name, and a bounty
+owed to a pre-claims bare name stays owed and unauthenticatable:
+restoring old state invents no key and no victim.  A claim signature
+has no nonce because it needs none -- it is bound to one sentence
+and the entitlement is one-shot, so replay is the no-op above, not
+a second payment; it is also not a signed intent (signed_intents.py)
+for that reason.  The bridge caller still does not register vaults,
+present proofs or carry claims; that wiring is bridge-area work.
 
 No real money, no mainnet, no token, nothing deployed.  Test keys.
 """
@@ -203,6 +270,9 @@ THEFT_MIN_CONFIRMATIONS = MIN_CONFIRMATIONS
 BOUNTY_BPS = 100
 THEFT_REGISTRATION_DOMAIN = "satd-theft-vault-registration-emulation-v1"
 THEFT_WITNESS_DOMAIN = b"satd-emulated-l1-witness-v1\x00"
+POOL_CLAIM_DOMAIN = "satd-tribunal-pool-claim-emulation-v1"
+MAX_BENEFICIARIES = 256    # the contract's bound, TheftTribunal.sol
+CLAIM_KINDS = ("compensation", "bounty")
 
 _TERM_KEYS = {"contract_id", "shard_id", "judge", "judge_key",
               "liability_until"}
@@ -460,8 +530,60 @@ def _verify_signature(key, digest, signature, what):
     if not signed_intents._ecdsa_verify(
             signed_intents._parse_account(key), digest, raw):
         raise CoverageRefused(
-            f"{what} is not signed by the pinned judge key it names; "
-            "one forged signature refuses the proof whole")
+            f"{what} is not signed by the key it names; one forged "
+            "signature refuses the whole thing")
+
+
+def _key(value, what):
+    """One ``pk:`` key, or a refusal naming what wanted a key."""
+    try:
+        signed_intents._parse_account(value)
+    except Exception as exc:
+        raise CoverageRefused(f"{what}: {exc}") from None
+    return value
+
+
+def _beneficiaries(value):
+    """The contract's registration rule, in engine keys: at most 256
+    beneficiaries, every share positive, the shares exactly 100%.
+    A dict, so one key twice is not expressible; sorted, so one set
+    has one encoding and two signatures cannot mean two sets."""
+    if not isinstance(value, dict) or not value \
+            or len(value) > MAX_BENEFICIARIES:
+        raise CoverageRefused(
+            f"beneficiaries_bps must name 1 to {MAX_BENEFICIARIES} "
+            "beneficiary keys and their shares: a pool with nobody "
+            "pinned to it is the residue this closes, not a default")
+    shares = {}
+    for key, bps in value.items():
+        shares[_key(key, "beneficiary key")] = _int(
+            bps, f"share of {key!r}", 1)
+    if sum(shares.values()) != 10_000:
+        raise CoverageRefused(
+            f"beneficiary shares sum to {sum(shares.values())} bps, "
+            "not 10000: shares that are not 100% either strand units "
+            "nobody may claim or promise units the pool does not hold")
+    return dict(sorted(shares.items()))
+
+
+def _claim_digest(contract_id, kind, vault_id, theft_txid, claimant):
+    return hashlib.sha256(canonical({
+        "domain": POOL_CLAIM_DOMAIN, "contract_id": contract_id,
+        "kind": kind, "vault_id": vault_id, "theft_txid": theft_txid,
+        "claimant": claimant})).digest()
+
+
+def sign_pool_claim(secret, contract_id, kind, vault_id, theft_txid):
+    """One claimant's signature over one sentence.  No amount is
+    signed because no amount is claimed: the gate re-derives the
+    entitlement from the signed shares and the sentence record, so
+    the pen cannot write a bigger number."""
+    if kind not in CLAIM_KINDS:
+        raise CoverageRefused(
+            f"claim kind must be one of {CLAIM_KINDS}, not {kind!r}")
+    return signed_intents._ecdsa_sign(secret, _claim_digest(
+        contract_id, kind, vault_id, theft_txid,
+        signed_intents.account_for_secret(secret))).hex()
 
 
 def _validated_l1(blocks):
@@ -505,7 +627,10 @@ class VerifiedStakeCoverage(StakeCoverage):
         self.slashed_keys = {}          # pk: key -> who, where, for what
         self.reserve_units = 0          # mutual, kept, never burned
         self.bounty_owed_units = {}     # presenter -> bond units
-        self.compensation_pools_units = {}  # vault_id -> bond units
+        self.compensation_pools_units = {}  # vault_id -> unclaimed units
+        self.compensation_claims = {}   # vault_id -> {key: units paid}
+        self.bounty_claims = {}         # vault_id -> {key: units paid}
+        self.tribunal_balances_units = {}   # key -> units paid out here
 
     # -- the doors that stay shut -----------------------------------------
 
@@ -715,15 +840,21 @@ class VerifiedStakeCoverage(StakeCoverage):
         return max(self.min_confirmations, THEFT_MIN_CONFIRMATIONS)
 
     def theft_registration_terms(self, vault_id, outpoint,
-                                 authorized_txids, l1_blocks):
+                                 authorized_txids, beneficiaries_bps,
+                                 l1_blocks):
         """The exact terms every shard judge must sign, no state moved.
 
         Shard, liability, coverage and threshold are re-derived from
         the vault's charge, never supplied; the outpoint must stand
         unspent and buried in the presented emulated L1 chain, whose
         tip the terms pin, so a later proof descends from the chain
-        the judges actually saw.  The ledger additionally requires
-        the outpoint to be its own vault's."""
+        the judges actually saw.  Beneficiaries and shares are the
+        one supplied part besides the authorized set, exactly as in
+        the contract -- and, like the set, they book only inside
+        terms every judge signed, so the judges' consent is the
+        filter and nobody names the victims after the theft.  The
+        ledger additionally requires the outpoint to be its own
+        vault's."""
         charge = self.charges.get(vault_id)
         if charge is None:
             raise CoverageRefused(
@@ -766,7 +897,8 @@ class VerifiedStakeCoverage(StakeCoverage):
                 "l1_tip_hash": _chains.L1Chain.header_hash(tip),
                 "liability_end": charge["liability_end"],
                 "coverage_sats": charge["coverage_sats"],
-                "threshold": charge["threshold"]}
+                "threshold": charge["threshold"],
+                "beneficiaries_bps": _beneficiaries(beneficiaries_bps)}
 
     def register_theft_vault(self, terms, signatures, l1_blocks):
         """Book one registration: terms re-derived whole, then every
@@ -777,7 +909,8 @@ class VerifiedStakeCoverage(StakeCoverage):
             raise CoverageRefused("registration terms must be a dict")
         derived = self.theft_registration_terms(
             terms.get("vault_id"), terms.get("outpoint"),
-            terms.get("authorized_txids"), l1_blocks)
+            terms.get("authorized_txids"),
+            terms.get("beneficiaries_bps"), l1_blocks)
         if terms != derived:
             raise CoverageRefused(
                 "registration terms are not the terms this gate "
@@ -888,9 +1021,11 @@ class VerifiedStakeCoverage(StakeCoverage):
         if now < self.clock:
             raise CoverageRefused("attested_now regresses below the "
                                   "latest coverage attestation")
-        if not isinstance(presenter, str) or not presenter:
-            raise CoverageRefused("presenter must name who the bounty "
-                                  "is owed to")
+        # A key, not a name: the bounty is pulled by whoever can sign
+        # for it (the contract's msg.sender), and a bare name is a
+        # debt nobody can ever authenticate a claim against.
+        _key(presenter, "presenter must be the pk: key the bounty "
+                        "is owed to")
         self._fresh_price(prices_attested_at, now, "bitcoin")
         state = self._derive(terms["shard_id"], keys, tribunal_blocks,
                              now, 0, btc_price_cents, bond_price_cents,
@@ -953,13 +1088,136 @@ class VerifiedStakeCoverage(StakeCoverage):
             "idempotent_replay": False,
             "emulation": "emulated L1 and tribunal chains; no script, "
                          "SPV relay, challenge window or contract "
-                         "state proof, prices attested, compensation "
-                         "recorded and not claimed"}
+                         "state proof, prices attested, pools "
+                         "claimable in engine accounting only, no "
+                         "custody of tribunal units"}
         assert seized + reserve_before == \
             bounty + compensation + self.reserve_units
         self.clock = now
         self.seizures[vault_id] = copy.deepcopy(record)
         return record
+
+    # -- pool claims ------------------------------------------------------------
+
+    def _sentence(self, vault_id, kind, claimant, signature):
+        """The sentence one authenticated claim names, or a refusal.
+
+        Order matters: no sentence, no claim; then the signature is
+        checked against the claimant key over this contract, kind,
+        vault and theft transaction, so a signature made for another
+        sentence or the other pool authenticates nothing here."""
+        record = self.seizures.get(vault_id)
+        if record is None:
+            raise CoverageRefused(
+                f"vault {vault_id!r} has no sentence: no seizure, no "
+                "pool, and a claim against a theft nobody proved "
+                "pays nobody")
+        _key(claimant, "claimant must be a pk: key")
+        _verify_signature(
+            claimant, _claim_digest(self.contract_id, kind, vault_id,
+                                    record["theft_txid"], claimant),
+            signature, f"{kind} claim of {claimant!r}")
+        return record
+
+    def _pay(self, claimant, units):
+        if units:
+            self.tribunal_balances_units[claimant] = \
+                self.tribunal_balances_units.get(claimant, 0) + units
+
+    def claim_compensation(self, vault_id, claimant, signature):
+        """Pay one beneficiary's whole share of one sentence's pool.
+
+        The contract's arithmetic: the share signed at registration,
+        of the compensation total fixed at sentence time, floored --
+        never of what is left, so order changes nothing, and never of
+        the coverage, so a shortfall stays a shortfall.  The last
+        beneficiary's claim sends the floor dust to the mutual
+        reserve.  The same authenticated claim again pays nothing
+        twice.  Accounting only: custody of tribunal units is the
+        contract's, named in the module docstring."""
+        record = self._sentence(vault_id, "compensation", claimant,
+                                signature)
+        shares = self.theft_registrations.get(vault_id, {}).get(
+            "beneficiaries_bps")
+        if not shares:
+            raise CoverageRefused(
+                f"vault {vault_id!r} was registered before "
+                "beneficiaries were pinned in this engine: its pool "
+                "stands recorded and unclaimable, because inventing "
+                "the victims now would be theft with better paperwork")
+        if claimant not in shares:
+            raise CoverageRefused(
+                f"{claimant!r} is not a beneficiary every judge "
+                f"signed for vault {vault_id!r}; holding the token, "
+                "presenting the proof or judging the shard confers "
+                "no share")
+        claims = self.compensation_claims.setdefault(vault_id, {})
+        if claimant in claims:
+            return self._claim_record(record, "compensation", claimant,
+                                      claims[claimant], 0, replay=True)
+        paid = record["compensation_units"] * shares[claimant] // 10_000
+        assert paid <= self.compensation_pools_units[vault_id]
+        claims[claimant] = paid
+        self.compensation_pools_units[vault_id] -= paid
+        self._pay(claimant, paid)
+        dust = 0
+        if len(claims) == len(shares):
+            dust = self.compensation_pools_units[vault_id]
+            self.compensation_pools_units[vault_id] = 0
+            self.reserve_units += dust
+        return self._claim_record(record, "compensation", claimant,
+                                  paid, dust)
+
+    def claim_bounty(self, vault_id, claimant, signature):
+        """Pay one sentence's presenter bounty to the presenter's key.
+
+        Per sentence, not the contract's running total, so the claim
+        is bound to one theft transaction; the aggregate owed falls
+        by exactly what this sentence pays.  A sentence that seized
+        nothing owes no bounty, and saying so is not a payment."""
+        record = self._sentence(vault_id, "bounty", claimant, signature)
+        if claimant != record["presenter"]:
+            raise CoverageRefused(
+                f"the bounty for vault {vault_id!r} is owed to the "
+                "presenter of record, not to whoever asks first")
+        claims = self.bounty_claims.get(vault_id, {})
+        if claimant in claims:
+            return self._claim_record(record, "bounty", claimant,
+                                      claims[claimant], 0, replay=True)
+        paid = record["bounty_units"]
+        if not paid:
+            raise CoverageRefused(
+                f"the sentence on vault {vault_id!r} owes no bounty "
+                "(nothing new seized, or a seizure too small for 1% "
+                "to reach one unit); the reserve pays victims, it "
+                "does not also pay a presenter")
+        assert self.bounty_owed_units.get(claimant, 0) >= paid
+        self.bounty_claims.setdefault(vault_id, {})[claimant] = paid
+        self.bounty_owed_units[claimant] -= paid
+        if not self.bounty_owed_units[claimant]:
+            del self.bounty_owed_units[claimant]
+        self._pay(claimant, paid)
+        return self._claim_record(record, "bounty", claimant, paid, 0)
+
+    def _claim_record(self, sentence, kind, claimant, paid, dust,
+                      replay=False):
+        vault_id = sentence["vault_id"]
+        return {
+            "kind": kind, "vault_id": vault_id,
+            "theft_txid": sentence["theft_txid"],
+            "claimant": claimant, "paid_units": paid,
+            "dust_to_reserve_units": dust,
+            "compensation_units": sentence["compensation_units"],
+            "shortfall_units": sentence["shortfall_units"],
+            "pool_unclaimed_units":
+                self.compensation_pools_units.get(vault_id, 0),
+            "reserve_units": self.reserve_units,
+            "balance_units":
+                self.tribunal_balances_units.get(claimant, 0),
+            "idempotent_replay": replay,
+            "emulation": "engine accounting over emulated tribunal "
+                         "units; no custody, no transfer on the "
+                         "tribunal chain, static beneficiaries"}
 
     # -- state ----------------------------------------------------------------
 
@@ -978,7 +1236,12 @@ class VerifiedStakeCoverage(StakeCoverage):
             "bounty_owed_units": dict(sorted(
                 self.bounty_owed_units.items())),
             "compensation_pools_units": dict(sorted(
-                self.compensation_pools_units.items()))}
+                self.compensation_pools_units.items())),
+            "compensation_claims":
+                copy.deepcopy(self.compensation_claims),
+            "bounty_claims": copy.deepcopy(self.bounty_claims),
+            "tribunal_balances_units": dict(sorted(
+                self.tribunal_balances_units.items()))}
         return data
 
     @classmethod
@@ -1004,6 +1267,12 @@ class VerifiedStakeCoverage(StakeCoverage):
         gate.bounty_owed_units = meta.get("bounty_owed_units", {})
         gate.compensation_pools_units = meta.get(
             "compensation_pools_units", {})
+        # Likewise before claims: nothing paid is the true record,
+        # and a pool registered without beneficiaries stays that way.
+        gate.compensation_claims = meta.get("compensation_claims", {})
+        gate.bounty_claims = meta.get("bounty_claims", {})
+        gate.tribunal_balances_units = meta.get(
+            "tribunal_balances_units", {})
         if set(gate.judge_keys) != set(gate.shards):
             raise CoverageRefused("shards and pinned judge keys disagree")
         return gate

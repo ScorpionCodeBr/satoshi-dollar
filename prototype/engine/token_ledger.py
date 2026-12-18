@@ -2209,19 +2209,22 @@ class TokenLedger:
         return self._coverage
 
     def theft_registration_terms(self, vault_id, authorized_txids,
-                                 l1_blocks):
+                                 beneficiaries_bps, l1_blocks):
         """The terms every shard judge must sign for this vault.
 
         The outpoint is this ledger's own vault lock, never an
         argument: judges consent to liability for the UTXO that
         actually funded the birth, or the registration is decoration.
-        Read-only; signing is the judges', booking is
+        Beneficiaries and shares ride inside the signed terms, the
+        contract's shape, so the victims are pinned before any theft
+        and never named after one.  Read-only; signing is the
+        judges', booking is
         ``register_theft_tribunal_vault``."""
         vault = self._vault(vault_id)
         try:
             return self._theft_gate().theft_registration_terms(
                 vault_id, vault["lock_proof_id"], authorized_txids,
-                l1_blocks)
+                beneficiaries_bps, l1_blocks)
         except CoverageRefused as exc:
             raise TokenLedgerError(str(exc)) from exc
 
@@ -2280,9 +2283,9 @@ class TokenLedger:
         The same proof again is a no-op that consumes no event
         sequence; a second vault's theft pays from the reserve.
         Holders' balances and exits are untouched: compensation is
-        a recorded bond-unit pool, not SATD minted from a verdict,
-        and claims wait for pinned beneficiaries (verified_bonds.py,
-        exact limits)."""
+        a bond-unit pool, not SATD minted from a verdict, claimed by
+        the beneficiaries pinned at registration and by nobody else
+        (verified_bonds.py, exact limits)."""
         def op():
             gate = self._theft_gate()
             _check_account(presenter, "presenter")
@@ -2322,6 +2325,52 @@ class TokenLedger:
                       event_seq=event_seq)
             return record
         return self._atomic(op)
+
+    def _pool_claim(self, kind, vault_id, claimant, signature):
+        def op():
+            gate = self._theft_gate()
+            _check_account(claimant, "claimant")
+            self._vault(vault_id)
+            try:
+                record = getattr(gate, f"claim_{kind}")(
+                    vault_id, claimant, signature)
+            except CoverageRefused as exc:
+                raise TokenLedgerError(str(exc)) from exc
+            if record["idempotent_replay"]:
+                return record       # nothing moved, nothing logged
+            self._log(f"claim_tribunal_{kind}", vault_id=vault_id,
+                      claimant=claimant, signature=signature)
+            return record
+        return self._atomic(op)
+
+    def claim_tribunal_compensation(self, vault_id, claimant, signature):
+        """One pinned beneficiary collects their share of a sentence.
+
+        The claim signs the sentence and carries no amount: the gate
+        re-derives the entitlement from the shares every judge signed
+        at registration and the compensation the sentence fixed, so
+        an inflated or partial amount is not expressible, order
+        changes nothing, a shortfall stays a shortfall and the same
+        authenticated claim again pays nothing twice.  Deliberately
+        open under the terminal theft halt -- the seizure halts
+        issuance, so a halt that blocked claims would strand exactly
+        the victims the sentence exists for, and stopping births was
+        never stopping exits.  The units land in the claimant's
+        tribunal-unit balance in this engine's accounting; no SATD
+        is minted, no holder balance moves, and custody of tribunal
+        units remains the contract's (verified_bonds.py)."""
+        return self._pool_claim("compensation", vault_id, claimant,
+                                signature)
+
+    def claim_tribunal_bounty(self, vault_id, claimant, signature):
+        """The presenter of one sentence pulls its bounty, once.
+
+        Same shape as compensation: a signature over the sentence,
+        no amount, the entitlement re-derived from the record, open
+        under the halt, accounting only.  The mutual reserve has no
+        such door, here or in the contract: only a later sentence
+        draws it."""
+        return self._pool_claim("bounty", vault_id, claimant, signature)
 
     # -- the birth-proof regime (the opaque door) -----------------------------
 

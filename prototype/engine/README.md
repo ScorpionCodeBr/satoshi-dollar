@@ -420,10 +420,36 @@ capped compensation pool and mutual reserve conserved to the unit,
 slashed keys frozen forever, seizure and terminal halt one atomic
 step, the patient second theft paid from the reserve with its
 shortfall stated; `tests/test_bond_seizure.py`) -- but no script, so
-no collective slashing, no SPV relay or challenge window, no custody
-of tribunal units, no claims without pinned beneficiaries, and
-seizure prices attested (they move only the pool-versus-reserve
-split, never a seized unit),
+no collective slashing, no SPV relay or challenge window, and no
+custody of tribunal units. Pool claims closed 2026-12-18, the
+contract's shape (`TheftTribunal.sol`), nothing invented at seizure
+time: beneficiaries and basis-point shares (at most 256, summing to
+10,000) pinned inside the terms every judge signs, compensation
+pro-rata and floored from the total fixed at sentence time so order
+dilutes nobody and a shortfall stays a shortfall, floor dust to the
+mutual reserve when the last beneficiary claims, the bounty pulled
+per sentence by the presenter's key (a bare name is no longer
+expressible); a claim carries no amount -- the claimant signs
+(contract, kind, vault, theft transaction, claimant) and the gate
+re-derives the entitlement, so inflated, partial and repeated
+amounts are not expressible, replays across vaults, sentences, kinds
+or contracts refuse whole, and the same authenticated claim again
+pays nothing twice. Claims stay open under the terminal theft halt
+deliberately (the seizure halts issuance; blocking claims would
+strand the victims the sentence exists for, as exits stay open), the
+reserve has no claimant, claim state serializes and `audit()` replay
+re-derives every payment (`tests/test_pool_claims.py`). Residues,
+exact: a paid balance is engine accounting over units this engine
+cannot move -- custody and the real transfer are the contract's, and
+no bridge between the two exists; beneficiaries are static, the
+contract's own named simplification (no holder snapshot at theft
+time, the judges' consent is the filter); nothing forbids a slashed
+judge in a signed beneficiary set or a thief presenting their own
+theft for the 1%, because the contract forbids neither; state
+serialized before claims keeps its pool unclaimable and a bare-name
+bounty unauthenticatable; the bridge caller still does not register
+vaults, present proofs or carry claims. Seizure prices attested
+(they move only the pool-versus-reserve split, never a seized unit),
 a cloned genesis is that ledger, custody and funding-side rolls
 remain.
 Tests: `tests/test_birth_proof.py`, `tests/test_birth_coverage_oracle.py`,
