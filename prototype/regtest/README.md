@@ -97,3 +97,41 @@ test keys, no public broadcast, no oracle attestation from live
 prices. The same builder (`regtest_cet cet <p0> <p1> ...` with the
 external-oracle options) produces the CET for the real funding
 outpoints.
+
+## Non-designated subset and tails (gap item 2, 2026-12-18)
+
+```
+python3 prototype/regtest/rehearse_subset_tail.py
+```
+
+The rehearsal named in `prototype/coverage/DECISION.md` item 3.
+The normal 5-of-7 oracle tier is a real FROST group; operators 1
+and 3 are offline and subset (2, 4, 5, 6, 7) -- never the
+designated first five -- announces nonce commitments under the v3
+outcome message (tier and subset mask in the signed bytes) before
+funding, the funding transaction is built and signed unbroadcast,
+five setup-guard adaptor signatures and both party signatures are
+made over its outpoint and verified by `coverage/guard_crypto.py`,
+and only then is funding broadcast and the subset's attestation
+aggregated. Three buffered vaults ($10,000 at P0 $90,000,
+22,228,615 sats each) settle under that subset: grid index 151
+(1.25x, 438 vB, outputs 8,888,888 / 13,332,094 / 5,115 / 1,278 /
+240), tail-low (0.40x, 309 vB, holder 22,227,375 + 240 anchor)
+and tail-high (9.0x clamped to the 8.0x split, 438 vB, outputs
+1,388,888 / 20,832,094 / 5,115 / 1,278 / 240), each confirmed and
+read back exact. Core refused four guards (grid and tail-low),
+guard 6 from outside the setup set in guard 5's slot, the
+designated subset's attestation scalar on the non-designated
+point, each tail's witness on other splits (floor, 1.25x, 7.98x)
+and a one-satoshi tamper on all three. One accepted control, by
+design: guard 6 plain-signing the honest CET live replaces guard
+5, because the leaf is any five of seven -- the fixed setup set is
+an off-chain bundle rule, not a Bitcoin rule.
+
+Run 2026-12-18, Bitcoin Core 32.1.0 regtest: **26/26 checks, Core
+accepted 4, rejected 11**, height 107, 99.9 s wall on a loaded VM
+(pure-Python FROST). Limits, in the script: trusted-dealer test
+group in one process, three signed entries not a whole 21 x 603
+bundle, no distributed DKG/announcement transport/provenance or
+Rust bundle producer, fund script a test key. Regtest only, no
+real money.
