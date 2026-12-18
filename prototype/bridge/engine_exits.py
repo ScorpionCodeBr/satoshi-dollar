@@ -804,6 +804,28 @@ def _replay_exit_log(log, locks, genesis_fingerprint=None):
                     raise WiringRefused(
                         "exit log settlement outcome is not one of "
                         "the 603 presigned outcomes, shaped exactly")
+                # A present buffer disposition must re-derive from
+                # the settlement's own split and attested price
+                # (BUFFER_SATS_DECISION.md): a hand-edited buffer
+                # satoshi, or one dressed on a split that never
+                # paid it, fails the load.  Absent is a store
+                # written before the record existed, replayed as
+                # the cents inference it was.
+                if settlement.get("buffer") is not None:
+                    try:
+                        derived = cet_terms.buffer_sats_disposition(
+                            split,
+                            settlement.get("price_cents_per_btc"))
+                    except cet_terms.CetRefused as exc:
+                        raise WiringRefused(
+                            f"exit log buffer disposition does not "
+                            f"re-derive: {exc}") from exc
+                    if settlement["buffer"] != derived:
+                        raise WiringRefused(
+                            "exit log buffer disposition is not the "
+                            "one its split and attested price "
+                            "re-derive; the log does not get to move "
+                            "a buffer satoshi")
                 book(settlement)
             pay(entry["payouts"], True)
         elif kind in ("burn", "forced_exit"):
@@ -1936,10 +1958,25 @@ class WiredExitsEngine(WiredBridgeEngine):
                 # price would book a crash as no loss at all.
                 holder_leg_cents = min(
                     remaining, sats * price // SATS_PER_BTC)
+                # The buffer in satoshis, not the sign of the loss
+                # (BUFFER_SATS_DECISION.md): the disposition is
+                # re-derived from the split whose bytes just
+                # verified, the BULL2 leg is the hedge-provider leg
+                # alone -- the buffer fee inside the same output is
+                # the hedge provider of record's pay, and passing
+                # the combined output distributed it to BULL2
+                # holders while the engine credited it again -- and
+                # the engine books the fund, holder and fee shares
+                # the CET actually paid, at the attested price.
+                try:
+                    buffer = cet_terms.buffer_sats_disposition(
+                        split, price)
+                except cet_terms.CetRefused as exc:
+                    raise WiringRefused(str(exc)) from exc
                 engine = self._ledger.record_l1_settlement_without_roll(
                     vault_id, holder_leg_cents,
-                    (split["hp_leg_sats"] + split["hp_fee_sats"])
-                    * price // SATS_PER_BTC, outpoint)
+                    split["hp_leg_sats"] * price // SATS_PER_BTC,
+                    outpoint, buffer_settlement=buffer)
                 exits = self._exits
                 exits["pool_sats"] += sats
                 exits["pool_claim_cents"] += remaining
@@ -1960,7 +1997,7 @@ class WiredExitsEngine(WiredBridgeEngine):
                     "breaker_reference_price_cents_per_btc":
                         breaker["reference_price_cents_per_btc"],
                     "l1_height": height, "outcome": outcome,
-                    "split": split})
+                    "buffer": buffer, "split": split})
             obligation = self._ledger.remediation_state()[
                 "escrow_obligation_cents"]
             if claim["cents"] > obligation - self._exits["reserved_cents"]:

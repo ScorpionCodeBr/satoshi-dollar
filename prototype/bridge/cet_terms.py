@@ -380,3 +380,81 @@ def presigned_settlement_for_price(vault_id, mint_cents, p0_cents,
                                outcome)
     return outcome, split, _tx_from_split(vault_id, mint_cents, split,
                                           outpoint)
+
+
+# 21 million bitcoin in satoshis: no lock, buffer or leg in this
+# emulation is larger, so a caller integer past it is refused by
+# bound before any product touches it.
+MAX_SATS = 2_100_000_000_000_000
+
+
+def buffer_sats_disposition(split, attested_price_cents):
+    """Where every buffer satoshi of one presigned CET went.
+
+    BUFFER_SATS_DECISION.md.  The split names the buffer satoshis
+    paid out (``hp_fee_sats`` plus ``fund_fee_sats``) and is silent
+    about the rest, which is exactly the silence the engine's cents
+    books used to fill by guessing from the sign of the loss.  The
+    rest is not a guess; it is the waterfall's own algebra.  With
+    ``unpaid = buffer - paid``: a positive ``unpaid`` means the
+    holder leg consumed the net down to the buffer, so the
+    hedge-provider leg is zero and the holder holds
+    ``2C + unpaid - network fee`` -- the network fee is borne by
+    the buffer first, and only an unpaid buffer past the whole fee
+    reaches the holder.  A zero ``unpaid`` means the buffer was
+    paid whole and the fee fell on the hedge-provider leg.  So the
+    buffer decomposes exactly, at every outcome, into the hedge
+    provider's fee, the fund's share, the holder, and the network
+    fee -- no satoshi created, none destroyed, and the floor step
+    (buffer partly paid, the fee eating the rest) and the tail
+    (the holder taking the buffer past the fee) are the same rule,
+    not two cases.  A split that does not conserve the locked
+    total, whose fund share is not the stated share of the paid
+    buffer, whose fee is not the pre-signed fee, or whose legs
+    contradict that algebra is a divergent CET, refused by name
+    rather than reconciled into books it never paid.  The attested
+    price travels with the disposition because the cents books
+    value these satoshis at that price, as they already value the
+    holder and hedge-provider legs -- never at the grid price and
+    never at the entry price the buffer's cents were sized at."""
+    fields = ("collateral_sats_per_side", "buffer_sats", "total_sats",
+              "holder_escrow_sats", "hp_leg_sats", "hp_fee_sats",
+              "fund_fee_sats", "network_fee_sats")
+    if not isinstance(split, dict) or any(
+            not _is_int(split.get(f)) or not 0 <= split[f] <= MAX_SATS
+            for f in fields) \
+            or not _is_int(attested_price_cents) \
+            or attested_price_cents <= 0 \
+            or attested_price_cents.bit_length() > 64:
+        raise CetRefused(
+            "a buffer disposition needs one presigned split of "
+            "bounded satoshi legs and a positive u64 attested "
+            "price; anything else names no coins to reconcile")
+    per_side = split["collateral_sats_per_side"]
+    buffer = split["buffer_sats"]
+    paid = split["hp_fee_sats"] + split["fund_fee_sats"]
+    fee = split["network_fee_sats"]
+    unpaid = buffer - paid
+    if fee != CET_FEE_SATS or unpaid < 0 \
+            or split["total_sats"] != 2 * per_side + buffer \
+            or split["holder_escrow_sats"] + split["hp_leg_sats"] \
+            + paid + fee != split["total_sats"] \
+            or split["fund_fee_sats"] \
+            != paid * FUND_SHARE_STABILITY_BPS // 10_000 \
+            or (unpaid > 0 and (split["hp_leg_sats"] != 0
+                                or split["holder_escrow_sats"]
+                                != 2 * per_side + unpaid - fee)):
+        raise CetRefused(
+            "divergent CET: the split does not conserve the lock, "
+            "pay the fund its stated share of the paid buffer, "
+            "carry the pre-signed fee, and subordinate the buffer "
+            "to the holder at once, so its buffer satoshis have "
+            "no disposition the books may believe")
+    to_holder = max(0, unpaid - fee)
+    return {"buffer_sats": buffer,
+            "hp_fee_sats": split["hp_fee_sats"],
+            "fund_fee_sats": split["fund_fee_sats"],
+            "holder_sats": to_holder,
+            "network_fee_sats_from_buffer": unpaid - to_holder,
+            "network_fee_sats": fee,
+            "price_cents_per_btc": attested_price_cents}

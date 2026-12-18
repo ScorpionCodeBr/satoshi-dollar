@@ -1592,8 +1592,117 @@ class TokenLedger:
     # The L1 design they require is CET legs paying ESCROW addresses,
     # never the original user / hp_of_record personally.
 
+    def _buffer_settlement_record(self, vault, disposition):
+        """Validate one presigned CET's buffer satoshis, value them.
+
+        The satoshis are the authority and the cents are a valuation:
+        each leg is floored at the attested price, exactly as the
+        holder and hedge-provider legs already enter these books, so
+        no cent is created and the under-four-cents flooring
+        residual is named in the record instead of distributed to
+        whoever rounded best.  Conservation is in satoshis, where
+        the coins are -- the entry-price cents the buffer was sized
+        at do not survive a price move and are closed by name, not
+        forced to equal a later valuation.  A disposition that does
+        not conserve the buffer, pay the fund its stated share of
+        the paid part, or subordinate the buffer to the network fee
+        before the holder is a divergent CET and books nothing.
+        Prior accrual refuses too: a presigned split was signed
+        before any day accrued and cannot know the claims accrual
+        booked, so reconciling the two by netting would invent
+        which satoshis were earned; the wired bridge path never
+        accrues, and accrual against a presigned set is a named
+        incompatibility, not a silent adjustment.
+        """
+        fields = {"buffer_sats", "hp_fee_sats", "fund_fee_sats",
+                  "holder_sats", "network_fee_sats_from_buffer",
+                  "network_fee_sats", "price_cents_per_btc"}
+        if not isinstance(disposition, dict) \
+                or set(disposition) != fields or any(
+                    not isinstance(disposition[f], int)
+                    or isinstance(disposition[f], bool)
+                    for f in fields):
+            raise TokenLedgerError(
+                "a buffer settlement is exactly the presigned "
+                "disposition's satoshi legs and attested price, "
+                "integers shaped exactly")
+        sats_fields = fields - {"price_cents_per_btc"}
+        price = disposition["price_cents_per_btc"]
+        if any(not 0 <= disposition[f] <= 2_100_000_000_000_000
+               for f in sats_fields) or price <= 0 \
+                or price.bit_length() > 64:
+            raise TokenLedgerError(
+                "buffer satoshis are bounded by the coins that can "
+                "exist and the attested price is a positive u64; "
+                "a hostile integer is refused by bound")
+        paid = disposition["hp_fee_sats"] + disposition["fund_fee_sats"]
+        if paid + disposition["holder_sats"] \
+                + disposition["network_fee_sats_from_buffer"] \
+                != disposition["buffer_sats"] \
+                or disposition["fund_fee_sats"] \
+                != paid * FUND_SHARE_STABILITY_BPS // 10_000 \
+                or disposition["network_fee_sats_from_buffer"] \
+                > disposition["network_fee_sats"] \
+                or (disposition["holder_sats"] > 0
+                    and disposition["network_fee_sats_from_buffer"]
+                    != disposition["network_fee_sats"]):
+            raise TokenLedgerError(
+                "divergent CET buffer: the legs do not conserve the "
+                "buffer satoshis, the fund does not hold its stated "
+                "share of the paid part, or the holder took buffer "
+                "the network fee had not been paid from")
+        if vault["stability_fees_cents"]:
+            raise TokenLedgerError(
+                "this vault accrued stability fees against its "
+                "buffer, and a split presigned before those days "
+                "cannot say which satoshis the accrual earned; "
+                "accrual and a presigned set do not reconcile by "
+                "netting, and nothing is booked")
+        # A defaulted vault is still compellable, and its haircut
+        # already released the entry cents to the holder by the old
+        # inference.  The satoshis are known now, so that inference
+        # is reversed by name rather than left beside the coins it
+        # guessed at -- or worse, refused, stranding a live exit.
+        # Any other buffer book is one this record cannot explain.
+        initial = vault["stability_buffer_initial_cents"]
+        prior = {"to_holder_cents":
+                     vault["stability_buffer_to_holder_cents"],
+                 "refunded_cents":
+                     vault["stability_buffer_refunded_cents"]}
+        if vault["stability_buffer_remaining_cents"] == initial \
+                and not any(prior.values()):
+            prior = {"to_holder_cents": 0, "refunded_cents": 0}
+        elif vault["stability_buffer_remaining_cents"] or \
+                sum(prior.values()) != initial:
+            raise TokenLedgerError(
+                "this vault's buffer cents are neither whole nor a "
+                "prior release of the whole buffer; a presigned "
+                "disposition does not reconcile books it cannot "
+                "explain")
+        cents = {name: disposition[f] * price // 10 ** 8
+                 for name, f in (
+                     ("hp_fee_cents", "hp_fee_sats"),
+                     ("fund_fee_cents", "fund_fee_sats"),
+                     ("holder_cents", "holder_sats"),
+                     ("network_fee_from_buffer_cents",
+                      "network_fee_sats_from_buffer"))}
+        if any(c > MAX_AMOUNT_CENTS for c in cents.values()):
+            raise TokenLedgerError(
+                "the buffer's valuation at the attested price is "
+                "past the books' amount bound; no leg is booked "
+                "larger than the ledger can name")
+        return {**disposition, **cents,
+                "entry_buffer_cents_closed":
+                    vault["stability_buffer_initial_cents"],
+                "rounding_residual_cents":
+                    disposition["buffer_sats"] * price // 10 ** 8
+                    - sum(cents.values()),
+                "prior_buffer_cents_reversed": prior,
+                "paid_in": "presigned_cet_satoshis"}
+
     def record_l1_settlement_without_roll(self, vault_id, holder_leg_cents,
-                                          hp_leg_cents, proof_id):
+                                          hp_leg_cents, proof_id,
+                                          buffer_settlement=None):
         """Book a vault settled on L1 with no successor (A-01).
 
         SATD is not stranded and not unbacked: the remaining notional
@@ -1604,6 +1713,27 @@ class TokenLedger:
         holder share, so selling BULL2 and walking away cannot keep
         the leg (AUD-05; BULL2 is a single-cycle claim on a locked
         leg, with no uncapped top-up obligation to abandon).
+
+        ``buffer_settlement`` is the presigned CET's own buffer
+        disposition in satoshis (the bridge re-derives it from the
+        transaction it verified byte for byte; this engine still
+        verifies no chain).  Present, the satoshis decide: the
+        hedge provider's buffer fee was paid on chain to the hedge
+        provider, so it is distributed, never claimable again and
+        never part of the BULL2 leg the caller passes; the fund's
+        share and the holder's subordinated remainder are booked
+        at what the CET actually paid them, valued at the attested
+        price, whatever the sign of the loss -- a quantization
+        loss at a core step no longer releases to the holder a
+        buffer the CET paid elsewhere, and a tail with no booked
+        loss no longer invents hedge-provider and fund claims on
+        coins the holder holds.  Absent is the attested recovery
+        door and every event written before this record existed:
+        no presigned split is known there, so the old inference
+        from the loss stands exactly as written, because replaying
+        history under a new rule would prove nothing about the
+        chain -- and a recovery booking's buffer cents remain that
+        inference, named, not a reconciliation.
         """
         def op():
             vault = self._vault(vault_id)
@@ -1625,7 +1755,24 @@ class TokenLedger:
                 for h in sorted(dist)[:dust]:
                     dist[h] += 1
             vault["bull2_leg_distribution_cents"] = dist
-            if loss:
+            buffer_record = None
+            if buffer_settlement is not None:
+                buffer_record = self._buffer_settlement_record(
+                    vault, buffer_settlement)
+                vault["stability_buffer_settlement"] = buffer_record
+                prior = buffer_record["prior_buffer_cents_reversed"]
+                vault["stability_buffer_to_holder_cents"] -= \
+                    prior["to_holder_cents"]
+                vault["stability_buffer_refunded_cents"] -= \
+                    prior["refunded_cents"]
+                vault["fee_sink_distributed_to_hp_cents"] += \
+                    buffer_record["hp_fee_cents"]
+                vault["stability_fund_claim_cents"] += \
+                    buffer_record["fund_fee_cents"]
+                vault["stability_buffer_to_holder_cents"] += \
+                    buffer_record["holder_cents"]
+                vault["stability_buffer_remaining_cents"] = 0
+            elif loss:
                 self._release_buffer(vault, to_holder=True)
             else:
                 buf = vault["stability_buffer_remaining_cents"]
@@ -1642,14 +1789,21 @@ class TokenLedger:
             self._rem["global_loss_cents"] += loss
             if loss:
                 self._cap.mark_adverse()
+            extra = ({"buffer_settlement": buffer_settlement}
+                     if buffer_settlement is not None else {})
             self._log("record_l1_settlement_without_roll", vault_id=vault_id,
                       holder_leg_cents=holder_leg_cents,
-                      hp_leg_cents=hp_leg_cents, proof_id=proof_id)
-            return {"vault_id": vault_id, "escrow_obligation_cents": remaining,
-                    "holder_leg_cents": holder_leg_cents,
-                    "global_loss_added_cents": loss,
-                    "bull2_leg_distribution_cents": dist,
-                    "bull2_settlement_claims": claims}
+                      hp_leg_cents=hp_leg_cents, proof_id=proof_id,
+                      **extra)
+            result = {"vault_id": vault_id,
+                      "escrow_obligation_cents": remaining,
+                      "holder_leg_cents": holder_leg_cents,
+                      "global_loss_added_cents": loss,
+                      "bull2_leg_distribution_cents": dist,
+                      "bull2_settlement_claims": claims}
+            if buffer_record is not None:
+                result["buffer_settlement"] = buffer_record
+            return result
         return self._atomic(op)
 
     def redeem_escrow(self, holder, amount_cents):
