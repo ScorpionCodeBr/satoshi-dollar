@@ -1,5 +1,10 @@
 #!/usr/bin/env python3
-"""Run the guard emulation end to end and print the verdicts.
+"""Run the legacy unbuffered guard proof end to end; print verdicts.
+
+Historical proof only (2026-12-18): this walks the retired
+unbuffered form on test keys.  The policy guard is
+``buffered_guard.BufferedGuardNode``, which refuses every act this
+demo performs; nothing printed here funds or mints anywhere.
 
     python3 prototype/guard/demo_guard.py
 
