@@ -640,16 +640,21 @@ class TokenLedger:
 
     @staticmethod
     def _evidence(bond_evidence):
-        if not isinstance(bond_evidence, dict) or set(bond_evidence) != {
-                "tribunal_blocks", "bond_price_cents",
-                "bond_price_attested_at"}:
+        keys = {"tribunal_blocks", "bond_price_cents",
+                "bond_price_attested_at"}
+        if not isinstance(bond_evidence, dict) or not (
+                keys <= set(bond_evidence)
+                <= keys | {"bond_observed_at"}):
             raise TokenLedgerError(
                 "bond_evidence must carry exactly tribunal_blocks, "
-                "bond_price_cents and bond_price_attested_at; no bond "
+                "bond_price_cents and bond_price_attested_at, plus at "
+                "most the bond_observed_at instant the tribunal chain "
+                "was read at (verified_bonds.py, two clocks); no bond "
                 "number rides in beside the evidence")
         return (bond_evidence["tribunal_blocks"],
                 bond_evidence["bond_price_cents"],
-                bond_evidence["bond_price_attested_at"])
+                bond_evidence["bond_price_attested_at"],
+                bond_evidence.get("bond_observed_at"))
 
     def _coverage_gate(self, coverage, bond_evidence):
         """Which regime stands, and whether these inputs are its own.
@@ -2088,7 +2093,8 @@ class TokenLedger:
     def register_verified_coverage_shard(
             self, shard_id, threshold, judge_keys, tribunal_blocks,
             attested_now, btc_price_cents, bond_price_cents,
-            prices_attested_at, attestation_id):
+            prices_attested_at, attestation_id, bond_observed_at=None,
+            bond_price_attested_at=None):
         """Register one shard from a verified tribunal chain, whole.
 
         No bond number is an argument: units and satoshis are
@@ -2112,7 +2118,9 @@ class TokenLedger:
                 state = self._coverage.register_verified_shard(
                     shard_id, threshold, judge_keys, tribunal_blocks,
                     attested_now, btc_price_cents, bond_price_cents,
-                    prices_attested_at)
+                    prices_attested_at,
+                    bond_observed_at=bond_observed_at,
+                    bond_price_attested_at=bond_price_attested_at)
             except CoverageRefused as exc:
                 raise TokenLedgerError(str(exc)) from exc
             self._log("register_verified_coverage_shard",
@@ -2123,7 +2131,9 @@ class TokenLedger:
                       btc_price_cents=btc_price_cents,
                       bond_price_cents=bond_price_cents,
                       prices_attested_at=prices_attested_at,
-                      attestation_id=attestation_id)
+                      attestation_id=attestation_id,
+                      bond_observed_at=bond_observed_at,
+                      bond_price_attested_at=bond_price_attested_at)
             return state
         return self._atomic(op)
 

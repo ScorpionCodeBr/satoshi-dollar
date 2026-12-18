@@ -261,6 +261,17 @@ BOND_DOMAIN = "satd-tribunal-bond-emulation-v1"
 # chain's finality rule replaces the depth, and its block time the age.
 MIN_CONFIRMATIONS = 6
 MAX_TIP_AGE_SECONDS = 3_600
+# Two chains, two clocks.  Coverage ``attested_now`` is the L1 tip the
+# bitcoin price is fresh against; the tribunal chain and the bond
+# price are fresh against the operator instant that observed them.
+# One clock for both made the bridge's published birth boundary
+# impossible (measured 2026-12-18: operator 7,200 s past the L1 tip,
+# tribunal tip necessarily in [L1+3,600, L1+7,200], this gate
+# requiring it at or before the L1 tip -- an empty intersection).
+# The observed instant may therefore differ, but only inside the
+# same 7,200-second tip window, so it cannot resurrect a stale
+# tribunal chain from another era.
+BOND_OBSERVED_WINDOW_SECONDS = 7_200
 UNITS_PER_BOND = 100_000_000    # bond units are 1e-8 of the bond asset
 # Declared emulation parameters, not the contract's security numbers
 # (144 confirmations, an 18-day challenge window, a bounty sized
@@ -665,6 +676,20 @@ class VerifiedStakeCoverage(StakeCoverage):
                 f"{what} price is {now - attested_at} seconds old, past "
                 f"the {MAX_PRICE_AGE_SECONDS} allowed")
 
+    @staticmethod
+    def _bond_observed(bond_observed_at, attested_now):
+        if bond_observed_at is None:
+            return attested_now
+        observed = _int(bond_observed_at, "bond_observed_at")
+        if abs(observed - attested_now) > BOND_OBSERVED_WINDOW_SECONDS:
+            raise CoverageRefused(
+                f"bond evidence observed at {observed}, coverage at "
+                f"{attested_now}: outside the "
+                f"{BOND_OBSERVED_WINDOW_SECONDS}-second window two "
+                "live chains can disagree by, and an observed instant "
+                "from another era makes a stale tribunal chain fresh")
+        return observed
+
     def _accept_chain(self, blocks):
         """The presented chain must descend from the last accepted tip:
         a fork that un-seizes a bond, or a regression, is refused."""
@@ -695,7 +720,9 @@ class VerifiedStakeCoverage(StakeCoverage):
 
     def register_verified_shard(self, shard_id, threshold, judge_keys,
                                 blocks, attested_now, btc_price_cents,
-                                bond_price_cents, prices_attested_at):
+                                bond_price_cents, prices_attested_at,
+                                bond_observed_at=None,
+                                bond_price_attested_at=None):
         if not isinstance(judge_keys, dict) or not judge_keys:
             raise CoverageRefused("judge_keys must name at least one judge")
         for judge, key in judge_keys.items():
@@ -714,9 +741,12 @@ class VerifiedStakeCoverage(StakeCoverage):
                 "person twice")
         _int(attested_now, "attested_now")
         self._fresh_price(prices_attested_at, attested_now, "bitcoin")
-        state = self._derive(shard_id, judge_keys, blocks, attested_now,
-                             attested_now, btc_price_cents,
-                             bond_price_cents, prices_attested_at)
+        observed = self._bond_observed(bond_observed_at, attested_now)
+        state = self._derive(
+            shard_id, judge_keys, blocks, observed, attested_now,
+            btc_price_cents, bond_price_cents,
+            prices_attested_at if bond_price_attested_at is None
+            else bond_price_attested_at)
         empty = [j for j, s in state["bonds_sats"].items() if s < 1]
         if empty:
             raise CoverageRefused(
@@ -732,7 +762,7 @@ class VerifiedStakeCoverage(StakeCoverage):
         return result
 
     def _birth_state(self, coverage, blocks, bond_price_cents,
-                     bond_price_attested_at):
+                     bond_price_attested_at, bond_observed_at=None):
         if not isinstance(coverage, dict):
             raise CoverageRefused("coverage must be a dict")
         shard_id = coverage.get("shard_id")
@@ -751,7 +781,8 @@ class VerifiedStakeCoverage(StakeCoverage):
                                   "latest coverage attestation")
         liability_end = _int(coverage.get("liability_end"), "liability_end")
         state = self._derive(
-            shard_id, self.judge_keys[shard_id], blocks, now,
+            shard_id, self.judge_keys[shard_id], blocks,
+            self._bond_observed(bond_observed_at, now),
             liability_end, coverage.get("price_cents_per_btc"),
             bond_price_cents, bond_price_attested_at)
         return shard, state
@@ -781,7 +812,8 @@ class VerifiedStakeCoverage(StakeCoverage):
 
     def derive_verified(self, vault_id, mint_cents,
                         stability_buffer_cents, cycle_days, coverage,
-                        blocks, bond_price_cents, bond_price_attested_at):
+                        blocks, bond_price_cents, bond_price_attested_at,
+                        bond_observed_at=None):
         """The exact verified charge this birth would book, no state moved.
 
         The preview a birth-certificate signer commits to (v4,
@@ -793,7 +825,8 @@ class VerifiedStakeCoverage(StakeCoverage):
         divergence from the signed set."""
         shard, state = self._birth_state(coverage, blocks,
                                          bond_price_cents,
-                                         bond_price_attested_at)
+                                         bond_price_attested_at,
+                                         bond_observed_at)
         self._check_committed(state)
         standing = shard["bonds"]
         shard["bonds"] = dict(sorted(state["bonds_sats"].items()))
@@ -809,7 +842,8 @@ class VerifiedStakeCoverage(StakeCoverage):
 
     def commit_verified(self, vault_id, mint_cents,
                         stability_buffer_cents, cycle_days, coverage,
-                        blocks, bond_price_cents, bond_price_attested_at):
+                        blocks, bond_price_cents, bond_price_attested_at,
+                        bond_observed_at=None):
         """Charge one vault against bonds re-derived at this birth.
 
         The bitcoin price is the coverage attestation's own -- one
@@ -823,7 +857,8 @@ class VerifiedStakeCoverage(StakeCoverage):
         it charges anything)."""
         shard, state = self._birth_state(coverage, blocks,
                                          bond_price_cents,
-                                         bond_price_attested_at)
+                                         bond_price_attested_at,
+                                         bond_observed_at)
         shard["bonds"] = dict(sorted(state["bonds_sats"].items()))
         self.tip = (state["tip_height"], state["tip_hash"])
         self._check_committed(state)   # true size stays recorded here
