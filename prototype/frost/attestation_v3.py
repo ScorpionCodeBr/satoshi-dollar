@@ -29,11 +29,12 @@ than in a runbook:
   is collateral the pair may shave.
 * **Sources are the quorum's common venues**, not a claimed list.
 
-Honest limits: the signer is the in-process path, like
-``attestation_v2.sign_attestation_v2`` -- the authenticated transport
-in ``auth_transport.py`` still speaks v2, and carrying Round 0
-proposals, acceptances and v3 fields over it is the next wiring
-step, not done here.  Canonical-set pinning is only as real as
+Honest limits: ``sign_attestation_v3`` here is the in-process path;
+the distributed path is ``round0_transport.py``, which carries
+Round 0 proposals, acceptances and these v3 fields over the
+authenticated channels of ``auth_transport.py`` in labelled local
+emulation (its limits are stated there).  Canonical-set pinning is
+only as real as
 whoever pins it: this module verifies against keys the caller
 supplies, and a contract/ledger that accepts caller-chosen keys
 reopens B-03 no matter what is written here.  Pure-Python crypto,
@@ -63,6 +64,7 @@ import threshold_policy  # noqa: E402
 __all__ = [
     "AttestationV3Error", "EntryVerdict", "TIER_ORDER_V3",
     "tier_oracle_set_id_v3", "canonical_message_v3",
+    "unsigned_attestation_v3", "message_hash_v3",
     "sign_attestation_v3", "verify_attestation_v3", "verify_entry_price",
 ]
 
@@ -116,19 +118,26 @@ def canonical_message_v3(attestation):
                       separators=(",", ":")).encode()
 
 
-def _message_hash(attestation):
+def message_hash_v3(attestation):
+    """The 32 bytes a v3 FROST session signs, unsigned fields only."""
     return hashlib.sha256(canonical_message_v3(attestation)).digest()
 
 
-def sign_attestation_v3(*, tier, setup, signer_ids, tier_pubkeys, vault_id,
-                        attestation_type, consensus, acceptances,
-                        identity_pubkeys, breaker_active, now,
-                        nonce_pairs=None):
-    """FROST-sign a Round 0 result, or refuse before any partial.
+_message_hash = message_hash_v3
+
+
+def unsigned_attestation_v3(*, tier, tier_pubkeys, vault_id,
+                            attestation_type, consensus, acceptances,
+                            identity_pubkeys, breaker_active, now):
+    """The exact v3 fields a signer may sign, or refusal.
 
     The price, window, sources, session and root all come from the
     consensus result -- there is no price parameter to disagree with
-    it -- and the quorum certificate is verified first.
+    it -- the quorum certificate is verified first, and policy is
+    checked before any partial exists.  Split out of the in-process
+    signer so the distributed transport (``round0_transport.py``)
+    derives byte-identical fields on every participant instead of
+    re-implementing the construction and drifting from it.
     """
     if tier not in TIER_ORDER_V3:
         raise AttestationV3Error(f"unknown v3 tier {tier!r}")
@@ -161,6 +170,23 @@ def sign_attestation_v3(*, tier, setup, signer_ids, tier_pubkeys, vault_id,
         breaker_active=breaker_active, now=now)
     if not verdict.accepted:
         raise AttestationV3Error(f"policy refuses: {verdict.reason} {verdict.detail}")
+    return unsigned
+
+
+def sign_attestation_v3(*, tier, setup, signer_ids, tier_pubkeys, vault_id,
+                        attestation_type, consensus, acceptances,
+                        identity_pubkeys, breaker_active, now,
+                        nonce_pairs=None):
+    """FROST-sign a Round 0 result in process, or refuse first.
+
+    The distributed path is ``round0_transport.py``; both derive the
+    unsigned fields through :func:`unsigned_attestation_v3`.
+    """
+    unsigned = unsigned_attestation_v3(
+        tier=tier, tier_pubkeys=tier_pubkeys, vault_id=vault_id,
+        attestation_type=attestation_type, consensus=consensus,
+        acceptances=acceptances, identity_pubkeys=identity_pubkeys,
+        breaker_active=breaker_active, now=now)
     signature = frost.threshold_sign(setup, signer_ids,
                                      _message_hash(unsigned),
                                      nonce_pairs=nonce_pairs)

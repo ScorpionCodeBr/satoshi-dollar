@@ -83,8 +83,9 @@ substitution detectable, it does not make the candles available.
 
 Honest limits: identity-key provisioning/rotation is deployment
 work (the roster machinery in ``auth_transport.py`` is the intended
-home); there is no network transport here -- proposals and
-acceptances are dicts a transport carries; the 10 bps default band
+home); transport lives in ``round0_transport.py`` (labelled local
+emulation over the authenticated channels), not here -- proposals
+and acceptances are dicts it carries; the 10 bps default band
 is a policy parameter, not a measured venue-disagreement statistic,
 and in a crash honest TWAPs computed from different venue sets may
 exceed it, which fails closed (no attestation) rather than signing a
@@ -125,6 +126,7 @@ __all__ = [
     "select_consensus",
     "evidence_root_for",
     "make_acceptance",
+    "verify_acceptance",
     "verify_quorum_certificate",
     "lower_median",
 ]
@@ -515,6 +517,28 @@ def make_acceptance(*, identity_secret, oracle_id, result, burn_store=None):
     }, identity_secret)
 
 
+def verify_acceptance(record, *, session_id, identity_pubkeys):
+    """True iff well-formed, for this session, pinned-signed.
+
+    Says nothing about which root was accepted; that judgment is
+    :func:`verify_quorum_certificate`'s.  Split out so a transport
+    can refuse a forged acceptance at the door with the same check
+    the certificate verifier uses, never a copy of it.
+    """
+    if not isinstance(record, dict) \
+            or set(record) != _ACCEPTANCE_FIELDS \
+            or record["version"] != 3 \
+            or record["kind"] != "price_acceptance" \
+            or record["session_id"] != session_id \
+            or not _is_int(record["oracle_id"]) \
+            or record["oracle_id"] not in identity_pubkeys \
+            or not _is_hex(record["evidence_root"], 64) \
+            or not _is_hex(record["signature"], 128) \
+            or not _is_int(record["price_usd_cents"]):
+        return False
+    return _signature_ok(record, identity_pubkeys[record["oracle_id"]])
+
+
 def verify_quorum_certificate(acceptances, *, result, identity_pubkeys,
                               threshold):
     """Distinct pinned acceptances of exactly this root and price.
@@ -528,18 +552,8 @@ def verify_quorum_certificate(acceptances, *, result, identity_pubkeys,
     """
     accepted, roots_by_oracle = {}, {}
     for record in acceptances:
-        if not isinstance(record, dict) \
-                or set(record) != _ACCEPTANCE_FIELDS \
-                or record["version"] != 3 \
-                or record["kind"] != "price_acceptance" \
-                or record["session_id"] != result.session_id \
-                or not _is_int(record["oracle_id"]) \
-                or record["oracle_id"] not in identity_pubkeys \
-                or not _is_hex(record["evidence_root"], 64) \
-                or not _is_hex(record["signature"], 128) \
-                or not _is_int(record["price_usd_cents"]):
-            continue
-        if not _signature_ok(record, identity_pubkeys[record["oracle_id"]]):
+        if not verify_acceptance(record, session_id=result.session_id,
+                                 identity_pubkeys=identity_pubkeys):
             continue
         oracle_id = record["oracle_id"]
         roots_by_oracle.setdefault(oracle_id, set()).add(
