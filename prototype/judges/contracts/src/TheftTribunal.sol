@@ -39,9 +39,12 @@ import {HeaderRelay} from "./HeaderRelay.sol";
 ///     contract names and does not solve. `coverage` is a number fixed
 ///     at registration, in bond-asset units.
 ///   - SPV, not a full node: inclusion in the heaviest relayed chain at
-///     the required depth. A coalition that can out-mine the honest
-///     chain for that depth, a theft buried by a deeper reorg, or
-///     headers nobody submits are outside what any SPV court can see.
+///     the required depth, still heaviest after the challenge window
+///     wherever the relay's walk can tell. A coalition that can
+///     out-mine the honest chain for that depth AND keep the honest
+///     headers out of the relay for the whole window, a theft buried
+///     by a deeper reorg, or headers nobody ever submits are outside
+///     what any SPV court can see.
 ///   - Not provable here, ever: one false price signed once ("false"
 ///     needs a price source somebody trusts), silence, miner censorship
 ///     of the settlement, a theft below the confirmation depth.
@@ -68,13 +71,11 @@ contract TheftTribunal {
     /// contract, the document and the cost arithmetic all state):
     /// about a day of Bitcoin work, past the depth after which Bitcoin
     /// itself trusts a coinbase, and cheap here because a theft proof
-    /// is an exception, not a daily operation. There is NO challenge
-    /// phase in this contract: once the depth is proved the sentence
-    /// executes in the same call. That stands on an operational
-    /// premise, named rather than hidden — the relay is kept current,
-    /// so a fork must out-work the honest chain the relay already
-    /// holds, not merely a stale tip. A lodged-proof challenge window
-    /// is future hardening, not built. The deployer chooses; a regtest
+    /// is an exception, not a daily operation. Depth alone never executes a
+    /// sentence. A proved theft is lodged, the relay tip it stood on
+    /// is recorded, and `challengeWindow` (below) must pass before
+    /// anyone may finalize it — during which a heavier honest chain
+    /// relayed by anyone dismisses the case. The deployer chooses; a regtest
     /// rehearsal will choose far less, and that number must never be
     /// quoted as the security parameter.
     uint256 public immutable minConfirmations;
@@ -101,6 +102,22 @@ contract TheftTribunal {
     /// regime (THEFT_TRIBUNAL.md section 7), or the proof nobody can
     /// afford to present compensates nobody either.
     uint256 public immutable bountyBps;
+    /// How long a lodged proof waits before its sentence may execute.
+    /// Recommended 18 days, and the arithmetic is executable in
+    /// tribunal_costs.py: noticing a lodged case (2 days, padded) plus
+    /// landing the honest headers under censorship (14 days, padded)
+    /// is 16, which must fit inside this window with slack, and this
+    /// window must fit inside the relay's 4,032-block walk even when
+    /// blocks come fast (21 days, padded down), or the challenger
+    /// could arrive after the walk can no longer tell the chains
+    /// apart. 16 < 18 < 21. The price is named: victims of a real
+    /// theft wait this long for compensation that immediate slashing
+    /// paid at once, and the accused judges' bonds are frozen for it.
+    /// That buys the one thing immediate slashing never had — a stale
+    /// relay plus a mined fork is no longer enough, because the fork
+    /// must still be the heaviest chain the relay holds after everyone
+    /// has had 18 days to feed it the honest one.
+    uint256 public immutable challengeWindow;
 
     struct Judge {
         uint256 bond;
@@ -240,16 +257,58 @@ contract TheftTribunal {
     event JudgeSlashed(uint256 indexed vaultId, address indexed judge, uint256 bond);
     event CompensationClaimed(uint256 indexed vaultId, address indexed beneficiary, uint256 paid);
     event CoverageReleased(uint256 indexed vaultId, address indexed judge, uint256 amount);
+    event TheftLodged(uint256 indexed vaultId, bytes32 theftTxid, address indexed presenter, bytes32 lodgedTip, uint256 finalizableAt);
+    event TheftDismissed(uint256 indexed vaultId, bytes32 theftTxid, address indexed challenger);
+    event BountyWithdrawn(address indexed presenter, uint256 amount);
 
-    constructor(address relay_, uint256 minConfirmations_, uint256 unbondingDelay_, uint256 bountyBps_) {
+    /// A proved-but-not-yet-sentenced theft. `lodgedTip` is the relay
+    /// tip whose chain contained the theft block when the proof was
+    /// checked, so later questions are asked about that tip — fresh
+    /// at lodging — never about the theft block itself, which a late
+    /// proof may have lodged near the edge of the relay's walk.
+    struct PendingCase {
+        bool open;
+        address presenter;
+        bytes32 theftTxid;
+        bytes32 lodgedTip;
+        uint256 lodgedTipHeight;
+        uint256 lodgedAt;
+        bool attributed;
+        uint256 signerMask; // bit i = judgeSet[i] signed; at most 32 judges
+    }
+
+    mapping(uint256 => PendingCase) public pendingCases;
+    /// Open cases per judge. While one stands the bond cannot leave,
+    /// its coverage cannot be released and no new vault may be
+    /// consented to: a liability end that passes during the window is
+    /// not a door, which is what lets the window be long enough to
+    /// matter. The griefing price is named: a valid SPV proof on a
+    /// fork that later loses freezes the named judges for the window
+    /// — expensive to mount at real difficulty, and bounded.
+    mapping(address => uint256) public pendingCaseCount;
+    /// Bounties credited at sentence time, pulled by the presenter.
+    /// Push payment at finalize time would let a presenter who can no
+    /// longer receive ether block a sentence forever; the court does
+    /// not depend on the presenter's wallet still working.
+    mapping(address => uint256) public bountyOwed;
+
+    constructor(
+        address relay_,
+        uint256 minConfirmations_,
+        uint256 unbondingDelay_,
+        uint256 bountyBps_,
+        uint256 challengeWindow_
+    ) {
         require(relay_ != address(0), "no relay");
         require(minConfirmations_ > 0, "no confirmations");
         require(unbondingDelay_ > 0, "no unbonding delay");
         require(bountyBps_ <= 2000, "bounty above 20%");
+        require(challengeWindow_ > 0, "no challenge window");
         relay = HeaderRelay(relay_);
         minConfirmations = minConfirmations_;
         unbondingDelay = unbondingDelay_;
         bountyBps = bountyBps_;
+        challengeWindow = challengeWindow_;
     }
 
     // --------------------------------------------------------------- bonds
@@ -287,6 +346,7 @@ contract TheftTribunal {
         require(j.exitRequestedAt != 0, "exit not requested");
         require(block.timestamp >= j.exitRequestedAt + unbondingDelay, "unbonding delay not served");
         require(block.timestamp > j.liabilityUntil, "still liable for a vault");
+        require(pendingCaseCount[msg.sender] == 0, "a lodged case freezes this bond");
         uint256 amount = j.bond;
         require(amount > 0, "no bond");
         j.bond = 0;
@@ -374,6 +434,7 @@ contract TheftTribunal {
         require(!j.slashed, "slashed");
         require(j.bond >= v.minBondPerJudge && j.bond > 0, "bond below this vault's floor");
         require(!hasConsented[vaultId][msg.sender], "already consented");
+        require(pendingCaseCount[msg.sender] == 0, "a lodged case freezes this judge");
         bool named = false;
         for (uint256 i = 0; i < v.judgeSet.length; i++) {
             if (v.judgeSet[i] == msg.sender) named = true;
@@ -432,6 +493,7 @@ contract TheftTribunal {
     /// that this judge's bond is still here.
     function releaseCoverage(uint256 vaultId, address judge) external {
         Vault storage v = _vaults[vaultId];
+        require(!pendingCases[vaultId].open, "a lodged case freezes this coverage");
         require(v.incident || block.timestamp > v.liabilityEnd, "coverage still live");
         uint256 amount = coverageCommittedFor[vaultId][judge];
         require(amount > 0, "nothing committed");
@@ -442,7 +504,9 @@ contract TheftTribunal {
 
     // ------------------------------------------------------------ the proof
 
-    /// Prove the theft and execute the sentence in the same call.
+    /// Prove the theft and LODGE it; the sentence is a later call,
+    /// after the challenge window (`finalizeTheft`), unless a heavier
+    /// chain dismisses the case first (`challengeTheft`).
     /// Checks, in order: the vault is live and unjudged; the block is
     /// on the heaviest relayed chain deep enough; the transaction
     /// spends the registered outpoint; its txid is outside the
@@ -464,6 +528,7 @@ contract TheftTribunal {
         Vault storage v = _vaults[p.vaultId];
         require(v.active, "vault not active");
         require(!v.incident, "vault already judged");
+        require(!pendingCases[p.vaultId].open, "a case is already lodged");
         require(relay.isConfirmed(p.blockHash, minConfirmations), "block not confirmed on heaviest chain");
         require(p.txIndex > 0, "coinbase cannot spend a vault");
         require(
@@ -474,7 +539,100 @@ contract TheftTribunal {
 
         (bytes32 theftTxid, bytes[] memory stack) = _verifyProof(v, p);
         (bool attributed, bool[] memory signed) = _attribute(v, stack);
-        _sentence(p.vaultId, v, theftTxid, attributed, signed);
+        uint256 mask = 0;
+        for (uint256 i = 0; i < signed.length; i++) {
+            if (signed[i]) mask |= uint256(1) << i;
+        }
+        pendingCases[p.vaultId] = PendingCase({
+            open: true,
+            presenter: msg.sender,
+            theftTxid: theftTxid,
+            lodgedTip: relay.tipHash(),
+            lodgedTipHeight: relay.tipHeight(),
+            lodgedAt: block.timestamp,
+            attributed: attributed,
+            signerMask: mask
+        });
+        for (uint256 i = 0; i < v.judgeSet.length; i++) {
+            pendingCaseCount[v.judgeSet[i]]++;
+        }
+        emit TheftLodged(
+            p.vaultId, theftTxid, msg.sender, relay.tipHash(), block.timestamp + challengeWindow
+        );
+    }
+
+    /// Is the lodged chain provably no longer the relay's heaviest?
+    /// Three answers, because the walk is bounded: the lodged tip is
+    /// on the heaviest chain; it provably is not (a heavier fork the
+    /// relay now holds does not contain it, or the tip is below its
+    /// height); or the walk can no longer reach far enough to tell.
+    /// Only the second dismisses a case — an unreachable lodged tip
+    /// is not evidence of a fork, and treating it as one would let
+    /// thieves win by waiting for their own case to age out.
+    function _lodgedChainLost(PendingCase storage c) internal view returns (bool lost, bool tellable) {
+        uint256 tipHeight = relay.tipHeight();
+        if (tipHeight < c.lodgedTipHeight) return (true, true);
+        if (tipHeight - c.lodgedTipHeight > relay.MAX_ANCESTOR_WALK()) return (false, false);
+        return (!relay.isConfirmed(c.lodgedTip, 1), true);
+    }
+
+    function _closeCase(uint256 vaultId, Vault storage v) internal {
+        delete pendingCases[vaultId];
+        for (uint256 i = 0; i < v.judgeSet.length; i++) {
+            pendingCaseCount[v.judgeSet[i]]--;
+        }
+    }
+
+    /// Anyone may dismiss a lodged case whose chain has provably lost:
+    /// relay the honest heavier headers, then call this. No bond
+    /// moves, no incident is recorded, and the vault may be proved
+    /// again — but only by a proof on the chain that is heaviest
+    /// then, since lodging re-checks confirmations from scratch.
+    function challengeTheft(uint256 vaultId) external {
+        PendingCase storage c = pendingCases[vaultId];
+        require(c.open, "no lodged case");
+        (bool lost, bool tellable) = _lodgedChainLost(c);
+        require(tellable, "the walk can no longer tell the chains apart");
+        require(lost, "the lodged chain is still the heaviest");
+        bytes32 theftTxid = c.theftTxid;
+        _closeCase(vaultId, _vaults[vaultId]);
+        emit TheftDismissed(vaultId, theftTxid, msg.sender);
+    }
+
+    /// Execute a lodged sentence after the window. Callable by
+    /// anyone; the bounty belongs to the presenter who lodged the
+    /// proof, not to whoever happens to finalize. If the walk can
+    /// still tell and the lodged chain has lost, this refuses even
+    /// though nobody bothered to challenge — negligence is not a
+    /// second door to slashing on a fork. If the walk can no longer
+    /// tell, the window itself was the defense and it has been
+    /// served: that residual is the optimistic premise, named.
+    function finalizeTheft(uint256 vaultId) external {
+        PendingCase storage c = pendingCases[vaultId];
+        require(c.open, "no lodged case");
+        require(block.timestamp >= c.lodgedAt + challengeWindow, "challenge window still open");
+        (bool lost, bool tellable) = _lodgedChainLost(c);
+        require(!(tellable && lost), "the lodged chain lost; challenge it");
+        Vault storage v = _vaults[vaultId];
+        address presenter = c.presenter;
+        bytes32 theftTxid = c.theftTxid;
+        bool attributed = c.attributed;
+        uint256 mask = c.signerMask;
+        _closeCase(vaultId, v);
+        bool[] memory signed = new bool[](v.judgeSet.length);
+        for (uint256 i = 0; i < signed.length; i++) {
+            signed[i] = (mask >> i) & 1 == 1;
+        }
+        _sentence(vaultId, v, theftTxid, attributed, signed, presenter);
+    }
+
+    function withdrawBounty() external {
+        uint256 amount = bountyOwed[msg.sender];
+        require(amount > 0, "no bounty owed");
+        bountyOwed[msg.sender] = 0;
+        emit BountyWithdrawn(msg.sender, amount);
+        (bool ok,) = msg.sender.call{value: amount}("");
+        require(ok, "payment failed");
     }
 
     /// Every Bitcoin fact, checked; returns only what the sentence
@@ -527,7 +685,8 @@ contract TheftTribunal {
         Vault storage v,
         bytes32 theftTxid,
         bool attributed,
-        bool[] memory signed
+        bool[] memory signed,
+        address presenter
     ) internal {
         // Sentence. State first, money last.
         v.incident = true;
@@ -568,11 +727,8 @@ contract TheftTribunal {
         reservePool = available - compensation;
         v.compensationTotal = compensation;
         v.compensationPool = compensation;
-        emit TheftProven(vaultId, theftTxid, msg.sender, !attributed, seized, bounty, compensation);
-        if (bounty > 0) {
-            (bool ok,) = msg.sender.call{value: bounty}("");
-            require(ok, "bounty payment failed");
-        }
+        bountyOwed[presenter] += bounty; // pulled, never pushed: see bountyOwed
+        emit TheftProven(vaultId, theftTxid, presenter, !attributed, seized, bounty, compensation);
     }
 
     function _attribute(Vault storage v, bytes[] memory stack)

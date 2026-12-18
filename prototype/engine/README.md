@@ -275,7 +275,16 @@ it. `request_forced_redeem`/`execute_forced_redeem` give any
 secondary holder a FIFO forced redemption clocked in Bitcoin block
 height (1,008 blocks), consuming the oldest vaults first.
 `supply_cap.py` is the autonomous cap state machine (no admin key;
-its depeg input is attested, which is its stated limit). All of this
+its depeg input is attested, which is its stated limit), wired into
+mint on 2026-12-17: `activate_vault` refuses a mint that would take
+total supply, system accounts included, past the tier, while rolls,
+redemptions and closes are never gated; block heights never regress;
+and a loss the ledger itself books (draw, haircut, socialised loss)
+dirties the clean clock until a heighted adverse record restarts it.
+Tier gate only: the stake-coverage gate in
+`prototype/judges/security_profile.py` can sit far below a tier and
+this engine, knowing no shards, bonds or price, does not check it.
+Store format is version 4 for the new ledger shape. All of this
 is emulation over attested proofs: the L1 half requires CET legs
 paying escrow addresses and an inclusion-proof queue, which this
 engine does not verify. Tests: `tests/test_audit_remediation.py`.

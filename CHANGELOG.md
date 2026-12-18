@@ -6,6 +6,44 @@ contract exists, and no real funds have ever been involved. Dates
 are commit dates; details live in the linked documents and in git
 history.
 
+## 2026-12-17 — The challenge window, the tier at mint, the tailed price
+
+- **Challenge-phase slashing, built** (the tribunal's sharpest named
+  gap): a proved theft is lodged against the relay tip it stood on
+  and moves no bond; the named judges are frozen while the case
+  stands, whatever clocks have been served; anyone relaying a
+  heavier honest chain dismisses it with every bond intact, and the
+  fork proof cannot be relodged; after the window anyone finalizes,
+  finalize itself refusing a provably lost chain wherever the
+  4,032-block walk can tell, and the bounty is pulled by the
+  presenter, never pushed. Questions after lodging are asked about
+  the lodged tip, fresh at lodging, so a late proof near the walk's
+  edge still gets its full window. Recommended 18 days, three
+  inequalities executable in `tribunal_costs.py` (lodging 19 < 21;
+  response 16 < 18 < 21; unbonding 45 > 42), equality and a 7-day
+  window refused by test. Price named: victims wait the window, a
+  losing fork freezes honest judges for it, 18 days of total relay
+  silence still sentences. Contract suite 45/45, Core rehearsal
+  30/30 (lodge 578,160 + finalize 490,030 gas against 664,706
+  immediate). The escrow and one false price remain outside.
+- **The autonomous supply tier, wired to mint** (remediation gap 6,
+  tier half): total supply, system accounts included, never passes
+  the tier; rolls and exits are never gated. Two holes in the unwired
+  machine closed on the way: heights never regress (an adverse event
+  at block 0 used to move the clean clock into the past and advance
+  a tier at once), and a loss the ledger itself books dirties the
+  clock until a heighted record restarts it. Tier gate only — the
+  stake-coverage gate can sit far below a tier and this engine does
+  not check it. Store format version 4; engine suite 175.
+- **The tailed subset price** (remediation gap 2, priced, not
+  decided, nothing wired): full coverage of both tiers on the
+  603-outcome guarded grid is 28 grids, 16,884 signed outcomes and
+  118,188 guard adaptor signatures per vault, fourteen designated
+  setups before funding; normal tier alone 21 grids, one-failure
+  both tiers 11. A signer outside 1..7 used to "tolerate" failures
+  no real grid survives; subsets are validated now. Local prototype
+  only, nothing deployed, no real funds.
+
 ## 2026-12-17 — The summed-coverage gate: one bond, promised once
 
 - The theft tribunal's first named gap, closed in maintenance and

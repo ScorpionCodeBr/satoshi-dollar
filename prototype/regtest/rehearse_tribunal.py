@@ -25,7 +25,10 @@ because a rehearsal that registers after the crime proves nothing:
      not a judge proves the theft: SPV inclusion, the coinbase witness
      commitment binding the witness to the block, sorted-tree
      non-membership. The contract reads the signers off the witness
-     slots and executes the sentence in the same call.
+     slots and LODGES the case against the relay tip it stood on.
+     Nothing is slashed yet: finalizing inside the challenge window
+     is refused, challenging a chain that is still heaviest is
+     refused, and only after the window does a stranger finalize.
   5. Verified to the wei: the five signing judges slashed in full, the
      two silent judges (1 and 4) untouched, the presenter's bounty,
      the beneficiaries compensated pro-rata to the full coverage, the
@@ -40,7 +43,7 @@ because a rehearsal that registers after the crime proves nothing:
 REHEARSAL PARAMETERS ARE NOT SECURITY PARAMETERS. Six confirmations, a
 seven-day unbonding delay and a sixty-day liability exist so one run
 can cross them; the recommended production numbers (144 confirmations,
-45-day unbonding, no challenge phase in the built contract) are in
+45-day unbonding, 18-day challenge window; two days here) are in
 THEFT_TRIBUNAL.md section 5 and must never be quoted from here. Bond
 and coverage amounts are local test units chosen to model the security
 profile's shape -- five signing judges hold 100 against 60 of summed
@@ -81,6 +84,7 @@ SHARES = (5000, 3000, 2000)
 BOUNTY_BPS = 100           # EXAMPLE, as in the contract's comments
 MIN_CONFIRMATIONS = 6      # rehearsal only -- see the docstring
 UNBONDING_DELAY = 7 * 86_400
+CHALLENGE_WINDOW = 2 * 86_400  # rehearsal only; 18 days recommended
 LIABILITY = 60 * 86_400
 COALITION = (0, 2, 3, 5, 6)
 SILENT = (1, 4)
@@ -274,9 +278,11 @@ def main():
         gas.append(("deploy relay (once)", r["gas"]))
         tribunal = Contract(evm, "TheftTribunal")
         r = tribunal.deploy(keeper,
-                            ["address", "uint256", "uint256", "uint256"],
+                            ["address", "uint256", "uint256", "uint256",
+                             "uint256"],
                             [relay.address, MIN_CONFIRMATIONS,
-                             UNBONDING_DELAY, BOUNTY_BPS])
+                             UNBONDING_DELAY, BOUNTY_BPS,
+                             CHALLENGE_WINDOW])
         gas.append(("deploy tribunal (once)", r["gas"]))
         c.check("relay stands on the regtest checkpoint",
                 relay.uint("tipHeight") == 101
@@ -464,13 +470,35 @@ def main():
         reserve = seized - bounty - COVERAGE
         before = evm.balance(presenter)
         r = tribunal.send(presenter, "proveTheft", proof(theft_vault, spend, pair))
-        gas.append(("prove theft (attributed, 12 confirmations)", r["gas"]))
-        c.check("THEFT PROVEN AND PUNISHED in one call, by a presenter "
-                "who is not a judge", r["status"] == 1,
+        gas.append(("prove theft, lodged (attributed, 12 confirmations)",
+                    r["gas"]))
+        lodge_gas_cost = r["gas_cost"]
+        c.check("THEFT PROVEN AND LODGED, by a presenter who is not a "
+                "judge, and no bond has moved yet", r["status"] == 1
+                and all(int.from_bytes(tribunal.call("judges", j)[0], "big")
+                        == BOND for j in judges),
                 f"gas {r['gas']:,}")
-        c.check("presenter bounty paid to the wei (1% of 100 seized)",
-                evm.balance(presenter) - before + r["gas_cost"] == bounty,
+        r = tribunal.send(keeper, "finalizeTheft", theft_vault["id"])
+        c.check("finalizing inside the challenge window is refused",
+                r["status"] == 0)
+        r = tribunal.send(keeper, "challengeTheft", theft_vault["id"])
+        c.check("challenging the chain that is still heaviest is refused",
+                r["status"] == 0)
+        evm.advance(CHALLENGE_WINDOW + 1)
+        r = tribunal.send(keeper, "finalizeTheft", theft_vault["id"])
+        gas.append(("finalize theft after the window", r["gas"]))
+        c.check("sentence executed after the window, finalized by "
+                "somebody who is not the presenter", r["status"] == 1,
+                f"gas {r['gas']:,}")
+        c.check("bounty owed to the presenter, not the finalizer "
+                "(1% of 100 seized)",
+                tribunal.uint("bountyOwed", presenter) == bounty
+                and tribunal.uint("bountyOwed", keeper) == 0,
                 f"{bounty / ETH:g} test units")
+        r = tribunal.send(presenter, "withdrawBounty")
+        c.check("presenter bounty pulled to the wei",
+                r["status"] == 1 and evm.balance(presenter) - before
+                + lodge_gas_cost + r["gas_cost"] == bounty)
         judge_state = [tribunal.call("judges", j) for j in judges]
         c.check("signing judges 0,2,3,5,6 slashed in full and marked",
                 all(int.from_bytes(judge_state[i][0], "big") == 0

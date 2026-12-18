@@ -74,7 +74,13 @@ class CostTests(unittest.TestCase):
 class DeadlineTests(unittest.TestCase):
     def test_inequalities_hold_with_slack(self):
         self.assertEqual(tc.proof_pipeline_days(), Fraction(19))
-        self.assertEqual(tc.CHALLENGE_DAYS_BUILT, 0)  # built: no challenge
+        self.assertEqual(tc.CHALLENGE_DAYS_BUILT, 18)  # built, 2026-12-17
+        self.assertEqual(tc.challenge_response_days(), Fraction(16))
+        # A window that cannot hold the response, equality at either
+        # end, and a window the walk cannot reach are all refused.
+        for bad in (Fraction(0), Fraction(7), Fraction(16),
+                    Fraction(21), Fraction(30)):
+            self.assertFalse(tc.deadlines_coherent(challenge_days=bad), bad)
         self.assertLess(tc.proof_pipeline_days(),
                         tc.PROOF_WINDOW_DAYS_FLOOR)
         self.assertTrue(tc.deadlines_coherent())

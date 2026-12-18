@@ -91,9 +91,11 @@ __all__ = [
     "CoverageError", "CoverageCost", "full_coverage", "tolerates",
     "counterexample", "minimum_coverage", "coverage_cost",
     "v3_coverage_plan", "reannouncement_allowed", "CET_STEPS",
+    "TAILED_OUTCOMES", "guarded_tailed_plan",
 ]
 
 CET_STEPS = 301
+TAILED_OUTCOMES = 603  # tail-low + 301 core + 300 upper + tail-high
 
 
 class CoverageError(ValueError):
@@ -137,6 +139,13 @@ def counterexample(subsets, n, t, failures):
     grids = [set(s) for s in subsets]
     if any(len(g) != t for g in grids):
         raise CoverageError(f"every subset must have exactly {t} signers")
+    # A signer outside 1..n is disjoint from every failure set, so an
+    # unvalidated grid like (1, 2, 3, 4, 99) "tolerated" failures no
+    # real grid survives. Found by trying to break this module, not
+    # by reading it kindly.
+    if any(not isinstance(i, int) or isinstance(i, bool)
+           or not 1 <= i <= n for g in grids for i in g):
+        raise CoverageError(f"signers must be integers in 1..{n}")
     for failed in combinations(range(1, n + 1), failures):
         if not any(g.isdisjoint(failed) for g in grids):
             return failed
@@ -185,6 +194,11 @@ def minimum_coverage(n, t, failures):
 
 
 def coverage_cost(n, t, failures, *, steps=CET_STEPS, subsets=None):
+    _check(n, t, failures)
+    if not isinstance(steps, int) or isinstance(steps, bool) or steps < 1:
+        raise CoverageError("steps must be a positive integer")
+    if subsets is not None:
+        counterexample(subsets, n, t, 0)  # validates every signer
     count = len(subsets) if subsets is not None \
         else len(minimum_coverage(n, t, failures))
     return CoverageCost(
@@ -226,3 +240,50 @@ def reannouncement_allowed(*, funded, announcement_published):
                   "nonce in it, announce again"
                   + (" (published nonces are burned, never reused)"
                      if announcement_published else ""))
+
+
+def guarded_tailed_plan(outcomes=TAILED_OUTCOMES, guards=7):
+    """Gap 2 of the remediation record, priced -- not decided.
+
+    The 301-step costs above predate the guarded vault's 603-outcome
+    tailed grid, and a guarded CET is not signed the way a bilateral
+    one was: the two parties plain-sign each transaction once (the
+    transaction is the same in every grid, so those signatures are
+    reused), while every guard adaptor-signs every outcome of every
+    grid, because the adaptor point is exactly what changes with the
+    signer subset.  Refunds are excluded and named: they are plain-
+    signed, subset-independent, and add a constant, not a multiple.
+
+    Which tiers a guarded CET locks to is still the open design
+    decision the remediation record names, so both shapes are priced
+    and neither is chosen here: both tiers at full coverage, and the
+    normal tier alone (the guarded leaf's real L1 threshold is 5-of-7
+    and stress is a booking rule, which is the argument for the
+    smaller number -- and losing a 6-of-7 settlement attestation is
+    the argument against it).  Objects, not invented bytes: setup
+    computation and data availability are the price, since only one
+    CET ever confirms.
+    """
+    if not isinstance(outcomes, int) or isinstance(outcomes, bool) \
+            or outcomes < 1 or guards != 7:
+        raise CoverageError("the guarded vault is 7 guards; outcomes "
+                            "must be a positive integer")
+
+    def plan(tiers):
+        grids = sum(g for g, _t in tiers)
+        return {
+            "grids": grids,
+            "signed_outcomes": grids * outcomes,
+            "guard_adaptor_signatures": grids * outcomes * guards,
+            "oracle_nonce_pairs": sum(g * t for g, t in tiers) * outcomes,
+            # Once per vault, reused across grids (same transactions).
+            "party_plain_signatures": 2 * outcomes,
+        }
+
+    return {
+        "designated_both_tiers": plan([(1, 5), (1, 6)]),
+        "one_failure_both_tiers": plan([(4, 5), (7, 6)]),
+        "full_both_tiers": plan([(comb(7, 5), 5), (comb(7, 6), 6)]),
+        "full_normal_only": plan([(comb(7, 5), 5)]),
+        "one_failure_normal_only": plan([(4, 5)]),
+    }

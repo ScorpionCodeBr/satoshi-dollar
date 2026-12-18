@@ -121,7 +121,7 @@ contract TheftTribunalTest is Assertions {
         _tip = g.hash;
         // 3 confirmations is a rehearsal number, never the security
         // parameter (the contract recommends 100 and says why).
-        tribunal = new TheftTribunal(address(relay), 3, 30 days, 100);
+        tribunal = new TheftTribunal(address(relay), 3, 30 days, 100, 18 days);
         for (uint256 i = 0; i < 7; i++) {
             judgeAddrs[i] = address(uint160(0x1001 + i));
             vm.deal(judgeAddrs[i], 100 ether);
@@ -176,6 +176,14 @@ contract TheftTribunalTest is Assertions {
             BtcBuilder.nonMembership(_leaves(), txid);
     }
 
+    /// Lodge, serve the whole challenge window, finalize. Tests that
+    /// are about the window itself do the steps by hand.
+    function _proveAndFinalize(TheftTribunal.TheftProof memory p) internal {
+        tribunal.proveTheft(p);
+        vm.warp(block.timestamp + 18 days);
+        tribunal.finalizeTheft(p.vaultId);
+    }
+
     function _bond(address j) internal view returns (uint256) {
         (uint256 bond,,,) = tribunal.judges(j);
         return bond;
@@ -191,7 +199,15 @@ contract TheftTribunalTest is Assertions {
         vm.prank(presenter);
         uint256 g0 = gasleft();
         tribunal.proveTheft(p);
-        emit log_named_uint("gas proveTheft (7 judges, depth-4 block, depth-10 set)", g0 - gasleft());
+        emit log_named_uint("gas proveTheft lodge (7 judges, depth-4 block, depth-10 set)", g0 - gasleft());
+        // Lodged is not sentenced: no bond has moved.
+        assertEq(_bond(judgeAddrs[0]), 10 ether, "lodging slashed somebody");
+        vm.expectRevert();
+        tribunal.finalizeTheft(vaultId); // window still open
+        vm.warp(block.timestamp + 18 days);
+        g0 = gasleft();
+        tribunal.finalizeTheft(vaultId); // anyone; not the presenter
+        emit log_named_uint("gas finalizeTheft", g0 - gasleft());
 
         for (uint256 i = 0; i < 5; i++) {
             assertEq(_bond(judgeAddrs[i]), 0, "thief kept bond");
@@ -205,7 +221,13 @@ contract TheftTribunalTest is Assertions {
 
         // 50 seized, 1% bounty, 25 coverage, 24.5 kept for what the
         // same keys can still reach.
-        assertEq(presenter.balance, 0.5 ether, "bounty");
+        assertEq(tribunal.bountyOwed(presenter), 0.5 ether, "bounty owed to the presenter");
+        vm.prank(presenter);
+        tribunal.withdrawBounty();
+        assertEq(presenter.balance, 0.5 ether, "bounty pulled");
+        vm.prank(presenter);
+        vm.expectRevert();
+        tribunal.withdrawBounty(); // twice
         assertEq(tribunal.reservePool(), 24.5 ether, "reserve");
         (,,,,,,, bool incident, bool collective,, uint256 total,) = tribunal.getVault(vaultId);
         assertTrue(incident && !collective, "incident should be attributed");
@@ -252,7 +274,13 @@ contract TheftTribunalTest is Assertions {
         TheftTribunal.TheftProof memory p = _proof(vaultId, theft, _mine(theft, 2));
         tribunal.proveTheft(p);
         vm.expectRevert();
-        tribunal.proveTheft(p);
+        tribunal.proveTheft(p); // a case is already lodged
+        vm.warp(block.timestamp + 18 days);
+        tribunal.finalizeTheft(vaultId);
+        vm.expectRevert();
+        tribunal.proveTheft(p); // and one incident per vault
+        vm.expectRevert();
+        tribunal.finalizeTheft(vaultId); // nothing lodged any more
     }
 
     function testUnconfirmedTheftWaitsThenLands() public {
@@ -262,7 +290,7 @@ contract TheftTribunalTest is Assertions {
         vm.expectRevert();
         tribunal.proveTheft(p);
         _mineEmpty(2);
-        tribunal.proveTheft(p);
+        _proveAndFinalize(p);
         assertEq(_bond(judgeAddrs[0]), 0, "thief survived confirmations");
     }
 
@@ -332,7 +360,7 @@ contract TheftTribunalTest is Assertions {
         // A leaf the registration never described. Attribution cannot
         // be established, and the answer is never "nobody pays".
         bytes memory theft = _theftRaw(OUTPOINT, THIEVES, BtcBuilder.filler(250, 0x77));
-        tribunal.proveTheft(_proof(vaultId, theft, _mine(theft, 2)));
+        _proveAndFinalize(_proof(vaultId, theft, _mine(theft, 2)));
         (,,,,,,,, bool collective,,,) = tribunal.getVault(vaultId);
         assertTrue(collective, "should be collective");
         for (uint256 i = 0; i < 7; i++) {
@@ -347,7 +375,7 @@ contract TheftTribunalTest is Assertions {
         for (uint256 i = 0; i < 11; i++) withAnnex[i] = s[i];
         withAnnex[11] = abi.encodePacked(bytes1(0x50), BtcBuilder.filler(20, 1));
         bytes memory theft = BtcBuilder.spendTx(OUTPOINT, 1, withAnnex, 999_000, 0x66);
-        tribunal.proveTheft(_proof(vaultId, theft, _mine(theft, 2)));
+        _proveAndFinalize(_proof(vaultId, theft, _mine(theft, 2)));
         assertEq(_bond(judgeAddrs[5]), 10 ether, "annex punished an honest judge");
         assertEq(_bond(judgeAddrs[0]), 0, "thief hid behind an annex");
     }
@@ -356,7 +384,7 @@ contract TheftTribunalTest is Assertions {
         uint256 id2 = tribunal.registerVault(_registration(OUTPOINT2));
         _consentAll(id2);
         bytes memory theft1 = _theftRaw(OUTPOINT, THIEVES, _leaf());
-        tribunal.proveTheft(_proof(vaultId, theft1, _mine(theft1, 2)));
+        _proveAndFinalize(_proof(vaultId, theft1, _mine(theft1, 2)));
         assertEq(tribunal.reservePool(), 24.5 ether, "reserve after first theft");
         // The same keys, bonds already gone, steal the second vault.
         // Nothing left to seize; the reserve is what the victims get.
@@ -365,7 +393,7 @@ contract TheftTribunalTest is Assertions {
         // short — 24.5 of 25 — which is why the safety margin above
         // the gate exists, and the contract does not pretend otherwise.
         bytes memory theft2 = _theftRaw(OUTPOINT2, THIEVES, _leaf());
-        tribunal.proveTheft(_proof(id2, theft2, _mine(theft2, 2)));
+        _proveAndFinalize(_proof(id2, theft2, _mine(theft2, 2)));
         (,,,,,,,,,, uint256 total,) = tribunal.getVault(id2);
         assertEq(total, 24.5 ether, "second vault paid from reserve");
         assertEq(tribunal.reservePool(), 0, "reserve not spent");
@@ -460,7 +488,7 @@ contract TheftTribunalTest is Assertions {
 
     function testSlashedJudgeNeverReturns() public {
         bytes memory theft = _theftRaw(OUTPOINT, THIEVES, _leaf());
-        tribunal.proveTheft(_proof(vaultId, theft, _mine(theft, 2)));
+        _proveAndFinalize(_proof(vaultId, theft, _mine(theft, 2)));
         vm.prank(judgeAddrs[0]);
         vm.expectRevert();
         tribunal.lockBond{value: 10 ether}();
@@ -618,7 +646,7 @@ contract TheftTribunalTest is Assertions {
         _consentAll(id2); // every bond of 10 now carries 5 + 5
         assertEq(tribunal.committedCoverage(judgeAddrs[6]), 10 ether, "two vaults, full bond");
         bytes memory theft = _theftRaw(OUTPOINT, THIEVES, _leaf());
-        tribunal.proveTheft(_proof(vaultId, theft, _mine(theft, 2)));
+        _proveAndFinalize(_proof(vaultId, theft, _mine(theft, 2)));
         // The judged vault can never be judged again, so its charge
         // ends with the sentence; the other live vault's charge stands
         // for everyone — for the honest as capacity still promised,
@@ -639,5 +667,83 @@ contract TheftTribunalTest is Assertions {
         vm.prank(judgeAddrs[6]);
         vm.expectRevert();
         tribunal.confirmVault(vaultId);
+    }
+
+    // ------------------------------------------------- the challenge window
+
+    /// The sharpest attack in THEFT_TRIBUNAL.md section 6, now with a
+    /// defense that is code: a fork containing a "theft" is the
+    /// heaviest chain a stale relay knows, the proof lodges — and then
+    /// anyone relays the honest, heavier chain and the case collapses
+    /// with every bond intact. Immediate slashing paid this fork.
+    function testHeavierHonestChainDismissesALodgedFork() public {
+        bytes32 checkpoint = _tip;
+        bytes memory theft = _theftRaw(OUTPOINT, THIEVES, _leaf());
+        TheftTribunal.TheftProof memory p = _proof(vaultId, theft, _mine(theft, 2));
+        tribunal.proveTheft(p); // lodged on the fork, 3 blocks of it
+        assertEq(tribunal.pendingCaseCount(judgeAddrs[0]), 1, "case not lodged");
+        vm.expectRevert();
+        tribunal.challengeTheft(vaultId); // the fork is still heaviest
+
+        // The honest chain: four blocks from the same checkpoint, no
+        // theft in them, relayed by a stranger.
+        bytes32 honest = checkpoint;
+        for (uint256 i = 0; i < 4; i++) {
+            _bt += 600;
+            BtcBuilder.Block memory e = BtcBuilder.emptyBlock(honest, _bt, BITS, _tag++);
+            relay.submitHeader(e.header);
+            honest = e.hash;
+        }
+        assertEq32(relay.tipHash(), honest, "honest chain did not take the tip");
+
+        // Even after the window, negligence is not a door: finalize
+        // refuses a case whose chain provably lost.
+        vm.warp(block.timestamp + 18 days);
+        vm.expectRevert();
+        tribunal.finalizeTheft(vaultId);
+        tribunal.challengeTheft(vaultId);
+        for (uint256 i = 0; i < 7; i++) {
+            assertEq(_bond(judgeAddrs[i]), 10 ether, "a dismissed fork moved a bond");
+            assertEq(tribunal.pendingCaseCount(judgeAddrs[i]), 0, "freeze not lifted");
+        }
+        (,,,,,,, bool incident,,,,) = tribunal.getVault(vaultId);
+        assertFalse(incident, "dismissal recorded an incident");
+        // And the fork proof cannot simply be lodged again: lodging
+        // re-checks the heaviest chain from scratch.
+        vm.expectRevert();
+        tribunal.proveTheft(p);
+    }
+
+    function testLodgedCaseFreezesBondsCoverageAndConsent() public {
+        bytes memory theft = _theftRaw(OUTPOINT, THIEVES, _leaf());
+        tribunal.proveTheft(_proof(vaultId, theft, _mine(theft, 2)));
+        // Every clock served and the liability end long past — the
+        // lodged case alone still holds the bond.
+        vm.prank(judgeAddrs[6]);
+        tribunal.requestUnbonding();
+        vm.warp(block.timestamp + 200 days);
+        vm.prank(judgeAddrs[6]);
+        vm.expectRevert();
+        tribunal.withdrawBond();
+        vm.expectRevert();
+        tribunal.releaseCoverage(vaultId, judgeAddrs[6]);
+        uint256 id2 = tribunal.registerVault(_registration(OUTPOINT2));
+        vm.prank(judgeAddrs[6]);
+        vm.expectRevert();
+        tribunal.confirmVault(id2); // no new liability under a case
+        // The window was served long ago and the chain never lost, so
+        // the sentence still lands; the honest judge is then free.
+        tribunal.finalizeTheft(vaultId);
+        assertEq(_bond(judgeAddrs[0]), 0, "thief outwaited the case");
+        assertEq(tribunal.pendingCaseCount(judgeAddrs[6]), 0, "freeze survived sentence");
+    }
+
+    function testChallengeNeedsACaseAndAWindowIsNotOptional() public {
+        vm.expectRevert();
+        tribunal.challengeTheft(vaultId); // nothing lodged
+        vm.expectRevert();
+        tribunal.finalizeTheft(vaultId);
+        vm.expectRevert();
+        new TheftTribunal(address(relay), 3, 30 days, 100, 0); // no window, no court
     }
 }

@@ -129,5 +129,74 @@ class CapTest(unittest.TestCase):
         self.assertFalse(c.can_mint(c.cap_cents, 1))
 
 
+class CapWiredTest(unittest.TestCase):
+    """AUD-16 wired: the tier stops births, never strands holders."""
+
+    def test_mint_stops_exactly_at_the_tier_and_exits_stay_open(self):
+        l = TokenLedger()
+        for i in range(10):  # 10 x $10,000 = the $100,000 tier, exactly
+            vault(l, vid=f"v{i}")
+        self.assertEqual(l.satd_supply(), 100_000_00)
+        before = l.to_dict()
+        with self.assertRaises(TokenLedgerError):
+            vault(l, vid="one-cent-too-many")
+        with self.assertRaises(TokenLedgerError):
+            l.activate_vault("vx", "alice", "henry", 1, "lock-x",
+                             mint_fee_bps=0)
+        self.assertEqual(l.to_dict(), before)  # refusal is atomic
+        # A roll births nothing and a redemption only shrinks supply:
+        # neither is gated, even sitting exactly on the cap.
+        l.roll_vault("v0", "v0b", "lock-v0b")
+        l.redeem("v1", "alice", 100_000)
+        self.assertLess(l.satd_supply(), 100_000_00)
+        self.assertTrue(l.audit())
+
+    def test_clean_clock_advances_and_backwards_heights_refuse(self):
+        l = TokenLedger(genesis_block=900_000)
+        with self.assertRaises(TokenLedgerError):
+            l.record_supply_cap_adverse_event(0, "depeg", "att-1")
+        with self.assertRaises(TokenLedgerError):  # bool is not a height
+            l.advance_supply_cap(True, "att-2")
+        with self.assertRaises(TokenLedgerError):
+            l.advance_supply_cap(900_000 + CLEAN_BLOCKS_REQUIRED - 1, "a")
+        state = l.advance_supply_cap(900_000 + CLEAN_BLOCKS_REQUIRED, "a")
+        self.assertEqual((state["tier"], state["cap_cents"]),
+                         (1, 1_000_000_00))
+        # Sleeping long never buys two tiers in one call, and the
+        # clock restarted at the advance.
+        with self.assertRaises(TokenLedgerError):
+            l.advance_supply_cap(900_000 + CLEAN_BLOCKS_REQUIRED, "b")
+        self.assertTrue(l.audit())
+
+    def test_internal_loss_blocks_the_tier_until_heighted(self):
+        l = TokenLedger(); vault(l)
+        l.apply_haircut("v1", 500)  # a default, no height attached
+        self.assertTrue(l.supply_cap_state()["adverse_pending"])
+        with self.assertRaises(TokenLedgerError):
+            l.advance_supply_cap(10 * CLEAN_BLOCKS_REQUIRED, "att")
+        l.record_supply_cap_adverse_event(50_000, "haircut", "att")
+        with self.assertRaises(TokenLedgerError):  # clock restarted there
+            l.advance_supply_cap(50_000 + CLEAN_BLOCKS_REQUIRED - 1, "a")
+        self.assertEqual(
+            l.advance_supply_cap(50_000 + CLEAN_BLOCKS_REQUIRED,
+                                 "a")["tier"], 1)
+        self.assertTrue(l.audit())
+
+    def test_cap_state_survives_serialization_and_tampering_refuses(self):
+        import copy
+        l = TokenLedger(genesis_block=123); vault(l)
+        l.advance_supply_cap(123 + CLEAN_BLOCKS_REQUIRED, "att")
+        restored = TokenLedger.from_dict(copy.deepcopy(l.to_dict()))
+        self.assertEqual(restored.to_dict(), l.to_dict())
+        tampered = copy.deepcopy(l.to_dict())
+        tampered["supply_cap"]["tier"] = 2  # a tier nobody lived
+        with self.assertRaises(TokenLedgerError):
+            TokenLedger.from_dict(tampered)
+        tampered = copy.deepcopy(l.to_dict())
+        tampered["supply_cap"]["last_block"] = 0  # heights out of order
+        with self.assertRaises(TokenLedgerError):
+            TokenLedger.from_dict(tampered)
+
+
 if __name__ == "__main__":
     unittest.main()

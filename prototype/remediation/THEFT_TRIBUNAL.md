@@ -13,8 +13,10 @@ tested in the judges suite. The contracts are
 [`TheftTribunal.sol`](../judges/contracts/src/TheftTribunal.sol); the
 end-to-end rehearsal is
 [`rehearse_tribunal.py`](../regtest/rehearse_tribunal.py), which ran
-**26/26 PASS on 2026-12-17** — a real coalition theft in Core regtest,
-proved to the contract by a stranger, signing judges slashed, silent
+**30/30 PASS on 2026-12-17** (rerun with the challenge phase; 26/26
+before it) — a real coalition theft in Core regtest, lodged by a
+stranger, early finalize and a challenge of the still-heaviest chain
+refused, sentenced after the window by somebody else, signing judges slashed, silent
 judges untouched, victims paid to the wei (section 8). Regtest and a
 local contract chain only; no mainnet, no real money, nothing
 deployed, no token. Labels: **PROVEN** (code + test, Core where
@@ -324,7 +326,7 @@ never judges again in this contract, which is identity-thin by
 construction: the same person with a fresh key is a selection
 problem, not a contract one.
 
-## 5. Deadlines — two inequalities, with slack, and no challenge phase
+## 5. Deadlines — three inequalities, with slack, and a challenge phase
 
 One set of numbers, stated the same way by the contract's comments,
 this document and `tribunal_costs.py`, because earlier drafts of the
@@ -334,21 +336,50 @@ recommended ones. **144 Bitcoin confirmations** before a proof is
 heard — about a day at target interval; six confirmations is a
 payments convention, and this contract's slash is irreversible, so
 it buys depth it can afford because nothing honest is waiting on
-speed. **No challenge phase: the built contract slashes immediately**
-once the depth is proved, in the same call that proves it. **45-day
-unbonding**, and a per-vault liability end at least that far past the
-vault's last live day, as the second clock: the bond leaves only
-after both, because either alone is a door.
+speed. **An 18-day challenge window** (built 2026-12-17, below).
+**45-day unbonding**, and a per-vault liability end at least that far
+past the vault's last live day, as the second clock: the bond leaves
+only after both, because either alone is a door.
 
-The relay bounds the window from the other side — it walks at most
-4,032 blocks back from its tip, so a proof presented later than that
-cannot be checked at all. Hence two inequalities, executable in
-`tribunal_costs.py`, every term padded:
+The challenge phase, exactly as built. `proveTheft` checks every
+Bitcoin fact and **lodges** the case — presenter, theft txid,
+attribution, and the relay tip the proof stood on — moving no bond.
+The named judges are frozen while the case stands: no withdrawal, no
+coverage release for that vault, no new consent, whatever clocks have
+been served, so a liability end passing during the window is not a
+door. Anyone may relay a heavier chain and call `challengeTheft`; if
+the lodged tip is provably no longer on the heaviest chain the case
+is dismissed with every bond intact and no incident recorded, and the
+fork proof cannot simply be lodged again, because lodging re-checks
+confirmations from scratch. After the window anyone may
+`finalizeTheft`; the bounty is owed to the presenter who lodged the
+proof, pulled rather than pushed, so a presenter whose wallet can no
+longer receive cannot block a sentence. Finalize itself refuses a
+case whose chain provably lost wherever the walk can still tell —
+negligence is not a second door to slashing on a fork. If the walk
+can no longer tell, the window was the defense and it has been
+served; that residual is the optimistic premise, named. A case is
+never stuck: after the window it can always be challenged or
+finalized, by the judges themselves if nobody else bothers.
+
+Questions after lodging are asked about the **lodged tip**, fresh at
+lodging, never about the theft block. That is the design point that
+makes the window fit: a late proof lodged near the edge of the
+relay's 4,032-block walk still gets its full window, where re-asking
+the theft block's depth at sentence time would have made late proofs
+unfinalizable — thieves winning by aging.
+
+The relay bounds the windows from the other side — it walks at most
+4,032 blocks back from its tip. Hence three inequalities, executable
+in `tribunal_costs.py`, every term padded, equality refused at every
+end:
 
 ```
-pipeline = confirmations (padded) + detection + censorship
+lodging  = confirmations (padded) + detection + censorship
          = 3                     + 2         + 14         = 19 days
 19 days  <  21 days   (4,032 blocks even when they come fast)
+16 days  <  18 days   <  21 days
+         response (2 + 14) inside the window, window inside the walk
 45 days  >  42 days   (4,032 blocks even when they come slow)
 ```
 
@@ -360,38 +391,41 @@ proof must land on a chain whose block producers may be pressured,
 during exactly the week attention is hostile; on a layer 2 this term
 grows (forced inclusion hours to a day, canonical exit about 7 days,
 councils that can upgrade — read 2026-12-17, BONDED_JUDGES.md), which
-is one more reason the court sits on the base chain. The 45 is not
-ceremony: 4,032 slow blocks can outlast a 30-day delay, which an
-earlier draft recommended and the test now refuses, along with
+is one more reason the court sits on the base chain, and why a
+7-day window is refused by the test: a challenge phase shorter than
+the censorship it must survive is a challenge phase in name only.
+The 45 is not ceremony: 4,032 slow blocks can outlast a 30-day delay,
+which an earlier draft recommended and the test refuses, along with
 equality at 42. A vault still unspent as its liability end approaches
 must be re-registered and re-consented before it expires, never
 simply outlived — judges whose liability lapses over a live UTXO are
 judges who can leave first and steal second.
 
-What immediate slashing costs, plainly: it stands on an operational
-premise, **the relay is kept current**. With a fresh relay a forged
-fork must out-work the honest chain the contract already holds, at
-real difficulty, for 144 blocks; with a relay nobody has fed for
-weeks it must only out-work a stale tip (section 6, the sharpest
-attack here). A lodged-proof challenge window — proof recorded,
-sentence executable only after days in which anyone may relay a
-heavier honest chain — is the named future hardening, CONJECTURE
-until built, and it must be designed so the proof still lodges inside
-the 4,032-block walk. Reorgs deeper than 144 blocks are not "handled"
-by either shape; they are the residual assumption, and section 6 says
-what they cost. The rehearsal ran 6 confirmations, a 7-day unbonding
-and a 60-day liability so one run could cross them; those are
-rehearsal parameters, never security parameters, and the script says
-so where they are set.
+What the window costs, plainly: victims of a real theft wait 18 more
+days for compensation immediate slashing paid at once, accused judges
+are frozen for it, and a valid SPV proof on a fork that later loses
+freezes honest judges for the window — expensive to mount at real
+difficulty, and bounded, but real. What it buys: a stale relay plus a
+mined fork is no longer enough. The fork must still be the heaviest
+chain the relay holds after everyone has had 18 days to feed it the
+honest one, so the attack now needs sustained censorship of header
+relay on top of the mining. The relay kept current remains paid
+infrastructure (section 7), no longer the only thing standing between
+a stale tip and an irreversible slash. Reorgs deeper than 144 blocks
+are not "handled" by either shape; they are the residual assumption,
+and section 6 says what they cost. The rehearsal runs 6
+confirmations, a 7-day unbonding, a 2-day window and a 60-day
+liability so one run can cross them; those are rehearsal parameters,
+never security parameters, and the script says so where they are set.
 
 ## 6. Attacks on the court itself
 
 | Attack | Defense, or the limit named |
 |---|---|
 | Forged proof: invented tx, fake Merkle paths, non-membership against the wrong root | Hash checks all the way down; the rehearsal showed rejection, each on its own merit before the real sentence: one flipped Merkle sibling refused, one changed witness byte refused against the coinbase commitment, the honest CET's closest forged non-membership pair refused, a proof below depth refused, the same proof twice refused, and no bond moved for any of them. The interesting forgery is not cryptographic, it is the stale relay below |
-| **Stale relay + mined fork** — nobody relayed honest headers for weeks; attacker mines a lower-work fork containing a fake "theft" (invalid script and all: SPV does not check), and it is the heaviest chain the contract knows | The sharpest attack in this document. Defenses in the built system: relay kept current as paid infrastructure (section 7) and 144 confirmations of real work at real difficulty to forge — and that is all, because **the contract slashes immediately and has no challenge phase**. Immediate slashing is safe only while the relay is fresh: an operational premise, named in the contract's own comments, not a proof. The lodged-proof challenge window in which anyone relays the honest heavier chain and the case collapses is future hardening, CONJECTURE, and the strongest reason not to call this prototype production-shaped |
+| **Stale relay + mined fork** — nobody relayed honest headers for weeks; attacker mines a lower-work fork containing a fake "theft" (invalid script and all: SPV does not check), and it is the heaviest chain the contract knows | The sharpest attack in this document, and since 2026-12-17 a defended one in code: the proof lodges and moves no bond, the 18-day window (section 5) lets anyone relay the honest heavier chain, and the case then dismisses with every bond intact — tested end to end in the contract suite, fork mined, case lodged, honest chain relayed, finalize refused, dismissal clean, fork proof unrelodgeable. What the attacker needs now is the mining **plus** keeping honest headers out of the relay for the whole window. Residuals, named: if nobody relays anything for 18 days the fork sentences; if the walk can no longer reach the lodged tip, the window served is the defense; relay kept current stays paid infrastructure (section 7) |
 | Poisoned checkpoint: the relay's starting height/hash/difficulty is wrong or malicious | Trusted setup, once, in public, verifiable by anyone against any Bitcoin node before a satoshi is bonded. A checkpoint nobody checked is a back door with good manners. Difficulty retarget rules are enforced from the checkpoint, or a fork would walk difficulty down over retarget periods: the full 2,016-block retarget is implemented and unit-tested (retarget vectors, and a boundary test where old bits, a clock at or below median time past, and a timestamp over two hours into the future are each refused and only the retargeted bits accepted); pinned bits only on the no-retarget regtest path. Not implemented, named in the code: the testnet minimum-difficulty exception and block-version signalling, and a mid-period checkpoint trusts one more constructor number, the period's starting timestamp |
-| Deep reorg after slashing (>144 blocks) | **Limit.** The bond is gone and Bitcoin changed its mind. No contract can un-slash into a reorged past; 144 blocks of depth make it a bet against Bitcoin's own finality, sized openly; the unbuilt challenge window would narrow it, not close it |
+| Deep reorg after slashing (>144 blocks) | **Limit.** The bond is gone and Bitcoin changed its mind. No contract can un-slash into a reorged past; 144 blocks of depth make it a bet against Bitcoin's own finality, sized openly; the challenge window narrows it — a reorg inside the window dismisses the case — and does not close it |
 | Majority mining: censor the settlement, or mine the theft and suppress the honest chain | **Limit, inherited.** SATD assumes Bitcoin works; a sustained majority is that assumption failing everywhere at once, not a tribunal defect to patch |
 | Late proof: theft found after unbonding | Windows in section 5, bounty so somebody is looking, reserve until all reachable vaults are terminal. A theft nobody proves inside the relay's 4,032-block walk cannot be proved here at all, however long the bond stands — a watcher market that failed; the bounty must be sized so it does not (section 7) |
 | Judge exits first, steals second | No exit from under live coverage; unbonding delay exceeds the full proof pipeline; keys that can still sign are keys whose bond still stands |
@@ -443,7 +477,13 @@ deployment at 3,924,464 — the gate's storage, paid where it should
 be, at consent and sentence. The dollar examples below still
 multiply the earlier table and therefore understate consent and
 proof by roughly a tenth to a third; the standing costs that decide
-the section, relay and capital, did not move.
+the section, relay and capital, did not move. The challenge-phase
+rerun the same day (30/30) measured lodging at 578,160 gas and
+finalizing at 490,030, deployment 4,713,016: two exception
+transactions where there was one, about 1.07 million gas together
+against 664,706 immediate — the window's gas price, paid once per
+incident and bounty-sized like the proof, while the standing costs
+again did not move.
 
 The proof at the recommended 144 confirmations was not measured; the
 relay's ancestor walk adds roughly one cold storage read (~2,100 gas)
@@ -507,15 +547,15 @@ is a relay bill with a stablecoin attached.
 | Guarded leaf: pair alone and guards alone cannot spend the vault; 5-of-7 + pair can | **PROVEN** in Core regtest (GUARDED_VAULT.md, 8/8) |
 | EOTS equivocation slashing on Bitcoin | **PROVEN** in Core regtest (BONDED_JUDGES.md) |
 | Authorized txids are fixed before funding; witness excluded from txid; sorted-tree non-membership | **PROVEN** as construction (Bitcoin rules + tree arithmetic) and verified in the contract: 602 distinct txids under the root (603 CET outcomes, the tails duplicating the end grid splits, plus the refund), non-membership and member-refusal tested in the contract suite and again against Core in both rehearsals |
-| SPV verifier: headers, proof of work, retarget, txid and wtxid trees, coinbase commitment, raw-tx and witness parsing | **IMPLEMENTED**: `BitcoinSPV`, `HeaderRelay`, `TheftTribunal`; the contract suite passes 42 of 42 (7 SPV, 5 relay, 20 tribunal, 10 earlier bonded-tribunal), including a real Core block parsed and proved, retarget vectors and boundary, lighter fork never becoming tip, collective fallback, annex, patient-coalition reserve. The Bitcoin half alone (`rehearse_tribunal_btc.py`) passes 25 of 25 against Core v32.1 |
-| End to end: real guarded vault funded in regtest, coalition theft confirmed, proof presented, signing judges slashed, non-signers untouched, bounty and compensation paid | **IMPLEMENTED, 26/26 PASS, 2026-12-17** (`rehearse_tribunal.py`, one run, in the design's order): bonds locked, each vault registered and consented to by all seven judges while Core had never seen its funding transaction, only then funded; one vault settled by committed CET; four guards rejected by Core, user + provider + guards 0,2,3,5,6 accepted by Core paying themselves; twelve confirmations relayed; a presenter who is not a judge proved it in one call (604,054 gas); 100 test units seized from the five signers in full, silent judges 1 and 4 untouched to the wei, bounty 1, beneficiaries 15 + 9 + 6 = the full 30 of coverage, 69 reserved, contract balance accounting for every unit. Rehearsal parameters (6 confirmations required, 7-day unbonding), never security parameters |
+| SPV verifier: headers, proof of work, retarget, txid and wtxid trees, coinbase commitment, raw-tx and witness parsing | **IMPLEMENTED**: `BitcoinSPV`, `HeaderRelay`, `TheftTribunal`; the contract suite passes 45 of 45 (7 SPV, 5 relay, 23 tribunal, 10 earlier bonded-tribunal), including a real Core block parsed and proved, retarget vectors and boundary, lighter fork never becoming tip, collective fallback, annex, patient-coalition reserve. The Bitcoin half alone (`rehearse_tribunal_btc.py`) passes 25 of 25 against Core v32.1 |
+| End to end: real guarded vault funded in regtest, coalition theft confirmed, proof presented, signing judges slashed, non-signers untouched, bounty and compensation paid | **IMPLEMENTED, 30/30 PASS on the challenge-phase rerun, 2026-12-17** (26/26 immediate before it) (`rehearse_tribunal.py`, one run, in the design's order): bonds locked, each vault registered and consented to by all seven judges while Core had never seen its funding transaction, only then funded; one vault settled by committed CET; four guards rejected by Core, user + provider + guards 0,2,3,5,6 accepted by Core paying themselves; twelve confirmations relayed; a presenter who is not a judge lodged it, early finalize and challenging the still-heaviest chain were refused, and a stranger finalized after the rehearsal window (lodge 578,160 + finalize 490,030 gas on the rerun); 100 test units seized from the five signers in full, silent judges 1 and 4 untouched to the wei, bounty 1, beneficiaries 15 + 9 + 6 = the full 30 of coverage, 69 reserved, contract balance accounting for every unit. Rehearsal parameters (6 confirmations required, 7-day unbonding), never security parameters |
 | Negatives: legitimate CET cannot be proved theft; forged proof fails; honest judge cannot be slashed; early unbonding fails | **IMPLEMENTED, same run, each separately**: honest CET with the closest forged pair refused; flipped Merkle sibling refused; one changed witness byte refused; proof below depth refused; repeated proof refused; no bond moved for any refused proof; withdrawal before the delay refused, delay served but liability live refused again, honest judge leaving whole after both clocks |
 | Gas per operation | **IMPLEMENTED** as measurement: section 7's table, from the rehearsal's real transactions; the 144-confirmation proof is arithmetic on top of it, labeled |
 | Bond, margin, relay and deadline arithmetic | **IMPLEMENTED** as executable arithmetic (`tribunal_costs.py`, tested in the judges suite; EXAMPLE parameters labeled) |
 | One-bond equivocation by tribunal-key duty signatures | **CONJECTURE** — designed in section 4, duty layer not rewired |
 | Amendment path for rolls/refund updates (unanimity + delay + veto); batch registration; optimistic checkpoints; mid-cycle top-up feed | **CONJECTURE** |
 | Escrow tribunal via challenged snapshot; holder-snapshot compensation | **CONJECTURE** — the headline open case |
-| Challenge-phase (two-step) slashing | **CONJECTURE** — the prototype slashes immediately; the relay kept current is an operational premise, and the challenge window is the named future hardening (sections 5-6) |
+| Challenge-phase (two-step) slashing | **IMPLEMENTED** 2026-12-17 — lodged proof against the relay tip it stood on, 18-day recommended window with the three inequalities executable, bonds frozen while a case stands, heavier chain dismisses, finalize refuses a provably lost chain, bounty pulled by the presenter (sections 5-6). Residual: 18 days of total relay silence, or a walk that can no longer tell, sentences on the window served |
 | Summed-coverage gate in this contract: consent charges ceil(coverage / threshold), the sum never above the bond, release never before the liability end or the sentence | **IMPLEMENTED** — reproduced first (a bond of 100 took 160 of live coverage), then refused at the wei; 1x registered coverage only, the profile's margin, disjointness and incident halt still unwired (section 4) |
 | Reserve release; batch registration measured at 13-of-15 | **CONJECTURE / gap named** — the reserve has no exit (section 4) |
 | Slashing one false price, silence, or miner censorship; a contract seizing bitcoin; finality against a >144-block reorg; full coverage at a fee the market has ever paid for safety alone | **IMPOSSIBLE TODAY** |

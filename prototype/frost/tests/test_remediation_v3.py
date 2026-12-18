@@ -328,5 +328,34 @@ class TestSubsetCoverage(unittest.TestCase):
             funded=False, announcement_published=True)[0])
 
 
+    def test_a_signer_who_does_not_exist_tolerates_nothing(self):
+        # (1,2,3,4,99) is disjoint from failure sets a real grid dies
+        # on; unvalidated, this module called that tolerance.
+        for bad in ([(1, 2, 3, 4, 99)], [(1, 2, 3, 4, 0)],
+                    [(1, 2, 3, 4, True)], [(1, 2, 3, 4, 4)]):
+            with self.assertRaises(sc.CoverageError):
+                sc.tolerates(bad, 7, 5, 1)
+        with self.assertRaises(sc.CoverageError):
+            sc.coverage_cost(7, 5, 1, steps=0)
+        with self.assertRaises(sc.CoverageError):
+            sc.coverage_cost(7, 5, 1, subsets=[(1, 2, 3, 4, 99)])
+
+    def test_guarded_tailed_plan_by_independent_arithmetic(self):
+        plan = sc.guarded_tailed_plan()
+        full = plan["full_both_tiers"]
+        self.assertEqual(full["grids"], 21 + 7)
+        self.assertEqual(full["signed_outcomes"], 28 * 603)
+        self.assertEqual(full["guard_adaptor_signatures"], 28 * 603 * 7)
+        self.assertEqual(full["oracle_nonce_pairs"], (21 * 5 + 7 * 6) * 603)
+        self.assertEqual(full["party_plain_signatures"], 2 * 603)
+        self.assertEqual(plan["full_normal_only"]["signed_outcomes"],
+                         21 * 603)
+        self.assertEqual(plan["one_failure_both_tiers"]["grids"], 4 + 7)
+        # The decision the numbers exist for, stated as a ratio: full
+        # both tiers is fourteen designated setups, before funding.
+        self.assertEqual(full["signed_outcomes"],
+                         14 * plan["designated_both_tiers"]
+                         ["signed_outcomes"])
+
 if __name__ == "__main__":
     unittest.main()

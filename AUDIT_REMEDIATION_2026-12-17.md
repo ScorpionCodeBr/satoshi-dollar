@@ -140,7 +140,7 @@ not restated counts.
 | Price sources: centralized venues, 2-2 split attests an unfiltered median | Fail-closed **PROVEN** in code; source set **not fixed** | Fewer than three agreeing venues is no price, identically in the oracle and `simulate.py` (the old fallback attested $76,500 with the market at $63,000). Cost stated: three venues present, one outlier, no price. The source-set gate fails today and says so (three reachable centralized venues, one kind). |
 | Nonce burn persistence, state rollback, DKG liveness, non-constant-time Python | Burn **FEASIBLE AND IMPLEMENTED**; rest limits | `evidence_burn_store.py`: durable decision burns (one evidence root per session, one outcome per vault/tier), checksum + optional anchor. Rolling back store and anchor together still un-burns; no external monotonic witness. Audited constant-time crypto is a deployment blocker, not done here. |
 | Pre-signed fixed fees vs a congested fee market; keeper/oracle pay, stake, slashing | Anchor **PROVEN** in regtest; stake/slashing **PLAUSIBLE CONJECTURE** | P2A anchor output lets anyone CPFP a stale fee. Keeper/oracle fee pools exist in the engine. Trustless slashing without covenants: **IMPOSSIBLE TODAY**; a bond must exceed C per vault and needs a custodian, so it complements guards, never replaces them. |
-| Immutable caps that rise on judged evidence | State machine **FEASIBLE AND IMPLEMENTED**, not wired to mint | `prototype/engine/supply_cap.py`: tiers advance only on anchored clean-block conditions, no admin key; "depeg" input is an attested event, so the machine is only as honest as that attestation. Judged conditions made autonomous by wording: **IMPOSSIBLE TODAY**. |
+| Immutable caps that rise on judged evidence | **FEASIBLE AND IMPLEMENTED**, wired to mint 2026-12-17 | `prototype/engine/supply_cap.py` + `token_ledger.activate_vault`: total supply, system accounts included, never passes the tier; rolls and exits are never gated; heights never regress (the unwired machine accepted an adverse event at block 0 and advanced at once); an internally booked loss dirties the clock by itself until a heighted record restarts it. Tier gate only — the stake-coverage gate is separate and this engine cannot check it. "Depeg" input is an attested event, so the machine is only as honest as that attestation. Judged conditions made autonomous by wording: **IMPOSSIBLE TODAY**. |
 | L1 roll cost and economic minimum vault | **PROVEN** measurements, labelled | v1 sequential roll 632 vB measured on Signet (base 518 vB); guarded v2 single-transaction roll 339 vB measured in regtest (CET 352, tail-low 309, escrow 254; +~58 vB calculated per top-up input). At 20 sats/vB, $90,000 example, 0.50%/yr budget: minimum vault $118,636 v1 sequential, $97,236 v1 base, $63,635 guarded as measured, $74,523 guarded with one calculated top-up. Guarded figures exclude the not-yet-wired buffer outputs, so they are floors. ~275 vB cooperative v1 remains a **PLAUSIBLE CONJECTURE**, never a default. |
 | Monte Carlo: intra-week rolls, Gaussian paths, no backtest | **FEASIBLE AND IMPLEMENTED** (path engine); backtest **not done** | `simulate_price_path` checks the +-30% trigger at every observation (exact for the observed path), tail math, walk-away as a labelled scenario rule; jump (Merton-style) paths labelled as a model, not data. `load_price_series_csv` exists; **no real historical series is in this repository and no backtest result is claimed**. |
 | Double rounding in step selection; 1-satoshi divergence | **PROVEN**, one rule everywhere | Exact integer distance, midpoint ties to the even step, floor payout, conservation strict — identical in Rust, the oracle, FROST outcome v2, and (integration, 2026-12-17) the CLI ledger, each with boundary tests. Minimum core collateral 662 sats, not 661. |
@@ -173,7 +173,16 @@ One list, so nobody has to reconstruct it from four fronts:
    tailed grid multiplies setup again, and which tier's outcome a
    guarded CET is adaptor-locked to is a design decision not yet made.
    Individual guard keys remove the subset problem for co-signing, not
-   for the oracle attestation itself.
+   for the oracle attestation itself. Priced 2026-12-17
+   (`subset_coverage.guarded_tailed_plan`, objects not bytes): full
+   coverage of both tiers on the 603-outcome grid is 28 grids, 16,884
+   signed outcomes and 118,188 guard adaptor signatures per vault —
+   fourteen designated setups, before funding; the normal tier alone
+   is 21 grids and 12,663; one-failure both tiers is 11 grids. The
+   parties' plain signatures are reused across grids; refunds are a
+   constant, excluded. Which tiers a guarded CET locks to remains
+   the open decision; the numbers exist so it is taken with its price
+   attached, and nothing is wired.
 3. **v3 transport is not wired.** Round 0 proposals, acceptances, and
    v3 fields do not yet travel over the authenticated transport, which
    still speaks v2. The 10 bps coherence band is policy, not measured
@@ -187,9 +196,13 @@ One list, so nobody has to reconstruct it from four fronts:
 5. **Live guard policy is not a service**: setup verification, refund
    updates, cooperative-roll checks, and escrow burn-evidence checking
    are specified; no running guard, keeper, or oracle set exists.
-6. **Supply cap is not wired to mint**, oracle rotation and pause
-   conditions are not an on-chain state machine, and the depeg input is
-   an attested event.
+6. **Supply cap: tier wired to mint (2026-12-17), the rest open.**
+   The autonomous tier now refuses a mint past it, with a monotonic
+   block clock and internally booked losses dirtying the clean clock
+   by themselves. Still open: the stake-coverage gate is not checked
+   by this engine (it knows no shards, bonds or price), oracle
+   rotation and pause conditions are not an on-chain state machine,
+   and the depeg input is an attested event.
 7. **The bridge is not a protocol.** The engine books attested proof
    ids; it does not verify Bitcoin transactions, rollup burns, or L1
    inclusion. Double-mint exclusion, forced exit on a real rollup, and

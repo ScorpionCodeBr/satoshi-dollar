@@ -187,22 +187,34 @@ def bond_table() -> list:
 # --------------------------------------------------------------------------
 
 # Recommended parameters, reconciled with the BUILT contract
-# (2026-12-17).  The contract takes confirmations, unbonding and
-# bounty from its deployer and slashes IMMEDIATELY once the depth is
-# proved -- there is no challenge phase in the code, so none is priced
-# here as if it existed.  A challenge phase is named future hardening
-# (THEFT_TRIBUNAL.md sections 5-6); immediate slashing stands on an
-# operational premise, a relay kept current, not on a proof.  The
-# relay walks at most 4,032 blocks back from its tip, which bounds
-# the proof window from the other side: the pipeline must land inside
-# it even when blocks come fast, and the bond must outlast it even
-# when they come slow.  Days are tribunal-chain days; Bitcoin blocks
-# are converted only for these inequalities, padded, never equated.
+# (2026-12-17, challenge phase added the same day).  The contract
+# takes confirmations, unbonding, bounty and the challenge window
+# from its deployer; a proved theft is LODGED against the relay tip
+# it stood on, and the sentence executes only after the window,
+# unless a heavier chain dismisses it.  Three inequalities, because
+# the relay walks at most 4,032 blocks back from its tip:
+#
+#   lodging pipeline (19) < walk floor (21)   -- the proof can land
+#   challenge response (16) < window (18) < walk floor (21)
+#   unbonding (45) > walk ceiling (42)        -- the bond outlasts it
+#
+# The middle one is the window's whole design.  Noticing a lodged
+# case plus landing the honest headers under censorship must fit
+# inside the window with slack, and the window must fit inside the
+# walk even when blocks come fast, or the challenger arrives after
+# the walk can no longer tell the chains apart.  Questions after
+# lodging are asked about the lodged tip, fresh at lodging, never
+# about the theft block, so a late proof near the walk's edge still
+# gets its full window.  A lodged case freezes the named bonds
+# outright, which is why the window needs no room inside unbonding:
+# a liability end that passes during the window is not a door.
+# Days are tribunal-chain days; Bitcoin blocks are converted only
+# for these inequalities, padded, never equated.
 MIN_BTC_CONFIRMATIONS = 144        # ~1 day at target; reorg, not finality
 CONFIRMATION_DAYS_PADDED = Fraction(3)   # slow blocks, relay catch-up
 DETECTION_DAYS = Fraction(2)       # watchers are paid, not assumed instant
 CENSORSHIP_DAYS = Fraction(14)     # tribunal-chain inclusion under pressure
-CHALLENGE_DAYS_BUILT = Fraction(0) # no challenge phase in the contract
+CHALLENGE_DAYS_BUILT = Fraction(18)  # lodged proof to executable sentence
 PROOF_WINDOW_BLOCKS = 4_032        # HeaderRelay.MAX_ANCESTOR_WALK
 PROOF_WINDOW_DAYS_FLOOR = Fraction(21)   # 4,032 fast blocks, padded down
 PROOF_WINDOW_DAYS_CEILING = Fraction(42) # 4,032 slow blocks, padded up
@@ -210,23 +222,38 @@ UNBONDING_DAYS = Fraction(45)
 
 
 def proof_pipeline_days() -> Fraction:
-    """Theft to landed proof, every term padded: confirmations,
-    detection, censorship.  No challenge term, because the built
-    contract has no challenge phase to serve."""
-    return (CONFIRMATION_DAYS_PADDED + DETECTION_DAYS + CENSORSHIP_DAYS
-            + CHALLENGE_DAYS_BUILT)
+    """Theft to LODGED proof, every term padded: confirmations,
+    detection, censorship.  The challenge window is not in this sum,
+    deliberately: it runs after lodging, against the lodged tip, and
+    has its own inequality below.  Adding it here would price a
+    contract that re-asked the theft block's depth at sentence time,
+    which is the shape that was refused."""
+    return CONFIRMATION_DAYS_PADDED + DETECTION_DAYS + CENSORSHIP_DAYS
 
 
-def deadlines_coherent(unbonding_days: Fraction = UNBONDING_DAYS) -> bool:
-    """Both inequalities, with slack, not equality, because every term
-    is an estimate: the padded pipeline lands inside the relay's
-    4,032-block walk even at its fastest plausible pace, and a judge
-    cannot leave before that window has closed even at its slowest.
-    The per-vault liability end is the second clock in the contract
-    and must be set at least this far past the last live day; a vault
-    still unspent as it approaches must be re-registered and
-    re-consented, never simply outlived."""
+def challenge_response_days() -> Fraction:
+    """Lodged fork to honest headers landed: noticing the case plus
+    tribunal-chain inclusion under the same censorship padding the
+    proof itself gets.  A window shorter than this is a challenge
+    phase in name only."""
+    return DETECTION_DAYS + CENSORSHIP_DAYS
+
+
+def deadlines_coherent(unbonding_days: Fraction = UNBONDING_DAYS,
+                       challenge_days: Fraction = CHALLENGE_DAYS_BUILT) -> bool:
+    """All three inequalities, with slack, not equality, because
+    every term is an estimate: the padded lodging pipeline lands
+    inside the relay's 4,032-block walk even at its fastest plausible
+    pace; the challenge response fits inside the window and the
+    window inside that same walk; and a judge cannot leave before
+    the proof window has closed even at its slowest.  The per-vault
+    liability end is the second clock in the contract and must be set
+    at least this far past the last live day; a vault still unspent
+    as it approaches must be re-registered and re-consented, never
+    simply outlived."""
     return (proof_pipeline_days() < PROOF_WINDOW_DAYS_FLOOR
+            and challenge_response_days() < challenge_days
+            < PROOF_WINDOW_DAYS_FLOOR
             and unbonding_days > PROOF_WINDOW_DAYS_CEILING)
 
 

@@ -112,6 +112,11 @@ from __future__ import annotations
 
 import copy
 
+try:
+    from supply_cap import CAP_TIERS_CENTS, CLEAN_BLOCKS_REQUIRED, SupplyCap
+except ImportError:  # imported as part of a package
+    from .supply_cap import CAP_TIERS_CENTS, CLEAN_BLOCKS_REQUIRED, SupplyCap  # type: ignore
+
 MINT_FEE_BPS = 10
 REDEEM_FEE_BPS = 10
 STABILITY_FEE_BPS_ANNUAL = 300
@@ -226,7 +231,11 @@ def _ceil_div(num, den):
 class TokenLedger:
     """Emulated Phase 2 rollup accounting: SATD + BULL2 + vaults."""
 
-    def __init__(self):
+    def __init__(self, genesis_block=0):
+        # The autonomous tier cap, enforced at mint (supply_cap.py).
+        # Genesis is the deployment block in a real system; the
+        # emulation defaults to 0 and says so in its state.
+        self._cap = SupplyCap(genesis_block)
         self._satd = {a: 0 for a in sorted(RESERVED_ACCOUNTS)}
         self._bull2 = {}          # series (vault_id) -> {holder: units}
         self._vaults = {}         # vault_id -> record dict
@@ -254,13 +263,14 @@ class TokenLedger:
         backup = (copy.deepcopy(self._satd), copy.deepcopy(self._bull2),
                   copy.deepcopy(self._vaults), self._breaker_active,
                   copy.deepcopy(self._force_exits), self._clock,
-                  copy.deepcopy(self._rem), copy.deepcopy(self._events))
+                  copy.deepcopy(self._rem), copy.deepcopy(self._events),
+                  copy.deepcopy(self._cap))
         try:
             return fn()
         except Exception:
             (self._satd, self._bull2, self._vaults,
              self._breaker_active, self._force_exits, self._clock,
-             self._rem, self._events) = backup
+             self._rem, self._events, self._cap) = backup
             raise
 
     def _log(self, event_type, **fields):
@@ -556,6 +566,21 @@ class TokenLedger:
                 raise TokenLedgerError(
                     f"vault {vault_id!r} already exists; vault ids are "
                     "single-use and a vault can never mint twice")
+            # AUD-16, wired: total supply (system accounts included;
+            # a mint raises it by exactly mint_cents, fee and all)
+            # never passes the autonomous tier. Rolls, redemptions,
+            # transfers and closes are never gated -- the cap stops
+            # births, it never strands holders. This is the tier gate
+            # only; the stake-coverage gate lives in
+            # prototype/judges/security_profile.py and a production
+            # mint must pass both (supply_cap.py says why this engine
+            # cannot check the second).
+            if not self._cap.can_mint(self.satd_supply(), mint_cents):
+                raise TokenLedgerError(
+                    f"supply cap: {self.satd_supply()} + {mint_cents} "
+                    f"cents passes tier {self._cap.tier}'s "
+                    f"{self._cap.cap_cents}; tiers advance only on a "
+                    f"clean clock, never by signature")
             fee_cents = mint_cents * mint_fee_bps // 10_000
             if fee_cents >= mint_cents:
                 raise TokenLedgerError("mint fee would consume the mint")
@@ -1043,6 +1068,7 @@ class TokenLedger:
             if fund_draw_cents:
                 self._debit_satd(INSURANCE_FUND_ACCOUNT, fund_draw_cents)
                 vault["insurance_drawn_cents"] += fund_draw_cents
+            self._cap.mark_adverse()  # a default is never a clean clock
             vault["haircut_bps"] = haircut_bps
             self._release_buffer(vault, to_holder=True)
             vault["state"] = VAULT_DEFAULTED
@@ -1069,6 +1095,7 @@ class TokenLedger:
                     f"draw {amount_cents} exceeds the insurance fund "
                     f"balance {self.fund_balance()}")
             self._debit_satd(INSURANCE_FUND_ACCOUNT, amount_cents)
+            self._cap.mark_adverse()
             vault["insurance_drawn_cents"] += amount_cents
             self._log("draw_insurance", vault_id=vault_id,
                       amount_cents=amount_cents)
@@ -1251,6 +1278,8 @@ class TokenLedger:
             self._rem["escrow_obligation_cents"] += remaining
             self._rem["escrow_assets_cents"] += holder_leg_cents
             self._rem["global_loss_cents"] += loss
+            if loss:
+                self._cap.mark_adverse()
             self._log("record_l1_settlement_without_roll", vault_id=vault_id,
                       holder_leg_cents=holder_leg_cents,
                       hp_leg_cents=hp_leg_cents, proof_id=proof_id)
@@ -1409,6 +1438,65 @@ class TokenLedger:
                     "attestation_id": attestation_id}
         return self._atomic(op)
 
+    # -- the autonomous supply cap (AUD-16) -----------------------------------
+
+    def supply_cap_state(self):
+        state = self._cap.to_dict()
+        state["cap_cents"] = self._cap.cap_cents
+        state["supply_cents"] = self.satd_supply()
+        state["clean_blocks_required"] = CLEAN_BLOCKS_REQUIRED
+        return state
+
+    def record_supply_cap_adverse_event(self, block_height, kind,
+                                        attestation_id):
+        """Restart the clean clock at an attested height.
+
+        Also the only way an internally booked loss (draw, haircut,
+        socialised loss) stops blocking the next tier: the ledger
+        knows it happened, an attestation says at what height, and
+        heights never regress. "Depeg" remains an attested input --
+        the machine is only as honest as that attestation.
+        """
+        def op():
+            _check_id(attestation_id, "attestation_id")
+            try:
+                self._cap.record_adverse_event(block_height, kind)
+            except ValueError as exc:
+                raise TokenLedgerError(str(exc)) from exc
+            self._log("record_supply_cap_adverse_event",
+                      block_height=block_height, kind=kind,
+                      attestation_id=attestation_id)
+            return self.supply_cap_state()
+        return self._atomic(op)
+
+    def advance_supply_cap(self, block_height, attestation_id):
+        """Advance one tier, or refuse saying which condition failed.
+
+        Permissionless in shape -- the attestation names the height,
+        the conditions are constants, and no signature anywhere can
+        substitute for a clean clock that did not run.
+        """
+        def op():
+            _check_id(attestation_id, "attestation_id")
+            try:
+                advanced = self._cap.try_advance(block_height)
+            except ValueError as exc:
+                raise TokenLedgerError(str(exc)) from exc
+            if not advanced:
+                if self._cap.adverse_pending:
+                    why = ("a loss this ledger booked has no heighted "
+                           "adverse record yet")
+                elif self._cap.tier >= len(CAP_TIERS_CENTS) - 1:
+                    why = "already at the last tier"
+                else:
+                    why = (f"clean clock at {block_height - self._cap.clean_since_block} "
+                           f"of {CLEAN_BLOCKS_REQUIRED} blocks")
+                raise TokenLedgerError(f"supply cap does not advance: {why}")
+            self._log("advance_supply_cap", block_height=block_height,
+                      attestation_id=attestation_id)
+            return self.supply_cap_state()
+        return self._atomic(op)
+
     # -- serialization and audit ----------------------------------------------
 
     def to_dict(self):
@@ -1423,6 +1511,7 @@ class TokenLedger:
             "force_exits": copy.deepcopy(self._force_exits),
             "clock": self._clock,
             "remediation": copy.deepcopy(self._rem),
+            "supply_cap": self._cap.to_dict(),
             "events": copy.deepcopy(self._events),
         }
 
@@ -1440,7 +1529,7 @@ class TokenLedger:
         if not isinstance(data, dict) or set(data) != {
                 "satd_balances", "bull2_balances", "vaults",
                 "breaker_active", "force_exits", "clock", "remediation",
-                "events"}:
+                "supply_cap", "events"}:
             raise TokenLedgerError("serialized ledger has wrong shape")
         if not isinstance(data["breaker_active"], bool):
             raise TokenLedgerError("breaker_active must be a bool")
@@ -1465,6 +1554,10 @@ class TokenLedger:
         if not isinstance(data["remediation"], dict):
             raise TokenLedgerError("remediation must be a dict")
         ledger._rem = copy.deepcopy(data["remediation"])
+        try:
+            ledger._cap = SupplyCap.from_dict(data["supply_cap"])
+        except ValueError as exc:
+            raise TokenLedgerError(str(exc)) from exc
         ledger._events = copy.deepcopy(data["events"])
         ledger.audit()
         return ledger
@@ -1477,7 +1570,7 @@ class TokenLedger:
         re-derive exactly; raises AuditError listing the mismatches
         otherwise.
         """
-        replay = TokenLedger()
+        replay = TokenLedger(genesis_block=self._cap.genesis_block)
         try:
             for event in self._events:
                 if not isinstance(event, dict) or "type" not in event:
