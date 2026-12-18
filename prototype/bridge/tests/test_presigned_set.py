@@ -13,8 +13,11 @@ read from ``cet_terms``.  Attack transactions may be built with the
 producer's own helper -- an attacker can run the honest code too --
 but no assertion asks it for the answer.  Labelled emulation: inputs
 are unsigned, so this is the committed judge-signed set, not an
-adaptor signature, and grid completeness is not claimed
-(PRESIGNED_SET_DECISION.md).  Test keys only.
+adaptor signature.  Grid completeness closed after this file
+(GRID_COMPLETENESS_DECISION.md, test_grid_completeness.py); the
+worlds here carry the whole 603-outcome grid and these attacks
+still have to fail on the re-derivation, not on the count.
+Test keys only.
 """
 
 import copy
@@ -60,14 +63,16 @@ class HonestPresignedTests(unittest.TestCase):
         bundle = record["theft_registration"]
         self.assertEqual(
             out["theft_registration"]["authorized_txids"],
-            sorted(item_id(bytes.fromhex(e["tx"]))
-                   for e in bundle["presigned"]))
+            sorted({item_id(bytes.fromhex(e["tx"]))
+                    for e in bundle["presigned"]}))
         # The entry-price CET, from the arithmetic alone: exposure
         # 2,000,580, fee 212, holder floor(M/P1) = 1,000,000, buffer
         # 580 of which 20% (116) to the fund, the hedge provider's
         # 999,788 leg and 464 fee as one output.  Conservation exact.
-        entry = next(e for e in bundle["presigned"]
-                     if e["price_cents_per_btc"] == PRICE)
+        # Outcome 101 is the entry price: 10,000 bps is core step
+        # 100 of 50 bps from 5,000, plus the tail-low index.
+        entry = bundle["presigned"][101]
+        self.assertEqual(entry["outcome"], 101)
         tx = decode_tx(bytes.fromhex(entry["tx"]))
         vault = record["vault_id"]
         txid, vout = record["outpoint"].rsplit(":", 1)
@@ -129,17 +134,18 @@ class AdversarialPresignedTests(unittest.TestCase):
         bundle = lambda r: r["theft_registration"]  # noqa: E731
 
         # The measured defect, judges and all: every judge re-signs
-        # terms naming a bare txid, one honest CET beside it.
+        # terms naming a bare txid in place of one true CET.
         def bare(r):
-            bundle(r)["presigned"] = bundle(r)["presigned"][:1]
-            bundle(r)["terms"]["authorized_txids"] = ["aa" * 32]
+            txids = bundle(r)["terms"]["authorized_txids"]
+            bundle(r)["terms"]["authorized_txids"] = sorted(
+                ["aa" * 32] + txids[1:])
             resign_terms(r)
-        refused(bare, "not exactly the presigned")
+        refused(bare, "not exactly")
 
         # One satoshi moved from the holder, terms re-signed over
         # the moved transaction's own txid.
         def moved(r):
-            e = bundle(r)["presigned"][1]
+            e = bundle(r)["presigned"][101]
             decoded = decode_tx(bytes.fromhex(e["tx"]))
             decoded["outputs"][0]["sats"] -= 1
             decoded["outputs"][1]["sats"] += 1
@@ -147,48 +153,45 @@ class AdversarialPresignedTests(unittest.TestCase):
                             [tuple(i) for i in decoded["inputs"]],
                             decoded["outputs"])
             bundle(r)["terms"]["authorized_txids"] = sorted(
-                [item_id(raw)] + [item_id(bytes.fromhex(x["tx"]))
+                {item_id(raw)} | {item_id(bytes.fromhex(x["tx"]))
                                   for x in bundle(r)["presigned"]
-                                  if x is not e])
+                                  if x is not e})
             e["tx"] = raw.hex()
             resign_terms(r)
         refused(moved, "not the CET")
 
         # Replay: another vault's CET over another lock, and this
-        # vault's CET at a price it does not settle.
+        # vault's neighbouring CET under the entry outcome.
         def replay(r):
             other = dict(r, vault_id="ff" * 32,
                          outpoint="ee" * 32 + ":0")
-            bundle(r)["presigned"][1]["tx"] = w.system.birth_presigned_set(
-                other, (PRICE,))[0]["tx"]
+            bundle(r)["presigned"][101]["tx"] = \
+                w.system.birth_presigned_set(other)[101]["tx"]
         refused(replay, "not the CET")
-        refused(lambda r: bundle(r)["presigned"][1].update(
-            price_cents_per_btc=PRICE + 1), "not the CET")
+        refused(lambda r: bundle(r)["presigned"][101].update(
+            tx=bundle(r)["presigned"][102]["tx"]), "not the CET")
 
-        # A tail carried twice is one transaction named twice.
-        def tail_twice(r):
-            bundle(r)["presigned"] = w.system.birth_presigned_set(
-                r, (PRICE // 10, PRICE // 9))
-            bundle(r)["terms"]["authorized_txids"] = [
-                item_id(bytes.fromhex(bundle(r)["presigned"][0]["tx"]))]
-            resign_terms(r)
-        refused(tail_twice, "exactly one transaction")
+        # A tail carried twice displaces the outcome it replaced.
+        refused(lambda r: bundle(r)["presigned"].__setitem__(
+            1, dict(bundle(r)["presigned"][0])), "twice")
 
         # Shape and hostile cost, by bound and length: the old
-        # record, no set, a set past the ceiling, a 200,000-digit
-        # price, a payload transaction, unsorted and duplicate
+        # records, no set, a set past the grid, a 200,000-digit
+        # outcome, a payload transaction, unsorted and duplicate
         # outcomes, a missing judge and an unpinned fourth signer.
-        refused(lambda r: r.update(version=4), "version 5")
+        refused(lambda r: r.update(version=4), "version 6")
+        refused(lambda r: r.update(version=5), "version 6")
         refused(lambda r: bundle(r).pop("presigned"))
         refused(lambda r: bundle(r).update(
-            presigned=bundle(r)["presigned"] * 10_000))
+            presigned=bundle(r)["presigned"] * 10_000), "extra")
         refused(lambda r: bundle(r)["presigned"][0].update(
-            price_cents_per_btc=10 ** 200_000), "bounded")
+            outcome=10 ** 200_000), "off the")
         refused(lambda r: bundle(r)["presigned"][0].update(
             tx="ab" * 100_000), "bounded")
-        refused(lambda r: bundle(r)["presigned"].reverse(), "sorted")
+        refused(lambda r: bundle(r)["presigned"].reverse(),
+                "index order")
         refused(lambda r: bundle(r)["presigned"][1].update(
-            price_cents_per_btc=PRICE // 2), "sorted")
+            outcome=0), "twice")
         refused(lambda r: bundle(r)["signatures"].pop("j3"),
                 "every judge")
         refused(lambda r: bundle(r)["signatures"].update(
@@ -198,8 +201,10 @@ class AdversarialPresignedTests(unittest.TestCase):
 
         # Nothing was burned by any refusal above.
         out = w.system.mint(record, w.l1.blocks, w.proof(tx))
+        # 603 outcomes, tail-high clamping to the 8.0x
+        # transaction: 602 distinct, the guarded vault's count.
         self.assertEqual(len(out["theft_registration"]
-                             ["authorized_txids"]), 3)
+                             ["authorized_txids"]), 602)
 
 
 if __name__ == "__main__":
