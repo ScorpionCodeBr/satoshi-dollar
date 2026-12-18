@@ -1222,6 +1222,125 @@ direction, and who decides a roster successor plus any recovery
 rule below five signing keys. Nothing deployed, no real funds, no
 mainnet.
 
+**Update 2026-12-18 (eighteenth parallel round).** Signed birth,
+boundary agreement and hostile cost; no queue item closes here.
+(1) Bridge birth certificate and mandatory theft registration
+(`prototype/bridge/BIRTH_CERTIFICATE_DECISION.md`): measured
+before, a genuine wired mint booked 100,000 cents with
+`birth_proof` None on a regime that said `required: False`, and
+the vault stood unregistered until somebody chose to register
+it. Construction now pins `birth_verifier_secret` or there is no
+system -- no per-birth key, no rotation method, a key that is
+also a judge's, an oracle's or a tier key refused by
+x-coordinate -- genesis declares the birth-proof regime at six
+confirmations and the verifier enters the v4 fingerprint, so a
+store born under another key, or under v3 with none, is refused,
+never upgraded by loading it. The v4 certificate is signed only
+after the whole checks passed, over the ledger's own derivation,
+and the engine re-derives and verifies it independently in the
+booking; a refusal hands out no certificate, traceback included.
+Every shard judge signs the exact theft terms before the birth
+(coverage the gate's own published function of the lock,
+3,000,870 sats on the test vault), record version 4 carries
+them, and charge and registration book in one atomic step or
+neither; the signed tip must be an ancestor of the canonical
+chain the birth verified, so a block arriving during the signing
+ceremony does not brick an honest birth (signed, two blocks
+added, born at eight confirmations). A fork's tip, an underived
+coverage, one forged or missing judge, an absent bundle and a
+version 3 record each birth nothing and burn nothing. The
+qualifications are the point: mandatory in this wired path, not
+a universal engine gate -- a raw ledger nobody declared anything
+on still takes an opaque string, labelled there, and the funding
+minter signs its certificate without registering theft; the
+authorized set stays judge-signed, not presigned, so an unbooked
+legitimate spend outside it is still indistinguishable from a
+theft; the verifier secret lives in this process, test keys
+only, no HSM, rotation is a new genesis; six confirmations at
+emulation difficulty are not the contract's 144, and one
+transaction format across the two callers remains the named
+residue. Measured on shared CPU, not a clean pair and stated as
+such: whole test-world mint 6.8 s before (load about 2.5), 9.1 s
+after (load about 1-2.6); hostile shapes refuse by length or
+type before chain work (100,001 authorized txids 0.050 s, a
+200,000-digit coverage 0.0003 s); ceilings 10,000 authorized
+txids and 256 beneficiaries, an emulation ceiling, not a proof
+about production CET counts (bridge 172 by loader). (2) FROST
+window and tier agreement (`prototype/frost/window_agreement.py`,
+`WINDOW_AGREEMENT.md`), the protocol half of the boundary
+residue: no record names a window -- oracles sign the five
+integer inputs the published rule reads, componentwise lower
+medians of at least five observations keep every component
+inside the honest range under at most two Byzantine, the
+published rule alone decides, a node concedes a trigger only
+within one percentage point of 20% (exact integers, policy, not
+a measured revision statistic), one durably burned acceptance
+per slot, certificate at the tier's own threshold (5 normal, 6
+under the breaker). Regression measured: three honest nodes at
+-19.9% and four at -20.1% found no quorum in either window
+before; with agreement, one 900-second decision and seven
+acceptances, and a late decision is a declared slot failure,
+never a fall back to the long window. Measured on shared CPU,
+pure-Python BIP 340: deciding seven observations about 2.2-2.7 s,
+verifying a seven-acceptance certificate about 1.5-2.3 s, 7,000
+records refused by length in about 0.05 ms (cap 28 per phase),
+the bounded worst case 28 distinct signed records at roughly
+9 s -- declared, and the reason a deployment needs a real
+BIP 340 library (frost 601 by loader). Honest residue: NOT wired
+to a transport, the scheduled node does not run the agreement
+before `run_slot`, and the 60-second stress budget is unproven
+in deployment -- local emulation proves nothing about wide-area
+rounds or venue latency; wider dispersion, split views or a
+missing certificate are silence. (3) Guard and keeper hostile
+cost (`prototype/guard/SPEED.md`): ceilings checked before the
+work they bound, each locked by a regression that crashed or ran
+unbounded before and refuses by name after, honest inputs keeping
+their exact earlier results. Measured before/after on shared
+CPU: a 300,000-field guard request 66-275 ms and a
+3,188,928-byte refusal detail burned into durable state, so one
+request bloated every later act -- 0.06 ms after, detail under
+200 bytes; mixed-type keys, a fee of `10**5000`, 100,000-deep
+JSON, a list attestation type and `now = 10**5000` were crashes,
+now named refusals; a 200,000-entry bundle about 1,687 ms of
+verification before refusal, 0.04 ms after; an 80 MB state file
+about 832 ms read whole on every act, 0.3 ms refusal at
+`MAX_STATE_BYTES` = 16,000,000; keeper attestations of 300,000
+fields about 678/730 ms, 0.07/0.02 ms after (guard 66, keeper
+104 by loader). No regular expression in either module, so no
+ReDoS surface. Honest limit, named rather than called fast:
+guard state is one JSON file loaded and rewritten whole on every
+act, no rotation, compaction or refusal rate limit -- a guard
+driven to the ceiling stops signing, it does not forget; one
+CET's raw bytes inside the 603 are parsed by the coverage
+verifier, whose size ceiling belongs there. Next named
+residues: agreement wired into the authenticated channels, the
+presigned authorized set, one transaction format across bridge
+and funding, per-vault guard storage, and the full bridge suite
+still owed on an integrated tree. Verification at integration,
+stated rather than assumed: on the merged tree, between merges, the new birth-certificate
+file 3 tests OK (103.0 s under shared load), the window-agreement
+file 11 OK (68.4 s), the guard speed ceilings 6 OK and the keeper
+speed ceilings 5 OK, plus one engine-exits and one rotation test
+re-run here, 2 OK (52.5 s), because the wiring changed under both;
+`check_docs` run, its only failures the four stale counts in both
+languages, corrected from its loader numbers and re-run green.
+Front evidence reused and declared: bridge 23 tests green on its
+front (exits and rotation only 2 of them), frost 41, keeper 104
+and guard 66 complete on their front. The full bridge suite was
+NOT run on the integrated tree and is still owed -- the sample
+above is not it -- and the full frost, engine and funding suites,
+cargo and regtest were not rerun here under shared-CPU load;
+counts above are by loader, confirmed at integration.
+Denominator unchanged: **0 of 8 closed without qualification**,
+8 partial with smaller named remainders; items 9-11 honest
+external limits, never a denominator. No new percentage is
+claimed, and "100%" remains only the declared v1.0 scope (design
+plus prototypes), never a deployable stablecoin. The author's
+open decisions are unchanged: rollup/L2 and wrapped-BTC
+direction, and who decides a roster successor plus any recovery
+rule below five signing keys. Nothing deployed, no real funds,
+no mainnet.
+
 1. **Stability buffer and HP-leg escrow: transaction half built and
    regtest-proved (2026-12-17); wiring remains.** Rust
    `satd-vault/src/buffered.rs`: 2C + buffer in one joint UTXO, five
