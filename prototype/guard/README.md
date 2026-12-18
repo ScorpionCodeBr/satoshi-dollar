@@ -74,6 +74,63 @@ fake burn, inflated P0, self-made oracle, escrow script swap, fee
 theft, partial bundle, reused burn after restart, future refund slot
 burned today — are refused by every honest guard with a reason.
 
+## The buffered form (2026-12-18)
+
+`buffered_guard.BufferedGuardNode` is the same guard — same key,
+durable state, threshold — signing or refusing the wired
+`2C + buffer` form of Rust `satd-vault/src/buffered.rs`, through the
+verified form in `coverage/buffered_coverage.py` imported, never a
+second formula. An act of one form never runs on a vault approved in
+the other.
+
+- **Setup:** the buffer is policy, not a request parameter — exactly
+  the published 300 bps/yr for the seven-day cycle (6,393 sats on the
+  canonical vault). The v3 entry authenticates the price exact and,
+  because the v3 message has no buffer field, the Rust buffered `P0`
+  signature (own domain, guard-set id, buffer satoshis, fund share)
+  under the pinned normal-tier key must name the same window; two
+  attestations until the v3 port carries the buffer, named rather
+  than faked. Vault, holder escrow, HP-leg escrow and HP fee scripts
+  re-derived; the fund script is pinned in the guard and folded into
+  its policy set id, because fund custody is open and a
+  request-named fund is the pair's address wearing a label. All 603
+  CET payouts and Rust buffered outcome messages re-derived, and
+  terms that do not settle in exactly 602 distinct transactions are
+  refused at setup: an 8,760-sat pre-signed fee (20 sats/vB at 438
+  vB, far under the 25 bps cap) eats the canonical buffer and
+  collapses the floor into tail-low, so the anchor and CPFP, not a
+  fat fee, are the fee-market path.
+- **Bundle:** all 21 × 603 entries plus the 603 CET transactions
+  byte for byte (five outputs where shares clear dust; shapes 601/1/1
+  on the canonical vault), the funding outpoint bound to one vault.
+- **Refund:** daily slot, five outputs exact, clamped only above
+  8.0x. Below the floor the exact price stands — clamping up to 0.5x
+  would pay the holder less and pay the buffer out in a crash.
+- **Roll, multi-input:** due, attested to the cent (never a scenario
+  constant), successor verified whole at roll time — entry, buffered
+  `P0`, scripts, bundle and 603 CET bytes spending output 0 of the
+  exact roll transaction re-derived here. Successor `2C2 + buffer2`,
+  old HP-leg escrow, HP fee, fund, dust in the change and reported,
+  top-ups distinct P2TR above dust, change only to the successor HP
+  of record (the pin the Rust builder left to policy), claimed bytes
+  equal to the re-derived bytes. Slightly below the floor the buffer
+  may still close the roll (the Rust 0.4999x vector, 290-sat dust
+  fund share in the change); a short holder settles, above 8.0x the
+  clamp CET wins. Proved five of seven over one statement, with the
+  theft shapes refused by name: buffer moved to change, one satoshi
+  of fund to the HP fee, successor bundle or CETs for another
+  funding, missing bundle, unsigned buffer, tampered price,
+  scenario-constant successor, underfunding, dust change, repeated
+  or self top-up, fat fee.
+
+Still open in this form, exactly: holder- and HP-leg-escrow
+observation and distribution (the HP leg belongs to BULL2 holders of
+record, whose burn evidence no front has defined; the escrow amounts
+are committed to the satoshi before funding), guard-set rotation at
+the roll, chain verification of top-up prevouts (claimed here; a real
+sighash commits to them), the funding transaction itself (the funding
+builder's check), sighash and adaptor cryptography as below.
+
 ## What the signature proves, and does not
 
 A guard signature here is a real BIP 340 Schnorr signature by the
@@ -158,10 +215,10 @@ alternatives that lost:
   state gossip. A guard offline during a roll does not know the
   successor when it returns; catching a guard up from signed
   statements is designed by nobody here yet.
-- **No sighash, no adaptor crypto, no funding.** The 2C shape only:
-  the stability buffer, HP-leg escrow and fee outputs of gap 1 are
-  not in this policy, and when they land in Rust the splits here must
-  move with them. Top-up inputs are amounts, not verified outpoints.
+- **No sighash, no adaptor crypto, no funding.** Both shapes are in
+  this policy now (the buffered form above, 2026-12-18); unbuffered
+  top-ups are amounts, buffered top-ups are claimed outpoints,
+  amounts and scripts, and neither is chain-verified here.
 - **Scripts not yet pinned against a Rust run.** The leaves follow
   `guarded.rs` and BIP 341, but this round had no Rust toolchain; the
   wiring round must add the byte-for-byte vector before any guard

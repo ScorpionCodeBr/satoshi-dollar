@@ -479,11 +479,17 @@ class GuardNode:
                      "signature": signature.hex()}, True)
         return self._state.transact(transact)
 
-    def _vault(self, payload, vault_id):
+    def _vault(self, payload, vault_id, form="unbuffered"):
         record = payload["vaults"].get(vault_id)
         _require(record is not None, "unknown_vault",
                  "this guard never approved that vault's setup; it "
                  "signs nothing from terms a request carries in")
+        _require(record.get("form", "unbuffered") == form,
+                 "vault_form_mismatch",
+                 f"that vault was approved in the "
+                 f"{record.get('form', 'unbuffered')} form; a "
+                 f"{form} act never runs on it, so no split, script "
+                 "or amount from one form can ride the other's acts")
         return record
 
     def _check_fee(self, fee, total, cap_bps, what):
