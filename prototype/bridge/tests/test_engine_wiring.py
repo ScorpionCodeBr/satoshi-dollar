@@ -240,7 +240,7 @@ class World:
                 forged=(), acceptors=None, set_id=None,
                 recipient=USER, consent_judges=None, skip_consent=(),
                 tier="normal", reference_price=None, reference=None,
-                theft_authorized=("aa" * 32,),
+                theft_prices=None,
                 theft_beneficiaries=None):
         vault = vault_id(vault) if isinstance(vault, int) else vault
         old = vault_id(old) if isinstance(old, int) else old
@@ -261,7 +261,7 @@ class World:
                 else (result.price_usd_cents if result else PRICE))
         buffer = buffer_for(mint)
         record = {
-            "version": 4, "kind": kind, "seq": seq, "vault_id": vault,
+            "version": 5, "kind": kind, "seq": seq, "vault_id": vault,
             "old_vault_id": old, "shard_id": shard,
             "oracle_set_id": set_id or self.system.oracle_set_id,
             "recipient": recipient, "hp": HP, "mint_cents": mint,
@@ -299,19 +299,24 @@ class World:
         record["tribunal_blocks"] = self.tribunal_blocks()
         record["outpoint"] = f"{item_id(tx)}:0"
         # Mandatory theft registration, as an honest presenter
-        # carries it: terms predicted from the pinned genesis and
-        # this record, signed by every judge of the shard.  The
-        # authorized txid is a stand-in for a presigned set this
-        # emulation does not presign (the decision note states it);
-        # beneficiaries default to two pinned keys, 60/40.
+        # carries it: the presigned CETs re-derived from this
+        # record's terms (three outcomes by default -- a test set,
+        # not a production grid, PRESIGNED_SET_DECISION.md), terms
+        # predicted from the pinned genesis and this record, signed
+        # by every judge of the shard.  Beneficiaries default to two
+        # pinned keys, 60/40.
+        entry = record["price_cents_per_btc"]
+        presigned = self.system.birth_presigned_set(
+            record, theft_prices or (entry // 2, entry, entry * 2))
         terms = self.system.birth_theft_terms(
-            record, self.l1.blocks, sorted(theft_authorized),
+            record, self.l1.blocks,
+            sorted(item_id(bytes.fromhex(e["tx"])) for e in presigned),
             theft_beneficiaries or {
                 signed_intents.account_for_secret(secret(51)): 6_000,
                 signed_intents.account_for_secret(secret(52)): 4_000})
         names = ("j1", "j2", "j3") if shard == "s1" else ("k1", "k2", "k3")
         record["theft_registration"] = {
-            "terms": terms,
+            "terms": terms, "presigned": presigned,
             "signatures": {j: verified_bonds.sign_theft_registration(
                 JUDGE_SECRETS[j], terms) for j in names}}
         self.resign(record, consent_judges, skip_consent)
