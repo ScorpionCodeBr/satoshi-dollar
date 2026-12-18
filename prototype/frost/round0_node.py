@@ -116,6 +116,30 @@ price with the unkeyed checksum fixed, a foreign session or a
 third claim per oracle refuses construction -- and a store that
 cannot be written ends the window loudly.
 
+Automatic restart is the supervisor's, on a named policy
+(``run_supervised``; measured before it, a node SIGKILLed with its
+proposal durable was still dead three seconds later -- no result,
+no new process, nobody whose job it was).  Only a crash restarts:
+the child died without the result file it writes atomically for
+every outcome it can declare, so a signal, an OOM kill or a fatal
+exit is restarted with capped exponential backoff up to a finite
+restart cap, and a crash loop then stops and says so instead of
+spinning.  A declared failure is never restarted -- the child
+already exhausted its own retries and deadlines, and re-running
+the identical job would re-read the identical refusal (a second
+live copy holding the lock, a minted participant, a set with no
+coherent quorum) -- and a result already written wins over a
+signal that lands after it.  Every restart is a full ``start``:
+configuration, pins, high-water mark and the burn store are
+re-validated before any socket, so a store corrupted or lost
+between crash and restart is a declared refusal, never a clean
+slate, and the single-copy lock plus the durable burns are what
+make the restart safe rather than a second signer -- the identical
+proposal travels, evidence persisted before the crash is re-served,
+and a record a peer learned while the node was down arrives by
+re-gossip in the new window.  An operator ``stop`` is intent, not
+a crash, and ends supervision even mid-backoff.
+
 Honest limits.  Loopback only, by construction: this is labelled
 local emulation, not a live network -- no discovery (pinned roster,
 by design), no NAT, no DNS, no independent machines, and a non-loopback endpoint
@@ -124,9 +148,9 @@ each other (an unconfigured pinned oracle is refused inbound), a
 set complete but never quiet is judged after the window with its
 acceptance reaching no peer in that run -- the durable proposal
 and acceptance store beside the burn re-announces both in the
-first inventory of the next run, but nothing here restarts a node
-on its own, and a session whose freshness has passed is not
-healed by remembering it -- gossip proves a quorum in hand, never that no
+first inventory of the next run -- which supervision now starts
+on its own after a crash, though a session whose freshness has
+passed is not healed by remembering or restarting it -- gossip proves a quorum in hand, never that no
 double acceptance exists anywhere, and gossip cannot relay
 evidence into a coordinator: one that omits a proposal every
 oracle holds, or withholds the offer entirely, loses the epoch
@@ -140,9 +164,16 @@ un-commits what they jointly recorded -- the same recorded limit as
 the burn store, narrowed, not closed.  Roster-rotation certificates
 are not wired into the node, so a rotated roster means a new
 deployment state, deliberately.  One job per process and no
-scheduler, log rotation, metrics or automatic restart policy: the
-supervisor restarts when told, because a crash loop that retries a
-session on its own is a policy nobody has decided.  POSIX only
+scheduler, log rotation or metrics: supervision restarts a
+crashed job on the capped policy above, but nothing schedules
+the next session, watches a node that is alive yet hung (the
+child's own windows and deadlines are the bound there), or
+survives the supervisor itself dying -- a supervisor of the
+supervisor is the operating system's job, and the restart numbers
+are policy, not measurements.  A declared transient failure (a
+coordinator unreachable for every pinned epoch) ends the job
+rather than being retried on a guess; submitting it again is the
+operator's decision.  POSIX only
 (``fcntl`` lock).  Pure-Python crypto, not constant-time, not
 audited.
 
@@ -154,10 +185,12 @@ from __future__ import annotations
 import fcntl
 import hashlib
 import json
+import math
 import os
 import stat
 import subprocess
 import sys
+import threading
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -179,6 +212,7 @@ import threshold_policy  # noqa: E402
 __all__ = [
     "NodeConfigError", "DeploymentConfig", "GossipConfig",
     "load_config", "config_digest", "NodeSupervisor", "run_node",
+    "RestartPolicy", "SupervisionOutcome",
 ]
 
 CONFIG_FORMAT = "satd-round0-deployment"
@@ -559,6 +593,71 @@ def _atomic_json(path, value):
     os.replace(tmp, path)
 
 
+@dataclass(frozen=True)
+class RestartPolicy:
+    """Capped exponential backoff, a finite number of times.
+
+    Policy numbers, stated so they can be disagreed with: three
+    restarts cover a crash, an OOM kill and one bad moment, and a
+    node still dying after that is a fault to look at, not a loop
+    to feed.  There is no unbounded spelling -- ``max_restarts``
+    is a non-negative integer and the backoff is capped -- so a
+    crash loop always ends in a declaration.
+    """
+
+    max_restarts: int = 3
+    initial_backoff: float = 1.0      # seconds before restart 1
+    max_backoff: float = 30.0         # seconds, the cap
+    multiplier: float = 2.0
+
+    def __post_init__(self):
+        if not _is_int(self.max_restarts) or self.max_restarts < 0:
+            raise NodeConfigError(
+                "max_restarts must be a non-negative integer; an "
+                "unbounded restart count is a crash loop by design")
+        for name in ("initial_backoff", "max_backoff", "multiplier"):
+            value = getattr(self, name)
+            if isinstance(value, bool) \
+                    or not isinstance(value, (int, float)) \
+                    or not math.isfinite(value):
+                raise NodeConfigError(f"{name} must be finite seconds")
+        if self.initial_backoff < 0 \
+                or self.max_backoff < self.initial_backoff \
+                or self.multiplier < 1:
+            raise NodeConfigError(
+                "backoff must start non-negative, grow by a "
+                "multiplier of at least 1 and cap no lower than it "
+                "starts; a shrinking or negative delay is a spin")
+
+    def delay_for(self, restart):
+        """Seconds before 1-based ``restart``, capped."""
+        return min(float(self.max_backoff),
+                   self.initial_backoff
+                   * self.multiplier ** (restart - 1))
+
+
+@dataclass(frozen=True)
+class SupervisionOutcome:
+    """How one supervised job ended, and every death on the way.
+
+    ``status`` is ``completed`` (the child's own ok result),
+    ``declared_failure`` (its own error result, never restarted),
+    ``start_refused`` (re-validation before a spawn refused -- a
+    corrupted or lost store, a moved pin), ``crash_loop`` (the
+    restart cap spent on deaths with no declaration) or
+    ``stopped`` (the operator's intent, not a crash).
+    """
+
+    status: str
+    attempts: int                 # processes actually spawned
+    restarts: int                 # processes spawned after the first
+    exit_codes: tuple             # one per spawned process
+    delays: tuple                 # backoff actually waited
+    pids: tuple
+    error: object = None          # the declaration, when there is one
+
+
+
 class NodeSupervisor:
     """One node process, started only from a pinned configuration."""
 
@@ -568,6 +667,7 @@ class NodeSupervisor:
         self._python = python or sys.executable
         self._process = None
         self._log = None
+        self._stopping = threading.Event()
 
     @property
     def running(self):
@@ -645,6 +745,7 @@ class NodeSupervisor:
         if hasattr(self._log, "close"):
             self._log.close()
         self._log = open(log_path, "ab") if log_path else subprocess.DEVNULL
+        self._stopping.clear()
         self._process = subprocess.Popen(
             [self._python, str(Path(__file__).resolve()),
              "--config", str(self._config_path), "--pin", self._pin,
@@ -662,6 +763,10 @@ class NodeSupervisor:
         return code
 
     def stop(self, timeout=10.0):
+        # Intent, recorded before the signal: a supervised loop
+        # must not read the operator's terminate as a crash to
+        # heal, and a stop landing mid-backoff wakes the wait.
+        self._stopping.set()
         if self.running:
             self._process.terminate()
             try:
@@ -672,7 +777,11 @@ class NodeSupervisor:
         return None if self._process is None else self._process.returncode
 
     def kill(self):
-        """SIGKILL: the crash case, no cleanup handler runs."""
+        """SIGKILL: the crash case, no cleanup handler runs.
+
+        Deliberately not ``stop``: under supervision this death is
+        restarted, which is the point of simulating it.
+        """
         if self.running:
             self._process.kill()
         return self._process.wait() if self._process else None
@@ -680,6 +789,91 @@ class NodeSupervisor:
     def restart(self, job_path, result_path, *, log_path=None):
         self.stop()
         return self.start(job_path, result_path, log_path=log_path)
+
+    def run_supervised(self, job_path, result_path, *, log_path=None,
+                       policy=RestartPolicy(), sleep=None):
+        """One job, restarted on crash alone, or a named ending.
+
+        The classification is the child's own atomic result file,
+        never an exit-code guess: a result in hand is the ending
+        it declares, ok or error, even if a signal landed after
+        it was written -- re-running a finished session could only
+        meet its own burns -- and no result is a crash, whatever
+        the code (signal, OOM, fatal exit), because every outcome
+        the child can declare writes one.  ``sleep`` is injectable
+        so backoff is checked without waiting it out; the default
+        wait wakes at once on an operator ``stop``.
+        """
+        if not isinstance(policy, RestartPolicy) \
+                or sleep is not None and not callable(sleep):
+            raise NodeConfigError(
+                "policy must be a RestartPolicy and sleep callable "
+                "or None; supervision on an unexamined shape is "
+                "refused, not improvised")
+        if self.running:
+            raise NodeConfigError(
+                "a node is already running; supervision owns the "
+                "process it starts, not one started around it")
+        wait = sleep or self._stopping.wait
+        codes, delays, pids = [], [], []
+
+        def outcome(status, error=None):
+            return SupervisionOutcome(
+                status, len(pids), max(0, len(pids) - 1),
+                tuple(codes),
+                tuple(delays), tuple(pids), error)
+
+        while True:
+            try:
+                # A full start every time: pins, high-water mark
+                # and the burn store re-validated before any
+                # socket, so corruption or loss between crash and
+                # restart refuses here instead of starting clean.
+                pids.append(self.start(job_path, result_path,
+                                       log_path=log_path))
+            except NodeConfigError as exc:
+                return outcome("start_refused", str(exc))
+            codes.append(self.wait())   # reaped before any restart
+            declared = _declared_result(result_path)
+            if declared is not None:
+                if declared["ok"]:
+                    return outcome("completed")
+                error = declared.get("error")
+                return outcome("declared_failure",
+                               error if isinstance(error, str)
+                               else "the node declared a failure "
+                                    "with no readable reason")
+            if self._stopping.is_set():
+                return outcome("stopped")
+            if len(delays) >= policy.max_restarts:
+                return outcome(
+                    "crash_loop",
+                    f"the node died without declaring an outcome "
+                    f"{len(codes)} time(s) (exit codes "
+                    f"{tuple(codes)}) and the restart cap of "
+                    f"{policy.max_restarts} is spent; it is not "
+                    "restarted again -- a fault to look at, not a "
+                    "loop to feed")
+            delays.append(policy.delay_for(len(delays) + 1))
+            wait(delays[-1])
+            if self._stopping.is_set():
+                return outcome("stopped")
+
+
+def _declared_result(path):
+    """The child's atomic result, or None for anything else.
+
+    Absent, unreadable, malformed or not the child's shape are all
+    "nothing was declared": ``start`` unlinked any stale file, and
+    the atomic write means a real declaration is whole or absent.
+    """
+    try:
+        value = json.loads(Path(path).read_bytes())
+    except (OSError, ValueError):
+        return None
+    if isinstance(value, dict) and isinstance(value.get("ok"), bool):
+        return value
+    return None
 
 
 # --- the node process -----------------------------------------------------------
