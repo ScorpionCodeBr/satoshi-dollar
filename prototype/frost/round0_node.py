@@ -1,0 +1,658 @@
+"""Deployment configuration and a local supervisor for a Round 0 node.
+
+The named residue this closes, measured before it was built: nothing
+validated how a Round 0 oracle was configured, and nothing owned its
+process.  Concretely, against the previous tree (1) a
+``Round0Oracle`` constructed happily over a roster pinning an
+attacker's key under coordinator id 0 -- the transport checks that a
+roster is internally consistent, never that it is *the* roster; and
+(2) an oracle restarted with a typo'd burn-store path got a fresh
+store and signed a second, different proposal for the same session
+(both proposals verified: self-equivocation manufactured by a path).
+Durable restart (``round0_transport.py``) only helps a process that
+is restarted with the same pins and the same files; this module is
+what makes "the same" checkable instead of hoped.
+
+The trust anchor is one digest the operator pins out of band.  The
+configuration file is untrusted input: strict canonical-shaped JSON
+(exact field sets, duplicate keys, floats and non-JSON constants
+refused), and its SHA-256 over the canonical bytes must equal the
+pinned digest or nothing starts.  There is deliberately no signing
+authority and no "mostly pinned" mode -- roster, succession, tier
+group parameters, endpoints, file paths and socket policy are all
+inside the digest, because a forged file that kept the roster but
+moved the burn store would be attack (2) above with better manners.
+Any change is a new generation the operator must re-pin, and a
+supervisor high-water file then bounds what re-pinning can do:
+
+- a generation below the high-water mark is refused (an old
+  configuration does not come back, even re-pinned by mistake), and
+  the same generation with a different digest is a fork, refused;
+- the identity part -- oracle id, roster, succession, tier group
+  parameters -- is immutable for the life of the supervisor state.
+  A generation may move endpoints or retune deadlines; it may not
+  re-pin who anybody is.  Roster rotation belongs to the rotation
+  certificates (``roster_rotation.py``), not to editing a file, and
+  wiring those into this node is a named residue below;
+- the burn-store and anchor paths are likewise immutable, and once
+  a node has started, a missing store or anchor refuses startup
+  instead of silently un-burning the signer.
+
+Validation is fail-closed and happens before any socket exists:
+the roster must be exactly the succession plus oracles 1..7 (curve
+points, distinct, judged by ``auth_transport.Roster``), each tier's
+group parameters must construct as ``frost.GroupPublic`` at the v3
+threshold over oracles 1..7 and together pass the v3 oracle-set
+check, endpoints are one round0 and one signing address per epoch,
+all distinct and all loopback (see the limit below), paths are
+absolute and distinct with no symlink at any of them, the key file
+is owner-only and its identity key is the roster's pinned key for
+this oracle and each FROST share passes Feldman verification
+against the pinned commitments, and an existing burn store must
+open cleanly for this signer against its anchor.  Secrets live only
+in the key file, never in the configuration; the supervisor reads
+the key file to validate it before spawning, which is acceptable
+for one operator's machine and is stated rather than hidden.
+
+The supervisor owns one child process -- this module re-invoked --
+running one session job: the job carries only what a session varies
+(tier, vault, type, window, this oracle's own closes and sources,
+breaker state, clock reading), never a pin, so a hostile or stale
+job cannot re-pin anything; at worst it asks for a session the
+pinned transport then judges.  The child re-validates the
+configuration against the pinned digest itself (the file could
+change between the supervisor's check and the spawn), takes a
+non-blocking exclusive lock beside the burn store so a second live
+copy of the node exits before any socket, and runs
+``ReplacingRound0Oracle`` over the configured endpoints.  The
+supervisor refuses to start a second copy while one runs, can stop
+it, kill it outright (the crash case), and restart it -- restart
+safety itself is the durable store's, proved in
+``round0_transport.py`` and exercised here across real process
+death: a node killed mid-epoch and restarted with a revised candle
+re-offers the identical signed proposal, and a node killed after
+its FROST participant was minted refuses to mint a second one, so
+no nonce pair is ever reused and none is re-rolled for the session.
+
+Honest limits.  Loopback only, by construction: this is labelled
+local emulation, not a live network -- no discovery, no gossip, no
+NAT, no DNS, no independent machines, and a non-loopback endpoint
+is refused rather than half-supported.  Addresses are static
+configuration; how operators agree on them, distribute the pinned
+digest, or learn a standby moved is deployment work nothing here
+answers.  The high-water file's checksum is unkeyed, so rolling
+back supervisor state, burn store and anchor together still
+un-commits what they jointly recorded -- the same recorded limit as
+the burn store, narrowed, not closed.  Roster-rotation certificates
+are not wired into the node, so a rotated roster means a new
+deployment state, deliberately.  One job per process and no
+scheduler, log rotation, metrics or automatic restart policy: the
+supervisor restarts when told, because a crash loop that retries a
+session on its own is a policy nobody has decided.  POSIX only
+(``fcntl`` lock).  Pure-Python crypto, not constant-time, not
+audited.
+
+Signet/test design only: no mainnet, no real funds, no token.
+"""
+
+from __future__ import annotations
+
+import fcntl
+import hashlib
+import json
+import os
+import stat
+import subprocess
+import sys
+from dataclasses import dataclass
+from pathlib import Path
+
+_HERE = Path(__file__).resolve().parent
+for _path in (_HERE, _HERE.parent / "keeper", _HERE.parent / "satd-oracle"):
+    if str(_path) not in sys.path:
+        sys.path.insert(0, str(_path))
+
+import attestation_v3  # noqa: E402
+import auth_transport as auth  # noqa: E402
+import evidence_burn_store as burns  # noqa: E402
+import frost  # noqa: E402
+import round0_socket as rs  # noqa: E402
+import round0_transport as rt  # noqa: E402
+import threshold_policy  # noqa: E402
+
+__all__ = [
+    "NodeConfigError", "DeploymentConfig", "load_config",
+    "config_digest", "NodeSupervisor", "run_node",
+]
+
+CONFIG_FORMAT = "satd-round0-deployment"
+KEYS_FORMAT = "satd-round0-node-keys"
+JOB_FORMAT = "satd-round0-session-job"
+_ORACLES = tuple(range(1, 8))
+_LOOPBACK = ("127.0.0.1", "::1")
+_MAX_FILE = 1 << 20
+
+
+class NodeConfigError(ValueError):
+    """Configuration, keys, job or supervisor state refused; no node."""
+
+
+def _is_int(value):
+    return isinstance(value, int) and not isinstance(value, bool)
+
+
+def _canonical(value):
+    return json.dumps(value, sort_keys=True,
+                      separators=(",", ":")).encode()
+
+
+def _strict_json(path, what):
+    try:
+        blob = Path(path).read_bytes()
+    except OSError as exc:
+        raise NodeConfigError(f"unreadable {what}: {exc}") from exc
+    if len(blob) > _MAX_FILE:
+        raise NodeConfigError(f"{what} is larger than {_MAX_FILE} bytes")
+
+    def no_duplicates(pairs):
+        out = {}
+        for key, value in pairs:
+            if key in out:
+                raise NodeConfigError(f"duplicate key {key!r} in {what}")
+            out[key] = value
+        return out
+
+    def refuse(value):
+        raise NodeConfigError(f"{what} carries a float or constant "
+                              f"{value!r}; integers only")
+
+    try:
+        value = json.loads(blob, object_pairs_hook=no_duplicates,
+                           parse_float=refuse, parse_constant=refuse)
+    except NodeConfigError:
+        raise
+    except ValueError as exc:
+        raise NodeConfigError(f"malformed {what}: {exc}") from exc
+    if not isinstance(value, dict):
+        raise NodeConfigError(f"{what} must be a JSON object")
+    return value
+
+
+def _exact(value, fields, what):
+    if not isinstance(value, dict) or set(value) != set(fields):
+        raise NodeConfigError(
+            f"{what} must carry exactly {sorted(fields)}")
+    return value
+
+
+def _hex_bytes(value, length, what):
+    if not isinstance(value, str) or len(value) != 2 * length \
+            or value != value.lower():
+        raise NodeConfigError(f"{what} must be {length} bytes of "
+                              "lowercase hex")
+    try:
+        return bytes.fromhex(value)
+    except ValueError as exc:
+        raise NodeConfigError(f"{what} is not hex") from exc
+
+
+def config_digest(record):
+    """SHA-256 of the canonical configuration: the operator's pin."""
+    return hashlib.sha256(
+        b"SATD-ROUND0-DEPLOYMENT-v1\x00" + _canonical(record)).hexdigest()
+
+
+@dataclass(frozen=True)
+class DeploymentConfig:
+    record: dict
+    digest: str
+    generation: int
+    oracle_id: int
+    roster: object              # auth.Roster
+    succession: object          # rt.CoordinatorSuccession
+    tiers: dict                 # tier -> frost.GroupPublic
+    endpoints: tuple            # rs.EpochAddresses per epoch
+    paths: dict                 # name -> Path
+    policy: object              # rs.SocketPolicy
+    identity: object            # auth.Identity, from the key file
+    shares: dict                # tier -> frost.Share
+
+    @property
+    def identity_fingerprint(self):
+        """Who everybody is; immutable across generations."""
+        record = self.record
+        return hashlib.sha256(_canonical({
+            name: record[name] for name in
+            ("oracle_id", "roster", "succession", "tiers")})).hexdigest()
+
+    @property
+    def tier_pubkeys(self):
+        return {t: p.group_pubkey for t, p in self.tiers.items()}
+
+    @property
+    def identity_pubkeys(self):
+        return {i: self.roster.pubkey_for(i) for i in _ORACLES}
+
+
+def _endpoint(value, what):
+    if not isinstance(value, list) or len(value) != 2 \
+            or value[0] not in _LOOPBACK \
+            or not _is_int(value[1]) or not 1 <= value[1] <= 65535:
+        raise NodeConfigError(
+            f"{what} must be [loopback host, port]; this node is "
+            "labelled local emulation and refuses a live-network "
+            "address rather than half-supporting one")
+    return (value[0], value[1])
+
+
+def _load_keys(path, oracle_id, roster, tiers):
+    info = os.lstat(path) if path.exists() else None
+    if info is None or not stat.S_ISREG(info.st_mode):
+        raise NodeConfigError("key file is missing or not a regular file")
+    if info.st_mode & 0o077:
+        raise NodeConfigError(
+            "key file is readable beyond its owner; refusing keys "
+            "the machine already shared")
+    record = _exact(_strict_json(path, "key file"),
+                    {"format", "version", "oracle_id",
+                     "identity_secret", "frost_shares"}, "key file")
+    if record["format"] != KEYS_FORMAT or record["version"] != 1 \
+            or record["oracle_id"] != oracle_id:
+        raise NodeConfigError("key file is not this oracle's, version 1")
+    try:
+        identity = auth.Identity(
+            participant_id=oracle_id,
+            secret=_hex_bytes(record["identity_secret"], 32,
+                              "identity secret"))
+    except auth.AuthTransportError as exc:
+        raise NodeConfigError(f"identity key refused: {exc}") from exc
+    if identity.pubkey != roster.pubkey_for(oracle_id):
+        raise NodeConfigError(
+            "identity key is not the roster's pinned key for this "
+            "oracle; a node that is somebody else does not start")
+    raw = _exact(record["frost_shares"], set(tiers), "frost_shares")
+    shares = {}
+    for tier, public in tiers.items():
+        value = int.from_bytes(
+            _hex_bytes(raw[tier], 32, f"{tier} share"), "big")
+        share = frost.Share(oracle_id, value)
+        if not frost.verify_share(share, public.commitments):
+            raise NodeConfigError(
+                f"{tier} share fails Feldman verification against "
+                "the pinned commitments")
+        shares[tier] = share
+    return identity, shares
+
+
+def load_config(path, pinned_digest):
+    """Validate everything, or raise; no socket exists yet either way."""
+    if not isinstance(pinned_digest, str) or len(pinned_digest) != 64:
+        raise NodeConfigError("the operator pin must be a SHA-256 hex")
+    record = _strict_json(path, "deployment configuration")
+    digest = config_digest(record)
+    if digest != pinned_digest:
+        raise NodeConfigError(
+            "configuration digest is not the operator's pin; a "
+            "divergent, forged or stale file starts nothing")
+    _exact(record, {"format", "version", "generation", "oracle_id",
+                    "roster", "succession", "tiers", "endpoints",
+                    "paths", "policy"}, "configuration")
+    if record["format"] != CONFIG_FORMAT or record["version"] != 1:
+        raise NodeConfigError("not a version 1 deployment configuration")
+    generation, oracle_id = record["generation"], record["oracle_id"]
+    if not _is_int(generation) or generation < 1:
+        raise NodeConfigError("generation must be an integer >= 1")
+    if not _is_int(oracle_id) or oracle_id not in _ORACLES:
+        raise NodeConfigError("oracle_id must be 1..7")
+    try:
+        succession = rt.CoordinatorSuccession(record["succession"])
+    except (rt.Round0TransportError, TypeError) as exc:
+        raise NodeConfigError(f"succession refused: {exc}") from exc
+    if not isinstance(record["roster"], dict):
+        raise NodeConfigError("roster must be an object")
+    pubkeys = {}
+    for key, value in record["roster"].items():
+        if not key.isdigit() or str(int(key)) != key:
+            raise NodeConfigError(f"roster id {key!r} is not canonical")
+        pubkeys[int(key)] = _hex_bytes(value, 32, f"roster key {key}")
+    if set(pubkeys) != set(_ORACLES) | set(succession.coordinator_ids):
+        raise NodeConfigError(
+            "roster must pin exactly oracles 1..7 plus the pinned "
+            "succession; an extra key is an unmandated identity and "
+            "a missing one is a standby nobody pinned")
+    try:
+        roster = auth.Roster(pubkeys)
+    except auth.AuthTransportError as exc:
+        raise NodeConfigError(f"roster refused: {exc}") from exc
+
+    raw_tiers = _exact(record["tiers"],
+                       set(threshold_policy.V3_TIER_THRESHOLDS), "tiers")
+    tiers = {}
+    for tier, raw in raw_tiers.items():
+        _exact(raw, {"threshold", "participant_ids", "group_pubkey",
+                     "commitments", "verification_shares"}, f"tier {tier}")
+        if raw["threshold"] != threshold_policy.V3_TIER_THRESHOLDS[tier] \
+                or raw["participant_ids"] != list(_ORACLES) \
+                or not isinstance(raw["commitments"], list) \
+                or not isinstance(raw["verification_shares"], list):
+            raise NodeConfigError(
+                f"tier {tier} is not the v3 threshold over oracles 1..7")
+        try:
+            tiers[tier] = frost.GroupPublic(
+                threshold=raw["threshold"],
+                participant_ids=tuple(raw["participant_ids"]),
+                group_pubkey=_hex_bytes(raw["group_pubkey"], 32,
+                                        f"{tier} group key"),
+                commitments=tuple(
+                    _hex_bytes(c, 33, f"{tier} commitment")
+                    for c in raw["commitments"]),
+                verification_shares=tuple(
+                    (pair[0], _hex_bytes(pair[1], 33,
+                                         f"{tier} verification share"))
+                    for pair in raw["verification_shares"]
+                    if isinstance(pair, list) and len(pair) == 2
+                    and _is_int(pair[0])))
+        except frost.FrostError as exc:
+            raise NodeConfigError(f"tier {tier} refused: {exc}") from exc
+        if len(tiers[tier].verification_shares) != len(_ORACLES):
+            raise NodeConfigError(f"tier {tier} verification shares "
+                                  "are malformed")
+    try:
+        attestation_v3.tier_oracle_set_id_v3(
+            {t: p.group_pubkey for t, p in tiers.items()})
+    except attestation_v3.AttestationV3Error as exc:
+        raise NodeConfigError(f"tier key set refused: {exc}") from exc
+
+    if not isinstance(record["endpoints"], list) \
+            or len(record["endpoints"]) != len(succession):
+        raise NodeConfigError(
+            "one endpoint pair per pinned epoch, no more: there is "
+            "no coordinator beyond the succession to address")
+    endpoints, seen = [], set()
+    for epoch, raw in enumerate(record["endpoints"]):
+        _exact(raw, {"round0", "signing"}, f"endpoints[{epoch}]")
+        pair = rs.EpochAddresses(
+            _endpoint(raw["round0"], f"epoch {epoch} round0"),
+            _endpoint(raw["signing"], f"epoch {epoch} signing"))
+        for address in (pair.round0, pair.signing):
+            if address in seen:
+                raise NodeConfigError(
+                    f"address {address} serves two roles; phases and "
+                    "epochs are not split by hope")
+            seen.add(address)
+        endpoints.append(pair)
+
+    raw_paths = _exact(record["paths"],
+                       {"burn_store", "burn_anchor", "key_file",
+                        "supervisor_state"}, "paths")
+    paths = {}
+    for name, value in raw_paths.items():
+        if not isinstance(value, str) or not Path(value).is_absolute():
+            raise NodeConfigError(f"paths.{name} must be absolute; a "
+                                  "relative store is a different store "
+                                  "per working directory")
+        paths[name] = Path(value)
+        if paths[name].is_symlink():
+            raise NodeConfigError(f"symlink at paths.{name}")
+    if len(set(paths.values())) != len(paths):
+        raise NodeConfigError("configuration paths must be distinct")
+
+    raw = _exact(record["policy"],
+                 {"io_timeout_ms", "phase_deadline_ms", "retry_wait_ms",
+                  "max_retransmissions", "max_rejected_frames"}, "policy")
+    if not all(_is_int(v) for v in raw.values()):
+        raise NodeConfigError("policy numbers must be integers")
+    try:
+        policy = rs.SocketPolicy(
+            io_timeout=raw["io_timeout_ms"] / 1000,
+            phase_deadline=raw["phase_deadline_ms"] / 1000,
+            retry_wait=raw["retry_wait_ms"] / 1000,
+            max_retransmissions=raw["max_retransmissions"],
+            max_rejected_frames=raw["max_rejected_frames"])
+    except rs.Round0SocketError as exc:
+        raise NodeConfigError(f"policy refused: {exc}") from exc
+
+    identity, shares = _load_keys(paths["key_file"], oracle_id,
+                                  roster, tiers)
+    if paths["burn_store"].exists():
+        try:
+            burns.EvidenceBurnStore(paths["burn_store"], oracle_id,
+                                    anchor_path=paths["burn_anchor"],
+                                    create_if_absent=False)
+        except burns.BurnStoreError as exc:
+            raise NodeConfigError(
+                f"burn store refused at startup: {exc}") from exc
+    return DeploymentConfig(record, digest, generation, oracle_id,
+                            roster, succession, tiers, tuple(endpoints),
+                            paths, policy, identity, shares)
+
+
+# --- supervisor -----------------------------------------------------------------
+
+
+def _atomic_json(path, value):
+    path = Path(path)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_name(f".{path.name}.{os.getpid()}.tmp")
+    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+    try:
+        os.write(fd, _canonical(value))
+        os.fsync(fd)
+    finally:
+        os.close(fd)
+    os.replace(tmp, path)
+
+
+class NodeSupervisor:
+    """One node process, started only from a pinned configuration."""
+
+    def __init__(self, config_path, pinned_digest, *, python=None):
+        self._config_path = Path(config_path)
+        self._pin = pinned_digest
+        self._python = python or sys.executable
+        self._process = None
+        self._log = None
+
+    @property
+    def running(self):
+        return self._process is not None and self._process.poll() is None
+
+    @property
+    def pid(self):
+        return None if self._process is None else self._process.pid
+
+    def _check_high_water(self, config):
+        """Old, forked, re-pinned-identity and moved-store refusals.
+
+        Returns the state to record once the store provably exists.
+        """
+        path = config.paths["supervisor_state"]
+        state = {"generation": config.generation,
+                 "digest": config.digest,
+                 "identity_fingerprint": config.identity_fingerprint,
+                 "burn_store": str(config.paths["burn_store"]),
+                 "burn_anchor": str(config.paths["burn_anchor"]),
+                 "started": True}
+        if not path.exists():
+            return state
+        old = _strict_json(path, "supervisor state")
+        body = {k: v for k, v in old.items() if k != "sha256"}
+        if set(old) != set(state) | {"sha256"} or old["sha256"] != \
+                hashlib.sha256(_canonical(body)).hexdigest():
+            raise NodeConfigError(
+                "supervisor state does not checksum; a node whose "
+                "high-water mark cannot be proved does not start")
+        if config.generation < old["generation"]:
+            raise NodeConfigError(
+                f"configuration generation {config.generation} is "
+                f"below the high-water {old['generation']}; an old "
+                "configuration does not come back, even re-pinned")
+        if config.generation == old["generation"] \
+                and config.digest != old["digest"]:
+            raise NodeConfigError(
+                "same generation, different configuration: a fork, "
+                "not a state to silently pick between")
+        if config.identity_fingerprint != old["identity_fingerprint"]:
+            raise NodeConfigError(
+                "the identity part changed across generations; a "
+                "generation may move endpoints, never re-pin who "
+                "anybody is -- rotation is certificates, not a file")
+        for name in ("burn_store", "burn_anchor"):
+            if str(config.paths[name]) != old[name]:
+                raise NodeConfigError(
+                    f"{name} moved across generations; a fresh store "
+                    "is a signer that forgot every burn")
+            if old["started"] and not config.paths[name].exists():
+                raise NodeConfigError(
+                    f"{name} is missing after this node already "
+                    "started; a lost store must not silently un-burn "
+                    "a signer")
+        return state
+
+    def start(self, job_path, result_path, *, log_path=None):
+        """Validate, record the high-water mark, then spawn.  Or raise."""
+        if self.running:
+            raise NodeConfigError(
+                "a node is already running; a second live copy of "
+                "one oracle is refused, not raced")
+        config = load_config(self._config_path, self._pin)
+        state = self._check_high_water(config)
+        # The store (and its anchor) exists before "started" is
+        # recorded, so the missing-store refusal can never be
+        # manufactured by a spawn that failed first.
+        burns.EvidenceBurnStore(config.paths["burn_store"],
+                                config.oracle_id,
+                                anchor_path=config.paths["burn_anchor"])
+        state["sha256"] = hashlib.sha256(_canonical(state)).hexdigest()
+        _atomic_json(config.paths["supervisor_state"], state)
+        Path(result_path).unlink(missing_ok=True)
+        if hasattr(self._log, "close"):
+            self._log.close()
+        self._log = open(log_path, "ab") if log_path else subprocess.DEVNULL
+        self._process = subprocess.Popen(
+            [self._python, str(Path(__file__).resolve()),
+             "--config", str(self._config_path), "--pin", self._pin,
+             "--job", str(job_path), "--result", str(result_path)],
+            stdout=self._log, stderr=self._log)
+        return self._process.pid
+
+    def wait(self, timeout=None):
+        if self._process is None:
+            raise NodeConfigError("no node was started")
+        code = self._process.wait(timeout=timeout)
+        if hasattr(self._log, "close"):
+            self._log.close()
+            self._log = None
+        return code
+
+    def stop(self, timeout=10.0):
+        if self.running:
+            self._process.terminate()
+            try:
+                self._process.wait(timeout=timeout)
+            except subprocess.TimeoutExpired:
+                self._process.kill()
+                self._process.wait()
+        return None if self._process is None else self._process.returncode
+
+    def kill(self):
+        """SIGKILL: the crash case, no cleanup handler runs."""
+        if self.running:
+            self._process.kill()
+        return self._process.wait() if self._process else None
+
+    def restart(self, job_path, result_path, *, log_path=None):
+        self.stop()
+        return self.start(job_path, result_path, log_path=log_path)
+
+
+# --- the node process -----------------------------------------------------------
+
+
+def _load_job(path, config):
+    record = _exact(_strict_json(path, "session job"),
+                    {"format", "version", "tier", "vault_id",
+                     "attestation_type", "twap_start", "twap_end",
+                     "closes_cents", "sources", "breaker_active",
+                     "now"}, "session job")
+    if record["format"] != JOB_FORMAT or record["version"] != 1 \
+            or record["tier"] not in config.tiers \
+            or not isinstance(record["breaker_active"], bool) \
+            or not _is_int(record["now"]) \
+            or not isinstance(record["closes_cents"], dict) \
+            or not isinstance(record["sources"], list) \
+            or not all(isinstance(s, str) for s in record["sources"]):
+        raise NodeConfigError("session job is malformed")
+    closes = {}
+    for key, value in record["closes_cents"].items():
+        if not key.isdigit() or not _is_int(value):
+            raise NodeConfigError("closes must map timestamps to cents")
+        closes[int(key)] = value
+    # Session pins come from the configuration, never the job.
+    session = rt.Round0Session(
+        tier=record["tier"], tier_pubkeys=config.tier_pubkeys,
+        vault_id=record["vault_id"],
+        attestation_type=record["attestation_type"],
+        twap_start=record["twap_start"], twap_end=record["twap_end"],
+        identity_pubkeys=config.identity_pubkeys)
+    return session, closes, record
+
+
+def run_node(config_path, pinned_digest, job_path):
+    """One session, in this process; the verified attestation."""
+    config = load_config(config_path, pinned_digest)
+    store = config.paths["burn_store"]
+    lock_path = store.with_name(store.name + ".node.lock")
+    if lock_path.is_symlink():
+        raise NodeConfigError("symlink at the node lock path")
+    fd = os.open(lock_path, os.O_RDWR | os.O_CREAT, 0o600)
+    try:
+        fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except OSError as exc:
+        os.close(fd)
+        raise NodeConfigError(
+            "another live copy of this node holds the lock; this "
+            "copy exits before any socket") from exc
+    try:
+        session, closes, job = _load_job(job_path, config)
+        oracle = rt.Round0Oracle(
+            session, config.identity, config.roster,
+            burns.EvidenceBurnStore(
+                store, config.oracle_id,
+                anchor_path=config.paths["burn_anchor"],
+                create_if_absent=False),
+            succession=config.succession)
+        public = config.tiers[session.tier]
+        return rs.ReplacingRound0Oracle(
+            oracle, config.identity, config.roster, config.policy).run(
+                config.endpoints, closes_cents=closes,
+                sources=job["sources"],
+                breaker_active=job["breaker_active"], now=job["now"],
+                public=public,
+                signer=frost.Signer(public,
+                                    config.shares[session.tier]))
+    finally:
+        os.close(fd)        # the kernel drops the lock; no stale state
+
+
+def main(argv):
+    args = dict(zip(argv[::2], argv[1::2]))
+    if set(args) != {"--config", "--pin", "--job", "--result"}:
+        print("usage: round0_node.py --config P --pin HEX "
+              "--job P --result P", file=sys.stderr)
+        return 64
+    try:
+        attestation = run_node(args["--config"], args["--pin"],
+                               args["--job"])
+    except Exception as exc:            # noqa: BLE001 - the result file
+        _atomic_json(args["--result"],
+                     {"ok": False,
+                      "error": f"{type(exc).__name__}: {exc}"})
+        return 2
+    _atomic_json(args["--result"], {"ok": True,
+                                    "attestation": attestation})
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1:]))
