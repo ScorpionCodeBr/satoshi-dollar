@@ -410,7 +410,20 @@ bridge-area work. Limits, exact: no oracle keys exist here (pinned
 id and epoch only), both prices are dated attestations (the bitcoin
 price bounded by the lock, the bond-asset price by freshness), the
 tribunal chain is labelled emulation, not a contract state proof,
-no L2 or finality rule chosen, seizure on a theft proof unmodelled,
+no L2 or finality rule chosen,
+seizure on a theft proof modelled 2026-12-18 to the depth the
+emulation's evidence allows (judge-signed vault registration pinning
+the authorized set and the L1 tip, a buried unauthorized spend
+descending from that tip, threshold pinned-key signatures over the
+exact transaction, signers seized whole in bond units with bounty,
+capped compensation pool and mutual reserve conserved to the unit,
+slashed keys frozen forever, seizure and terminal halt one atomic
+step, the patient second theft paid from the reserve with its
+shortfall stated; `tests/test_bond_seizure.py`) -- but no script, so
+no collective slashing, no SPV relay or challenge window, no custody
+of tribunal units, no claims without pinned beneficiaries, and
+seizure prices attested (they move only the pool-versus-reserve
+split, never a seized unit),
 a cloned genesis is that ledger, custody and funding-side rolls
 remain.
 Tests: `tests/test_birth_proof.py`, `tests/test_birth_coverage_oracle.py`,

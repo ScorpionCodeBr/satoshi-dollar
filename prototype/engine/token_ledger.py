@@ -1933,9 +1933,10 @@ class TokenLedger:
         verdict on another vault still records.  Mint and roll are
         refused forever, exits stay open, and there is no resume
         method (SECURITY_PROFILE.md).  The verdict is an attestation
-        -- this engine verifies no tribunal chain -- and the
-        asymmetry that makes that acceptable, plus its limit, are
-        in issuance_state.py: the switch can only stop births."""
+        -- this door verifies no proof; the verified door is
+        ``seize_bonds_on_theft_proof`` -- and the asymmetry that
+        makes that acceptable, plus its limit, are in
+        issuance_state.py: the switch can only stop births."""
         def op():
             _check_id(verdict_id, "verdict_id")
             _check_id(theft_txid, "theft_txid")
@@ -2197,6 +2198,129 @@ class TokenLedger:
                       attested_now=attested_now,
                       attestation_id=attestation_id)
             return {"vault_id": vault_id, "released": record}
+        return self._atomic(op)
+
+    def _theft_gate(self):
+        if not self._verified_coverage():
+            raise TokenLedgerError(
+                "theft registration and seizure need the verified "
+                "coverage regime declared at genesis; attested bond "
+                "numbers are not money a proof can seize")
+        return self._coverage
+
+    def theft_registration_terms(self, vault_id, authorized_txids,
+                                 l1_blocks):
+        """The terms every shard judge must sign for this vault.
+
+        The outpoint is this ledger's own vault lock, never an
+        argument: judges consent to liability for the UTXO that
+        actually funded the birth, or the registration is decoration.
+        Read-only; signing is the judges', booking is
+        ``register_theft_tribunal_vault``."""
+        vault = self._vault(vault_id)
+        try:
+            return self._theft_gate().theft_registration_terms(
+                vault_id, vault["lock_proof_id"], authorized_txids,
+                l1_blocks)
+        except CoverageRefused as exc:
+            raise TokenLedgerError(str(exc)) from exc
+
+    def register_theft_tribunal_vault(self, terms, signatures,
+                                      l1_blocks):
+        """Book judge-signed theft liability for one live vault.
+
+        Terms re-derived from the charge and the presented emulated
+        L1 chain, every shard judge's consent checked against their
+        pinned key, the outpoint required to be this vault's lock,
+        and the evidence travels in the event log so ``audit()``
+        replay re-verifies it.  Labelled emulation throughout
+        (verified_bonds.py): no script, no SPV relay, no contract."""
+        def op():
+            gate = self._theft_gate()
+            if not isinstance(terms, dict):
+                raise TokenLedgerError("registration terms must be a dict")
+            vault = self._vault(terms.get("vault_id"))
+            if vault["state"] not in (VAULT_ACTIVE, VAULT_DEFAULTED):
+                raise TokenLedgerError(
+                    f"vault {terms['vault_id']!r} is {vault['state']}: "
+                    "theft liability registers for a live vault, not "
+                    "around one already finished")
+            if terms.get("outpoint") != vault["lock_proof_id"]:
+                raise TokenLedgerError(
+                    "registration outpoint is not this vault's lock; "
+                    "liability for somebody else's UTXO covers nothing")
+            try:
+                booked = gate.register_theft_vault(
+                    terms, signatures, l1_blocks)
+            except CoverageRefused as exc:
+                raise TokenLedgerError(str(exc)) from exc
+            self._log("register_theft_tribunal_vault",
+                      terms=copy.deepcopy(terms),
+                      signatures=copy.deepcopy(signatures),
+                      l1_blocks=copy.deepcopy(l1_blocks))
+            return booked
+        return self._atomic(op)
+
+    def seize_bonds_on_theft_proof(self, vault_id, theft_txid,
+                                   signatures, l1_blocks,
+                                   tribunal_blocks, presenter,
+                                   attested_now, btc_price_cents,
+                                   bond_price_cents, prices_attested_at,
+                                   event_seq):
+        """A verified theft proof seizes the signers and halts issuance.
+
+        One atomic step: the proof re-derived whole (signed
+        registration, confirmed unauthorized spend descending from
+        the signed tip, threshold pinned-key signatures over the
+        exact transaction, bonds re-derived from fresh tribunal
+        evidence), the sentence booked in bond units with every unit
+        accounted, and the terminal adjudicated-theft halt recorded
+        in the issuance machine -- a seizure that left minting open,
+        or a halt whose seizure rolled back, cannot be observed.
+        The same proof again is a no-op that consumes no event
+        sequence; a second vault's theft pays from the reserve.
+        Holders' balances and exits are untouched: compensation is
+        a recorded bond-unit pool, not SATD minted from a verdict,
+        and claims wait for pinned beneficiaries (verified_bonds.py,
+        exact limits)."""
+        def op():
+            gate = self._theft_gate()
+            _check_account(presenter, "presenter")
+            self._vault(vault_id)
+            try:
+                record = gate.seize_on_theft_proof(
+                    vault_id, theft_txid, signatures, l1_blocks,
+                    tribunal_blocks, presenter, attested_now,
+                    btc_price_cents, bond_price_cents, prices_attested_at)
+            except CoverageRefused as exc:
+                raise TokenLedgerError(str(exc)) from exc
+            if record["idempotent_replay"]:
+                return record
+            judged = [i for i in self._issuance.theft_incidents
+                      if i["vault_id"] == vault_id]
+            if judged and judged[0]["theft_txid"] != theft_txid:
+                raise TokenLedgerError(
+                    f"vault {vault_id!r} was already judged for "
+                    f"{judged[0]['theft_txid']!r}; one incident per "
+                    "vault, whichever door judged it first")
+            if not judged:
+                try:
+                    self._issuance.record_adjudicated_theft(
+                        vault_id, f"theft-proof-{theft_txid}",
+                        theft_txid, event_seq)
+                except IssuanceRefused as exc:
+                    raise TokenLedgerError(str(exc)) from exc
+            self._log("seize_bonds_on_theft_proof", vault_id=vault_id,
+                      theft_txid=theft_txid,
+                      signatures=copy.deepcopy(signatures),
+                      l1_blocks=copy.deepcopy(l1_blocks),
+                      tribunal_blocks=copy.deepcopy(tribunal_blocks),
+                      presenter=presenter, attested_now=attested_now,
+                      btc_price_cents=btc_price_cents,
+                      bond_price_cents=bond_price_cents,
+                      prices_attested_at=prices_attested_at,
+                      event_seq=event_seq)
+            return record
         return self._atomic(op)
 
     # -- the birth-proof regime (the opaque door) -----------------------------

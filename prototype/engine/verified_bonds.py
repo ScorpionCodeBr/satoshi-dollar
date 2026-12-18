@@ -32,7 +32,8 @@ contract states enforced as chain rules:
   money stops being the judge's, which is the point); a spend back to
   anyone else before maturity invalidates the chain.  Who may
   *trigger* a seizure, and on what proof, is the contract's theft
-  proof -- not modelled here, and named below; an early trigger in
+  proof -- modelled in the gate below, not in this chain rule; an
+  early trigger in
   this emulation can only destroy a bond, never free one, so the
   gate's side of the line stays conservative.
 * **One lock, one promise.**  Terms bind contract, shard and judge
@@ -79,11 +80,83 @@ chain, genesis pins no bond number, and this verifier re-derives the
 shard locks at every birth (``prototype/bridge/engine_wiring.py``).
 What remains open: the real contract's state proof
 (storage proof under a finality rule the author has not chosen, no
-L2 decided here) replacing this emulation; seizure only on a theft
-proof; price drift between births; custody, seeding and every
+L2 decided here) replacing this emulation; price drift between
+births; custody, seeding and every
 external actor, honest limits and never denominators.  Roster
 successors are the author's decision: judge keys are pinned inputs
 here, whoever they turn out to be.
+
+Update 2026-12-18 (seizure on a theft proof): the residue named
+above is modelled to exactly the depth this emulation's evidence
+allows, and no deeper.  Measured before it: no seizure door existed
+at all, the same judges covered a second 1,000,000-cent mint whole
+(33,342,936 sats committed per judge), and the attested theft halt
+left every bond and charge untouched, with no reserve anywhere.
+
+The contract's theft is two facts (``TheftTribunal.sol``): a
+confirmed transaction spends the registered outpoint, and its txid
+is outside the set committed before funding; who signed comes from
+the witness.  Here a vault is registered only on terms every shard
+judge signed with their pinned key -- contract, shard, vault, the
+ledger's own outpoint, the authorized txids, the emulated L1 tip the
+unspent, buried UTXO was read at, liability and coverage re-derived
+from the charge -- so nobody registers a trap around an honest
+settlement after the fact.  A theft proof is then re-derived, never
+attested: the whole emulated L1 chain re-validates, descends from
+the registered tip, and contains, buried, a transaction spending
+that outpoint whose txid is outside the signed set; at least the
+threshold of shard judges signed that exact transaction body with
+their pinned keys (the witness analogue: signatures sit outside the
+txid, as in Bitcoin), and one forged or foreign signature refuses
+the proof whole.  The sentence is the contract's, in bond units
+because that is what the bond is -- satoshis only as a floored
+conversion at dated, labelled price attestations: signers' bonds
+seized whole as re-derived from a fresh tribunal chain, a presenter
+bounty floored, compensation capped at the vault's coverage, the
+rest kept in a mutual reserve, every unit accounted
+(seized + reserve before = bounty + compensation + reserve after),
+a shortfall stated rather than rounded away.  Slashed keys never
+judge again and their shard freezes, whatever locks the tribunal
+chain still shows; the judged vault's charge ends, other live
+charges stay recorded against bonds now at zero -- those vaults
+stand on the reserve, not on bonds, and the state says so in
+numbers.  The same proof again is a no-op; a second vault's theft
+pays from the reserve, because the patient coalition is a named
+case.  In the ledger the seizure and the terminal issuance halt are
+one atomic step.
+
+What this is not, exact: the emulated L1 has no script, so an
+unattributed spend can be encoded by anyone and collective slashing
+would punish the honest on a stranger's transaction -- only
+attributed seizure (threshold signatures) is modelled, and the
+contract's collective fallback waits for script enforcement.  No
+SPV relay, heaviest-chain rule or challenge window: descent from the
+registered tip plus burial in the presented chain, at emulation
+difficulty, is the whole finality here, and the contract's
+recommended 144 confirmations and 18-day window are not these
+numbers.  The engine cannot move a tribunal-chain UTXO, so a seized
+lock may still stand unspent there; the gate counts it at zero
+forever, which is the conservative side, but custody of the units
+is the contract's, not this ledger's.  Compensation pools are
+recorded per vault, not claimed: beneficiaries and shares are not
+pinned in this engine, and inventing them at seizure time would be
+theft with better paperwork.  A plain early spend into the reserve
+remains possible on the emulated chain (no input signatures there);
+it destroys a bond, adjudicates nothing, and marks nobody slashed.
+A lock not yet buried at seizure counts for nothing, exactly as at
+a birth.  A proof that lands after the liability end, charge already
+released, is still heard against whatever stands, exactly as the
+contract hears it; the record says the charge was gone.  The two
+seizure prices are caller attestations, dated and freshness-checked
+but pinned to no oracle: a dishonest attestation cannot create a
+unit, change what was seized or move the bounty share, but it does
+move the pool-versus-reserve split and the stated shortfall, because
+coverage is signed in satoshis and paid in bond units -- that split
+is only as honest as the attestation, and is never called verified.
+An idempotent replay is keyed by vault and theft transaction and
+moves nothing; its evidence is not re-verified, because nothing
+turns on it.  The bridge caller does not register vaults or present proofs yet;
+that wiring is bridge-area work.
 
 No real money, no mainnet, no token, nothing deployed.  Test keys.
 """
@@ -122,6 +195,14 @@ BOND_DOMAIN = "satd-tribunal-bond-emulation-v1"
 MIN_CONFIRMATIONS = 6
 MAX_TIP_AGE_SECONDS = 3_600
 UNITS_PER_BOND = 100_000_000    # bond units are 1e-8 of the bond asset
+# Declared emulation parameters, not the contract's security numbers
+# (144 confirmations, an 18-day challenge window, a bounty sized
+# against stress-regime proof gas -- TheftTribunal.sol): burial at
+# the gate's depth and the contract's EXAMPLE 100 bps bounty.
+THEFT_MIN_CONFIRMATIONS = MIN_CONFIRMATIONS
+BOUNTY_BPS = 100
+THEFT_REGISTRATION_DOMAIN = "satd-theft-vault-registration-emulation-v1"
+THEFT_WITNESS_DOMAIN = b"satd-emulated-l1-witness-v1\x00"
 
 _TERM_KEYS = {"contract_id", "shard_id", "judge", "judge_key",
               "liability_until"}
@@ -320,6 +401,88 @@ def units_to_sats(units, bond_price_cents, btc_price_cents):
             // _int(btc_price_cents, "bitcoin price", 1))
 
 
+# -- theft proof: signed registration, confirmed unauthorized spend ------
+#
+# Module level, because judges and presenters sign before any gate is
+# asked anything.  The gate re-derives every term and signature; a
+# helper here is a pen, never a verdict.
+
+
+def _hex32(value, what):
+    if not isinstance(value, str) or len(value) != 64 \
+            or any(c not in "0123456789abcdef" for c in value):
+        raise CoverageRefused(f"{what} must be 64 lowercase hex, not {value!r}")
+    return value
+
+
+def _parse_outpoint(outpoint):
+    if not isinstance(outpoint, str) or outpoint.count(":") != 1:
+        raise CoverageRefused(
+            f"outpoint must be 'txid:vout', not {outpoint!r}")
+    txid, _, vout = outpoint.partition(":")
+    _hex32(txid, "outpoint txid")
+    if not vout.isdigit() or str(int(vout)) != vout:
+        raise CoverageRefused(f"outpoint vout must be an integer, not {vout!r}")
+    return txid, int(vout)
+
+
+def _registration_digest(terms):
+    return hashlib.sha256(canonical(
+        {"domain": THEFT_REGISTRATION_DOMAIN, "terms": terms})).digest()
+
+
+def sign_theft_registration(secret, terms):
+    """One judge's consent to be liable for one registered vault."""
+    return signed_intents._ecdsa_sign(
+        secret, _registration_digest(terms)).hex()
+
+
+def _witness_digest(raw_tx):
+    return hashlib.sha256(THEFT_WITNESS_DOMAIN + raw_tx).digest()
+
+
+def sign_theft_spend(secret, raw_tx_hex):
+    """The witness analogue: a judge key signing one L1 transaction
+    body.  The signature sits outside the txid, as a Bitcoin witness
+    does; whether the transaction is a theft is the gate's question,
+    answered against the signed registration, never the signer's."""
+    return signed_intents._ecdsa_sign(
+        secret, _witness_digest(bytes.fromhex(raw_tx_hex))).hex()
+
+
+def _verify_signature(key, digest, signature, what):
+    if not isinstance(signature, str):
+        raise CoverageRefused(f"{what} signature is not hex")
+    try:
+        raw = bytes.fromhex(signature)
+    except ValueError:
+        raise CoverageRefused(f"{what} signature is not hex") from None
+    if not signed_intents._ecdsa_verify(
+            signed_intents._parse_account(key), digest, raw):
+        raise CoverageRefused(
+            f"{what} is not signed by the pinned judge key it names; "
+            "one forged signature refuses the proof whole")
+
+
+def _validated_l1(blocks):
+    try:
+        _chains.L1Chain().validate(blocks)
+    except ChainError as exc:
+        raise CoverageRefused(f"emulated L1 chain refused: {exc}") from None
+    return blocks
+
+
+def _l1_transaction(blocks, txid):
+    """(height, raw bytes, decoded tx) for one txid, or None."""
+    for block in blocks:
+        for raw_hex in block["items"]:
+            raw = bytes.fromhex(raw_hex)
+            if _chains.item_id(raw) == txid:
+                return (block["header"]["height"], raw,
+                        _chains.decode_tx(raw))
+    return None
+
+
 class VerifiedStakeCoverage(StakeCoverage):
     """The coverage gate with no attested-bond door left open.
 
@@ -337,6 +500,12 @@ class VerifiedStakeCoverage(StakeCoverage):
                                       "min_confirmations", 1)
         self.judge_keys = {}    # shard_id -> {judge: pk: key}
         self.tip = None         # (height, hash) last accepted
+        self.theft_registrations = {}   # vault_id -> signed terms
+        self.seizures = {}              # vault_id -> sentence record
+        self.slashed_keys = {}          # pk: key -> who, where, for what
+        self.reserve_units = 0          # mutual, kept, never burned
+        self.bounty_owed_units = {}     # presenter -> bond units
+        self.compensation_pools_units = {}  # vault_id -> bond units
 
     # -- the doors that stay shut -----------------------------------------
 
@@ -409,6 +578,11 @@ class VerifiedStakeCoverage(StakeCoverage):
                 signed_intents._parse_account(key)
             except Exception as exc:
                 raise CoverageRefused(f"judge {judge!r} key: {exc}") from None
+        slashed = sorted(set(judge_keys.values()) & set(self.slashed_keys))
+        if slashed:
+            raise CoverageRefused(
+                "a slashed judge key never judges again, under any "
+                f"name or shard: {slashed}")
         if len(set(judge_keys.values())) != len(judge_keys):
             raise CoverageRefused(
                 "two judges, one key: the threshold would count one "
@@ -438,6 +612,14 @@ class VerifiedStakeCoverage(StakeCoverage):
             raise CoverageRefused("coverage must be a dict")
         shard_id = coverage.get("shard_id")
         shard = self._shard(shard_id)
+        frozen = sorted(j for j, k in self.judge_keys[shard_id].items()
+                        if k in self.slashed_keys)
+        if frozen:
+            raise CoverageRefused(
+                f"shard {shard_id!r} is frozen: judges {frozen} were "
+                "seized on a theft proof and never judge again, "
+                "whatever locks the tribunal chain still shows; "
+                "reconstitution is new keys and new stake")
         now = _int(coverage.get("attested_now"), "attested_now")
         if now < self.clock:
             raise CoverageRefused("attested_now regresses below the "
@@ -527,6 +709,258 @@ class VerifiedStakeCoverage(StakeCoverage):
         self.charges[vault_id] = copy.deepcopy(record)
         return record
 
+    # -- theft registration and seizure --------------------------------------
+
+    def _depth(self):
+        return max(self.min_confirmations, THEFT_MIN_CONFIRMATIONS)
+
+    def theft_registration_terms(self, vault_id, outpoint,
+                                 authorized_txids, l1_blocks):
+        """The exact terms every shard judge must sign, no state moved.
+
+        Shard, liability, coverage and threshold are re-derived from
+        the vault's charge, never supplied; the outpoint must stand
+        unspent and buried in the presented emulated L1 chain, whose
+        tip the terms pin, so a later proof descends from the chain
+        the judges actually saw.  The ledger additionally requires
+        the outpoint to be its own vault's."""
+        charge = self.charges.get(vault_id)
+        if charge is None:
+            raise CoverageRefused(
+                f"nothing committed for {vault_id!r}: a vault no bond "
+                "answers for registers no theft liability")
+        if vault_id in self.theft_registrations:
+            raise CoverageRefused(
+                f"vault {vault_id!r} is already registered; terms "
+                "signed once are not renegotiated around a theft")
+        if not isinstance(authorized_txids, list) or not authorized_txids:
+            raise CoverageRefused(
+                "authorized_txids must name the committed legitimate "
+                "spends (the presigned set and the refunds); an empty "
+                "set makes an honest settlement look like a theft")
+        for txid in authorized_txids:
+            _hex32(txid, "authorized txid")
+        if authorized_txids != sorted(set(authorized_txids)):
+            raise CoverageRefused(
+                "authorized_txids must be sorted and unique: one set, "
+                "one encoding, or two signatures mean two sets")
+        txid, vout = _parse_outpoint(outpoint)
+        blocks = _validated_l1(l1_blocks)
+        found = _l1_transaction(blocks, txid)
+        tip = blocks[-1]["header"]
+        if found is None or vout >= len(found[2]["outputs"]) \
+                or (txid, vout) not in _chains.L1Chain.utxo_set(blocks):
+            raise CoverageRefused(
+                f"outpoint {outpoint!r} does not stand unspent in the "
+                "presented L1 chain; liability for a UTXO nobody can "
+                "see is theatre")
+        if tip["height"] - found[0] + 1 < self._depth():
+            raise CoverageRefused(
+                f"vault UTXO is buried {tip['height'] - found[0] + 1} "
+                f"deep, under the {self._depth()} required")
+        return {"contract_id": self.contract_id,
+                "shard_id": charge["shard_id"], "vault_id": vault_id,
+                "outpoint": outpoint,
+                "authorized_txids": list(authorized_txids),
+                "l1_tip_height": tip["height"],
+                "l1_tip_hash": _chains.L1Chain.header_hash(tip),
+                "liability_end": charge["liability_end"],
+                "coverage_sats": charge["coverage_sats"],
+                "threshold": charge["threshold"]}
+
+    def register_theft_vault(self, terms, signatures, l1_blocks):
+        """Book one registration: terms re-derived whole, then every
+        shard judge's consent checked against their pinned key.  A
+        missing judge is not a smaller liability; it is no
+        registration, exactly as the contract's consents gate it."""
+        if not isinstance(terms, dict):
+            raise CoverageRefused("registration terms must be a dict")
+        derived = self.theft_registration_terms(
+            terms.get("vault_id"), terms.get("outpoint"),
+            terms.get("authorized_txids"), l1_blocks)
+        if terms != derived:
+            raise CoverageRefused(
+                "registration terms are not the terms this gate "
+                "derives from the charge and the presented chain; "
+                "judges sign what stands, or nothing books")
+        keys = self.judge_keys[derived["shard_id"]]
+        if not isinstance(signatures, dict) \
+                or set(signatures) != set(keys):
+            raise CoverageRefused(
+                f"registration needs every shard judge's consent "
+                f"({sorted(keys)}), no more and no fewer")
+        for judge in sorted(keys):
+            _verify_signature(keys[judge], _registration_digest(derived),
+                              signatures[judge],
+                              f"registration consent of {judge!r}")
+        self.theft_registrations[derived["vault_id"]] = copy.deepcopy(derived)
+        return copy.deepcopy(derived)
+
+    def seize_on_theft_proof(self, vault_id, theft_txid, signatures,
+                             l1_blocks, tribunal_blocks, presenter,
+                             attested_now, btc_price_cents,
+                             bond_price_cents, prices_attested_at):
+        """Verify one theft proof whole and execute the sentence.
+
+        Returns the sentence record, with ``idempotent_replay`` true
+        and nothing moved when the same vault and theft transaction
+        are presented again.  See the module docstring for exactly
+        what is verified, what is attested (the two prices) and what
+        this emulation cannot model (script, collective slashing,
+        the challenge window, custody, claims)."""
+        _hex32(theft_txid, "theft_txid")
+        standing = self.seizures.get(vault_id)
+        if standing is not None:
+            if standing["theft_txid"] == theft_txid:
+                return {**copy.deepcopy(standing),
+                        "idempotent_replay": True}
+            raise CoverageRefused(
+                f"vault {vault_id!r} was already judged for "
+                f"{standing['theft_txid']}; one incident per vault, a "
+                "UTXO spends once")
+        terms = self.theft_registrations.get(vault_id)
+        if terms is None:
+            raise CoverageRefused(
+                f"vault {vault_id!r} has no judge-signed theft "
+                "registration: without committed terms there is no "
+                "unauthorized set to prove a spend outside of, and an "
+                "attested halt is the only door that remains")
+        # No charge is not no case: the contract hears a proof that
+        # lands after the liability end against whatever stands
+        # (the reserve, bonds not yet withdrawn), and the signed
+        # terms -- coverage, threshold, authorized set -- are the
+        # whole case file.  What ended at the liability end is the
+        # promise the bond is still here, not the hearing.
+        charge = self.charges.get(vault_id)
+        # The Bitcoin-shaped facts, re-derived from the whole chain.
+        blocks = _validated_l1(l1_blocks)
+        height, wanted = terms["l1_tip_height"], terms["l1_tip_hash"]
+        if len(blocks) <= height or _chains.L1Chain.header_hash(
+                blocks[height]["header"]) != wanted:
+            raise CoverageRefused(
+                "L1 chain does not descend from the tip the judges "
+                f"signed at height {height}: a fork is not a theft")
+        found = _l1_transaction(blocks, theft_txid)
+        if found is None:
+            raise CoverageRefused(
+                "the theft transaction is not in the presented L1 "
+                "chain; a signed spend nobody confirmed is not the "
+                "contract's theft")
+        theft_height, raw, tx = found
+        tip = blocks[-1]["header"]
+        confirmations = tip["height"] - theft_height + 1
+        if confirmations < self._depth():
+            raise CoverageRefused(
+                f"theft is buried {confirmations} deep, under the "
+                f"{self._depth()} required; depth alone is not the "
+                "contract's challenge window, and less than this is "
+                "not even depth")
+        if list(_parse_outpoint(terms["outpoint"])) not in tx["inputs"]:
+            raise CoverageRefused(
+                "the transaction does not spend the registered "
+                "outpoint; somebody else's UTXO judges nobody here")
+        if theft_txid in terms["authorized_txids"]:
+            raise CoverageRefused(
+                "the transaction is in the authorized set the judges "
+                "signed: a legitimate settlement is not a theft, "
+                "whoever presents it as one")
+        # Attribution: threshold pinned keys over the exact body.
+        keys = self.judge_keys[terms["shard_id"]]
+        if not isinstance(signatures, dict) or not signatures \
+                or not set(signatures) <= set(keys):
+            raise CoverageRefused(
+                "theft signatures must name shard judges only; a "
+                "foreign key in the witness refuses the proof whole")
+        for judge in sorted(signatures):
+            _verify_signature(keys[judge], _witness_digest(raw),
+                              signatures[judge],
+                              f"theft witness of {judge!r}")
+        signers = sorted(signatures)
+        if len(signers) < terms["threshold"]:
+            raise CoverageRefused(
+                f"{len(signers)} judge signatures, under the "
+                f"threshold {terms['threshold']}: the emulated L1 has "
+                "no script, so an unattributed spend can be encoded "
+                "by anyone and collective slashing on it would punish "
+                "the honest; only attributed seizure is modelled")
+        # The money, as it stands now on a fresh tribunal chain.
+        now = _int(attested_now, "attested_now")
+        if now < self.clock:
+            raise CoverageRefused("attested_now regresses below the "
+                                  "latest coverage attestation")
+        if not isinstance(presenter, str) or not presenter:
+            raise CoverageRefused("presenter must name who the bounty "
+                                  "is owed to")
+        self._fresh_price(prices_attested_at, now, "bitcoin")
+        state = self._derive(terms["shard_id"], keys, tribunal_blocks,
+                             now, 0, btc_price_cents, bond_price_cents,
+                             prices_attested_at)
+        shard = self._shard(terms["shard_id"])
+        seized_by, seized_sats = {}, 0
+        for judge in signers:
+            already = keys[judge] in self.slashed_keys
+            seized_by[judge] = 0 if already else state["units"][judge]
+            seized_sats += 0 if already else state["bonds_sats"][judge]
+            self.slashed_keys.setdefault(keys[judge], {
+                "shard_id": terms["shard_id"], "judge": judge,
+                "vault_id": vault_id, "theft_txid": theft_txid})
+        shard["bonds"] = {j: (0 if keys[j] in self.slashed_keys else sats)
+                          for j, sats in
+                          sorted(state["bonds_sats"].items())}
+        self.tip = (state["tip_height"], state["tip_hash"])
+        # The judged vault's charge ends with the sentence; other live
+        # charges stay, against bonds now at zero where seized.
+        released = self.charges.pop(vault_id, None)
+        seized = sum(seized_by.values())
+        bounty = seized * BOUNTY_BPS // 10_000
+        # Coverage in units, ceiling: the cap never understates what
+        # victims were promised because a division rounded.
+        coverage_units = -(-terms["coverage_sats"] * btc_price_cents
+                           // bond_price_cents)
+        reserve_before = self.reserve_units
+        available = seized - bounty + reserve_before
+        compensation = min(available, coverage_units)
+        self.reserve_units = available - compensation
+        self.bounty_owed_units[presenter] = \
+            self.bounty_owed_units.get(presenter, 0) + bounty
+        self.compensation_pools_units[vault_id] = compensation
+        record = {
+            "vault_id": vault_id, "shard_id": terms["shard_id"],
+            "theft_txid": theft_txid, "signers": signers,
+            "presenter": presenter, "attested_now": now,
+            "seized_units_by_judge": seized_by,
+            "seized_units": seized, "seized_sats": seized_sats,
+            "bounty_units": bounty, "bounty_bps": BOUNTY_BPS,
+            "coverage_sats": terms["coverage_sats"],
+            "coverage_units": coverage_units,
+            "compensation_units": compensation,
+            "shortfall_units": coverage_units - compensation,
+            "reserve_units_before": reserve_before,
+            "reserve_units_after": self.reserve_units,
+            "released_charge_sats":
+                released["charge_sats"] if released else 0,
+            "charge_standing": released is not None,
+            "live_committed_sats": {j: self.committed_sats(j)
+                                    for j in sorted(keys)},
+            "bonds_sats_after": dict(shard["bonds"]),
+            "btc_price_cents": btc_price_cents,
+            "bond_price_cents": bond_price_cents,
+            "prices_attested_at": prices_attested_at,
+            "l1_theft_height": theft_height,
+            "l1_confirmations": confirmations,
+            "tribunal_tip_height": state["tip_height"],
+            "tribunal_tip_hash": state["tip_hash"],
+            "idempotent_replay": False,
+            "emulation": "emulated L1 and tribunal chains; no script, "
+                         "SPV relay, challenge window or contract "
+                         "state proof, prices attested, compensation "
+                         "recorded and not claimed"}
+        assert seized + reserve_before == \
+            bounty + compensation + self.reserve_units
+        self.clock = now
+        self.seizures[vault_id] = copy.deepcopy(record)
+        return record
+
     # -- state ----------------------------------------------------------------
 
     def to_dict(self):
@@ -535,7 +969,16 @@ class VerifiedStakeCoverage(StakeCoverage):
             "contract_id": self.contract_id,
             "min_confirmations": self.min_confirmations,
             "judge_keys": copy.deepcopy(self.judge_keys),
-            "tip": list(self.tip) if self.tip else None}
+            "tip": list(self.tip) if self.tip else None,
+            "theft_registrations":
+                copy.deepcopy(self.theft_registrations),
+            "seizures": copy.deepcopy(self.seizures),
+            "slashed_keys": copy.deepcopy(self.slashed_keys),
+            "reserve_units": self.reserve_units,
+            "bounty_owed_units": dict(sorted(
+                self.bounty_owed_units.items())),
+            "compensation_pools_units": dict(sorted(
+                self.compensation_pools_units.items()))}
         return data
 
     @classmethod
@@ -552,6 +995,15 @@ class VerifiedStakeCoverage(StakeCoverage):
         gate.shards, gate.charges = base.shards, base.charges
         gate.judge_keys = meta["judge_keys"]
         gate.tip = tuple(meta["tip"]) if meta["tip"] else None
+        # States serialized before seizure existed restore with the
+        # empty record that was true then, never an invented one.
+        gate.theft_registrations = meta.get("theft_registrations", {})
+        gate.seizures = meta.get("seizures", {})
+        gate.slashed_keys = meta.get("slashed_keys", {})
+        gate.reserve_units = meta.get("reserve_units", 0)
+        gate.bounty_owed_units = meta.get("bounty_owed_units", {})
+        gate.compensation_pools_units = meta.get(
+            "compensation_pools_units", {})
         if set(gate.judge_keys) != set(gate.shards):
             raise CoverageRefused("shards and pinned judge keys disagree")
         return gate
