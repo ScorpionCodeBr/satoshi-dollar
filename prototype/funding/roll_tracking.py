@@ -83,8 +83,11 @@ and merkle commitments verified, block contents beyond the txid list
 not validated (the top-up prevouts are claimed amounts the frozen
 conservation is checked against, as the guard states of its own
 check; a real sighash and a validating node commit to them),
-evidence size unbounded -- a node that hands over a million blocks
-is answered in linear time, not refused by a cap nobody declared.
+evidence size capped by the shared policy (``confirmation_tracking``:
+blocks, raw transactions and raw bytes derived there, txids per
+block by consensus) -- a node that hands over a million blocks or a
+mempool dump is refused whole and fast, never truncated, because
+the transaction a truncation dropped could be the conflict.
 Labelled emulation only: regtest-shaped headers, no network code,
 no mainnet, no real funds, nothing deployed.
 """
@@ -389,6 +392,10 @@ class RollTracker:
         if not isinstance(chain, ct.ChainEvidence):
             raise ct.TrackingError("chain must be ChainEvidence")
         mempool = mempool or ct.MempoolEvidence()
+        chain_raw = ct.check_raw_evidence(self.policy, chain.raw_txs,
+                                          "chain")
+        pool_raw = ct.check_raw_evidence(self.policy, mempool.raw_txs,
+                                         "mempool")
         blocks = ct.verify_chain_evidence(self.checkpoint, self.policy,
                                           chain)
         tip_height = blocks[-1]["height"] if blocks else self.checkpoint.height
@@ -415,11 +422,11 @@ class RollTracker:
 
         in_chain = {t: b for b in blocks for t in b["txids"]}
         presented = {}
-        for raw in chain.raw_txs:
+        for raw in chain_raw:
             c = self._classify(raw)
             if c["txid"] in in_chain:
                 presented[c["txid"]] = c
-        pool = [c for c in (self._classify(r) for r in mempool.raw_txs)
+        pool = [c for c in (self._classify(r) for r in pool_raw)
                 if c["txid"] not in in_chain]
 
         roll_block = in_chain.get(self.txid_hex)

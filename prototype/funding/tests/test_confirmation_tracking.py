@@ -14,7 +14,7 @@ derived from verified headers, inside the funding window -- and
 every neighbour (0-conf, 5 of 6, pinned, double-spent, reorged out,
 late, spent, forged, replayed, another vault's) is not live.
 """
-import copy, hashlib, sys, unittest
+import copy, hashlib, sys, time, unittest
 from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
@@ -462,6 +462,93 @@ class Policy(Base):
         v = self.see(ct.ChainEvidence((), ()))
         self.assertEqual((v["state"], v["tip_height"]),
                          ("broadcast_unseen", 800_000))
+
+class EvidenceCaps(Base):
+    """Declared caps: refused whole and fast, never truncated.
+
+    Before these caps a 5,000-transaction mempool dump was parsed
+    and classified whole (measured 1.28 s on shared CPU, 20,000 in
+    5.58 s, one 8.2 MB transaction in 4.19 s) and a block listing
+    100,001 txids was merkle-checked (1.77 s) -- linear, unbounded,
+    and all of it evidence no honest case needs.  The security
+    half matters as much: a cap that truncated could drop exactly
+    the conflict that changes the verdict, so past a cap the whole
+    observation is refused and no state moves.
+    """
+    def junk(self, n):
+        return [raw_tx([(H("junk", i).hex(), 0)]) for i in range(n)]
+
+    def test_the_caps_are_the_derived_numbers(self):
+        self.assertEqual((ct.BLOCK_WEIGHT_LIMIT, ct.MAX_TXIDS_PER_BLOCK,
+                          ct.MAX_RAW_TX_BYTES),
+                         (4_000_000, 16_666, 4_000_000))
+        self.assertEqual(ct.MAX_TXIDS_PER_BLOCK, 4_000_000 // 240)
+        self.assertEqual((POLICY.max_blocks, POLICY.max_raw_txs,
+                          POLICY.max_raw_bytes), (4_032, 128, 1_000_000))
+        self.assertEqual(POLICY.max_blocks, 28 * 144)
+        for kw in ({"max_blocks": 0}, {"max_raw_txs": True},
+                   {"max_raw_bytes": -1}):
+            with self.assertRaises(ct.TrackingError):
+                ct.TrackingPolicy(expected_bits=ct.REGTEST_BITS, **kw)
+
+    def test_a_mempool_dump_is_refused_fast_and_moves_nothing(self):
+        dump = self.junk(5_000)
+        started = time.perf_counter()
+        with self.assertRaisesRegex(ct.TrackingError, "mempool dump"):
+            self.see(FakeChain().add(), pool=dump)
+        self.assertLess(time.perf_counter() - started, 1.0)
+        self.assertEqual((self.t.state, self.t.history, self.t.alarms),
+                         ("broadcast_unseen", [], []))
+
+    def test_at_the_cap_the_verdict_is_the_uncapped_one(self):
+        empty = self.see(FakeChain().add())
+        full = self.see(FakeChain().add(), pool=self.junk(128),
+                        tracker=ct.FundingTracker(self.plan, CHECKPOINT,
+                                                  POLICY))
+        self.assertEqual(full["state"], empty["state"])
+        # The relevant transaction at the cap still decides.
+        v = self.see(FakeChain().add(),
+                     pool=self.junk(127) + [self.conflict],
+                     tracker=ct.FundingTracker(self.plan, CHECKPOINT,
+                                               POLICY))
+        self.assertEqual(v["state"], "double_spend_in_mempool")
+        v = self.see(self.funded_chain(6), [self.plan.raw],
+                     tracker=ct.FundingTracker(self.plan, CHECKPOINT,
+                                               POLICY))
+        self.assertEqual((v["state"], v["confirmations"]), ("live", 6))
+
+    def test_a_conflict_past_the_cap_is_refused_never_dropped(self):
+        # Truncating to 128 would lose the conflict and report a
+        # clean mempool; refusing whole is the only safe answer.
+        with self.assertRaisesRegex(ct.TrackingError, "nothing here truncates"):
+            self.see(FakeChain().add(),
+                     pool=self.junk(128) + [self.conflict])
+        with self.assertRaisesRegex(ct.TrackingError, "past the policy cap"):
+            self.see(FakeChain().add(), self.junk(129))
+
+    def test_raw_bytes_and_the_unmineable_transaction(self):
+        with self.assertRaisesRegex(ct.TrackingError, "never truncated"):
+            self.see(FakeChain().add(), pool=[b"\x02" * 1_000_001])
+        with self.assertRaisesRegex(ct.TrackingError, "never be mined"):
+            ct.parse_tx_any(b"\x02" * (ct.MAX_RAW_TX_BYTES + 1))
+        with self.assertRaisesRegex(ct.TrackingError, "non-bytes"):
+            self.see(FakeChain().add(), pool=["not bytes"])
+
+    def test_blocks_and_txids_per_block(self):
+        small = ct.FundingTracker(self.plan, CHECKPOINT, ct.TrackingPolicy(
+            expected_bits=ct.REGTEST_BITS, max_blocks=3))
+        self.assertEqual(self.see(FakeChain().add(n=3),
+                                  tracker=small)["tip_height"], 800_003)
+        with self.assertRaisesRegex(ct.TrackingError, "re-baseline"):
+            self.see(FakeChain().add(n=4), tracker=small)
+        # Count judged before header or merkle: a bogus header with
+        # an impossible list is refused for the list, unworked.
+        impossible = ct.ChainEvidence((ct.BlockEvidence(
+            bytes(80), tuple(H("x", i).hex()
+                             for i in range(ct.MAX_TXIDS_PER_BLOCK + 1))),))
+        with self.assertRaisesRegex(ct.TrackingError, "no such block"):
+            self.see(impossible)
+
 
 if __name__ == "__main__":
     unittest.main()

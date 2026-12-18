@@ -200,7 +200,26 @@ signatures and the initial refund (11,111,111 / 11,109,871 / 5,115 /
   bundle and guard signatures are the guard's check, not re-checked
   here; the bridge caller still does not sign; no user rotation
   (the engine has no such door); key custody unchanged; evidence
-  size unbounded, linear in what the operator's node hands over.
+  size capped since 2026-12-18 (below).
+- Evidence caps, funding and roll trackers alike (2026-12-18).
+  Raw-transaction evidence is the transactions touching the vault's
+  outpoints -- a whole-mempool dump proves no more, completeness
+  being unprovable either way -- capped by policy at 128
+  transactions and 1,000,000 raw bytes per set (the widest honest
+  case, a roll, has 19 roles; a standard transaction weighs at most
+  400,000 units), 4,032 blocks from the pinned checkpoint (28 days:
+  funding window, seven-day vault, refund horizon, slack), and by
+  consensus 16,666 txids per block and 4,000,000 raw bytes per
+  transaction. Past any cap the observation is refused whole and
+  fast, state unmoved, never truncated -- the dropped transaction
+  could be the conflict. Measured before, shared CPU: 5,000 junk
+  mempool transactions 1.28 s, 20,000 in 5.58 s, one 8.2 MB
+  transaction 4.19 s, a 100,001-txid block merkle-checked in 1.77 s;
+  after, each is refused in milliseconds and the valid live path is
+  unchanged. Honest limit: chain verification stays linear in the
+  real txid lists inside the caps, because full lists are the
+  merkle proof; the caps bound it, they do not make a 28-day window
+  of full blocks cheap.
 - Entry-price attestation (`verify_p0` / v3) and UTXO existence
   before broadcast are not done. The builder's regtest rehearsal
   ran (above) with its seams: no witness in the builder, guard

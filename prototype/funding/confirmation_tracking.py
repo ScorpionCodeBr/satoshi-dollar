@@ -84,7 +84,14 @@ check block contents beyond the txid list, or prove a mempool or
 UTXO scan was complete -- a node that omits a conflict it knows
 about is lying by omission no evidence format can catch, which is
 why the source must be the operator's own full node, never a third
-party's API.  Header times are miner-claimed within consensus bounds
+party's API.  That same omission argument sizes the evidence: a
+whole-mempool dump proves no more than the transactions touching
+this vault's outpoints, because completeness was never provable
+either way, so raw-transaction evidence is relevant transactions
+only and every evidence dimension carries a declared cap
+(``TrackingPolicy``) -- above a cap the observation is refused
+whole and fast, never truncated, sampled, or accepted with less
+verification, and refused evidence moves no state.  Header times are miner-claimed within consensus bounds
 (median-time-past, +2 h); the funding window is judged by the funding
 block's header time with that slack understood.  Regtest and labelled
 emulation only; no mainnet, no real funds, no network code here.
@@ -104,9 +111,24 @@ __all__ = ["TrackingError", "TrackingPolicy", "Checkpoint",
            "BlockEvidence", "ChainEvidence", "MempoolEvidence",
            "FundingTracker", "strip_witness", "txid_of",
            "merkle_root", "target_of_bits", "REGTEST_BITS",
-           "verify_chain_evidence"]
+           "verify_chain_evidence", "check_raw_evidence",
+           "BLOCK_WEIGHT_LIMIT", "MAX_TXIDS_PER_BLOCK",
+           "MAX_RAW_TX_BYTES"]
 
 REGTEST_BITS = 0x207FFFFF
+
+# Consensus bounds, not policy.  A block weighs at most 4,000,000
+# weight units and the smallest stripped transaction is 60 bytes
+# (4 version + 1 count + 41 one input + 1 count + 9 one output + 4
+# locktime), 240 weight units, so no real block lists more than
+# 16,666 txids.  Weight is three times the stripped size plus the
+# total, so it is never below the raw byte count: a transaction
+# past 4,000,000 raw bytes can never be mined at all.  Evidence
+# past either bound is not a big chain, it is a forged one, and is
+# refused before any merkle or parse work is spent on it.
+BLOCK_WEIGHT_LIMIT = 4_000_000
+MAX_TXIDS_PER_BLOCK = BLOCK_WEIGHT_LIMIT // 240
+MAX_RAW_TX_BYTES = BLOCK_WEIGHT_LIMIT
 
 LIVE = "live"
 TERMINAL = ("aborted_double_spend",)
@@ -173,6 +195,11 @@ def parse_tx_any(raw):
     """
     if not isinstance(raw, (bytes, bytearray)) or not raw:
         raise TrackingError("raw transaction must be non-empty bytes")
+    if len(raw) > MAX_RAW_TX_BYTES:
+        raise TrackingError(
+            f"raw transaction is {len(raw)} bytes, past the "
+            f"{MAX_RAW_TX_BYTES}-byte block weight limit; it can "
+            "never be mined, so it is refused unparsed")
     r = _Reader(raw)
     version = r.uint(4)
     segwit = False
@@ -276,12 +303,36 @@ class TrackingPolicy:
     expected_bits: object
     required_confirmations: int = 6
     confirm_within_seconds: int = 6 * 3600
+    # Evidence caps, derived, raisable only by the operator naming
+    # a bigger policy -- never by the evidence arriving bigger.
+    # 4,032 blocks is 28 days at 144 a day (two difficulty epochs):
+    # the six-hour funding window, the seven-day vault, the refund
+    # horizon fourteen days past maturity, and slack, all from one
+    # pinned checkpoint.  Raw transactions are the ones touching
+    # this vault's outpoints, and an honest mempool holds one
+    # spender per outpoint: the widest case in this design is a
+    # roll (the predecessor, up to 16 top-ups, the successor, the
+    # roll itself -- 19 roles), so 128 per evidence set is over six
+    # times the honest need, duplicates and forged neighbours
+    # included; a funding plan built with over a hundred inputs
+    # must raise this consciously.  1,000,000 raw bytes per set:
+    # every relevant transaction here is kilobytes, a standard
+    # transaction weighs at most 400,000 units, so the set may
+    # still carry two maximum standard strangers beside the vault's
+    # own bytes.  Above any cap: refused whole, state unmoved --
+    # a cap that truncated could drop exactly the conflict that
+    # changes the verdict, which is the one thing it must never do.
+    max_blocks: int = 4_032
+    max_raw_txs: int = 128
+    max_raw_bytes: int = 1_000_000
 
     def __post_init__(self):
         _int("required_confirmations", self.required_confirmations,
              minimum=1)
         _int("confirm_within_seconds", self.confirm_within_seconds,
              minimum=1)
+        for _name in ("max_blocks", "max_raw_txs", "max_raw_bytes"):
+            _int(_name, getattr(self, _name), minimum=1)
         if not (callable(self.expected_bits)
                 or isinstance(self.expected_bits, int)):
             raise TrackingError("expected_bits must be an integer or a "
@@ -332,6 +383,35 @@ class MempoolEvidence:
     raw_txs: tuple = ()      # raw bytes, parsed here, never summarised
 
 
+def check_raw_evidence(policy, raw_txs, what):
+    """Count and bytes of one raw set, judged before anything parses.
+
+    Shared by the funding and roll trackers, like the chain proof.
+    Returns the set as a tuple; refuses whole past a cap, because
+    the transaction a truncation dropped could be the conflict.
+    """
+    raw_txs = tuple(raw_txs)
+    if len(raw_txs) > policy.max_raw_txs:
+        raise TrackingError(
+            f"{what} evidence carries {len(raw_txs)} raw transactions, "
+            f"past the policy cap of {policy.max_raw_txs}; evidence is "
+            "the transactions touching this vault's outpoints, not a "
+            "mempool dump -- filter at the node or raise the policy, "
+            "but nothing here truncates")
+    total = 0
+    for raw in raw_txs:
+        if not isinstance(raw, (bytes, bytearray)):
+            raise TrackingError(f"{what} evidence holds a non-bytes "
+                                "transaction")
+        total += len(raw)
+        if total > policy.max_raw_bytes:
+            raise TrackingError(
+                f"{what} evidence is past the policy cap of "
+                f"{policy.max_raw_bytes} raw bytes; refused whole "
+                "and unparsed, never truncated to fit")
+    return raw_txs
+
+
 def verify_chain_evidence(checkpoint, policy, chain):
     """Headers, work, merkle commitments; heights derived, not claimed.
 
@@ -339,10 +419,23 @@ def verify_chain_evidence(checkpoint, policy, chain):
     tracker (``roll_tracking.py``) must not each grow a verifier
     that can drift from the other.
     """
+    if len(chain.blocks) > policy.max_blocks:
+        raise TrackingError(
+            f"chain evidence carries {len(chain.blocks)} blocks, past "
+            f"the policy cap of {policy.max_blocks} from the pinned "
+            "checkpoint; re-baseline the checkpoint or raise the "
+            "policy consciously -- a window nobody declared is not "
+            "verified just because it arrived")
     blocks, prev = [], checkpoint.hash_hex
     seen_txids = {}
     for offset, block in enumerate(chain.blocks):
         height = checkpoint.height + 1 + offset
+        if len(block.txids) > MAX_TXIDS_PER_BLOCK:
+            raise TrackingError(
+                f"height {height}: {len(block.txids)} txids listed, "
+                f"past the {MAX_TXIDS_PER_BLOCK} a "
+                f"{BLOCK_WEIGHT_LIMIT}-weight-unit block can hold; "
+                "no such block exists, so none is merkle-checked")
         header = bytes(block.header)
         if len(header) != 80:
             raise TrackingError(f"height {height}: header is "
@@ -512,6 +605,9 @@ class FundingTracker:
         if not isinstance(chain, ChainEvidence):
             raise TrackingError("chain must be ChainEvidence")
         mempool = mempool or MempoolEvidence()
+        chain_raw = check_raw_evidence(self.policy, chain.raw_txs, "chain")
+        pool_raw = check_raw_evidence(self.policy, mempool.raw_txs,
+                                      "mempool")
         blocks = self._verify_chain(chain)
         tip_height = blocks[-1]["height"] if blocks else self.checkpoint.height
         tip_hash = blocks[-1]["hash"] if blocks else self.checkpoint.hash_hex
@@ -539,11 +635,11 @@ class FundingTracker:
 
         in_chain = {t: b for b in blocks for t in b["txids"]}
         presented = {}
-        for raw in chain.raw_txs:
+        for raw in chain_raw:
             c = self._classify(raw)
             if c["txid"] in in_chain:
                 presented[c["txid"]] = c
-        pool = [self._classify(raw) for raw in mempool.raw_txs]
+        pool = [self._classify(raw) for raw in pool_raw]
         pool = [c for c in pool if c["txid"] not in in_chain]
 
         funding_block = in_chain.get(self.txid_hex)
