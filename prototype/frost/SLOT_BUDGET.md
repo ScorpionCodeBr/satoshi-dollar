@@ -308,3 +308,56 @@ window is invented here to price; the honest choices are an early
 start, the normal window, or a shorter phase chosen knowingly.
 Still unmeasured and named: FROST signing CPU inside the 11-second
 allowance, fsyncs, wide area, independent machines and clocks.
+
+## Closed since: FROST signing CPU inside the allowance (2026-12-18, later)
+
+The last unmeasured code term in the 11-second allowance, measured
+with the real participant and coordinator over real wire bytes
+(`signing_budget.py` is the harness and the accounting; shared
+contended machine, load 8.5–10.1 on four cores, CPU time, five
+fresh stress sessions a size, each role's public caches cold as its
+own process would be). A selected oracle: median 0.949, max 1.049
+CPU seconds at seven selected (signer construction 0.078,
+commitment 0.152, round 2 0.554, result signature 0.159); 0.839 /
+0.912 at six. The coordinator, never an oracle: commitments 0.003,
+all partials 2.564 CPU seconds worst at seven — every partial
+verified on receipt and again inside aggregation — the last with
+aggregation 1.000 worst.
+
+One term nobody had charged surfaced: the signing offer verifies
+the quorum certificate twice, directly and again inside the unsigned
+fields' constructor, where Round 0's measurement counted it once.
+Charged at its cited maximum, the oracle's worst measured terms are
+3.32 + 1.12 + 1.049 = 5.489 of the 11 seconds. The remaining 5.511
+is a stated remainder for fsyncs on operator disks, frame
+cryptography outside the handshakes, and loading — not proof they
+fit; a machine about twice as slow in CPU would spend the allowance
+on the measured terms alone, and uncontended operator hardware with
+a real BIP340 library remains the deployment measurement owed.
+
+The coordinator fits its phases but not by construction at the
+deadline: all partials (2.564) sit inside the 7-second phase and
+the last alone (1.000) inside the collect's 1.75-second join grace,
+but handlers serialise under the collect lock, so seven partials
+landing just before the deadline need 2.564 seconds against that
+grace and the tail is dropped as silent — liveness, never a wrong
+signature. A common arrival must precede the deadline by 0.814
+seconds at these numbers; the named fixes are a collect grace
+derived from the handler's priced CPU, or partial verification
+outside the lock as the agreement's hostile frames now run. The
+same shape applies to any collect handler that verifies signatures;
+only signing is priced here.
+
+Hostile signing traffic cannot re-spend the allowance, counted in
+`tests/test_signing_cpu_budget.py` as verifications, not timings:
+one invalid partial verified once and the session aborted (a flood
+afterwards verifies nothing), exact duplicates answered from state,
+a participant signing at most once and refusing another round-2
+list by byte comparison, wire lists now capped at the seven-signer
+oracle set (4,000 commitment entries in one frame validated in
+44 ms before), and an over-digit-limit integer refused as
+`WireError` instead of escaping as a plain `ValueError`. Repeated
+epochs re-spend the offer's certificates, never the signing; the
+stress reserve is one epoch anyway. Still unmeasured and named:
+fsyncs, wide area, independent machines and clocks, the other
+collect handlers' deadline tails.

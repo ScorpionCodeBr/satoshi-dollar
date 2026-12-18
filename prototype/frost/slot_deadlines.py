@@ -81,9 +81,10 @@ established three oracles of seven.  Each handshake is still one
 total deadline rather than five flights of one timeout each.
 With an I/O timeout of a quarter phase and 11 s of the reserve
 left unallocated for local crypto and disk (policy: Round 0
-measured 3.18-3.32 CPU seconds a node, FROST signing and fsyncs
-are unmeasured, so 11 is a stated allowance, never a claim they
-fit it)::
+measured 3.18-3.32 CPU seconds a node; FROST signing and the
+offer's second certificate verification have since been measured
+into it (``signing_budget.py``: 5.489 worst of the 11), fsyncs
+still unmeasured in the remainder)::
 
     60 = 6 phases + 4 x (phase / 4) + 11   ->   phase = 7 s,
     I/O = 1.75 s, retry wait = 1.75 s (a quarter phase, so the three
@@ -101,9 +102,10 @@ and is priced below (``phase_for_gossip``);
 a second coordinator epoch is not in the 60 (priced below); a
 coordinator's
 accept phase at 8 s presumes oracles that start together, which
-unsynchronised clocks and wakes do not promise; and FROST signing
-CPU sits inside the unallocated 11 s only as a hope with a number
-on it.  An explicit pinned policy can still choose other numbers
+unsynchronised clocks and wakes do not promise; and the
+coordinator's signing handlers, priced in ``signing_budget.py``,
+fit their phase but not the collect grace if every partial lands
+at the deadline.  An explicit pinned policy can still choose other numbers
 -- deployment owns that choice -- but ``policy_fits_reserve``
 says, with the same arithmetic, whether the choice fits, instead
 of the config copying a default nobody summed.
@@ -258,9 +260,12 @@ ORACLE_PHASES_PER_EPOCH = 6
 #: Retransmissions happen inside their phase's deadline, not
 #: after it.
 ORACLE_IO_OPERATIONS_PER_EPOCH = 4
-#: Unallocated reserve for local crypto and disk.  Policy; Round 0
-#: measured 3.18-3.32 CPU seconds a node, FROST signing and
-#: fsyncs unmeasured.  Gossip and a second epoch are not in here.
+#: Unallocated reserve for local crypto and disk.  Policy; the
+#: measured terms inside it are Round 0 (3.32 CPU seconds worst),
+#: the offer's second certificate verification (1.12) and FROST
+#: signing (1.049 at seven selected) -- 5.489, in
+#: ``signing_budget.py``, whose remainder fsyncs and loading must
+#: still fit unmeasured.  Gossip and a second epoch are not here.
 RESERVE_CPU_ALLOWANCE_SECONDS = 11.0
 _IO_PER_PHASE = 0.25     # one I/O operation, as a fraction of a phase
 
@@ -376,7 +381,8 @@ def phase_for_gossip(gossip_seconds, *, reserve=None, epochs=1):
     are the ones the second epoch already had: an early start, the
     normal window, or a shorter phase chosen with its measurement
     against it -- never gossip silently outside the sum.  FROST
-    signing CPU stays unmeasured inside the 11-second allowance.
+    signing CPU is priced inside the allowance in
+    ``signing_budget.py``; gossip buys no room from it here.
     """
     epochs = _checked_epochs(epochs)
     gossip_seconds = _checked_gossip(gossip_seconds)
