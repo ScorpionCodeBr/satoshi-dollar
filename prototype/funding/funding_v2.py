@@ -937,7 +937,14 @@ class FundingSession:
             raise FundingError("broadcaster returned a different txid than "
                                "the frozen transaction; outcome uncertain")
         self.state = "funded"
-        return {"txid": self.plan.txid_hex, "vault_vout": VAULT_VOUT,
+        # "funded" is a broadcaster's word for a mempool admission, and
+        # either party can still revoke its own input alone (full RBF,
+        # measured in regtest).  Liveness is confirmation_tracking.py's
+        # verdict over verified headers, never this return value's.
+        return {"live": False,
+                "confirmation": "untracked: confirmation_tracking.py "
+                                "declares live, broadcast never does",
+                "txid": self.plan.txid_hex, "vault_vout": VAULT_VOUT,
                 "vault_sats": self.plan.terms.vault_sats,
                 "fee_sats": self.plan.fee_sats,
                 "bundle_digest": self._envelope.digest.hex(),
