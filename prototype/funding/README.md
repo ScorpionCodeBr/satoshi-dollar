@@ -175,7 +175,14 @@ signatures and the initial refund (11,111,111 / 11,109,871 / 5,115 /
   record and the issuing oracle set and epoch -- this minter reads
   both from the ledger and signs them, exposure required to reach
   the frozen lock's satoshis; the price stays the operator's
-  co-signed attestation, not a venue check.)
+  co-signed attestation, not a venue check.) The mint policy tightens
+  only since 2026-12-18: it was caller-built and checked only >= 1,
+  and measured, a seven-day tip age signed a genuine certificate over
+  a tip 255,000 seconds old while `min_confirmations=1` booked
+  1,000,000 cents on one confirmation; every bound now refuses past
+  its published figure at construction, hostile integers included.
+  Theft registration is still not mandatory at birth and the bridge
+  caller still signs nothing -- other areas' residues, unchanged.
 - **Funding-side rolls are done, same guarantees as the mint**
   (2026-12-18, `roll_tracking.py` plus `LiveMinter.roll`). Measured
   before: a genuinely confirmed six-confirmation maturity roll
