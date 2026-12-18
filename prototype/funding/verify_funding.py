@@ -1,0 +1,168 @@
+"""Independent verifier for a guarded-vault v2 funding transaction.
+
+Independence, concretely: this module imports nothing from
+``funding_v2.py``.  It takes the serialized bytes and a plain-data
+declaration (terms, inputs with values and owners, fee, change
+scripts), parses the transaction itself, re-derives the vault id and
+collateral from the terms with its own arithmetic, recomputes what
+each party must contribute and get back, and refuses any byte-level
+divergence: wrong version, locktime or sequence (an RBF-signalling
+sequence included), non-empty scriptSig, trailing bytes, an input
+missing, extra, reordered or duplicated, the vault anywhere but
+vout 0, a satoshi of vault value or change wrong, a swapped vault or
+change script, a missing or resized anchor, or a fee that is not
+exactly the declared one.
+
+What it cannot check, stated: that the P2TR vault script really is
+the NUMS + guard leaf (Rust ``guarded.rs`` derives it), that declared
+input values match the chain, or any signature.  It proves the bytes
+are the joint funding transaction the terms describe -- no more.
+
+Constants are restated here on purpose (an imported constant cannot
+disagree with itself); a test pins both copies against the Rust
+sources.
+"""
+
+from __future__ import annotations
+
+import hashlib
+
+__all__ = ["FundingTxError", "verify_funding_tx", "parse_tx"]
+
+ANCHOR_SATS = 240
+ANCHOR_SCRIPT = bytes.fromhex("51024e73")
+DUST_SATS = 330
+MIN_COLLATERAL_SATS = 2648
+
+
+class FundingTxError(ValueError):
+    """The bytes are not the funding transaction the terms describe."""
+
+
+class _Reader:
+    def __init__(self, raw):
+        self.raw, self.at = raw, 0
+
+    def take(self, n):
+        if self.at + n > len(self.raw):
+            raise FundingTxError("transaction truncated")
+        out = self.raw[self.at:self.at + n]
+        self.at += n
+        return out
+
+    def uint(self, n):
+        return int.from_bytes(self.take(n), "little")
+
+    def varint(self):
+        first = self.take(1)[0]
+        if first < 0xFD:
+            return first
+        n = {0xFD: 2, 0xFE: 4, 0xFF: 8}[first]
+        value = self.uint(n)
+        floor = {2: 0xFD, 4: 0x10000, 8: 0x100000000}[n]
+        if value < floor:
+            raise FundingTxError("non-canonical varint")
+        return value
+
+
+def parse_tx(raw):
+    if not isinstance(raw, (bytes, bytearray)):
+        raise FundingTxError("raw transaction must be bytes")
+    r = _Reader(bytes(raw))
+    version = r.uint(4)
+    inputs = []
+    for _ in range(r.varint()):
+        txid = r.take(32)[::-1].hex()
+        vout = r.uint(4)
+        script_sig = r.take(r.varint())
+        inputs.append({"txid": txid, "vout": vout,
+                       "script_sig": script_sig, "sequence": r.uint(4)})
+    outputs = []
+    for _ in range(r.varint()):
+        value = r.uint(8)
+        outputs.append((value, r.take(r.varint())))
+    locktime = r.uint(4)
+    if r.at != len(r.raw):
+        raise FundingTxError("trailing bytes after locktime")
+    return {"version": version, "inputs": inputs,
+            "outputs": outputs, "locktime": locktime}
+
+
+def verify_funding_tx(raw, declaration):
+    d = declaration
+    # Terms, re-derived here rather than trusted.
+    h = hashlib.sha256()
+    h.update(bytes.fromhex(d["user_pubkey"]))
+    h.update(bytes.fromhex(d["hp_pubkey"]))
+    for key in ("p0_cents", "mint_cents", "created_at"):
+        h.update(int(d[key]).to_bytes(8, "big"))
+    if h.hexdigest() != d["vault_id"].lower():
+        raise FundingTxError("declared vault_id does not re-derive")
+    collateral = int(d["mint_cents"]) * 100_000_000 // int(d["p0_cents"])
+    if collateral < MIN_COLLATERAL_SATS:
+        raise FundingTxError("collateral below the v2 minimum")
+    fee = int(d["fee_sats"])
+    if fee < 1:
+        raise FundingTxError("fee must be positive")
+
+    tx = parse_tx(raw)
+    if tx["version"] != 2 or tx["locktime"] != 0:
+        raise FundingTxError("version must be 2 and locktime 0")
+
+    declared = d["inputs"]
+    if len(tx["inputs"]) != len(declared):
+        raise FundingTxError("input count differs from the declaration")
+    seen = set()
+    for got, want in zip(tx["inputs"], declared):
+        if (got["txid"], got["vout"]) != (want["txid"].lower(), want["vout"]):
+            raise FundingTxError("input missing, extra or reordered")
+        if (got["txid"], got["vout"]) in seen:
+            raise FundingTxError("same outpoint spent twice")
+        seen.add((got["txid"], got["vout"]))
+        if got["script_sig"]:
+            raise FundingTxError("SegWit funding inputs carry no scriptSig")
+        if got["sequence"] != 0xFFFFFFFF:
+            raise FundingTxError(
+                "sequence is not final: RBF or timelock signalling on a "
+                "transaction 12,663 signatures point at is refused")
+        prev = bytes.fromhex(want["prev_script"])
+        if not ((len(prev) == 22 and prev[:2] == b"\x00\x14")
+                or (len(prev) == 34 and prev[:2] in (b"\x00\x20", b"\x51\x20"))):
+            raise FundingTxError("declared input is not SegWit")
+
+    # Money, recomputed: each side owes collateral plus its fixed
+    # share of fee+anchor (user the odd satoshi), change is the rest.
+    extra = fee + ANCHOR_SATS
+    shares = {"user": extra - extra // 2, "hp": extra // 2}
+    expected = [(2 * collateral, bytes.fromhex(d["vault_script"]))]
+    if len(expected[0][1]) != 34 or expected[0][1][:2] != b"\x51\x20":
+        raise FundingTxError("vault script is not P2TR")
+    for owner in ("user", "hp"):
+        have = sum(i["value_sats"] for i in declared if i["owner"] == owner)
+        if not any(i["owner"] == owner for i in declared):
+            raise FundingTxError(f"{owner} contributes nothing")
+        change = have - collateral - shares[owner]
+        if change < 0:
+            raise FundingTxError(f"{owner} inputs do not cover collateral "
+                                 "plus fee/anchor share")
+        if 0 < change <= DUST_SATS:
+            raise FundingTxError(f"{owner} change is dust")
+        if change:
+            expected.append((change,
+                             bytes.fromhex(d[f"{owner}_change_script"])))
+    expected.append((ANCHOR_SATS, ANCHOR_SCRIPT))
+
+    if tx["outputs"] != expected:
+        raise FundingTxError(
+            f"outputs diverge from the terms: got "
+            f"{[(v, s.hex()) for v, s in tx['outputs']]}, expected "
+            f"{[(v, s.hex()) for v, s in expected]}")
+    paid = sum(i["value_sats"] for i in declared) - sum(v for v, _ in tx["outputs"])
+    if paid != fee:
+        raise FundingTxError(f"transaction pays {paid} sats of fee, "
+                             f"terms declare {fee}")
+    txid = hashlib.sha256(hashlib.sha256(bytes(raw)).digest()).digest()[::-1].hex()
+    return {"txid": txid, "collateral_sats": collateral,
+            "vault_sats": 2 * collateral, "fee_sats": fee,
+            "inputs": len(declared), "outputs": len(tx["outputs"]),
+            "raw_bytes": len(raw)}
