@@ -82,7 +82,10 @@ transaction (a re-derived CET is about 500), outcome price at most
   in this verifier would be a policy wearing a verification's name,
   so a one-CET set is a true set and an insufficient grid, and this
   module says only the first. That is the next named slice, and it
-  needs the grid definition, not more verification.
+  needs the grid definition, not more verification.  Closed
+  2026-12-18 in `GRID_COMPLETENESS_DECISION.md` (record version 6,
+  the guarded vault's 603 outcomes demanded whole); this note
+  stands as the version 5 record.
 - **The continuous settlement path is unchanged.** A compelled
   settlement at an attested price between grid points still books,
   and at proof time it is the books' own legitimate spend, not a
