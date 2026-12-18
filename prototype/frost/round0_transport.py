@@ -142,8 +142,10 @@ the next window, never a second acceptance.  Which addresses serve
 which epoch, and that every oracle pins the same succession order
 (the roster digest binds the keys, not their order), is deployment
 configuration this module cannot check; disagreeing orders cost
-liveness, not safety.  No gossip protocol is built: oracles still
-speak only to the current coordinator.  An oracle process that
+liveness, not safety.  Peer gossip between the pinned oracles is
+``round0_gossip.py`` (2026-12-18); this module's coordinator path
+is unchanged by it, and both paths share the one judging function.
+An oracle process that
 restarts mid-session is resumed from the burn store's committed
 state (below), with one deliberate exception: a FROST participant
 minted before the crash is never re-minted, because nonce secrets
@@ -949,6 +951,17 @@ class Round0Oracle(auth._EndpointClaimedAdapter):
 
     def proposal_frame(self, closes_cents, sources):
         """Sign this oracle's proposal from its closes; frame it."""
+        self.sign_proposal(closes_cents, sources)
+        return self.identical_proposal_frame()
+
+    def sign_proposal(self, closes_cents, sources):
+        """Sign and durably commit the proposal; return the record.
+
+        Channel-free, for the peer-gossip path (``round0_gossip.py``):
+        an oracle cut off from every coordinator still has exactly
+        one proposal, committed before it is released to anyone, and
+        the coordinator path above is this same record framed.
+        """
         if self._proposal is not None:
             raise Round0TransportError(
                 "this oracle already proposed in this session; a second "
@@ -965,7 +978,7 @@ class Round0Oracle(auth._EndpointClaimedAdapter):
         # second live copy is refused by the store, unassigned here.
         self._persist(proposal=proposal)
         self._proposal = proposal
-        return self.identical_proposal_frame()
+        return dict(proposal)
 
     def identical_proposal_frame(self):
         """The already-signed proposal, framed on the current channel.
@@ -995,7 +1008,22 @@ class Round0Oracle(auth._EndpointClaimedAdapter):
         a re-burn or a re-signing.
         """
         message = self._receive(frame, "proposal_set")
-        proposals = message["proposals"]
+        self.judge_proposal_set(message["proposals"])
+        return self._require_channel().send(encode_round0_message(
+            _envelope(self._session, "acceptance",
+                      acceptance=self._acceptance)))
+
+    def judge_proposal_set(self, proposals):
+        """Judge a set however it arrived; return the acceptance.
+
+        The one judging path: the coordinator's relayed set and a
+        set converged over peer gossip (``round0_gossip.py``) pass
+        the identical checks -- bounded, carrying this oracle's own
+        exact proposal, consensus recomputed here, burn before
+        signing, a different root than the burned one refused with
+        the original kept.  Gossip therefore adds a way for evidence
+        to arrive, never a second, weaker way to accept it.
+        """
         if not isinstance(proposals, list) \
                 or len(proposals) > len(_ORACLE_IDS) * _MAX_RECORDS_PER_ORACLE:
             raise Round0TransportError("proposal set is not a bounded list")
@@ -1026,9 +1054,7 @@ class Round0Oracle(auth._EndpointClaimedAdapter):
             self._persist(judged_proposals=proposals,
                           acceptance=acceptance)
             self._consensus, self._acceptance = candidate, acceptance
-        return self._require_channel().send(encode_round0_message(
-            _envelope(self._session, "acceptance",
-                      acceptance=self._acceptance)))
+        return dict(self._acceptance)
 
     def receive_signing_offer_frame(self, frame, *, breaker_active, now):
         """Verify the offer against this oracle's own consensus.

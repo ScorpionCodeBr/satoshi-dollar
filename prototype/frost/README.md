@@ -1343,3 +1343,42 @@ certificates are not wired into the node; rolling back supervisor
 state, store and anchor together still un-commits what they jointly
 recorded (unkeyed checksums); no scheduler or automatic restart
 policy. Signet/test design only: no mainnet, no real funds.
+
+## Authenticated peer gossip (2026-12-18)
+
+`round0_gossip.py` closes the "no gossip" part of the transport
+residue, as labelled local emulation; the paragraph above now reads
+"no discovery, gossip not yet wired into the node" in substance.
+Measured before it was built: with seven signed proposals in
+existence, a coordinator-relayed set silently missing oracle 7
+recomputed to a different evidence root and a price 250 cents
+lower, with no channel on which the missing record could arrive,
+and an oracle shown one of 7's two signed proposals saw no
+equivocation at all. Now oracles 1..7 -- never coordinators, never
+strangers; open discovery is refused as design, since the roster
+is pinned -- exchange proposals and acceptances over the existing
+mutually authenticated channels: sorted-inventory anti-entropy
+(one exchange moves both stores toward their union, so a node that
+missed everything converges from any peer), every record verified
+under the pinned keys before storage and only the verified store
+ever sent, at most two different records per oracle per kind (28
+per session, so longer inventories are flood), re-signatures
+converging on the smallest signature because the evidence root
+commits to signature bytes, equivocation and double-acceptance
+evidence derived locally, and per-peer frame/malformed/invalid
+budgets that close only the flooding channel. Judging is the one
+shared path (`Round0Oracle.judge_proposal_set`, burn included);
+`missing_proposal_oracle_ids` makes completeness explicit instead
+of silent, and when to stop waiting for a silent oracle is a
+liveness policy this module exposes rather than decides. Proof:
+`tests/test_round0_gossip.py` -- a bare path 1-2-...-7 with no
+coordinator at all converges, judges to the test's own median and
+independently recomputed root, and gossips a verifying quorum
+certificate; omission healed, equivocation and double acceptance
+propagated, replay/forged/off-session/off-roster refused, flood
+contained. Honest residue: in-memory channels in the tests --
+gossip sockets and wiring endpoints into `round0_node.py`'s pinned
+configuration are the next slice; no NAT, DNS, wide-area latency
+or independent machines; the store is in-memory per session;
+budget numbers are policy, not measurements. Signet/test design
+only: no mainnet, no real funds.

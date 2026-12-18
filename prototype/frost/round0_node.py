@@ -75,8 +75,9 @@ its FROST participant was minted refuses to mint a second one, so
 no nonce pair is ever reused and none is re-rolled for the session.
 
 Honest limits.  Loopback only, by construction: this is labelled
-local emulation, not a live network -- no discovery, no gossip, no
-NAT, no DNS, no independent machines, and a non-loopback endpoint
+local emulation, not a live network -- no discovery (pinned roster,
+by design), gossip built in ``round0_gossip.py`` but not yet wired
+into this node, no NAT, no DNS, no independent machines, and a non-loopback endpoint
 is refused rather than half-supported.  Addresses are static
 configuration; how operators agree on them, distribute the pinned
 digest, or learn a standby moved is deployment work nothing here
