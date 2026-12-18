@@ -126,7 +126,7 @@ class OneSignedBirth(Signing):
         # Exactly the resolved birth, field by field, by hand.
         self.assertEqual(
             {k: cert[k] for k in cert if k not in ("verifier", "signature")},
-            {"version": 3, "domain": "satd-engine-birth-proof-v3",
+            {"version": 4, "domain": "satd-engine-birth-proof-v4",
              "ledger_id": self.ledger.birth_proof_state()["ledger_id"],
              "mint_fee_bps": 10,
              "kind": "mint", "vault_id": terms.vault_id.hex(),
@@ -139,7 +139,7 @@ class OneSignedBirth(Signing):
              "stability_buffer_cents": 576,   # ceil(1e6*300*7/(10^4*365))
              "confirmations": 6, "verified_at": AT,
              "oracle_set_id": None, "oracle_epoch": 0,
-             "coverage": None})
+             "coverage": None, "verified_bonds": None})
         self.assertEqual(cert["verifier"], bp.verifier_for_secret(VERIFIER))
         self.assertTrue(signature_verifies(cert))
         self.assertFalse(signature_verifies({**cert, "mint_cents": 9_999_999}))

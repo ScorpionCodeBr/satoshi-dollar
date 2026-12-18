@@ -137,7 +137,12 @@ after the signature, and an inflated price cannot price the lock
 smaller than itself.  The price remains the operator's attestation
 this key co-signs, not a venue check, and the oracle set is the
 ledger's pinned id and epoch, no oracle signature; the engine
-module states both limits.  A failed live check leaves the
+module states both limits.  Format v4 (2026-12-18): the minter
+forwards optional tribunal ``bond_evidence`` untouched and signs the
+bond set the ledger derives from it; a ledger that declared verified
+coverage offered no evidence refuses the preview, so this caller
+signs nothing against remembered or typed bonds, and the attested
+regime signs ``verified_bonds: None`` by name.  A failed live check leaves the
 tracker exactly where its evidence put it (a terminal abort is a
 fact, not a mint side effect to roll back); the regime, account and
 nullifier refusals all happen before the evidence is read, so they
@@ -356,18 +361,18 @@ class LiveMinter:
     # -- the one birth path -------------------------------------------------
     def mint(self, tracker, chain, mempool=None, *, observed_at,
              user_account, hp_account, coverage=None, oracle_set_id=None,
-             mint_fee_bps=None):
+             mint_fee_bps=None, bond_evidence=None):
         """One mint at a time (the lock's reason is in ``__init__``)."""
         with self._lock:
             return self._mint(
                 tracker, chain, mempool, observed_at=observed_at,
                 user_account=user_account, hp_account=hp_account,
                 coverage=coverage, oracle_set_id=oracle_set_id,
-                mint_fee_bps=mint_fee_bps)
+                mint_fee_bps=mint_fee_bps, bond_evidence=bond_evidence)
 
     def _mint(self, tracker, chain, mempool=None, *, observed_at,
               user_account, hp_account, coverage=None, oracle_set_id=None,
-              mint_fee_bps=None):
+              mint_fee_bps=None, bond_evidence=None):
         """Re-derive live from evidence, then book exactly that vault.
 
         ``coverage``, ``oracle_set_id`` and ``mint_fee_bps`` are the
@@ -483,6 +488,8 @@ class LiveMinter:
         # a quieter amount than was signed.
         certificate = None
         extra = {} if mint_fee_bps is None else {"mint_fee_bps": mint_fee_bps}
+        if bond_evidence is not None:
+            extra["bond_evidence"] = bond_evidence
         if regime is not None:
             if verdict["confirmations"] < regime["min_confirmations"]:
                 raise MintRefused(
@@ -492,13 +499,16 @@ class LiveMinter:
                     "under the declared depth")
             fee_bps = ENGINE_MINT_FEE_BPS if mint_fee_bps is None \
                 else mint_fee_bps
-            # V3 commitments, read from the ledger, never typed here:
-            # the issuing oracle set and epoch, and the coverage
-            # record its gate derives from standing state.  A
-            # lookalike without either surface signs nothing.
+            # V4 commitments, read from the ledger, never typed here:
+            # the issuing oracle set and epoch, the coverage record
+            # its gate derives, and -- under the verified regime,
+            # from the tribunal evidence forwarded untouched -- the
+            # derived bond set.  A verified ledger offered no
+            # evidence refuses the preview, so nothing is signed
+            # against remembered bonds.  A lookalike without either
+            # surface signs nothing.
             issuance = getattr(self._ledger, "issuance_state", None)
-            preview = getattr(self._ledger,
-                              "birth_coverage_commitment", None)
+            preview = getattr(self._ledger, "birth_commitments", None)
             if not callable(issuance) or not callable(preview):
                 raise MintRefused(
                     "the ledger declared the birth-proof regime but "
@@ -513,8 +523,13 @@ class LiveMinter:
             buffer_cents = -(-terms.mint_cents
                              * fv.STABILITY_FEE_BPS_ANNUAL
                              * fv.BUFFER_DAYS // (10_000 * 365))
-            commitment = preview(terms.vault_id.hex(), terms.mint_cents,
-                                 buffer_cents, fv.BUFFER_DAYS, coverage)
+            commitments = preview(terms.vault_id.hex(), terms.mint_cents,
+                                  buffer_cents, fv.BUFFER_DAYS, coverage,
+                                  bond_evidence)
+            if not isinstance(commitments, dict) or set(commitments) != {
+                    "coverage", "verified_bonds"}:
+                raise MintRefused("the ledger's birth commitments are "
+                                  "not the engine's shape; refused whole")
             try:
                 certificate = bp.sign_birth_proof(
                     self._verifier_secret, bp.build_birth_proof(
@@ -533,7 +548,8 @@ class LiveMinter:
                         verified_at=observed_at,
                         oracle_set_id=state["oracle_set_id"],
                         oracle_epoch=state["oracle_epoch"],
-                        coverage=commitment))
+                        coverage=commitments["coverage"],
+                        verified_bonds=commitments["verified_bonds"]))
             except bp.BirthProofRefused as exc:
                 raise MintRefused(str(exc)) from exc
             extra.update(stability_buffer_cents=buffer_cents,

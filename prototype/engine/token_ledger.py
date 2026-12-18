@@ -149,13 +149,25 @@ try:
     from stake_coverage import CoverageRefused, StakeCoverage
     from issuance_state import IssuanceRefused, IssuanceState
     from birth_proof import (MIN_CONFIRMATIONS_FLOOR, BirthProofRefused,
-                             BirthProofRegime)
+                             BirthProofRegime,
+                             verified_bond_set_commitment)
 except ImportError:  # imported as part of a package
     from .supply_cap import CAP_TIERS_CENTS, CLEAN_BLOCKS_REQUIRED, SupplyCap  # type: ignore
     from .stake_coverage import CoverageRefused, StakeCoverage  # type: ignore
     from .issuance_state import IssuanceRefused, IssuanceState  # type: ignore
     from .birth_proof import (MIN_CONFIRMATIONS_FLOOR, BirthProofRefused,  # type: ignore
-                              BirthProofRegime)
+                              BirthProofRegime,
+                              verified_bond_set_commitment)
+
+def _verified_bonds_module():
+    """Lazy: verified_bonds imports the signed-intents keys, which
+    import this ledger; the regime is declared long after both load."""
+    try:
+        import verified_bonds
+    except ImportError:  # imported as part of a package
+        from . import verified_bonds  # type: ignore
+    return verified_bonds
+
 
 MINT_FEE_BPS = 10
 REDEEM_FEE_BPS = 10
@@ -623,30 +635,77 @@ class TokenLedger:
     def events(self):
         return copy.deepcopy(self._events)
 
-    def _commit_coverage(self, vault_id, mint_cents, buffer_cents,
-                         cycle_days, coverage):
-        """The second mint gate, or the honest absence of one.
+    def _verified_coverage(self):
+        return hasattr(self._coverage, "commit_verified")
 
-        Regime declared: no coverage record, no birth.  Regime never
-        declared: a coverage record is refused too, so no caller can
-        attach guarantee-shaped decoration to an uncovered ledger."""
+    @staticmethod
+    def _evidence(bond_evidence):
+        if not isinstance(bond_evidence, dict) or set(bond_evidence) != {
+                "tribunal_blocks", "bond_price_cents",
+                "bond_price_attested_at"}:
+            raise TokenLedgerError(
+                "bond_evidence must carry exactly tribunal_blocks, "
+                "bond_price_cents and bond_price_attested_at; no bond "
+                "number rides in beside the evidence")
+        return (bond_evidence["tribunal_blocks"],
+                bond_evidence["bond_price_cents"],
+                bond_evidence["bond_price_attested_at"])
+
+    def _coverage_gate(self, coverage, bond_evidence):
+        """Which regime stands, and whether these inputs are its own.
+
+        Returns True where a charge must be derived.  Undeclared:
+        coverage or evidence is decoration.  Attested (the named
+        regime): evidence is refused, never quietly ignored.
+        Verified: fresh tribunal evidence or no birth -- a typed or
+        remembered bond authorizes nothing."""
         if not self._coverage.required:
-            if coverage is not None:
+            if coverage is not None or bond_evidence is not None:
                 raise TokenLedgerError(
                     "coverage supplied to a ledger that never declared "
                     "the stake-coverage regime; uncovered is stated, "
                     "never dressed up")
-            return None
+            return False
         if coverage is None:
-            raise TokenLedgerError(
-                "stake coverage is required: a mint names its shard, "
-                "a dated price attestation and a liability end, or it "
-                "does not happen")
+            if bond_evidence is not None:
+                raise TokenLedgerError(
+                    "bond evidence without the coverage it stands "
+                    "behind is decoration")
+            return None     # booking refuses; preview says None
         if isinstance(coverage, dict):
             for field in ("shard_id", "attestation_id"):
                 if field in coverage:
                     _check_id(coverage[field], field)
+        if self._verified_coverage() and bond_evidence is None:
+            raise TokenLedgerError(
+                "verified stake coverage is required: a birth presents "
+                "fresh tribunal evidence (bond_evidence) from which "
+                "the engine re-derives the bonds, or it does not "
+                "happen; no attested or remembered bond number is "
+                "charged here")
+        if not self._verified_coverage() and bond_evidence is not None:
+            raise TokenLedgerError(
+                "bond evidence supplied to the attested coverage "
+                "regime; declare verified stake coverage at genesis "
+                "or do not dress attested numbers as verified")
+        return True
+
+    def _commit_coverage(self, vault_id, mint_cents, buffer_cents,
+                         cycle_days, coverage, bond_evidence=None):
+        """The second mint gate, or the honest absence of one."""
+        gate = self._coverage_gate(coverage, bond_evidence)
+        if gate is False:
+            return None
+        if gate is None:
+            raise TokenLedgerError(
+                "stake coverage is required: a mint names its shard, "
+                "a dated price attestation and a liability end, or it "
+                "does not happen")
         try:
+            if self._verified_coverage():
+                return self._coverage.commit_verified(
+                    vault_id, mint_cents, buffer_cents, cycle_days,
+                    coverage, *self._evidence(bond_evidence))
             return self._coverage.commit(vault_id, mint_cents, buffer_cents,
                                          cycle_days, coverage)
         except CoverageRefused as exc:
@@ -654,46 +713,71 @@ class TokenLedger:
 
     @staticmethod
     def _coverage_commitment(charged, coverage):
-        """The v3 certificate's coverage: the gate's derived record
+        """The certificate's coverage: the gate's derived record
         plus the attested now, or None where no regime stands."""
         if charged is None:
             return None
-        return {**charged, "judges": list(charged["judges"]),
+        base = {k: v for k, v in charged.items()
+                if k != "verified_bonds"}
+        return {**base, "judges": list(charged["judges"]),
                 "attested_now": coverage["attested_now"]}
+
+    @staticmethod
+    def _bond_commitment(charged):
+        """The v4 certificate's bond set: derived, hashed, or None
+        where the named attested regime (or none) stands."""
+        if not charged or "verified_bonds" not in charged:
+            return None
+        record = {k: copy.deepcopy(v) for k, v
+                  in charged["verified_bonds"].items()
+                  if k != "emulation"}
+        record["commitment"] = verified_bond_set_commitment(record)
+        return record
+
+    def birth_commitments(self, vault_id, mint_cents,
+                          stability_buffer_cents,
+                          stability_cycle_days, coverage,
+                          bond_evidence=None):
+        """What a birth-certificate signer must sign, coverage and bonds.
+
+        Derived from this ledger's standing gate state -- and, under
+        the verified regime, whole from the presented tribunal
+        evidence -- no state moved; booking derives again in the
+        same atomic step and refuses any certificate whose records
+        are not that derivation, so this preview is a convenience
+        for honest signers, never a promise.  Both None where
+        coverage was never declared or none is offered (a required
+        regime then refuses the booking itself); ``verified_bonds``
+        None, in the signed body, where the attested regime stands.
+        """
+        if not self._coverage_gate(coverage, bond_evidence):
+            return {"coverage": None, "verified_bonds": None}
+        try:
+            if self._verified_coverage():
+                record = self._coverage.derive_verified(
+                    vault_id, mint_cents, stability_buffer_cents,
+                    stability_cycle_days, coverage,
+                    *self._evidence(bond_evidence))
+            else:
+                record = self._coverage.derive(
+                    vault_id, mint_cents, stability_buffer_cents,
+                    stability_cycle_days, coverage)
+        except CoverageRefused as exc:
+            raise TokenLedgerError(str(exc)) from exc
+        return {"coverage": self._coverage_commitment(record, coverage),
+                "verified_bonds": self._bond_commitment(record)}
 
     def birth_coverage_commitment(self, vault_id, mint_cents,
                                   stability_buffer_cents,
-                                  stability_cycle_days, coverage):
-        """What a birth-certificate signer must sign for coverage.
+                                  stability_cycle_days, coverage,
+                                  bond_evidence=None):
+        """The coverage half of birth_commitments (v3 callers).
 
-        Derived from this ledger's standing gate state, no state
-        moved (stake_coverage.py derive); booking derives again in
-        the same atomic step and refuses any certificate whose
-        record is not that derivation, so this preview is a
-        convenience for honest signers, never a promise.  None
-        where coverage was never declared (a record offered anyway
-        is refused, as at booking) or where none is offered -- a
-        required regime then refuses the booking itself."""
-        if not self._coverage.required:
-            if coverage is not None:
-                raise TokenLedgerError(
-                    "coverage supplied to a ledger that never declared "
-                    "the stake-coverage regime; uncovered is stated, "
-                    "never dressed up")
-            return None
-        if coverage is None:
-            return None
-        if isinstance(coverage, dict):
-            for field in ("shard_id", "attestation_id"):
-                if field in coverage:
-                    _check_id(coverage[field], field)
-        try:
-            record = self._coverage.derive(
-                vault_id, mint_cents, stability_buffer_cents,
-                stability_cycle_days, coverage)
-        except CoverageRefused as exc:
-            raise TokenLedgerError(str(exc)) from exc
-        return self._coverage_commitment(record, coverage)
+        Under the verified regime it still demands the evidence:
+        there is no preview of a charge against remembered bonds."""
+        return self.birth_commitments(
+            vault_id, mint_cents, stability_buffer_cents,
+            stability_cycle_days, coverage, bond_evidence)["coverage"]
 
     def _check_birth(self, lock_proof_id, lock_proof, expected):
         """One lock, one birth; and under the regime, no opaque door.
@@ -735,7 +819,8 @@ class TokenLedger:
                        stability_bps_annual=STABILITY_FEE_BPS_ANNUAL,
                        stability_cycle_days=7,
                        stability_buffer_cents=None, coverage=None,
-                       oracle_set_id=None, lock_proof=None):
+                       oracle_set_id=None, lock_proof=None,
+                       bond_evidence=None):
         """Mint SATD + BULL2 against a funded L1 lock.
 
         Under the genesis birth-proof regime ``lock_proof`` is the
@@ -808,7 +893,7 @@ class TokenLedger:
             # below rolls the charge back whole.
             charged = self._commit_coverage(
                 vault_id, mint_cents, buffer, stability_cycle_days,
-                coverage)
+                coverage, bond_evidence)
             verified = self._check_birth(lock_proof_id, lock_proof, {
                 "kind": "mint", "vault_id": vault_id,
                 "old_vault_id": None, "user": user,
@@ -821,7 +906,8 @@ class TokenLedger:
                 "oracle_set_id": issuing_set,
                 "oracle_epoch": self._issuance.oracle_epoch,
                 "coverage": self._coverage_commitment(charged,
-                                                       coverage)})
+                                                       coverage),
+                "verified_bonds": self._bond_commitment(charged)})
             vault = self._new_vault_record(
                 vault_id, user, hp_of_record, mint_cents, mint_fee_bps,
                 fee_cents, lock_proof_id,
@@ -844,7 +930,8 @@ class TokenLedger:
                       stability_buffer_cents=stability_buffer_cents,
                       coverage=copy.deepcopy(coverage),
                       oracle_set_id=oracle_set_id,
-                      lock_proof=copy.deepcopy(lock_proof))
+                      lock_proof=copy.deepcopy(lock_proof),
+                      bond_evidence=copy.deepcopy(bond_evidence))
             record = copy.deepcopy(vault)
             record["stake_coverage"] = charged
             record["mint_fee_to_insurance_fund_cents"] = to_fund
@@ -1023,7 +1110,8 @@ class TokenLedger:
     def roll_vault(self, old_vault_id, new_vault_id, lock_proof_id,
                    new_hp_of_record=None, stability_bps_annual=None,
                    stability_cycle_days=None, stability_buffer_cents=None,
-                   coverage=None, oracle_set_id=None, lock_proof=None):
+                   coverage=None, oracle_set_id=None, lock_proof=None,
+                   bond_evidence=None):
         """Roll an ACTIVE vault into a successor with the same ``M``.
 
         SATD is untouched (supply unchanged, balances unchanged) and
@@ -1096,7 +1184,7 @@ class TokenLedger:
             # until its liability has passed (stake_coverage.py).
             charged = self._commit_coverage(
                 new_vault_id, old["mint_cents"], buffer, cycle_days,
-                coverage)
+                coverage, bond_evidence)
             verified = self._check_birth(lock_proof_id, lock_proof, {
                 "kind": "roll", "vault_id": new_vault_id,
                 "old_vault_id": old_vault_id, "user": old["user"],
@@ -1109,7 +1197,8 @@ class TokenLedger:
                 "oracle_set_id": issuing_set,
                 "oracle_epoch": self._issuance.oracle_epoch,
                 "coverage": self._coverage_commitment(charged,
-                                                       coverage)})
+                                                       coverage),
+                "verified_bonds": self._bond_commitment(charged)})
             new = self._new_vault_record(
                 new_vault_id, old["user"], hp, old["mint_cents"],
                 mint_fee_bps=0, mint_fee_cents=0,
@@ -1133,7 +1222,8 @@ class TokenLedger:
                       stability_buffer_cents=stability_buffer_cents,
                       coverage=copy.deepcopy(coverage),
                       oracle_set_id=oracle_set_id,
-                      lock_proof=copy.deepcopy(lock_proof))
+                      lock_proof=copy.deepcopy(lock_proof),
+                      bond_evidence=copy.deepcopy(bond_evidence))
             return {
                 "old_vault_id": old_vault_id,
                 "stake_coverage": charged,
@@ -1949,12 +2039,100 @@ class TokenLedger:
             return self.stake_coverage_state()
         return self._atomic(op)
 
+    def require_verified_stake_coverage(
+            self, contract_id, attestation_id,
+            min_confirmations=MIN_CONFIRMATIONS_FLOOR):
+        """Declare verified coverage at genesis, instead of attested.
+
+        The verified-bond door (verified_bonds.py) as this ledger's
+        only coverage gate: pinned registration, attested top-up and
+        withdrawal are refused by the gate itself, shards exist only
+        from judge-signed tribunal chains, and every birth re-derives
+        its bonds from fresh evidence in the booking (birth
+        certificate v4).  Genesis or not at all, no switching from
+        the attested regime, no off switch, and the confirmation
+        depth cannot be declared under the floor both real callers
+        already require.  Labelled emulation: the tribunal chain is
+        not a contract state proof and no L2 is chosen here."""
+        def op():
+            _check_id(contract_id, "contract_id")
+            _check_id(attestation_id, "attestation_id")
+            if self._vaults or self._coverage.required:
+                raise TokenLedgerError(
+                    "verified stake coverage is declared at genesis "
+                    "or not at all: this ledger already has vaults or "
+                    "a coverage regime, and neither is retroactively "
+                    "verified by a declaration")
+            if not isinstance(min_confirmations, int) or \
+                    isinstance(min_confirmations, bool) or \
+                    min_confirmations < MIN_CONFIRMATIONS_FLOOR:
+                raise TokenLedgerError(
+                    f"min_confirmations cannot be declared under "
+                    f"{MIN_CONFIRMATIONS_FLOOR}; whoever builds the "
+                    "gate does not get to weaken it in the same breath")
+            try:
+                gate = _verified_bonds_module().VerifiedStakeCoverage(
+                    contract_id, min_confirmations)
+                gate.require()
+            except CoverageRefused as exc:
+                raise TokenLedgerError(str(exc)) from exc
+            self._coverage = gate
+            self._log("require_verified_stake_coverage",
+                      contract_id=contract_id,
+                      attestation_id=attestation_id,
+                      min_confirmations=min_confirmations)
+            return self.stake_coverage_state()
+        return self._atomic(op)
+
+    def register_verified_coverage_shard(
+            self, shard_id, threshold, judge_keys, tribunal_blocks,
+            attested_now, btc_price_cents, bond_price_cents,
+            prices_attested_at, attestation_id):
+        """Register one shard from a verified tribunal chain, whole.
+
+        No bond number is an argument: units and satoshis are
+        re-derived from judge-signed, maturity-bound locks under the
+        pinned contract, and the evidence travels in the event log
+        so audit() replay re-validates it.  Judge keys are pinned
+        inputs; roster succession is the author's decision, not
+        this method's."""
+        def op():
+            _check_id(shard_id, "shard_id")
+            _check_id(attestation_id, "attestation_id")
+            if not self._verified_coverage():
+                raise TokenLedgerError(
+                    "verified shard registration needs the verified "
+                    "coverage regime declared at genesis; the attested "
+                    "regime is named, never quietly upgraded")
+            if isinstance(judge_keys, dict):
+                for judge in judge_keys:
+                    _check_id(judge, "judge")
+            try:
+                state = self._coverage.register_verified_shard(
+                    shard_id, threshold, judge_keys, tribunal_blocks,
+                    attested_now, btc_price_cents, bond_price_cents,
+                    prices_attested_at)
+            except CoverageRefused as exc:
+                raise TokenLedgerError(str(exc)) from exc
+            self._log("register_verified_coverage_shard",
+                      shard_id=shard_id, threshold=threshold,
+                      judge_keys=copy.deepcopy(judge_keys),
+                      tribunal_blocks=copy.deepcopy(tribunal_blocks),
+                      attested_now=attested_now,
+                      btc_price_cents=btc_price_cents,
+                      bond_price_cents=bond_price_cents,
+                      prices_attested_at=prices_attested_at,
+                      attestation_id=attestation_id)
+            return state
+        return self._atomic(op)
+
     def register_coverage_shard(self, shard_id, bonds_sats, threshold,
                                 attestation_id):
         """Register one disjoint bonded shard from an attestation.
 
-        The bonds are attested numbers, not verified locks -- this
-        engine sees no Bitcoin and no tribunal chain (item 7)."""
+        The bonds are attested numbers, not verified locks: this is
+        the named attested regime, and under the verified regime the
+        gate refuses this door by name (verified_bonds.py)."""
         def op():
             _check_id(shard_id, "shard_id")
             _check_id(attestation_id, "attestation_id")
@@ -2133,8 +2311,12 @@ class TokenLedger:
         except ValueError as exc:
             raise TokenLedgerError(str(exc)) from exc
         try:
-            ledger._coverage = StakeCoverage.from_dict(
-                copy.deepcopy(data["stake_coverage"]))
+            coverage = data["stake_coverage"]
+            ledger._coverage = (
+                _verified_bonds_module().VerifiedStakeCoverage.from_dict(
+                    copy.deepcopy(coverage))
+                if isinstance(coverage, dict) and "verified" in coverage
+                else StakeCoverage.from_dict(copy.deepcopy(coverage)))
         except CoverageRefused as exc:
             raise TokenLedgerError(str(exc)) from exc
         try:
