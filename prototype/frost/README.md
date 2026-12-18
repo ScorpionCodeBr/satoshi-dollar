@@ -1302,3 +1302,44 @@ freshness across announcements, tiers, vaults and evidence signing
 is still the caller's duty (one state object cannot see another's
 nonces), and this is prototype Python, not an audited FROST
 implementation. Signet/test design only: no mainnet, no real funds.
+
+## Deployment configuration and node supervisor (2026-12-18)
+
+`round0_node.py` closes the "no supervisor, no deployment
+configuration" part of the transport residue, as labelled local
+emulation. Measured before it was built: a `Round0Oracle`
+constructed over a roster pinning an attacker's key under
+coordinator id 0 (the transport checked consistency, never that it
+was *the* roster), and an oracle restarted with a typo'd burn-store
+path signed a second, different proposal for the same session, both
+verifying -- self-equivocation manufactured by a path. Now the
+trust anchor is one configuration digest the operator pins out of
+band; the file is untrusted strict JSON (exact fields, no duplicate
+keys, floats or constants) covering roster, succession, tier group
+parameters, endpoints, paths and policy, all validated fail-closed
+before any socket exists (roster exactly oracles 1..7 plus the
+succession, v3 thresholds and oracle-set check, loopback endpoints
+only, absolute distinct non-symlink paths, owner-only key file whose
+identity key is the pinned key and whose FROST shares pass Feldman,
+existing burn store opening cleanly against its anchor). A
+supervisor high-water file refuses old generations even re-pinned,
+same-generation forks, any change to the identity part or the
+store/anchor paths across generations, and a store lost after the
+node started. The supervisor owns one child process per session job
+(the job carries no pins), refuses a second live copy (the child
+also holds a non-blocking lock beside the store), and can stop,
+kill and restart it. Proof: `tests/test_round0_node.py` (5 tests) --
+divergent, forged, malformed and wrong-key configurations never
+produce a process; a node SIGKILLed mid-epoch and restarted with a
+revised candle re-offers the identical signed proposal and finishes
+the session (tier signature and evidence root recomputed
+independently, no equivocation, one nonce burn); a node killed
+after the durable FROST mint refuses to re-mint on restart, the
+burned commitment unchanged and no signing connection made. Honest
+residue, unchanged in kind: loopback only -- no discovery, no
+gossip, no NAT, no live network, static addresses whose agreement
+and digest distribution are operator work; roster-rotation
+certificates are not wired into the node; rolling back supervisor
+state, store and anchor together still un-commits what they jointly
+recorded (unkeyed checksums); no scheduler or automatic restart
+policy. Signet/test design only: no mainnet, no real funds.
