@@ -281,7 +281,7 @@ design, not one closed system. Exactly what separates them:
   emulated engine books the buffer in US cents, the locked buffer
   is satoshis fixed at cycle start; reconciling them is the bridge
   front's work.
-- **Roll shape — builder wired, policy and rehearsal open.** The
+- **Roll shape — builder wired and regtest-proved, policy open.** The
   old single-input roll cannot carry the buffer: the holder leg is
   exactly the successor collateral, the old HP leg belongs to the
   old BULL2 holders, and the successor buffer is new money, so
@@ -293,16 +293,48 @@ design, not one closed system. Exactly what separates them:
   dust change; slightly below the floor the buffer can still close
   a roll. The vault-input sighash commits to all prevouts
   (`sighash_buffered_roll`; the one-prevout `sighash_v2` is wrong
-  the moment a top-up exists). Still open: the guard policy check
-  (item 5), the funder's top-up signatures, guard-set rotation at
-  the roll, and a regtest rehearsal of the multi-input spend.
+  the moment a top-up exists), and each top-up's key-path sighash is
+  `sighash_buffered_roll_topup` (secret-free; input 0, a short
+  prevout list and an index past the inputs refused by name).
+  **Rehearsed in Bitcoin Core regtest 2026-12-17**
+  (`prototype/regtest/rehearse_buffered_roll.py`, 20/20, amounts
+  recomputed independently in the harness before anything is
+  funded): Core refused the 64-byte dummy top-up witness the weight
+  test had used, guards signing a top-up mis-stated by one satoshi,
+  the successor's buffer moved to the change after signing, and the
+  pair alone or with four guards; it mined the +10% roll (any five
+  guards, successor 20,207,832 sats, HP leg 12,121,212, HP fee
+  5,115, fund 1,278, change, 1,000-sat fee) and read it back exact,
+  then settled that successor through an adaptor-locked buffered CET
+  under its fresh keys — output 0 is the guarded leaf at exactly
+  2C2 + buffer2, not an amount at a dead script — and mined a
+  0.4999x three-input roll (two top-up owners) where the buffer
+  covers a holder owed past 2C and the 290-sat dust fund share stays
+  in the change with the fee still 1,000. Builder checks in the same
+  run, labelled as such: underfunded by one satoshi, dust change, a
+  512,205-sat fee the top-up does not cover, and a short holder are
+  refused, and that fat fee with the top-up raised leaves the
+  successor satoshi-identical — the fee cannot eat the buffer,
+  because the top-up is what pays it. Still open, exactly: the
+  buffered guard policy check (item 5 — the rehearsal driver
+  plain-signs guards over the builder's roll, with no successor
+  bundle verified whole, no entry attestation, and a scenario price
+  rather than an attested one), guard-set rotation at the roll, and
+  a live keeper or funder wallet doing any of this. The builder also
+  does not pin the change script (the rehearsal pays the successor
+  HP): pinning it to the funder of record, and refusing a change
+  output at the vault, escrow or fund script, belongs to that same
+  policy check, and no guard should sign a roll whose change
+  destination it has not re-derived.
 - **Weights re-measured, not estimated** (canonical vault, five
   guard signatures, 1,000-sat fee): five-output CET **438 vB**
   (was 352 unbuffered), tail-low **309 vB**, crash refund 309 vB,
   peg refund 438 vB, HP-leg escrow payout **254 vB** (Core), roll
-  with one P2TR top-up and change **525 vB** (guarded witness real,
-  top-up witness a 64-byte key-path item — exact size, signature
-  not produced). The 339 vB unbuffered roll is superseded for any
+  with one P2TR top-up and change **525 vB** (first measured with a
+  64-byte dummy top-up witness, then confirmed by Core with the real
+  funder signature, 2026-12-17; the 0.4999x roll with two top-ups,
+  no HP leg and no fund output is **497 vB**, Core and Rust agreeing).
+  The 339 vB unbuffered roll is superseded for any
   wired vault: minimum-vault figures must be re-derived from 525 vB
   rolls and 438 vB settlements, and the 2,874,810-sat fund-dust
   floor above binds before some of them.

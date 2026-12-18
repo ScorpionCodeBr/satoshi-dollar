@@ -75,7 +75,9 @@
 //!   priced at the attested price, or whose change would be dust.
 //!   Signing the top-up inputs is the funder's act and the guard
 //!   policy check is item 5; the vault input's BIP-342 sighash over
-//!   all inputs is [`sighash_buffered_roll`].
+//!   all inputs is [`sighash_buffered_roll`], each top-up's BIP-341
+//!   key-path sighash is [`sighash_buffered_roll_topup`], and Core
+//!   has judged both in regtest (`rehearse_buffered_roll.py`).
 //!
 //! Engine divergence, named not papered over: the emulated engine
 //! books the buffer in US cents (`stability_buffer_cents`), this
@@ -543,10 +545,16 @@ pub struct BufferedRoll {
 /// the buffer covers the shortfall -- the buffer doing its job --
 /// with the HP leg at zero.
 ///
-/// What this is not: the guard policy check (new bundle verified
-/// whole, entry attestation, item 5), the funder's top-up signatures,
-/// or a regtest rehearsal of the multi-input spend. Named in
-/// GUARDED_VAULT.md, not claimed here.
+/// Proved in Bitcoin Core regtest 2026-12-17
+/// (`prototype/regtest/rehearse_buffered_roll.py`): the +10% roll at
+/// 525 vB with a real funder signature, its successor settling
+/// through an adaptor-locked CET, and a 0.4999x three-input roll at
+/// 497 vB with the dust fund share in the change; Core refused the
+/// dummy top-up witness, a one-satoshi mis-stated prevout, the buffer
+/// moved to the change after signing, and the pair with fewer than
+/// five guards. What this is not: the guard policy check (new bundle
+/// verified whole, entry attestation, attested rather than scenario
+/// price, item 5). Named in GUARDED_VAULT.md, not claimed here.
 #[allow(clippy::too_many_arguments)]
 pub fn roll_tx_buffered(
     old: &BufferedTerms,
@@ -709,6 +717,42 @@ pub fn sighash_buffered_roll(
         )
         .map_err(|e| err(format!("sighash: {e}")))?;
     Ok(*h.as_byte_array())
+}
+
+/// BIP-341 key-path sighash for one top-up input of a multi-input
+/// roll, so the funder's wallet signs exactly the computed
+/// transaction instead of re-deriving a sighash beside it. Input 0
+/// is the guarded vault -- a script-path spend with its own sighash
+/// ([`sighash_buffered_roll`]) -- and is refused here, as are an
+/// index past the inputs and a prevout count mismatch. Like the
+/// vault sighash this commits to every prevout in input order and to
+/// every output: a top-up signature made for one roll authorizes no
+/// other amounts, and a roll whose prevouts were mis-stated by one
+/// satoshi does not verify (both judged by Bitcoin Core in
+/// `prototype/regtest/rehearse_buffered_roll.py`). Secret-free: the
+/// tweak and the signature stay in the funder's wallet, and this
+/// helper assumes the key-path-only P2TR top-ups
+/// [`roll_tx_buffered`] requires -- a script-tree top-up is not a
+/// shape that builder can tell apart from its scriptPubKey, and its
+/// wallet must not use this sighash.
+pub fn sighash_buffered_roll_topup(
+    tx: &Transaction,
+    prevouts: &[TxOut],
+    input_index: usize,
+) -> Result<[u8; 32], TxError> {
+    if prevouts.len() != tx.input.len() {
+        return Err(err("prevout count does not match the roll inputs"));
+    }
+    if input_index == 0 {
+        return Err(err(
+            "input 0 is the guarded vault: script path, not a key-path top-up",
+        ));
+    }
+    if input_index >= tx.input.len() {
+        return Err(err("top-up index past the roll inputs"));
+    }
+    let refs: Vec<&TxOut> = prevouts.iter().collect();
+    crate::tx::cet_sighash_input(tx, &refs, input_index)
 }
 
 #[cfg(test)]
@@ -1260,5 +1304,93 @@ mod tests {
         );
         let outs: u64 = r.tx.output.iter().map(|x| x.value.to_sat()).sum();
         assert_eq!(outs + FEE, bt.total_sats() + 60_000_000);
+    }
+
+    /// The tweaked secret spending a key-path-only payout script,
+    /// as the funder's wallet would hold it (same construction the
+    /// `tx` funding tests pin). Test-only: the library helper above
+    /// is secret-free.
+    fn payout_secret(sk: &secp256k1::SecretKey) -> secp256k1::SecretKey {
+        let pk = secp256k1::PublicKey::from_secret_key(&Secp256k1::new(), sk);
+        let base = if pk.serialize()[0] == 0x02 {
+            *sk
+        } else {
+            sk.negate()
+        };
+        let xonly: [u8; 32] = pk.serialize()[1..].try_into().unwrap();
+        let tweak =
+            secp256k1::Scalar::from_be_bytes(crate::tx::tap_tweak(&xonly)).unwrap();
+        base.add_tweak(&tweak).unwrap()
+    }
+
+    #[test]
+    fn topup_sighash_signs_for_real_and_refuses_the_vault_input() {
+        // Until 2026-12-17 the only top-up witness in this crate was
+        // a 64-byte dummy of the right size: the weight was exact and
+        // no funder signature had ever been produced, let alone
+        // judged. This test produces one and verifies it under the
+        // output key read out of the prevout script itself; the
+        // regtest rehearsal then has Bitcoin Core judge it.
+        let (bt, set, s) = canonical();
+        let prev = prevout(&bt, &set);
+        let price = 9_900_000u64;
+        let new = successor(&bt, price);
+        let topups = [
+            topup(6_000_000, &s.hp_fee, 8),
+            topup(6_000_000, &s.hp_fee, 9),
+        ];
+        let r = roll_tx_buffered(
+            &bt,
+            &new,
+            &set,
+            outpoint(),
+            &prev,
+            price,
+            &s,
+            &topups,
+            &s.hp_fee,
+            FEE,
+        )
+        .unwrap();
+        assert_eq!(r.tx.input.len(), 3);
+        let prevouts = [prev.clone(), topups[0].1.clone(), topups[1].1.clone()];
+        // The vault input, an index past the end, and a short
+        // prevout list are refused by name.
+        assert!(sighash_buffered_roll_topup(&r.tx, &prevouts, 0).is_err());
+        assert!(sighash_buffered_roll_topup(&r.tx, &prevouts, 3).is_err());
+        assert!(sighash_buffered_roll_topup(&r.tx, &prevouts[..2], 1).is_err());
+        let h1 = sighash_buffered_roll_topup(&r.tx, &prevouts, 1).unwrap();
+        let h2 = sighash_buffered_roll_topup(&r.tx, &prevouts, 2).unwrap();
+        assert_ne!(h1, h2, "each top-up signs its own input");
+        // One satoshi mis-stated in the vault prevout, or moved from
+        // the successor to the change, is a different message.
+        let mut wrong = prevouts.clone();
+        wrong[0].value = Amount::from_sat(prev.value.to_sat() + 1);
+        assert_ne!(h1, sighash_buffered_roll_topup(&r.tx, &wrong, 1).unwrap());
+        let mut stolen = r.tx.clone();
+        let buffer = new.buffer_sats;
+        stolen.output[0].value =
+            Amount::from_sat(stolen.output[0].value.to_sat() - buffer);
+        let last = stolen.output.len() - 1;
+        stolen.output[last].value =
+            Amount::from_sat(stolen.output[last].value.to_sat() + buffer);
+        assert_ne!(
+            h1,
+            sighash_buffered_roll_topup(&stolen, &prevouts, 1).unwrap()
+        );
+        // A real signature by the top-up owner (the HP of record,
+        // secret 2) verifies under the x-only key in the prevout
+        // script; the old dummy witness does not.
+        let secp = Secp256k1::new();
+        let keypair =
+            secp256k1::Keypair::from_secret_key(&secp, &payout_secret(&secret(2)));
+        let sig = secp.sign_schnorr(&h1, &keypair);
+        let output_key =
+            XOnlyPublicKey::from_byte_array(s.hp_fee.as_bytes()[2..].try_into().unwrap())
+                .unwrap();
+        assert!(secp.verify_schnorr(&sig, &h1, &output_key).is_ok());
+        assert!(secp.verify_schnorr(&sig, &h2, &output_key).is_err());
+        let dummy = secp256k1::schnorr::Signature::from_byte_array([7u8; 64]);
+        assert!(secp.verify_schnorr(&dummy, &h1, &output_key).is_err());
     }
 }
