@@ -65,6 +65,14 @@ signatures; a bond-asset price source with that property does not
 exist in this repository yet, so the bond price remains an
 attestation and is labelled one wherever it enters.
 
+Update 2026-12-18 (birth certificate v4): this gate is also a ledger
+regime -- declared at genesis in ``token_ledger.py``, every mint or
+roll presents fresh tribunal evidence, the charge is re-derived from
+it in the booking, and the signed certificate commits to the derived
+bond set, divergence refused (``birth_proof.py``).  The bridge caller
+still declares the attested regime and syncs numbers it derived
+itself; switching it to this regime is bridge-area work.
+
 Update 2026-12-18: the wired bridge path now carries this evidence
 -- version 3 mint/roll records hold the whole emulated tribunal
 chain, genesis pins no bond number, and this verifier re-derives the
@@ -424,18 +432,8 @@ class VerifiedStakeCoverage(StakeCoverage):
                                "tip_hash")}
         return result
 
-    def commit_verified(self, vault_id, mint_cents,
-                        stability_buffer_cents, cycle_days, coverage,
-                        blocks, bond_price_cents, bond_price_attested_at):
-        """Charge one vault against bonds re-derived at this birth.
-
-        The bitcoin price is the coverage attestation's own -- one
-        birth, one bitcoin price -- and the liability every counted
-        lock must reach is the vault's.  A bond that no longer covers
-        even what it already answers for refuses the birth and stays
-        recorded at its true size: the refusal is the protection, and
-        remembering the old number would be the bug this module
-        exists to remove."""
+    def _birth_state(self, coverage, blocks, bond_price_cents,
+                     bond_price_attested_at):
         if not isinstance(coverage, dict):
             raise CoverageRefused("coverage must be a dict")
         shard_id = coverage.get("shard_id")
@@ -449,9 +447,10 @@ class VerifiedStakeCoverage(StakeCoverage):
             shard_id, self.judge_keys[shard_id], blocks, now,
             liability_end, coverage.get("price_cents_per_btc"),
             bond_price_cents, bond_price_attested_at)
-        shard["bonds"] = dict(sorted(state["bonds_sats"].items()))
-        self.tip = (state["tip_height"], state["tip_hash"])
-        for judge, bond in shard["bonds"].items():
+        return shard, state
+
+    def _check_committed(self, state):
+        for judge, bond in state["bonds_sats"].items():
             committed = self.committed_sats(judge)
             if bond < committed:
                 raise CoverageRefused(
@@ -459,9 +458,10 @@ class VerifiedStakeCoverage(StakeCoverage):
                     f"below the {committed} already committed: seized, "
                     "shrunk or fallen in price, it stops births instead "
                     "of borrowing credibility")
-        record = super().commit(vault_id, mint_cents,
-                                stability_buffer_cents, cycle_days, coverage)
-        record["verified_bonds"] = {
+
+    def _bond_record(self, state, bond_price_cents,
+                     bond_price_attested_at):
+        return {
             "contract_id": self.contract_id, "units": state["units"],
             "outpoints": state["outpoints"],
             "bonds_sats": state["bonds_sats"],
@@ -471,6 +471,59 @@ class VerifiedStakeCoverage(StakeCoverage):
             "tip_hash": state["tip_hash"],
             "emulation": "emulated tribunal chain; no contract state "
                          "proof, no L2 chosen, bond price attested"}
+
+    def derive_verified(self, vault_id, mint_cents,
+                        stability_buffer_cents, cycle_days, coverage,
+                        blocks, bond_price_cents, bond_price_attested_at):
+        """The exact verified charge this birth would book, no state moved.
+
+        The preview a birth-certificate signer commits to (v4,
+        birth_proof.py): bonds re-derived whole from the presented
+        tribunal chain, the charge derived against those bonds and
+        nothing remembered, then the standing bonds, tip and clock
+        restored exactly.  A preview is never a promise -- booking
+        re-derives from the evidence presented then and refuses any
+        divergence from the signed set."""
+        shard, state = self._birth_state(coverage, blocks,
+                                         bond_price_cents,
+                                         bond_price_attested_at)
+        self._check_committed(state)
+        standing = shard["bonds"]
+        shard["bonds"] = dict(sorted(state["bonds_sats"].items()))
+        try:
+            record = StakeCoverage.derive(
+                self, vault_id, mint_cents, stability_buffer_cents,
+                cycle_days, coverage)
+        finally:
+            shard["bonds"] = standing
+        record["verified_bonds"] = self._bond_record(
+            state, bond_price_cents, bond_price_attested_at)
+        return record
+
+    def commit_verified(self, vault_id, mint_cents,
+                        stability_buffer_cents, cycle_days, coverage,
+                        blocks, bond_price_cents, bond_price_attested_at):
+        """Charge one vault against bonds re-derived at this birth.
+
+        The bitcoin price is the coverage attestation's own -- one
+        birth, one bitcoin price -- and the liability every counted
+        lock must reach is the vault's.  A bond that no longer covers
+        even what it already answers for refuses the birth instead of
+        lending credibility and stays recorded at its true size in
+        this gate (a ledger booking rolls its whole atomic step back,
+        and the remembered number authorizes nothing there either,
+        because the next birth re-derives from fresh evidence before
+        it charges anything)."""
+        shard, state = self._birth_state(coverage, blocks,
+                                         bond_price_cents,
+                                         bond_price_attested_at)
+        shard["bonds"] = dict(sorted(state["bonds_sats"].items()))
+        self.tip = (state["tip_height"], state["tip_hash"])
+        self._check_committed(state)   # true size stays recorded here
+        record = super().commit(vault_id, mint_cents,
+                                stability_buffer_cents, cycle_days, coverage)
+        record["verified_bonds"] = self._bond_record(
+            state, bond_price_cents, bond_price_attested_at)
         self.charges[vault_id] = copy.deepcopy(record)
         return record
 

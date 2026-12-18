@@ -389,12 +389,32 @@ set B after rotation. V3 signs the gate's own derived charge record
 instants, liability) and the issuing set id and epoch, re-derived in
 the same atomic booking; signed exposure must reach the signed lock,
 so no price prices the lock smaller than itself, and v2 refuses
-whole. Limits, exact: no oracle keys exist here (pinned id and epoch
-only), the price is the signer's attestation bounded by the lock, not
-a venue check, shard bonds in this gate are attested numbers (the
-verified-bond door is not this door), a cloned genesis is that ledger,
-custody and funding-side rolls remain.
-Tests: `tests/test_birth_proof.py`, `tests/test_birth_coverage_oracle.py`.
+whole. Format v4 (2026-12-18) makes the verified-bond door this
+door, as a genesis regime: measured before it, typed shard bonds of
+1,000,000,000 sats per judge (no chain, key or lock) and a signed v3
+certificate minted 1,000,000 cents against a 16,671,468-sat charge.
+A ledger declaring `require_verified_stake_coverage` refuses pinned
+registration, attested top-up and withdrawal by the gate itself;
+shards exist only from judge-signed tribunal chains, every mint or
+roll presents fresh tribunal evidence, the engine re-derives units,
+outpoints, tip and satoshi bonds in the same atomic booking that
+charges coverage, and the certificate signs that derived set with a
+commitment hash re-derived at verify -- repriced, seized or forked
+between signing and booking refuses whole, a flattered denomination
+does not even build, v3 refuses whole, and `audit()` replay
+re-validates the evidence in the event log. The attested regime
+remains named and separately declared (its certificate signs
+`verified_bonds: None`); the bridge caller still declares it and
+syncs numbers it derived itself, so switching that caller is
+bridge-area work. Limits, exact: no oracle keys exist here (pinned
+id and epoch only), both prices are dated attestations (the bitcoin
+price bounded by the lock, the bond-asset price by freshness), the
+tribunal chain is labelled emulation, not a contract state proof,
+no L2 or finality rule chosen, seizure on a theft proof unmodelled,
+a cloned genesis is that ledger, custody and funding-side rolls
+remain.
+Tests: `tests/test_birth_proof.py`, `tests/test_birth_coverage_oracle.py`,
+`tests/test_birth_verified_bonds.py`.
 
 ## The wired path, where the regime is mandatory
 

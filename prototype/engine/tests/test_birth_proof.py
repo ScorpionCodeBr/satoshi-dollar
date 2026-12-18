@@ -50,6 +50,7 @@ def cert(secret=VERIFIER, **over):
         "stability_cycle_days": 7, "stability_buffer_cents": BUFFER,
         "confirmations": 6, "verified_at": 1_800_000_000,
         "oracle_set_id": None, "oracle_epoch": 0, "coverage": None,
+        "verified_bonds": None,
     }
     fields.update(over)
     return bp.sign_birth_proof(secret, bp.build_birth_proof(**fields))

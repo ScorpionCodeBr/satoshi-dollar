@@ -6,7 +6,9 @@ v2 certificate over a 22,228,615-sat lock was refused at the honest
 and the identical dict minted 1,000,000 cents when the presenter typed
 a ten-times price (charge 3,334,295); a certificate signed while
 oracle set A issued booked 1,000,000 cents under set B after rotation.
-These tests replay both attacks against v3 and pin the refusals
+These tests replay both attacks against the current format (v4
+since verified bonds; the attested regime here signs
+``verified_bonds: None``) and pin the refusals
 around them.  Every satoshi below is hand arithmetic, the independent
 oracle: exposure ceil((2*1,000,000+576)*10^8/9,000,000) = 22,228,623,
 coverage ceil(1.5x) = 33,342,935, threshold-2 charge 16,671,468.
@@ -59,7 +61,8 @@ def cert(led, **over):
               "stability_bps_annual": 300, "stability_cycle_days": 7,
               "stability_buffer_cents": 576, "confirmations": 6,
               "verified_at": NOW, "oracle_set_id": "set-a",
-              "oracle_epoch": 0, "coverage": dict(RECORD)}
+              "oracle_epoch": 0, "coverage": dict(RECORD),
+              "verified_bonds": None}
     fields.update(over)
     return bp.sign_birth_proof(V, bp.build_birth_proof(**fields))
 
@@ -73,7 +76,7 @@ def book(led, proof, coverage=None, oracle="set-a"):
 class Constants(unittest.TestCase):
     def test_format_locked(self):
         self.assertEqual((bp.PROOF_VERSION, bp.PROOF_DOMAIN),
-                         (3, "satd-engine-birth-proof-v3"))
+                         (4, "satd-engine-birth-proof-v4"))
         self.assertEqual(bp.COVERAGE_FIELDS, frozenset(RECORD))
         for f in ("oracle_set_id", "oracle_epoch", "coverage"):
             self.assertIn(f, bp.BOUND_FIELDS)

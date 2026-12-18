@@ -140,12 +140,14 @@ nothing deployed.
 
 from __future__ import annotations
 
+import copy
 import hashlib
 import json
 import secrets
 
-PROOF_VERSION = 3
-PROOF_DOMAIN = "satd-engine-birth-proof-v3"
+PROOF_VERSION = 4
+PROOF_DOMAIN = "satd-engine-birth-proof-v4"
+BOND_SET_DOMAIN = "satd-verified-bond-set-v1"
 GENESIS_DOMAIN = "satd-ledger-genesis-v1"
 MIN_CONFIRMATIONS_FLOOR = 6   # what the bridge and the funding minter require
 MAX_COLLATERAL_SATS = 21_000_000 * 100_000_000
@@ -156,7 +158,7 @@ _FIELDS = frozenset({
     "collateral_sats",
     "terms_hash", "stability_bps_annual", "stability_cycle_days",
     "stability_buffer_cents", "confirmations", "verified_at",
-    "oracle_set_id", "oracle_epoch", "coverage",
+    "oracle_set_id", "oracle_epoch", "coverage", "verified_bonds",
     "verifier", "signature"})
 # The coverage commitment: the gate's derived charge record plus the
 # attested now it was derived at, exactly, nothing riding in.
@@ -170,7 +172,22 @@ BOUND_FIELDS = ("kind", "vault_id", "old_vault_id", "user",
                 "hp_of_record", "mint_cents", "mint_fee_bps", "outpoint",
                 "stability_bps_annual", "stability_cycle_days",
                 "stability_buffer_cents", "oracle_set_id",
-                "oracle_epoch", "coverage")
+                "oracle_epoch", "coverage", "verified_bonds")
+# The verified bond set a v4 certificate signs: what the engine
+# re-derived from tribunal evidence, plus its commitment hash.
+VERIFIED_BOND_FIELDS = frozenset({
+    "contract_id", "units", "outpoints", "bonds_sats",
+    "bond_price_cents", "bond_price_attested_at", "tip_height",
+    "tip_hash", "commitment"})
+
+
+def verified_bond_set_commitment(record):
+    """Hash of one derived bond set, commitment field excluded."""
+    body = {k: v for k, v in record.items() if k != "commitment"}
+    return hashlib.sha256(json.dumps(
+        {"domain": BOND_SET_DOMAIN, **body}, sort_keys=True,
+        separators=(",", ":"), ensure_ascii=True).encode("ascii")
+        ).hexdigest()
 
 # secp256k1 (same constants as signed_intents.py; see module docstring).
 _P = 0xFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFEFFFFFC2F
@@ -342,6 +359,76 @@ def _validate_fields(proof, signed):
         for field in ("price_attested_at", "attested_now",
                       "liability_end"):
             _int(cov[field], f"coverage {field}", 0, 2 ** 63 - 1)
+    bonds = proof["verified_bonds"]
+    if bonds is not None:
+        if cov is None:
+            raise BirthProofRefused("a verified bond set without the "
+                                    "coverage it stands behind is "
+                                    "decoration")
+        if not isinstance(bonds, dict) \
+                or set(bonds) != VERIFIED_BOND_FIELDS:
+            raise BirthProofRefused(
+                "verified_bonds must be None or carry exactly "
+                f"{sorted(VERIFIED_BOND_FIELDS)}")
+        if not isinstance(bonds["contract_id"], str) \
+                or not bonds["contract_id"]:
+            raise BirthProofRefused("verified_bonds contract_id must "
+                                    "be a non-empty string")
+        for field in ("units", "outpoints", "bonds_sats"):
+            if not isinstance(bonds[field], dict) \
+                    or sorted(bonds[field]) != cov["judges"]:
+                raise BirthProofRefused(
+                    f"verified_bonds {field} must name exactly the "
+                    "coverage judges")
+        _int(bonds["bond_price_cents"], "bond_price_cents", 1, 10 ** 18)
+        _int(bonds["bond_price_attested_at"], "bond_price_attested_at",
+             0, 2 ** 63 - 1)
+        _int(bonds["tip_height"], "tip_height", 0, 10 ** 9)
+        for field in ("tip_hash", "commitment"):
+            value = bonds[field]
+            if not isinstance(value, str) or len(value) != 64 \
+                    or any(ch not in _HEX for ch in value):
+                raise BirthProofRefused(f"verified_bonds {field} must "
+                                        "be 64 lower-hex")
+        seen = set()
+        for judge in cov["judges"]:
+            _int(bonds["units"][judge], f"units of {judge!r}", 1, 10 ** 18)
+            _int(bonds["bonds_sats"][judge], f"bond of {judge!r}", 1,
+                 10 ** 18)
+            derived = (bonds["units"][judge] * bonds["bond_price_cents"]
+                       // cov["price_cents_per_btc"])
+            if bonds["bonds_sats"][judge] != derived:
+                raise BirthProofRefused(
+                    f"bond of {judge!r} is {bonds['bonds_sats'][judge]} "
+                    f"sats, its verified units at the signed prices "
+                    f"derive {derived}; denomination is arithmetic, "
+                    "not an opinion the signer gets to hold")
+            if derived < cov["charge_sats"]:
+                raise BirthProofRefused(
+                    f"bond of {judge!r} ({derived} sats) is under the "
+                    f"{cov['charge_sats']}-sat charge it answers for")
+            points = bonds["outpoints"][judge]
+            if not isinstance(points, list) or not points:
+                raise BirthProofRefused(f"{judge!r} has no bond "
+                                        "outpoint; an empty seat "
+                                        "signs nothing")
+            for point in points:
+                if not isinstance(point, list) or len(point) != 2 \
+                        or not isinstance(point[0], str) \
+                        or len(point[0]) != 64 \
+                        or any(ch not in _HEX for ch in point[0]):
+                    raise BirthProofRefused("bond outpoint must be "
+                                            "[64 lower-hex txid, vout]")
+                _int(point[1], "bond outpoint vout", 0, 2 ** 32 - 1)
+                if tuple(point) in seen:
+                    raise BirthProofRefused(
+                        "one bond outpoint answers for two seats; "
+                        "one lock, one promise")
+                seen.add(tuple(point))
+        if bonds["commitment"] != verified_bond_set_commitment(bonds):
+            raise BirthProofRefused("verified bond set commitment "
+                                    "does not re-derive from the set "
+                                    "it claims to commit to")
     terms = proof["terms_hash"]
     if terms is not None and (not isinstance(terms, str)
                               or len(terms) != 64
@@ -506,6 +593,7 @@ class BirthProofRegime:
                     "oracle_set_id", "oracle_epoch")}
         summary["coverage"] = None if cov is None else {
             **cov, "judges": list(cov["judges"])}
+        summary["verified_bonds"] = copy.deepcopy(proof["verified_bonds"])
         return summary
 
     def to_dict(self):
