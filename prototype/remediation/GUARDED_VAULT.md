@@ -243,28 +243,69 @@ this document is invented.
 This document and the economics front describe two levels of one
 design, not one closed system. Exactly what separates them:
 
-- **Stability buffer.** `simulate.py::cet_payout_sats` and the engine
-  lock `2C + buffer` (buffer pre-funded in BTC, fixed in satoshis,
-  per-cycle negotiated, subordinated to the holder). The Rust guarded
-  vault above locks `2C` only. Wiring it means: buffer satoshis in the
-  vault terms and in the signed entry attestation (so guards verify it
-  at setup), prevout value `2C + buffer`, the integer waterfall
-  (`holder = min(floor(M/P1), net)`, buffer paid next, HP leg last)
-  replacing the current split in every CET, refund, and roll shape,
-  and dust rules when a buffer share is at or below dust (fold into
-  the holder leg, never into fees silently — to be decided and tested,
-  not assumed here).
-- **HP-leg escrow and fee outputs.** The guarded CET pays the HP
-  script the caller supplies. Single-cycle BULL2 needs the HP *leg* in
-  an escrow distributed to BULL2 holders of record, while the engine
-  keeps the stability-fee entitlement with the hedge provider of
-  record even when BULL2 trades — so a wired CET has separate outputs:
-  holder escrow, HP-leg escrow, HP fee, fund share, P2A anchor. The
-  fund share's destination depends on reserve custody, still open.
-- **Weights will move.** 339/352/309/254 vB were measured without
-  those outputs. They are floors for the wired v2, and every minimum-
-  vault figure derived from them says so. Re-measure in regtest when
-  wired; do not estimate.
+- **Stability buffer and HP-leg escrow — WIRED 2026-12-17**
+  (`prototype/satd-vault/src/buffered.rs`, regtest
+  `prototype/regtest/rehearse_buffered.py`, 7/7 in Bitcoin Core).
+  `BufferedTerms` locks one joint `2C + buffer` UTXO; the buffer
+  satoshis are inside the signed entry attestation and every outcome
+  message (own domains, so v2 signatures never replay). One integer
+  waterfall, bit-for-bit `simulate.py::cet_payout_sats` before dust
+  (pinned against Python-printed vectors), with fee + anchor as the
+  network cost. A CET pays five outputs when shares clear dust:
+  holder escrow, HP-leg escrow (`hp_leg_escrow_output`: 5-of-7
+  guards, CLTV fallback to the hedge provider of record; BULL2
+  holders of record are paid from it, proved in regtest), HP fee to
+  the hedge provider of record, fund share, anchor. The four P2TR
+  scripts must be pairwise distinct; the fund script is an input,
+  because reserve custody (item 9) is still open — the output is
+  wired, no custodian invented. Dust rule, decided and tested: a
+  share at or below 330 sats folds into the holder leg, reported,
+  never into the fee (the unbuffered dust-HP fold paid miners; the
+  wired builder also re-derives the outcome whole, where
+  `cet_tx_v2` checks conservation only). Measured consequence: the
+  fund share clears dust only at `buffer_paid >= 1,655` sats, i.e.
+  per-side collateral at least 2,874,810 sats at the reference
+  3%/yr 7-day rate — smaller vaults pay the fund nothing on-chain.
+  Tail-low pays the holder the whole net (buffer subordinated; a
+  single pre-signed tail cannot know the price), at a declared
+  discontinuity: 5,153 sats on the canonical vault at a 1,000-sat
+  fee between the floor step and one cent below it. Priced steps
+  below 0.5x would remove it and change the 603-outcome coverage
+  decision, so it is named, not smuggled. Distinct CET transactions
+  are now **602**, not 601 (tail-low no longer equals the floor
+  step; tail-high still equals 8.0x) — any authorized-txid set for
+  a buffered vault must enumerate these. All 603 CETs enumerated in
+  the tests conserve in the built transactions (shapes: 601 with
+  five outputs, floor four, tail-low two). Refund at an attested
+  price uses the same waterfall. Engine divergence named: the
+  emulated engine books the buffer in US cents, the locked buffer
+  is satoshis fixed at cycle start; reconciling them is the bridge
+  front's work.
+- **Roll shape — builder wired, policy and rehearsal open.** The
+  old single-input roll cannot carry the buffer: the holder leg is
+  exactly the successor collateral, the old HP leg belongs to the
+  old BULL2 holders, and the successor buffer is new money, so
+  `roll_tx_buffered` takes top-up inputs and computes every amount
+  from both terms and the attested price (successor vault, HP-leg
+  escrow, HP fee, fund, change; dust shares stay in the change,
+  reported). It refuses a short holder, a successor not priced at
+  the attested price, repeated/non-P2TR top-ups, underfunding and
+  dust change; slightly below the floor the buffer can still close
+  a roll. The vault-input sighash commits to all prevouts
+  (`sighash_buffered_roll`; the one-prevout `sighash_v2` is wrong
+  the moment a top-up exists). Still open: the guard policy check
+  (item 5), the funder's top-up signatures, guard-set rotation at
+  the roll, and a regtest rehearsal of the multi-input spend.
+- **Weights re-measured, not estimated** (canonical vault, five
+  guard signatures, 1,000-sat fee): five-output CET **438 vB**
+  (was 352 unbuffered), tail-low **309 vB**, crash refund 309 vB,
+  peg refund 438 vB, HP-leg escrow payout **254 vB** (Core), roll
+  with one P2TR top-up and change **525 vB** (guarded witness real,
+  top-up witness a 64-byte key-path item — exact size, signature
+  not produced). The 339 vB unbuffered roll is superseded for any
+  wired vault: minimum-vault figures must be re-derived from 525 vB
+  rolls and 438 vB settlements, and the 2,874,810-sat fund-dust
+  floor above binds before some of them.
 - **Oracle subsets and tiers.** The regtest proof adaptor-locked CETs
   to one oracle key and one 603-outcome grid. A FROST outcome point
   depends on the exact signer subset (`prototype/frost/
