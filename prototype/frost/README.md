@@ -1225,7 +1225,8 @@ New modules, each carrying its own honest limits in the docstring:
   FROST participant exists, and that participant is minted at most
   once per session. Split brain is fail-closed by the burn plus
   quorum intersection -- at most no certificate that window, never
-  two. Labelled local emulation: no live oracle set, no gossip, the
+  two. Labelled local emulation: no live oracle set, no gossip on
+  this coordinator path (peer gossip is `round0_gossip.py`, below), the
   succession order and standby addresses are deployment
   configuration nothing here checks, and the 10 bps band remains
   policy, not measured venue behaviour.

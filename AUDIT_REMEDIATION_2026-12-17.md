@@ -455,6 +455,70 @@ decisions are unchanged: rollup/L2 and wrapped-BTC direction, and
 who decides a roster successor plus any recovery rule below five
 signing keys. Nothing deployed, no real funds, no mainnet.
 
+**Update 2026-12-18 (ninth parallel round).** (1) A wall-clock gate
+on the bridge exits, at the one canonical choke point every exit and
+rotation record already passed, with the birth constants themselves
+(7,200 seconds either way): escrow, burn, exit lock, forced exit,
+compelled redeem and roster rotation. Measured before: with the
+operator clock 30 days past the tip and the escrow spent in withheld
+blocks, a burn destroyed 10,000 cents for a 99,900-sat instruction, a
+no-cancel exit lock locked 10,000 cents behind the spent escrow,
+escrow pooled 1,000,000 phantom sats and a compelled redeem 500,500
+more; the clock was never read. Every exit rests on an absence a stale
+tip cannot prove, freshness binds the tip and never the evidence, and
+no exit expires, so the gate delays and never forfeits (9 new tests;
+bridge 122 by loader). Residues named: mempool absence on exits, a
+clock and node wrong together, the un-wired Phase 1 door, censorship
+unchanged. (2) Authenticated peer gossip for Round 0 evidence
+(`prototype/frost/round0_gossip.py`): the pinned oracles only, never
+coordinators or strangers, sorted-inventory anti-entropy over the
+existing mutually authenticated channels, every record verified under
+the pinned keys before storage, equivocation and double-acceptance
+evidence derived locally, one shared judging path with the burn
+included, and completeness explicit instead of silent. Measured
+before: a coordinator-relayed set silently missing one of seven signed
+proposals recomputed to a different evidence root and a price 250
+cents lower, with no channel on which the missing record could arrive,
+and an oracle shown one of two signed proposals saw no equivocation
+(12 new tests; frost 514 by loader). Labelled local emulation:
+in-memory channels in the tests, gossip sockets and node wiring the
+next slice, no NAT, DNS or independent machines, the store in-memory
+per session, budget numbers policy. (3) The calm quartile edge at real
+minutes: January 2026, rank 20 of 83, 44,701 grid minutes with none
+missing, insufficient or contested, 744/744 hours attested, 0 false
+positives; endpoint over 5% and lag over 2% agreed in all 1,488 calm
+hours measured so far, so calm firings do not discriminate the two
+candidates at all, while lag over 2% can be induced in 5 edge hours
+against 0 feasible flips for endpoint 5%, lag over 1% stays
+disqualified by choosability, and no constant moved (backtest 116 by
+loader). The 18 interior months (13,272 clock hours), volume or
+order-book data for a dollar attack cost and the four-source price
+remain owed; two selected endpoints are not a calm-quartile rate.
+(4) Funding signs the birth certificate after its own live check: the
+minter pins a verifier key at construction and, only after
+re-observing, `require_live()`, cross-checking the verdict and tip
+freshness, signs the engine certificate over exactly the resolved
+birth (frozen outpoint, terms hash, notional, the 22,228,615-sat vault
+UTXO, 576 ceiling buffer cents, re-derived depth, mint instant).
+Measured before: a ledger that had declared the birth-proof regime
+refused the minter's genuinely live six-confirmation canonical vault
+outright, supply 0, because no funding caller produced a certificate.
+No live or stale evidence signs nothing, both regime mismatches, an
+unpinned key and accounts that do not name the terms pubkeys refuse
+whole, and a provoked ledger refusal leaks no certificate (funding 114
+by loader; engine 237 unchanged). Residue, exact: the bridge caller
+does not pin a key or sign yet, so an undeclared ledger still takes an
+opaque string; cross-ledger replay measured and pinned by test (the
+certificate carries no ledger identity), unbound fee/coverage/oracle,
+rolls and key custody named seams. Denominator unchanged: **0 of 8
+closed without qualification**, 8 partial with smaller named
+remainders; items 9-11 honest external limits, never a denominator.
+No new percentage is claimed; "100%" remains only the declared v1.0
+scope (design plus prototypes), never a deployable stablecoin. The
+author's open decisions are unchanged: rollup/L2 and wrapped-BTC
+direction, and who decides a roster successor plus any recovery rule
+below five signing keys. Nothing deployed, no real funds, no mainnet.
+
 1. **Stability buffer and HP-leg escrow: transaction half built and
    regtest-proved (2026-12-17); wiring remains.** Rust
    `satd-vault/src/buffered.rs`: 2C + buffer in one joint UTXO, five
