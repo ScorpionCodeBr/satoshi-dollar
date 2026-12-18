@@ -181,3 +181,70 @@ and longer details than the policy can reach) a refusing act took
 ~0.3-0.7 ms at 1,000 vaults; signing acts flat in vaults and in
 refusal volume.  Compacting 5,000 legacy segments: ~3.4-5.3 s under
 load, 1,280,849 to 4,267 bytes, total and chains exact.
+
+## Per-file pins, watermark, backup tool, 2026-12-18
+
+The slice the section above named, closed: every state file
+(vault, decision, marker, refusal ledger or legacy segment,
+migration marker) is pinned by the sha256 of its exact bytes in
+one of 256 pin shards, the v4 manifest pins each shard, and a
+watermark beside the manifest records the newest (generation,
+head) ever committed, advanced inside every commit.  Reproduced
+before the fix: the per-file checksum is unkeyed, so a record
+edited and re-checksummed by whoever held the disk was believed on
+the next open (counter 1 burned, 999 read back), and a same-count
+rollback of one file was invisible.  Now a file is judged by size
+ceiling, then pin, then JSON -- a hostile plant costs one hash,
+never a parser -- an unpinned file is a named plant, and opening a
+guard verifies every pin whole, fail-closed.  Acts verify only
+what they touch, so containment stays: a vault corrupted
+mid-session refuses its own acts and no other vault's, a corrupt
+ledger never stops signing.  Compaction moved through the journal
+at the same generation and head, so ledger, absorbed segments and
+their pins move whole or not at all.  Pre-pin state (v1/v2/v3)
+upgrades trust-on-first-use once, named: checksums and counts
+first, corruption refused rather than pinned; a v4 manifest with
+no watermark is refused, never re-witnessed in silence.
+
+`guard_backup.py` is the backup tool: built under the state lock
+from exactly the pinned files, each hash judged as copied,
+descriptor last, renamed in whole; restore verifies descriptor,
+manifest hash and every pin before the target is touched, then
+swaps through a marker the next open finishes.  Replay, exact:
+where a watermark stands only the backup that meets it (same
+generation, same head) restores -- older forgets burned decisions
+and spent nonces, newer or divergent may forget acts this history
+burned and a head cannot prove ancestry locally; on a fresh disk
+no local evidence exists, `--expect-head` and `--min-generation`
+are the operator's witness, the report names which witness
+decided, and there is no force flag.  Honest limits: pins are
+unkeyed, so files, shards, manifest and watermark rewritten
+consistently open -- only a head pinned outside the disk closes
+that; a fresh restore of an old backup with no external head is
+the operator's word, labelled `none_fresh_disk`; opening is now
+priced by the whole store, by design; there is no declared ceiling
+on the number of files (each file, shard, journal and manifest
+entry is ceilinged, the count is the store's own history), and
+backup/restore are linear in it with an fsync per file.
+
+Measured on tmpfs, shared machine under heavy parallel load (load
+average 8-9, scheduling spikes to ~65 ms, so orders of magnitude;
+medians, records ~2.8 KB, before = the v3 code same session).
+1,000 vaults, 3,017 pinned files, 3,853,048 store bytes (pins
++476,658 bytes over v3's 3,376,390; manifest 18,970 bytes against
+273): open 0.3 ms before -- it read nothing -- against ~500-900 ms
+of whole-store audit after; lookup ~0.4 ms against ~1.8 ms
+(manifest, watermark, one shard); an act writing one vault and one
+decision ~2.4-3.6 ms against ~4.8 ms, and flat in the store
+(~4.2 ms at 100 vaults, ~4.9 ms at 1,000), because an act rewrites
+the shards it touches, never the tree; snapshot ~300-400 ms
+against ~800 ms (every pin, then every file); backup ~2.2-2.7 s,
+fresh restore with `--expect-head` ~3.3-4.3 s (verify, copy,
+verify, swap, audit).  Hostile: a 1 MB 500,000-deep JSON plant is
+refused by its pin inside the open audit, never parsed; an
+oversized vault refuses an act in ~2-3 ms by size before the read;
+a tampered, truncated, swapped, planted, foreign or journaled
+backup is refused whole with the target untouched.  Real signing
+acts re-derive CET grids and BIP 340 in pure Python far above the
+act numbers; what the open audit buys is that no guard signs from
+memory somebody else rewrote, at a price paid once per process.

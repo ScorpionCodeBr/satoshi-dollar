@@ -334,17 +334,28 @@ alternatives that lost:
 - **Privacy:** guards see every vault's terms, scripts and burns.
   That was the design's declared cost and this service is where it
   is paid.
-- **State rollback:** a checksum refuses edited memory. The v3
-  manifest pins file counts and a digest chain over acts, so a
-  deleted or planted file, a manifest rolled back beside newer
-  files, and a record rolled back past its own claims are named at
-  audit (`snapshot()`/`compact()`); a same-count rollback of one
-  file between audits, and manifest and store rolled back together,
-  stay open — pin `snapshot()["head"]` outside the disk (an external
-  monotonic witness) to close the second. Refusals are a bounded
-  ledger, not a file per act, and `compact()` absorbs legacy
-  segments crash-safely while auditing, never rewriting, decisions,
-  vaults and markers (`SPEED.md`).
+- **State rollback:** every state file is pinned by the hash of
+  its exact bytes in a sharded tree the v4 manifest pins, a
+  watermark beside the manifest records the newest commit, and
+  opening a guard verifies every pin whole, fail-closed: a flipped
+  byte, a re-checksummed edit, a truncation, a swap, a same-count
+  rollback of one file, a deletion, a plant, and manifest and
+  store rolled back together (while the watermark survives) are
+  all named before anything signs; acts verify what they touch, so
+  corruption stays contained mid-session.  Pre-pin state upgrades
+  trust-on-first-use once, corruption refused rather than pinned.
+  `guard_backup.py` backs up exactly the pinned files under the
+  lock and restores only what the watermark witnesses exactly, or,
+  on a fresh disk, what an externally pinned head or generation
+  floor witnesses -- an older backup never resurrects a burned
+  decision, and there is no force flag.  What stays open, exactly:
+  pins are unkeyed, so files, pins, manifest and watermark
+  rewritten consistently open, and a fresh restore with no external
+  head is the operator's word; pin `snapshot()["head"]` outside
+  the disk to close both.  Refusals are a bounded ledger, not a
+  file per act, and `compact()` absorbs legacy segments through
+  the journal while auditing, never rewriting, decisions, vaults
+  and markers (`SPEED.md`).
 - **Breaker and clock are inputs.** Deriving the breaker from the
   hour-over-hour TWAP is keeper work this emulation does not run.
 - Pure-Python crypto, not constant-time, not audited. No keeper or
