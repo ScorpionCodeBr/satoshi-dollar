@@ -41,14 +41,25 @@ funded" therefore means, exactly:
 
 Two fee-market consequences of freezing, decided here and tested:
 
-* **No RBF.**  Sequences are final (``0xffffffff``).  A fee-bumped
-  replacement would have a different txid and orphan 12,663
-  pre-signed entries; signalling replaceability would be offering a
-  footgun as a feature.
+* **No RBF offered -- and final sequences do not prevent it.**
+  Sequences are final (``0xffffffff``): a fee-bumped replacement
+  would have a different txid and orphan 12,663 pre-signed entries,
+  so signalling replaceability would be offering a footgun as a
+  feature, and ``funding_cpfp.py`` refuses replacement bytes by name.
+  But measured against Bitcoin Core v32.1 (2026-12-18,
+  ``regtest/rehearse_funding_cpfp.py``), a full-RBF mempool accepts a
+  party double-spending its own funding input anyway.  That is an
+  abort, never a steal -- the other side's coin needs the other
+  side's key, and nothing is minted against an unconfirmed vault --
+  yet "no RBF" was a claim about other people's mempools, and it was
+  false.  Confirmation, not sequence numbers, is what settles a
+  frozen funding transaction.
 * **A P2A anchor output (240 sats, the guarded CETs' own anchor) is
   the last output**, so a funding transaction whose frozen fee went
   stale can still be CPFP-bumped by anyone without changing its
-  txid.  Without it, a stuck funding transaction has no bump path at
+  txid (``funding_cpfp.py`` beside this module, spent in regtest:
+  300-sat parent, griefer pin replaced, same-block confirmation,
+  vault exact).  Without it, a stuck funding transaction has no bump path at
   all: the vault output cannot be spent cooperatively (that is the
   whole point of the guard leaf) and the change outputs belong to
   parties who may be the ones stalling.  The anchor and the fee are
