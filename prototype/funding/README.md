@@ -67,9 +67,14 @@ weight is claimed.
 - **The vault script is supplied, not derived.** It must be P2TR and
   is committed in the signed terms hash, but proving it is the NUMS
   + guard leaf is Rust `guarded.rs`.
-- **Buffer refused** (`buffer_sats != 0` raises): the stability
-  buffer is not in the Rust guarded CETs yet (item 1), and funding
-  `2C + buffer` would strand a prevout no CET conserves against.
+- **Buffer refused** (`buffer_sats != 0` raises): buffered guarded
+  CETs now exist in Rust (`satd-vault/src/buffered.rs`, 602 distinct
+  transactions, five outputs, regtest-proved), but this builder and
+  its whole-bundle verifier still check only the unbuffered form
+  (601 distinct CETs — both numbers are true, per form). Funding
+  `2C + buffer` stays refused, naming item 1, until the verifier is
+  rebuilt against the buffered bundle; an unverified wiring would
+  be a claim, not a check.
 - Entry-price attestation (`verify_p0` / v3), UTXO existence,
   confirmation tracking, stuck-funding policy beyond the anchor, and
   a regtest rehearsal of this builder are not done.

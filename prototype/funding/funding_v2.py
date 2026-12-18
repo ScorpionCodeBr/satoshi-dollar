@@ -79,10 +79,15 @@ Honest limits, named rather than papered over:
   hash both parties sign, so a swapped vault address breaks the
   signatures and the bundle binding -- but nobody in this module
   proves the script *is* the guarded leaf.
-* **Buffer is refused, not ignored.**  The stability buffer is not in
-  the Rust guarded CETs yet (gap item 1); funding ``2C + buffer``
-  today would create a prevout no pre-signed CET conserves against.
-  ``buffer_sats != 0`` raises, naming item 1.
+* **Buffer is refused, not ignored.**  Buffered guarded CETs now
+  exist in Rust (``satd-vault/src/buffered.rs``: 2C + buffer in one
+  joint UTXO, five outputs, 602 distinct transactions, proved in
+  regtest), but this builder and its whole-bundle verifier are still
+  bound to the unbuffered coverage oracle (601 distinct CETs, item 1
+  wiring gap).  Funding ``2C + buffer`` through a verifier that
+  cannot check the buffered bundle would be a claim, not a check, so
+  ``buffer_sats != 0`` raises, naming item 1, until the verifier is
+  rebuilt against the buffered form.
 * **Entry-price attestation is not checked here.**  Rust
   ``verify_p0`` / v3 ``verify_entry_price`` own that gate; the terms
   hash commits ``p0_cents`` so the checked price and the funded price
@@ -129,7 +134,9 @@ MATURITY_SECONDS = 604_800
 ANCHOR_SCRIPT = bytes.fromhex("51024e73")  # OP_1 <0x4e73>, P2A
 VAULT_VOUT = 0
 FINAL_SEQUENCE = 0xFFFFFFFF
-DISTINCT_CETS = 601  # tails pay the grid ends (combined_coverage)
+DISTINCT_CETS = 601  # UNBUFFERED form: tails pay the grid ends
+# (combined_coverage). The buffered Rust form has 602 distinct
+# transactions (buffered.rs); the two numbers are both true, per form.
 
 
 class FundingError(ValueError):
@@ -181,9 +188,9 @@ class VaultTermsV2:
         _int("buffer_sats", self.buffer_sats)
         if self.buffer_sats:
             raise FundingError(
-                "stability buffer is not in the Rust guarded CETs yet "
-                "(gap item 1); funding 2C+buffer would strand a prevout "
-                "no pre-signed CET conserves against")
+                "buffered Rust CETs exist but this builder/verifier "
+                "still check only the unbuffered 601-CET form (gap "
+                "item 1 wiring); funding 2C+buffer unverified is refused")
         if not (isinstance(self.vault_script, (bytes, bytearray))
                 and len(self.vault_script) == 34
                 and self.vault_script[0] == 0x51 and self.vault_script[1] == 32):
