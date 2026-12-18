@@ -1147,6 +1147,100 @@ Timing, this machine under load: load and provenance 1.472s, whole
 stack 12.672s wall (quantized scans cached by extra-bar pair, so
 eight hypotheses cost three scans per decision mode).
 
+## The TWAP price channel with execution delay: staleness is single digits, the unhedged gap is the crash
+
+The stack above left the price channel open because the measured TWAP
+months executed instantly. `twap_price_channel_backtest.py` closes it
+on the minute snapshots already locked here, no new data: the five
+crash months and the complete calm quartile (twenty months, labels
+recomputed by the calm selection), never pooled -- one group was
+selected for crashing, the other for calm. Oracle, refusals, leg rule
+and engine settlement are imported unchanged; a decision that lands
+in a refusal is really taken at the next attestation. The semantics
+first, because they decide what a number may claim: the CET split is
+fixed by the attested price, so delay after the attestation cannot
+change the holder's coins, only what they are worth at the real
+instant he can sell or re-anchor a successor without a top-up. Every
+delayed figure is that mark, crystallized only by selling or rolling
+then, and the decomposition is exact -- staleness at the window end
+times the real spot move after it, checked leg by leg in the tests.
+Delays are declared hypotheses (instant; 180 s and 600 s, the spec's
+own freshness bounds, which bound the signature, not the execution;
+1h, 4h, 8h, 24h), never a distribution of anyone's operations. The
+execution price is the market median of the venues present, contested
+minutes included: the oracle refused those minutes, but the venues
+traded through them, and waiting for the next consensus sample would
+charge the oracle's blindness to the market (29 of the crash group's
+24h execution minutes had no oracle sample at all). Delays are
+compared on the common denominator -- 2,662 of 2,782 crash legs,
+10,919 of 11,399 calm, the rest censored past the snapshot and
+counted; no all-available worst is worse than the common one.
+
+**Staleness itself, conditional on attesting, never reached the
+whitepaper's reference hour.** Crash group, 3,622 attested of 3,672
+clock hours: window-end spot over attested ran 0.9497 to 1.0766,
+|staleness| over 1% in 277 hours, over 5% in 2; the worst instant leg
+kept 0.9497 of the peg (a May 2022 maturity), the worst trigger leg
+0.9727, and the engine shorted no holder at any attested price (worst
+attested exit 0.6248x). Calm: 0.9811 to 1.0271, nothing over 5%. Two
+qualifiers keep that honest. The stress window attested on **zero**
+clock hours in either group, so the measured price is the plain
+one-hour TWAP throughout and the 900-second window's benefit is not
+in these numbers. And attested staleness is selected: the 50 refused
+crash hours, at ungated market medians as a labelled diagnostic, ran
+0.8800 to 1.1039 -- what a fourth venue might have had to attest was
+worse on both sides. A sustained -30% hour remains a model, not a
+measurement, and its 17.65% is not refuted by months whose worst
+refused-hour diagnostic was 0.8800.
+
+**Past the freshness bounds, the delay is unhedged BTC exposure and
+it dwarfs the TWAP.** Crash worst holder fraction by exact delay:
+instant 0.9497, 180 s 0.9054, 600 s 0.9454, 1h 0.8287, 4h 0.7296, 8h
+0.7834, 24h 0.5272; legs under 0.95 went 1, 1, 1, 13, 76, 179, 545 of
+2,662. Exact delay is non-monotonic -- the 180 s worst leg (a May 2021
+maturity minutes before a vertical drop) rebounded by 600 s, while
+the worst minute inside those 600 s was 0.8974 -- so the in-delay
+worst is the adverse-timing reading: 0.7730 at 1h, 0.6578 at 8h,
+0.5027 at 24h. The decomposition names the culprit: the worst 1h leg
+was flat at the window end (0.9980 staleness x 0.8303 after it), the
+worst 4h leg was *ahead* (1.0254 x 0.7115, a March 2020 trigger whose
+crash came after the attestation), the worst 24h leg kept 0.9844 x
+0.5355. Maturity legs bind more often than triggers, because a
+maturity is an arbitrary instant that can sit minutes before a crash
+a trigger would already have answered. Calm is the same shape at
+smaller scale: worst 0.9811 instant, 0.9743 at 600 s, 0.9138 at 24h,
+66 of 10,919 under 0.95 at 24h, none under 0.90 -- a day of delay
+costs real money even in the calmest quartile of the series, in the
+month (August 2023) whose calm rank did not promise a calm day.
+
+**Liquidity remains open, sized, not invented.** Every locked
+manifest is close-only -- four columns, verified in code, a volume
+column failing loudly -- so no spread, depth, impact or basis point
+here is a market cost. What closes can say: the execution minutes'
+cross-venue dispersion ran a median of about 13 bps in the crash
+group (p95 up to 78, max 595 bps) against 4 bps calm (p95 15, max
+102), disagreement observed, never a slippage paid; and the median
+leg sat roughly 100 bps of adverse haircut from a 1% holder loss at
+every delay up to 8h, because the median fraction is near 1, while
+the worst legs were already past it on staleness and delay alone. The
+size needing a book scales linearly from about $10,000 of holder
+claim per vault; what that size costs in a crash minute is exactly
+what this data cannot say, and a real distribution of successor,
+fee-market or operational delay is likewise still owed.
+
+Recommendation to the council, no constant moved here: these numbers
+argue against touching the TWAP window on this evidence -- attested
+staleness was single digits and the stress window never fired to be
+judged -- and for bounding the gap the freshness rule does not reach.
+Freshness ends at the signature; one hour of execution delay after it
+already marked the worst crash leg at 0.8287 and the worst minute at
+0.7730. An atomic or pre-signed roll, or a declared execution
+deadline with a priced fallback, is where the measured money is.
+Timing: the whole 25-month replay is about 23s of CPU (52s to 2m37s
+wall under parallel load on this machine); delays are bisections into
+pinned samples, no new third-party input enters, and the loaders'
+hash and grid gates run on every month.
+
 ## What item 8 still owes
 
 Closed: a real series in the repository with enforced provenance, the
@@ -1203,9 +1297,13 @@ entries under the floor inside a bar at one bar, and costs that
 land on the HP before the holder -- but the snapshot carries no
 volume, depth, or book, so no bps there is a market cost; TWAP decision
 TIME is now stacked on that lag above -- about an hour against a 92-hour
-close margin, unresolvable at 4h, refusals spending days -- while the
-TWAP PRICE channel combined with execution delay remains unmeasured,
-because the measured TWAP months executed instantly); a cleared stability rate instead of the 3% reference; real
+close margin, unresolvable at 4h, refusals spending days -- and the
+TWAP PRICE channel combined with execution delay is now measured above
+on all 25 locked minute months: attested staleness single digits and
+conditional on attesting, the stress window never attested on a clock
+hour, delay past the freshness bounds unhedged exposure that dwarfs
+the TWAP, liquidity sized as dispersion and headroom but still no
+book, no volume, and no real delay distribution); a cleared stability rate instead of the 3% reference; real
 HP behaviour instead of always-present or a labelled walkaway rule;
 fee-rate history instead of assumed constants; and redistribution terms
 for the snapshot, which was collected from a public market-data endpoint
