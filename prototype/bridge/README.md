@@ -232,6 +232,29 @@ within the freshness bound and coherence band near exactly 20%, and
 the booking rule's real limit — the normal grid remains spendable
 on L1 without covenants.
 
+Signed endpoint evidence followed (2026-12-18,
+`endpoint_evidence.py`, `ENDPOINT_900S_DECISION.md`,
+`tests/test_endpoint_evidence.py`), and the 900-second window stayed
+unwired by registered council decision. The endpoints turned out to
+be signed all along as a commitment: a proposal's `samples_hash`
+binds its sixty 1-minute closes, spot at the hour's end is its last
+close, and spot at the start is the last close of the breaker
+reference hour, so the evidence is the opening of two signed hashes
+and nobody states an endpoint. The aggregation rule is paired
+per-oracle ratios over exactly the quorum-certificate intersection,
+at least five oracles, lower median, strict >20%, exact spread
+reported and no coherence constant invented. Three run numbers keep
+it off: the 10 bps TWAP band bounds no endpoint (a signed hour at
+exactly the quorum TWAP can end at one cent); the window choice at
+the exact trigger is worth 8.349% of the attested price while
+per-oracle endpoint dispersion has never been measured (locked crash
+months saw 7.69% three-venue minute spreads, so the shopping scale
+is real); and honest 5-of-7/5-of-7 quorums can intersect in three
+oracles, under the five the median needs, with closes availability
+unbuilt beside it. Adoption needs the dispersion measurement, a
+five-paired liveness guarantee, and a record carrying both the
+3,600- and 900-second prices with 180-second stress freshness.
+
 What that does not close: the raw engine and the Phase 1 bridge keep
 their undeclared, attested regimes and are not covered paths;
 a set that cannot sign cannot rotate (above);
