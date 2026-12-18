@@ -50,11 +50,14 @@ seven signatures:
   the announcement deadline, not in the verifier's future, not
   stale at funding;
 * no nonce **x-coordinate** may repeat anywhere in the 126,630
-  commitment points.  The v2 builder compares whole encoded
+  commitment points.  The v2 builder once compared whole encoded
   points, so a negated point (same x, flipped parity -- the same
-  nonce scalar with a known sign) passes its reuse check; known-
-  relation nonce reuse across sessions is exactly the material
-  share-leak equations are built from, so this gate keys on x;
+  nonce scalar with a known sign) passed its reuse check; fixed at
+  the origin 2026-12-18 (builder, parser, transport and scalar
+  siblings all key on x / the canonical scalar), and this gate
+  still keys on x independently, because known-relation nonce
+  reuse across sessions is exactly the material share-leak
+  equations are built from;
 * every adaptor point is then **re-derived**, never read from the
   announcement: the FROST binding factors and group nonce
   ``R = sum(D_i + rho_i*E_i)`` by the frost module's own

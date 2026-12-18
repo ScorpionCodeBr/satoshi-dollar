@@ -323,6 +323,33 @@ and a spec table's round 1.00% two-source cap is really 1.0101% up /
 remainders; items 9-11 honest external limits. Nothing deployed, no
 real funds, no mainnet.
 
+**Update 2026-12-18 (sixth parallel round).** (1) The negated-nonce
+flaw was fixed at its home and in six siblings: frost v2 builder,
+strict parser, transport coordinator and scalar checks now key on x /
+the canonical scalar (9 regressions failed before, pass after;
+103+3 targeted tests). Freshness across announcements remains the
+caller's duty. (2) Mint wiring built funding-side: live re-derived at
+the birth instant (never a cached verdict), tip freshness, policy
+floors, maturity gate, one outpoint one birth read from the ledger
+(funding 96 tests). Measured before: broadcast-only mint, the same
+outpoint minting twice, 30-day-old evidence answering live. The
+emulated bridge `_birth` and rolls remain unwired, and a direct ledger
+call still accepts an opaque proof -- named, not papered over.
+(3) Signed 900s endpoint evidence and the council aggregation rule
+exist in the emulated bridge (two signed samples_hash openings,
+paired ratios, exact strict line; 11 tests), and the tier stays
+unwired by registered numbers: the 10 bps TWAP band does not bound an
+endpoint, window choice at the trigger is worth 8.349%, paired
+dispersion is unmeasured, and 5-of-7 intersections can be 3. A crash
+still prices the 1-hour TWAP with its whole lag. (4) The two-source
+median cap was corrected at the origin everywhere (1.0101% up /
+0.9901% down, honest sources equal), the published median tables are
+locked to the code by test (backtest 97), and three sibling
+divergences were fixed, including a spec row still attesting through
+the retired fallback. Denominator unchanged: **0 of 8 closed without
+qualification**, 8 partial with smaller named remainders; items 9-11
+honest external limits. Nothing deployed, no real funds, no mainnet.
+
 1. **Stability buffer and HP-leg escrow: transaction half built and
    regtest-proved (2026-12-17); wiring remains.** Rust
    `satd-vault/src/buffered.rs`: 2C + buffer in one joint UTXO, five
