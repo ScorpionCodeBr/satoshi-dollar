@@ -129,6 +129,7 @@ REGTEST_BITS = 0x207FFFFF
 BLOCK_WEIGHT_LIMIT = 4_000_000
 MAX_TXIDS_PER_BLOCK = BLOCK_WEIGHT_LIMIT // 240
 MAX_RAW_TX_BYTES = BLOCK_WEIGHT_LIMIT
+MAX_MONEY_SATS = 21_000_000 * 100_000_000
 
 LIVE = "live"
 TERMINAL = ("aborted_double_spend",)
@@ -212,23 +213,45 @@ def parse_tx_any(raw):
         count = r.varint()
     if count == 0:
         raise TrackingError("transaction with no inputs")
-    inputs = []
+    # TX_FORMAT.md D8 at this owner: the consensus shape no block
+    # can violate, so chain evidence cannot name an impossible
+    # transaction.  Coinbase shape and version stay caller policy
+    # (the tribunal needs coinbases; version is CLI relay policy).
+    inputs, seen = [], set()
     for _ in range(count):
         prev = r.take(32)[::-1].hex()
         vout = r.uint(4)
+        if (prev, vout) in seen:
+            raise TrackingError("duplicate input outpoint; the same "
+                                "coin cannot be spent twice in one "
+                                "transaction")
+        seen.add((prev, vout))
         script_sig = r.take(r.varint())
         inputs.append({"txid": prev, "vout": vout,
                        "script_sig": script_sig, "sequence": r.uint(4)})
-    outputs = []
+    outputs, total = [], 0
     for _ in range(r.varint()):
         value = r.uint(8)
+        if value > MAX_MONEY_SATS:
+            raise TrackingError(f"output value {value} sats is "
+                                "outside the money supply")
+        total += value
+        if total > MAX_MONEY_SATS:
+            raise TrackingError("outputs exceed the money supply")
         outputs.append((value, r.take(r.varint())))
     if not outputs:
         raise TrackingError("transaction with no outputs")
     if segwit:
+        stacks = []
         for _ in inputs:
-            for _ in range(r.varint()):
+            n = r.varint()
+            stacks.append(n)
+            for _ in range(n):
                 r.take(r.varint())
+        if not any(stacks):
+            raise TrackingError("superfluous witness record (BIP "
+                                "144): segwit serialization with "
+                                "every stack empty")
     locktime = r.uint(4)
     if r.at != len(r.raw):
         raise TrackingError("trailing bytes after locktime")
