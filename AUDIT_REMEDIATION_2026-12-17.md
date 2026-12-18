@@ -350,6 +350,49 @@ the retired fallback. Denominator unchanged: **0 of 8 closed without
 qualification**, 8 partial with smaller named remainders; items 9-11
 honest external limits. Nothing deployed, no real funds, no mainnet.
 
+**Update 2026-12-18 (seventh parallel round).** (1) Live at birth
+wired in the emulated bridge: mint and roll re-derive live on the
+bridge's own verified chain against the operator's clock (7,200-second
+tip policy) and raw mempool evidence, opaque verdicts refused, a
+`live_at_birth` certificate in the registry -- measured before, a
+1,129-day-old tip minted 100,000 cents whole. Literal wiring to the
+funding tracker was refused with numbers
+(`prototype/bridge/BIRTH_LIVE_DECISION.md`): disjoint transaction
+formats, and eight satoshis apart on the canonical vault
+(22,228,623 vs 22,228,615), so calling it would have been fiction.
+Residues named: one transaction format under both verifiers, the raw
+engine door still accepts an opaque proof, exits gained no wall-clock
+gate. (2) Paired endpoint dispersion measured on the locked real
+series (`prototype/backtest/ENDPOINT_DISPERSION.md`): no practical
+max-minus-min band closes the flip -- any finite band is a Byzantine
+veto, quorum shape is what limits shopping; only 1 of 35 rolling
+stress windows attests at both ends on three venues, attesting
+envelope at most 306 bps rolling, exact caps 408.12/832.90 bps. The
+900s tier stays unwired by those numbers; the fourth venue and live
+sampling remain unmeasured, and a crash still prices the 1-hour TWAP
+with its whole lag. (3) Verified tribunal bonds
+(`prototype/engine/verified_bonds.py`): bonds re-derived at every
+birth from an emulated tribunal chain, fail-closed -- a typed 1e9-sat
+bond nobody locked was accepted before. The wired bridge still
+records genesis-pinned `bonds_sats`; that wiring, real contract state
+proof and the bond-asset price source remain. (4) Durable Round 0
+oracle restart: committed epoch, proposal and participant state in
+the mandatory burn store, the nonce commitment finally burned on
+this path, restore re-verifying signatures (6 regressions failed
+before, pass after -- self-equivocation, forgotten epoch, unburned
+nonce, divergent copies). `Round0Oracle` now requires a store with
+the state methods; every caller in the tree passes the real
+`EvidenceBurnStore`. Labelled local emulation: no live network,
+supervisor, discovery, deployment configuration or gossip; rollback
+of store plus anchor still un-commits. Denominator unchanged: **0 of
+8 closed without qualification**, 8 partial with smaller named
+remainders; items 9-11 honest external limits, never a denominator.
+No new percentage is claimed; "100%" remains only the declared v1.0
+scope (design plus prototypes), never a deployable stablecoin. The
+author's open decisions are unchanged: rollup/L2 and wrapped-BTC
+direction, and who decides a roster successor plus any recovery rule
+below five signing keys. Nothing deployed, no real funds, no mainnet.
+
 1. **Stability buffer and HP-leg escrow: transaction half built and
    regtest-proved (2026-12-17); wiring remains.** Rust
    `satd-vault/src/buffered.rs`: 2C + buffer in one joint UTXO, five
