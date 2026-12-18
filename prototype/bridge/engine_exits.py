@@ -214,9 +214,25 @@ Limits, kept declared
   L1 inbox.  A deep reorg can still un-back an escrow (Bitcoin's
   own finality limit); the nullifiers still refuse a second
   booking, and a payout against an outpoint the canonical chain no
-  longer holds unspent is refused.  The stress window and tier are
-  not wired; a crash settlement prices at the normal window or
-  waits.  Persistence rollback un-burns everything, as in every
+  longer holds unspent is refused.  Since 2026-12-18 a settlement
+  record carries its tier and the signed reference hour before its
+  window (``breaker_evidence.py``): the section 5.4 state at
+  settlement time is re-derived from the two signed 1-hour TWAPs,
+  a crash settlement books only at 6-of-7 and a calm one only at
+  5-of-7, escrow recovery and compelled settlements alike -- the
+  booking rule ``threshold_policy`` always stated, now with the
+  evidence to judge it.  The edge is real and named: a settlement
+  that happened on L1 under five signatures in a breaker hour does
+  not book here until a sixth oracle signs the same window, which
+  honest oracles can still do after the fact because the closes are
+  history; five colluders' normal CET is exactly what the rule
+  refuses to account.  Settlement evidence is anchored by session
+  and freshness against the L1 timestamp, not by a commitment in
+  the transaction, so signing time is unprovable.  The 900-second
+  window stays unwired (``delta_intra`` endpoints are signed by
+  nobody today); a crash settlement prices at the 1-hour TWAP
+  under 6-of-7, lag and all.  Persistence rollback un-burns
+  everything, as in every
   store here; no external monotonic witness exists.  Rotation to a
   new pinned roster is still not built, so escrow evidence is the
   pinned set's or nothing.
@@ -237,6 +253,7 @@ _HERE = os.path.dirname(os.path.abspath(__file__))
 if _HERE not in sys.path:
     sys.path.insert(0, _HERE)
 
+import breaker_evidence  # noqa: E402
 import engine_wiring  # noqa: E402  (also puts engine/frost/keeper on path)
 import price_consensus  # noqa: E402
 import threshold_policy  # noqa: E402
@@ -271,7 +288,8 @@ _HEX = frozenset("0123456789abcdef")
 _ESCROW_FIELDS = {"version", "kind", "seq", "vault_id",
                   "obligation_cents", "outpoint", "price_cents_per_btc",
                   "session_id", "evidence_root", "twap_start", "twap_end",
-                  "proposals", "acceptances"}
+                  "proposals", "acceptances", "tier", "breaker_root",
+                  "breaker_reference"}
 _CLAIM_FIELDS = {"account", "nonce", "cents", "destination", "sig"}
 _LOCK_FIELDS = {"version", "kind", "seq", "account", "nonce", "cents",
                 "destination", "l1_tip_height", "l1_tip_hash", "sig"}
@@ -599,12 +617,17 @@ class WiredExitsEngine(WiredBridgeEngine):
 
     # -- shared checks ------------------------------------------------------
 
-    def _check_seq(self, record, kind, fields):
+    def _check_seq(self, record, kind, fields, version=1):
         if not isinstance(record, dict) or set(record) != fields:
             raise WiringRefused(f"a {kind} record has exactly the "
                                 "wired fields, no more, no less")
-        if record["version"] != 1 or record["kind"] != kind:
-            raise WiringRefused(f"record is not a version 1 {kind}")
+        if record["version"] != version or record["kind"] != kind:
+            raise WiringRefused(
+                f"record is not a version {version} {kind}"
+                + ("; version 1 priced a settlement with no tier and "
+                   "no breaker-at-time evidence, and keeping it "
+                   "acceptable would keep the omission loophole"
+                   if version == 2 else ""))
         if not _is_int(record["seq"]) or record["seq"] != self._next_seq:
             raise WiringRefused(
                 f"record seq {record['seq']!r} is not the next sequence "
@@ -717,30 +740,46 @@ class WiredExitsEngine(WiredBridgeEngine):
                 end - start != engine_wiring.TWAP_WINDOW_SECONDS or \
                 start % 60 or end % 60 or start < 0:
             raise WiringRefused(
-                "the wired settlement price is the aligned normal "
-                "TWAP; the stress window is not wired")
+                "the wired settlement price is the aligned 1-hour "
+                "TWAP at either tier; the 900-second window is not "
+                "wired (its delta_intra endpoints are signed by "
+                "nobody today)")
         if end > settled_at or \
                 settled_at - end > engine_wiring.FRESH_AT_FUNDING_SECONDS:
             raise WiringRefused(
                 f"price window ended at {end}, L1 settled at "
                 f"{settled_at}: stale or future at settlement, and a "
                 "stale price books a loss that is not the loss")
+        if not isinstance(record["tier"], str) or \
+                record["tier"] not in threshold_policy.V3_TIER_THRESHOLDS:
+            raise WiringRefused(
+                f"tier {record['tier']!r} does not exist; v3 has "
+                "normal and stress, and no fallback to name")
+        try:
+            digest = breaker_evidence.evidence_digest(
+                record["breaker_reference"])
+        except breaker_evidence.BreakerEvidenceRefused as exc:
+            raise WiringRefused(str(exc)) from exc
+        if digest != record["breaker_root"]:
+            raise WiringRefused(
+                "breaker reference evidence is not the evidence the "
+                "record commits to; swapped evidence books nothing")
         session = price_consensus.session_id_for(
             oracle_set_id=self.oracle_set_id, vault_id=record["vault_id"],
-            attestation_type="settlement", tier="normal",
+            attestation_type="settlement", tier=record["tier"],
             twap_start=start, twap_end=end)
         if record["session_id"] != session:
             raise WiringRefused("session does not bind this set, vault, "
                                 "settlement and window")
+        threshold = threshold_policy.V3_TIER_THRESHOLDS[record["tier"]]
         try:
             result = price_consensus.select_consensus(
                 record["proposals"], session_id=session, twap_start=start,
                 twap_end=end, identity_pubkeys=self._oracles,
-                threshold=engine_wiring.ORACLE_THRESHOLD)
+                threshold=threshold)
             price_consensus.verify_quorum_certificate(
                 record["acceptances"], result=result,
-                identity_pubkeys=self._oracles,
-                threshold=engine_wiring.ORACLE_THRESHOLD)
+                identity_pubkeys=self._oracles, threshold=threshold)
         except ValueError as exc:
             raise WiringRefused(f"no Round 0 settlement price: {exc}") \
                 from exc
@@ -754,12 +793,28 @@ class WiredExitsEngine(WiredBridgeEngine):
                 set(result.sources) - threshold_policy.KNOWN_SOURCES:
             raise WiringRefused("quorum shares too few known venues; "
                                 "there is no settlement price")
-        return result
+        # The state at settlement time, re-derived -- under the
+        # vault's birth roster, because rotation moves the pointers
+        # for this whole call -- and the tier must match it exactly.
+        try:
+            breaker = breaker_evidence.enforce_tier(
+                breaker_evidence.verify_breaker_evidence(
+                    record["breaker_reference"],
+                    oracle_set_id=self.oracle_set_id,
+                    vault_id=record["vault_id"], twap_end=end,
+                    current_price_cents=result.price_usd_cents,
+                    identity_pubkeys=self._oracles,
+                    min_common_sources=engine_wiring.MIN_COMMON_SOURCES),
+                kind="settlement", tier=record["tier"])
+        except breaker_evidence.BreakerEvidenceRefused as exc:
+            raise WiringRefused(str(exc)) from exc
+        return result, breaker
 
     def fund_escrow(self, record, l1_blocks, proof):
         """Book one vault's L1 settlement into escrow, whole."""
-        self._check_seq(record, "escrow", _ESCROW_FIELDS)
-        for field in ("vault_id", "session_id", "evidence_root"):
+        self._check_seq(record, "escrow", _ESCROW_FIELDS, version=2)
+        for field in ("vault_id", "session_id", "evidence_root",
+                      "breaker_root"):
             if not _is_hex(record[field], 64):
                 raise WiringRefused(f"{field} must be 64 lowercase hex")
         if not _is_int(record["obligation_cents"]) or \
@@ -826,7 +881,8 @@ class WiredExitsEngine(WiredBridgeEngine):
             if (txid, 0) not in L1Chain.utxo_set(l1_blocks):
                 raise WiringRefused("escrow outpoint already spent on L1")
             settled_at = l1_blocks[height]["header"]["timestamp"]
-            price = self._check_settlement_price(record, settled_at)
+            price, breaker = self._check_settlement_price(record,
+                                                           settled_at)
             sats, cents = out["sats"], record["price_cents_per_btc"]
             par_sats = -(-remaining * SATS_PER_BTC // cents)
             if sats > par_sats:
@@ -855,9 +911,13 @@ class WiredExitsEngine(WiredBridgeEngine):
                          booked["global_loss_added_cents"],
                      "price_cents_per_btc": cents,
                      "evidence_root": record["evidence_root"],
+                     "tier": record["tier"],
+                     "breaker_active": breaker["active"],
+                     "breaker_reference_price_cents_per_btc":
+                         breaker["reference_price_cents_per_btc"],
                      "l1_height": height}
             exits["log"].append(entry)
-            return {**entry, "engine": booked,
+            return {**entry, "engine": booked, "breaker": breaker,
                     "oracle_ids": list(price.oracle_ids),
                     "emulation": "verified in labelled emulation; no "
                                  "rollup, no Bitcoin, no token"}
@@ -1065,7 +1125,8 @@ class WiredExitsEngine(WiredBridgeEngine):
         first.  No issuance state is consulted, as with every exit.
         """
         self._check_seq(record, "live_redeem",
-                        {"version", "kind", "seq", "claim", "settlements"})
+                        {"version", "kind", "seq", "claim", "settlements"},
+                        version=2)
         claim, settlements = record["claim"], record["settlements"]
         if not isinstance(claim, dict) or set(claim) != _CLAIM_FIELDS or \
                 not isinstance(settlements, list) or not settlements or \
@@ -1080,7 +1141,8 @@ class WiredExitsEngine(WiredBridgeEngine):
                 "inclusion proof each")
         for x in settlements:
             if not all(_is_hex(x[f], 64) for f in
-                       ("vault_id", "session_id", "evidence_root")) or \
+                       ("vault_id", "session_id", "evidence_root",
+                        "breaker_root")) or \
                     not _is_int(x["price_cents_per_btc"]) or \
                     x["price_cents_per_btc"] <= 0 or \
                     not isinstance(x["proposals"], list) or \
@@ -1159,7 +1221,7 @@ class WiredExitsEngine(WiredBridgeEngine):
                         "compelled settlement spends the vault's "
                         "verified lock, whole and alone")
                 settled_at = l1_blocks[height]["header"]["timestamp"]
-                self._check_settlement_price(x, settled_at)
+                _, breaker = self._check_settlement_price(x, settled_at)
                 price = x["price_cents_per_btc"]
                 split = cet_split_sats(vault["mint_cents"],
                                        birth["price_cents_per_btc"],
@@ -1201,6 +1263,10 @@ class WiredExitsEngine(WiredBridgeEngine):
                         engine["global_loss_added_cents"],
                     "price_cents_per_btc": price,
                     "evidence_root": x["evidence_root"],
+                    "tier": x["tier"],
+                    "breaker_active": breaker["active"],
+                    "breaker_reference_price_cents_per_btc":
+                        breaker["reference_price_cents_per_btc"],
                     "l1_height": height, "split": split})
             obligation = self._ledger.remediation_state()[
                 "escrow_obligation_cents"]

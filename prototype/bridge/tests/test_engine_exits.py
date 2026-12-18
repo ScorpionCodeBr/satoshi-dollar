@@ -37,6 +37,7 @@ from chains import L1Chain, encode_tx, item_id  # noqa: E402
 from engine_exits import (HP_LEG_SCRIPT, WiredExitsEngine,  # noqa: E402
                           exit_anchor_commitment, hp_leg_commitment,
                           sign_claim)
+import breaker_evidence  # noqa: E402
 from engine_wiring import WiringRefused  # noqa: E402
 import price_consensus  # noqa: E402  (path set by engine_wiring)
 from test_engine_wiring import (BASE, MINT, ORACLE_SECRETS, PRICE,  # noqa: E402
@@ -62,30 +63,40 @@ class ExitWorld(World):
         self.nonces = {}
 
     # -- settlement evidence and escrow --
-    def settlement_evidence(self, vault, end, price=PRICE):
+    def settlement_evidence(self, vault, end, price=PRICE,
+                            tier="normal", signers=None):
         start = end - 3600
+        need = 6 if tier == "stress" else 5
+        signers = signers or tuple(range(1, need + 1))
         session = price_consensus.session_id_for(
             oracle_set_id=self.system.oracle_set_id, vault_id=vault,
-            attestation_type="settlement", tier="normal",
+            attestation_type="settlement", tier=tier,
             twap_start=start, twap_end=end)
         proposals = [price_consensus.make_proposal(
             identity_secret=ORACLE_SECRETS[i], oracle_id=i,
             session_id=session,
             closes_cents={t: price for t in range(start, end, 60)},
             sources=SOURCES, twap_start=start, twap_end=end)
-            for i in range(1, 6)]
+            for i in signers]
         result = price_consensus.select_consensus(
             proposals, session_id=session, twap_start=start, twap_end=end,
             identity_pubkeys=self.cfg["oracle_identity_pubkeys"],
-            threshold=5)
+            threshold=need)
         acceptances = [price_consensus.make_acceptance(
             identity_secret=ORACLE_SECRETS[i], oracle_id=i, result=result)
-            for i in range(1, 6)]
+            for i in signers]
         return session, result, proposals, acceptances
+
+    def settlement_reference(self, vault, end, price):
+        # The reference hour under the roster that prices the
+        # settlement; rotation overrides this to the birth roster.
+        return self.breaker_reference(vault, end, price)
 
     def prepare_escrow(self, vault=1, seq=None, price=PRICE, sats=None,
                        obligation=MINT, end_offset=0, spend=None,
-                       extra_input=False, hp=True, confirm=5, chain=None):
+                       extra_input=False, hp=True, confirm=5, chain=None,
+                       tier="normal", reference_price=None,
+                       reference=None, signers=None):
         chain = chain or self.l1
         vault = vault_id(vault) if isinstance(vault, int) else vault
         birth = self.system.state()["registry"][vault]
@@ -101,7 +112,12 @@ class ExitWorld(World):
             ts += STEP
         end = ts + end_offset
         session, result, proposals, acceptances = \
-            self.settlement_evidence(vault, end, price)
+            self.settlement_evidence(vault, end, price, tier=tier,
+                                     signers=signers)
+        if reference is None:
+            reference = self.settlement_reference(
+                vault, end, price if reference_price is None
+                else reference_price)
         source = spend or birth["outpoint"]
         inputs = [tuple([source.rsplit(":", 1)[0],
                          int(source.rsplit(":", 1)[1])])]
@@ -118,14 +134,17 @@ class ExitWorld(World):
         for _ in range(confirm):
             chain.add_block(
                 timestamp=chain.blocks[-1]["header"]["timestamp"] + STEP)
-        record = {"version": 1, "kind": "escrow",
+        record = {"version": 2, "kind": "escrow",
                   "seq": seq if seq is not None else self.system.next_seq,
                   "vault_id": vault, "obligation_cents": obligation,
                   "outpoint": f"{item_id(tx)}:0",
                   "price_cents_per_btc": price, "session_id": session,
                   "evidence_root": result.evidence_root,
                   "twap_start": end - 3600, "twap_end": end,
-                  "proposals": proposals, "acceptances": acceptances}
+                  "proposals": proposals, "acceptances": acceptances,
+                  "tier": tier, "breaker_reference": reference,
+                  "breaker_root":
+                      breaker_evidence.evidence_digest(reference)}
         return record, tx
 
     def settle(self, **kw):

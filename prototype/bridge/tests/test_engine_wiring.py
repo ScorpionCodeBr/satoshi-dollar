@@ -23,6 +23,7 @@ import unittest
 
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), ".."))
 
+import breaker_evidence  # noqa: E402
 import engine_wiring  # noqa: E402
 import price_consensus  # noqa: E402
 import threshold_policy  # noqa: E402
@@ -87,6 +88,35 @@ def config(bonds=10 ** 10):
                        "s2": shard(("k1", "k2", "k3"))}}
 
 
+def reference_evidence(set_id, vault, end, price, secrets=None,
+                       signers=(1, 2, 3, 4, 5), sources=SOURCES,
+                       prices=None, forged=()):
+    """The signed hour before the record's hour, as honest oracles
+    produce it.  Producer side only: the assertions state the
+    expected breaker state from the two prices themselves."""
+    secrets = secrets or ORACLE_SECRETS
+    start, ref_end = end - 7200, end - 3600
+    session = breaker_evidence.reference_session_id(set_id, vault, end)
+    prices = prices or {i: price for i in signers}
+    proposals = [price_consensus.make_proposal(
+        identity_secret=secret(90 + i) if i in forged else secrets[i],
+        oracle_id=i, session_id=session,
+        closes_cents={t: p for t in range(start, ref_end, 60)},
+        sources=sources, twap_start=start, twap_end=ref_end)
+        for i, p in prices.items()]
+    keys = {i: pubkey_from_secret(secrets[i]) for i in secrets}
+    try:
+        result = price_consensus.select_consensus(
+            proposals, session_id=session, twap_start=start,
+            twap_end=ref_end, identity_pubkeys=keys, threshold=5)
+    except ValueError:
+        return {"proposals": proposals, "acceptances": []}
+    return {"proposals": proposals, "acceptances": [
+        price_consensus.make_acceptance(
+            identity_secret=secrets[i], oracle_id=i, result=result)
+        for i in signers if i not in forged]}
+
+
 class World:
     def __init__(self, path=None, bonds=10 ** 10):
         self.cfg = config(bonds)
@@ -98,13 +128,15 @@ class World:
         return self.l1.blocks[-1]["header"]["timestamp"] + STEP
 
     def evidence(self, kind, vault, end, prices=None, sources=SOURCES,
-                 forged=(), acceptors=(1, 2, 3, 4, 5)):
+                 forged=(), acceptors=None, tier="normal"):
         start = end - 3600
+        need = 6 if tier == "stress" else 5
+        acceptors = acceptors or tuple(range(1, need + 1))
         session = price_consensus.session_id_for(
             oracle_set_id=self.system.oracle_set_id, vault_id=vault,
             attestation_type="entry" if kind == "mint" else "roll_check",
-            tier="normal", twap_start=start, twap_end=end)
-        prices = prices or {i: PRICE for i in range(1, 6)}
+            tier=tier, twap_start=start, twap_end=end)
+        prices = prices or {i: PRICE for i in range(1, need + 1)}
         proposals = []
         for i, price in prices.items():
             key = secret(90 + i) if i in forged else ORACLE_SECRETS[i]
@@ -117,7 +149,7 @@ class World:
                 proposals, session_id=session, twap_start=start,
                 twap_end=end,
                 identity_pubkeys=self.cfg["oracle_identity_pubkeys"],
-                threshold=5)
+                threshold=need)
             acceptances = [price_consensus.make_acceptance(
                 identity_secret=ORACLE_SECRETS[i], oracle_id=i,
                 result=result) for i in acceptors]
@@ -125,11 +157,16 @@ class World:
         except ValueError:
             return session, None, proposals, []
 
+    def breaker_reference(self, vault, end, price):
+        return reference_evidence(self.system.oracle_set_id, vault,
+                                  end, price)
+
     def prepare(self, kind="mint", vault=1, old=None, seq=1, shard="s1",
                 mint=MINT, prices=None, price_claim=None, end_offset=0,
                 collateral_delta=0, spend=None, confirm=5, sources=SOURCES,
-                forged=(), acceptors=(1, 2, 3, 4, 5), set_id=None,
-                recipient=USER, consent_judges=None, skip_consent=()):
+                forged=(), acceptors=None, set_id=None,
+                recipient=USER, consent_judges=None, skip_consent=(),
+                tier="normal", reference_price=None, reference=None):
         vault = vault_id(vault) if isinstance(vault, int) else vault
         old = vault_id(old) if isinstance(old, int) else old
         # Coinbase first, then the lock one step later; the price
@@ -138,11 +175,18 @@ class World:
         lock_ts = coin_ts + STEP
         end = lock_ts + end_offset
         session, result, proposals, acceptances = self.evidence(
-            kind, vault, end, prices, sources, forged, acceptors)
+            kind, vault, end, prices, sources, forged, acceptors,
+            tier=tier)
         price = price_claim or (result.price_usd_cents if result else PRICE)
+        # Default reference: the previous hour at the record's own
+        # re-derived price -- a calm hour, stated, not assumed away.
+        if reference is None:
+            reference = self.breaker_reference(
+                vault, end, reference_price if reference_price is not None
+                else (result.price_usd_cents if result else PRICE))
         buffer = buffer_for(mint)
         record = {
-            "version": 1, "kind": kind, "seq": seq, "vault_id": vault,
+            "version": 2, "kind": kind, "seq": seq, "vault_id": vault,
             "old_vault_id": old, "shard_id": shard,
             "oracle_set_id": set_id or self.system.oracle_set_id,
             "recipient": recipient, "hp": HP, "mint_cents": mint,
@@ -154,6 +198,8 @@ class World:
             "evidence_root": result.evidence_root if result else "00" * 32,
             "twap_start": end - 3600, "twap_end": end,
             "proposals": proposals, "acceptances": acceptances,
+            "tier": tier, "breaker_reference": reference,
+            "breaker_root": breaker_evidence.evidence_digest(reference),
             "outpoint": "", "terms_hash": "", "consents": {}}
         record["terms_hash"] = terms_hash_for(record)
         collateral = exposure_for(mint, buffer, price) + collateral_delta

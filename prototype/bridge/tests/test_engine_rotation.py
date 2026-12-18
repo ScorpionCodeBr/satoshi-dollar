@@ -38,8 +38,8 @@ import price_consensus  # noqa: E402  (path set by engine_wiring)
 from test_engine_exits import USER2, check_pool, fee_for  # noqa: E402
 from test_engine_live_redeem import LiveWorld  # noqa: E402
 from test_engine_wiring import (BASE, MINT, ORACLE_SECRETS, PRICE,  # noqa: E402
-                                SOURCES, STEP, USER, config, secret,
-                                vault_id)
+                                SOURCES, STEP, USER, config,
+                                reference_evidence, secret, vault_id)
 
 TIMELOCK = 1008
 AUDIT_NOTE = hashlib.sha256(b"fresh audit note, test only").hexdigest()
@@ -74,14 +74,16 @@ class RotationWorld(LiveWorld):
     # -- evidence under a named roster, not always the current one --
     def _evidence(self, set_id, attestation_type, vault, end,
                   prices=None, sources=SOURCES, forged=(),
-                  acceptors=(1, 2, 3, 4, 5)):
+                  acceptors=None, tier="normal"):
         start = end - 3600
+        need = 6 if tier == "stress" else 5
+        acceptors = acceptors or tuple(range(1, need + 1))
         secrets = self.rosters[set_id]["secrets"]
         session = price_consensus.session_id_for(
             oracle_set_id=set_id, vault_id=vault,
-            attestation_type=attestation_type, tier="normal",
+            attestation_type=attestation_type, tier=tier,
             twap_start=start, twap_end=end)
-        prices = prices or {i: PRICE for i in range(1, 6)}
+        prices = prices or {i: PRICE for i in range(1, need + 1)}
         proposals = [price_consensus.make_proposal(
             identity_secret=secret(90 + i) if i in forged else secrets[i],
             oracle_id=i, session_id=session,
@@ -92,7 +94,7 @@ class RotationWorld(LiveWorld):
         try:
             result = price_consensus.select_consensus(
                 proposals, session_id=session, twap_start=start,
-                twap_end=end, identity_pubkeys=keys, threshold=5)
+                twap_end=end, identity_pubkeys=keys, threshold=need)
         except ValueError:
             return session, None, proposals, []
         return session, result, proposals, [
@@ -101,19 +103,33 @@ class RotationWorld(LiveWorld):
             for i in acceptors]
 
     def evidence(self, kind, vault, end, prices=None, sources=SOURCES,
-                 forged=(), acceptors=(1, 2, 3, 4, 5)):
+                 forged=(), acceptors=None, tier="normal"):
         return self._evidence(
             self.evidence_set or self.system.oracle_set_id,
             "entry" if kind == "mint" else "roll_check", vault, end,
-            prices, sources, forged, acceptors)
+            prices, sources, forged, acceptors, tier=tier)
 
-    def settlement_evidence(self, vault, end, price=PRICE, set_id=None):
+    def breaker_reference(self, vault, end, price, set_id=None):
+        set_id = set_id or self.evidence_set or self.system.oracle_set_id
+        return reference_evidence(
+            set_id, vault, end, price,
+            secrets=self.rosters[set_id]["secrets"])
+
+    def settlement_reference(self, vault, end, price):
+        return self.breaker_reference(
+            vault, end, price,
+            set_id=self.system.vault_record(vault)["oracle_set_id"])
+
+    def settlement_evidence(self, vault, end, price=PRICE, set_id=None,
+                            tier="normal", signers=None):
         # Default: the vault's birth roster, as its exits are bound.
         set_id = set_id or self.system.vault_record(vault)["oracle_set_id"]
-        session, result, proposals, acceptances = self._evidence(
+        need = 6 if tier == "stress" else 5
+        signers = signers or tuple(range(1, need + 1))
+        return self._evidence(
             set_id, "settlement", vault, end,
-            prices={i: price for i in range(1, 6)})
-        return session, result, proposals, acceptances
+            prices={i: price for i in signers},
+            acceptors=signers, tier=tier)
 
     # -- rotation records --
     def mine(self, blocks):

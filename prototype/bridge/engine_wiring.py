@@ -60,8 +60,19 @@ What a record must prove, all of it, fail-closed
    the chain tip -- a lock presented long after its price does not
    mint at that price.  No FROST tier signature is checked here:
    the proposals and the quorum certificate are the evidence the
-   v3 attestation commits to, verified directly; the stress window
-   and tier are not wired, which is a limit, stated below.
+   v3 attestation commits to, verified directly.  Since 2026-12-18
+   the tier is in the record and is not the presenter's choice: the
+   record also carries the signed reference hour immediately before
+   its window, ``breaker_evidence.py`` re-derives the section 5.4
+   breaker state at the record's own end from the two signed 1-hour
+   TWAPs, and the tier must be exactly the one that state dictates
+   -- active refuses a mint and books a roll only at 6-of-7,
+   inactive books only at 5-of-7.  The evidence digest is inside
+   the terms hash, so it existed byte for byte when the lock was
+   funded.  The 900-second window is still not wired, for the exact
+   reason that module states: its trigger is ``delta_intra`` spot
+   endpoints no oracle signs today, and gating it on breaker
+   evidence would silently change the policy.
 3. **A shard that consented, judge by judge.** Every judge of the
    named shard signs (BIP 340, pinned identity keys) one consent
    binding the sequence, kind, vault and predecessor, shard, oracle
@@ -134,8 +145,17 @@ Limits, kept declared
   but rotating to a new pinned roster in this path is not built, so
   a failed set stops births here until that exists.  Fail-closed,
   and a real liveness limit.
-- The stress TWAP window and stress tier are not wired; a crash
-  roll uses the normal window or waits.  The 10 bps band is policy.
+- The 900-second stress window is not wired; a crash roll prices
+  at the 1-hour TWAP under the 6-of-7 tier its reference hour
+  proves, so the TWAP-lag loss the shortened window would cut is
+  still there (``breaker_evidence.py`` names the exact remainder:
+  signed ``delta_intra`` endpoint evidence and a council
+  aggregation rule).  The breaker state is the instantaneous
+  rolling ``delta_hoh`` at the record's end, no one-hour latch --
+  the attested boolean remains the mint latch -- and within the
+  freshness bound and the coherence band a presenter can shop a
+  few minutes of boundary near exactly 20%.  The 10 bps band is
+  policy.
   Two Byzantine oracles inside the band can still move the lower
   median inside the honest spread -- bounded, not zero, and the
   tests measure the bound instead of claiming immunity.
@@ -168,6 +188,7 @@ for _path in (_HERE, os.path.join(_HERE, "..", "engine"),
     if _path not in sys.path:
         sys.path.insert(0, _path)
 
+import breaker_evidence  # noqa: E402
 import price_consensus  # noqa: E402
 import threshold_policy  # noqa: E402
 from attestation_v3 import tier_oracle_set_id_v3  # noqa: E402
@@ -193,11 +214,12 @@ _TERMS_FIELDS = ("vault_id", "old_vault_id", "shard_id", "oracle_set_id",
                  "recipient", "hp", "mint_cents", "mint_fee_bps",
                  "stability_bps_annual", "stability_cycle_days",
                  "stability_buffer_cents", "liability_end",
-                 "price_cents_per_btc", "session_id", "evidence_root")
+                 "price_cents_per_btc", "session_id", "evidence_root",
+                 "tier", "breaker_root")
 _BODY_FIELDS = ("version", "kind", "seq", "outpoint", "terms_hash",
                 "twap_start", "twap_end") + _TERMS_FIELDS
 _RECORD_FIELDS = frozenset(_BODY_FIELDS) | {
-    "proposals", "acceptances", "consents"}
+    "proposals", "acceptances", "consents", "breaker_reference"}
 _HEX = frozenset("0123456789abcdef")
 
 
@@ -220,13 +242,17 @@ def terms_hash_for(terms):
     Sequence and outpoint are excluded on purpose: the lock is funded
     before its outpoint exists and must not brick if presentation
     order changes.  Price, session and evidence root are included,
-    so a lock funded at one price cannot be presented at another."""
+    so a lock funded at one price cannot be presented at another.
+    Tier and breaker-evidence digest are included since version 2,
+    so the reference hour that dictated the tier existed, byte for
+    byte, when the lock was funded -- evidence assembled or swapped
+    after funding does not match the lock commitment."""
     missing = [f for f in _TERMS_FIELDS if f not in terms]
     if missing:
         raise WiringRefused(f"terms are missing {missing}")
     body = {f: terms[f] for f in _TERMS_FIELDS}
     return hashlib.sha256(
-        b"satd-wired-terms-v1\x00" + canonical(body)).hexdigest()
+        b"satd-wired-terms-v2\x00" + canonical(body)).hexdigest()
 
 
 def consent_digest(record):
@@ -235,7 +261,7 @@ def consent_digest(record):
     acceptances are verified against that root separately."""
     body = {f: record[f] for f in _BODY_FIELDS}
     return hashlib.sha256(
-        b"satd-wired-judge-consent-v1\x00" + canonical(body)).digest()
+        b"satd-wired-judge-consent-v2\x00" + canonical(body)).digest()
 
 
 def sign_consent(secret, record):
@@ -458,8 +484,12 @@ class WiredBridgeEngine:
                 "an issuance record has exactly the wired fields; "
                 "a birth with no shard, price or oracle set is not "
                 "a shorter record, it is no record")
-        if record["version"] != 1 or record["kind"] != kind:
-            raise WiringRefused(f"record is not a version 1 {kind}")
+        if record["version"] != 2 or record["kind"] != kind:
+            raise WiringRefused(
+                f"record is not a version 2 {kind}; version 1 carried "
+                "no tier and no breaker-at-time evidence, and keeping "
+                "it acceptable would keep the omission loophole -- a "
+                "crash record simply not mentioning the breaker")
         if not _is_int(record["seq"]) or record["seq"] != self._next_seq:
             raise WiringRefused(
                 f"record seq {record['seq']!r} is not the next "
@@ -467,7 +497,8 @@ class WiredBridgeEngine:
                 "reordering are refused, and a refusal consumes "
                 "no sequence number")
         for field in ("vault_id", "oracle_set_id", "recipient", "hp",
-                      "terms_hash", "session_id", "evidence_root"):
+                      "terms_hash", "session_id", "evidence_root",
+                      "breaker_root"):
             if not _is_hex(record[field], 64):
                 raise WiringRefused(f"{field} must be 64 lowercase hex")
         old = record["old_vault_id"]
@@ -509,6 +540,26 @@ class WiredBridgeEngine:
                 len(record["acceptances"]) > 14:
             raise WiringRefused("evidence past any honest roster's "
                                 "size is a denial-of-service shape")
+        if not isinstance(record["tier"], str) or \
+                record["tier"] not in threshold_policy.V3_TIER_THRESHOLDS:
+            raise WiringRefused(
+                f"tier {record['tier']!r} does not exist; v3 has "
+                "normal and stress, and no fallback to name")
+        if kind == "mint" and record["tier"] != "normal":
+            raise WiringRefused(
+                "an entry price exists only to mint, and minting "
+                "under a breaker is paused: a stress mint is refused "
+                "before its evidence is even read")
+        try:
+            digest = breaker_evidence.evidence_digest(
+                record["breaker_reference"])
+        except breaker_evidence.BreakerEvidenceRefused as exc:
+            raise WiringRefused(str(exc)) from exc
+        if digest != record["breaker_root"]:
+            raise WiringRefused(
+                "breaker reference evidence is not the evidence the "
+                "terms hash and the judges committed to; swapped or "
+                "assembled-after-funding evidence books nothing")
         if record["twap_start"] < 0:
             raise WiringRefused("price window starts before time")
         if not isinstance(record["outpoint"], str) or \
@@ -520,7 +571,11 @@ class WiredBridgeEngine:
         if end - start != TWAP_WINDOW_SECONDS or start % 60 or end % 60:
             raise WiringRefused(
                 f"the wired price is the {TWAP_WINDOW_SECONDS}-second "
-                "aligned normal TWAP; the stress window is not wired")
+                "aligned 1-hour TWAP at either tier; the 900-second "
+                "window is not wired (its delta_intra endpoints are "
+                "signed by nobody today), and a shortened window "
+                "gated on breaker evidence would be a policy change "
+                "wearing a wiring slice's name")
         if end > verified["lock_timestamp"] or \
                 verified["lock_timestamp"] - end > FRESH_AT_FUNDING_SECONDS:
             raise WiringRefused(
@@ -531,21 +586,21 @@ class WiredBridgeEngine:
         session = price_consensus.session_id_for(
             oracle_set_id=self.oracle_set_id,
             vault_id=record["vault_id"],
-            attestation_type=_KIND_TYPE[record["kind"]], tier="normal",
+            attestation_type=_KIND_TYPE[record["kind"]],
+            tier=record["tier"],
             twap_start=start, twap_end=end)
         if record["session_id"] != session:
             raise WiringRefused("session does not bind this set, vault, "
                                 "kind and window")
+        threshold = threshold_policy.V3_TIER_THRESHOLDS[record["tier"]]
         try:
             result = price_consensus.select_consensus(
                 record["proposals"], session_id=session,
                 twap_start=start, twap_end=end,
-                identity_pubkeys=self._oracles,
-                threshold=ORACLE_THRESHOLD)
+                identity_pubkeys=self._oracles, threshold=threshold)
             price_consensus.verify_quorum_certificate(
                 record["acceptances"], result=result,
-                identity_pubkeys=self._oracles,
-                threshold=ORACLE_THRESHOLD)
+                identity_pubkeys=self._oracles, threshold=threshold)
         except ValueError as exc:
             raise WiringRefused(f"no Round 0 price: {exc}") from exc
         if result.price_usd_cents != record["price_cents_per_btc"] or \
@@ -560,7 +615,22 @@ class WiredBridgeEngine:
                 f"quorum shares {list(result.sources)}: at least "
                 f"{MIN_COMMON_SOURCES} known venues common to it, or "
                 "there is no price")
-        return result
+        # The state at the time, from the signed reference hour and
+        # the price just re-derived -- never a typed number, never
+        # the presenter's clock -- and the tier must match it.
+        try:
+            breaker = breaker_evidence.enforce_tier(
+                breaker_evidence.verify_breaker_evidence(
+                    record["breaker_reference"],
+                    oracle_set_id=self.oracle_set_id,
+                    vault_id=record["vault_id"], twap_end=end,
+                    current_price_cents=result.price_usd_cents,
+                    identity_pubkeys=self._oracles,
+                    min_common_sources=MIN_COMMON_SOURCES),
+                kind=record["kind"], tier=record["tier"])
+        except breaker_evidence.BreakerEvidenceRefused as exc:
+            raise WiringRefused(str(exc)) from exc
+        return result, breaker
 
     def _check_consents(self, record):
         judges = self._shards[record["shard_id"]]["judge_pubkeys"]
@@ -605,7 +675,7 @@ class WiredBridgeEngine:
             if verified["outpoint"] != record["outpoint"]:
                 raise WiringRefused("record outpoint is not the "
                                     "verified lock outpoint")
-            price = self._check_price(record, verified)
+            price, breaker = self._check_price(record, verified)
             self._check_consents(record)
             exposure = exposure_sats(
                 record["mint_cents"], record["stability_buffer_cents"],
@@ -677,6 +747,10 @@ class WiredBridgeEngine:
                 "collateral_sats": verified["collateral_sats"],
                 "price_cents_per_btc": record["price_cents_per_btc"],
                 "evidence_root": record["evidence_root"],
+                "tier": record["tier"],
+                "breaker_active": breaker["active"],
+                "breaker_reference_price_cents_per_btc":
+                    breaker["reference_price_cents_per_btc"],
                 "l1_height": verified["l1_height"]}
             self._next_seq += 1
             self._save()
@@ -694,6 +768,7 @@ class WiredBridgeEngine:
                 "collateral_sats": verified["collateral_sats"],
                 "price_cents_per_btc": price.price_usd_cents,
                 "oracle_ids": list(price.oracle_ids),
+                "tier": record["tier"], "breaker": breaker,
                 "engine": booked,
                 "emulation": "verified in labelled emulation; no "
                              "rollup, no Bitcoin, no token"}

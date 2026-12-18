@@ -135,7 +135,10 @@ Limits, kept declared
   A deep reorg can un-mine the blocks a timelock was counted in;
   the sequence and the nullifiers still refuse a second story, and
   persistence rollback un-burns everything, as in every store here.
-- The stress window and tier are still not wired, signed transfers
+- The 900-second stress window is still not wired (the 6-of-7
+  booking tier is, since 2026-12-18, and a vault's breaker
+  reference hour prices under its birth roster like its settlement;
+  ``breaker_evidence.py``), signed transfers
   between holders are still a separate layer, and custody is still
   open: a payout is a verified instruction the guard threshold must
   move.  Rotation closes the failed-set liveness hole for births; it
