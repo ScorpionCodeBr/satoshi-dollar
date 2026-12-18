@@ -120,9 +120,18 @@ def reference_evidence(set_id, vault, end, price, secrets=None,
 class World:
     def __init__(self, path=None, bonds=10 ** 10):
         self.cfg = config(bonds)
-        self.system = WiredBridgeEngine(path=path, **self.cfg)
+        self.now = None          # operator clock override, tests only
         self.l1 = L1Chain()
         self.l1.add_block(timestamp=BASE)
+        self.system = WiredBridgeEngine(path=path,
+                                        clock=self.operator_clock,
+                                        **self.cfg)
+
+    def operator_clock(self):
+        # Honest operator: now is the tip's time unless a test moves
+        # the wall clock away from the chain on purpose.
+        return self.now if self.now is not None else \
+            self.l1.blocks[-1]["header"]["timestamp"]
 
     def _next_ts(self):
         return self.l1.blocks[-1]["header"]["timestamp"] + STEP
@@ -514,7 +523,7 @@ class PersistenceTests(unittest.TestCase):
             path = os.path.join(tmp, "wired.json")
             w = World(path=path)
             _, record, tx = w.mint()
-            w.system = WiredBridgeEngine(path=path, **w.cfg)
+            w.system = WiredBridgeEngine(path=path, clock=w.operator_clock, **w.cfg)
             self.assertEqual(w.system.next_seq, 2)
             self.assertEqual(w.system.state()["satd_supply_cents"], MINT)
             with self.assertRaises(WiringRefused):

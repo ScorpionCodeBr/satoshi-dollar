@@ -193,7 +193,8 @@ class CrisisAndRecoveryTests(unittest.TestCase):
             books.check("successor birth")
             state = w.system.state()
             w.system = WiredRotationEngine(
-                path=path, rotation_rule=QUORUM_CONTINUITY, **w.cfg)
+                path=path, rotation_rule=QUORUM_CONTINUITY,
+                clock=w.operator_clock, **w.cfg)
             self.assertEqual(w.system.state(), state)
             books.check("restart, same books")
             with self.assertRaises(WiringRefused):   # paid nonce, again

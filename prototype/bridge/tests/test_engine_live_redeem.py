@@ -296,7 +296,7 @@ class AsymmetryAndReplayTests(unittest.TestCase):
                 w.redeem_live([second], cents=60_000, nonce=0)
             with self.assertRaises(WiringRefused):   # above the balance
                 w.redeem_live([second], cents=10 ** 9)
-            w.system = WiredExitsEngine(path=path, **w.cfg)
+            w.system = WiredExitsEngine(path=path, clock=w.operator_clock, **w.cfg)
             self.assertEqual(w.system.next_seq, 4)
             self.assertEqual(w.system.exit_state()["pool_sats"],
                              out["pool_sats_remaining"])

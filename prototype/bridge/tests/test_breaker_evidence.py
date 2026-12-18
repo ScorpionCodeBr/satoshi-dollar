@@ -278,7 +278,7 @@ class SettlementTierTests(unittest.TestCase):
                 w.system.fund_escrow(record, w.l1.blocks,
                                      w.l1.proof_for(item_id(tx)))
             state = w.system.state()
-            w.system = WiredExitsEngine(path=path, **w.cfg)
+            w.system = WiredExitsEngine(path=path, clock=w.operator_clock, **w.cfg)
             self.assertEqual(w.system.state(), state)     # restart, same
             self.assertEqual(state["exits"]["log"][-1]["tier"], "stress")
 
