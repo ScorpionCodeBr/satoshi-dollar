@@ -6,6 +6,36 @@ contract exists, and no real funds have ever been involved. Dates
 are commit dates; details live in the linked documents and in git
 history.
 
+## 2026-12-18 — Fund coins swept, hostile frame off the lock, guard rotation, transaction formats measured
+
+- **Presigned fund coins into the reserve, exact** (gaps 1/7,
+  partial): coins derived from the exit log, never presented, swept
+  in batches by a confirmed transaction into one reserve output,
+  conservation to the satoshi, replay re-proved at load; the frozen
+  unresolved accrual stays frozen by test, its verdict rule named.
+  Merged-tree verification: fund sweep 8/8, hostile-frame ceiling
+  8/8, guard-set rotation 8/8, txformat parity 23/23; full suites,
+  cargo, regtest and whole check_docs not rerun under CPU contention,
+  claimed as nothing more.
+- **Hostile frame ceiling** (gap 3, partial): zero signature
+  verifications under the driver lock (2.27 CPU s to 0.3 ms maximum),
+  capped records refused before crypto, forged-first deciding the
+  identical honest root, memo partitioned so flood cannot evict
+  honest answers; gossip priced and does not fit the 60. FROST
+  signing CPU stays named.
+- **Guard-set rotation mechanism** (gap 5, partial): 5-of-7
+  certificate at the witnessed boundary, fresh keys, decision memory
+  bridged so a successor cannot re-sign an act; who chooses a
+  successor and below-quorum recovery remain the author's decisions,
+  vault scripts still pin the old set on chain.
+- **Transaction-format parity oracle** (new `prototype/txformat`):
+  three formats plus an absence, agreements pinned on real bytes,
+  eleven named divergences -- non-canonical varints in the tribunal
+  reader and anchor-CPFP verifier first. No adoption invented.
+- Code-only queue items 1-8: 0 of 8 closed without qualification,
+  8 partial; limits 9-11 unchanged. Nothing deployed, no real
+  funds, no mainnet.
+
 ## 2026-12-18 — Recovery books observed coins, judgment CPU charged, guard head custody, TWAP price channel
 
 - **Recovery books the observed coins, no claim invented** (gaps 1/7,

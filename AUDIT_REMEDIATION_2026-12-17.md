@@ -1958,6 +1958,104 @@ wrapped-BTC direction, and who decides a roster successor plus any
 recovery rule below five signing keys. Nothing deployed, no real funds,
 no mainnet.
 
+**Update 2026-12-18 (twenty-fourth parallel round).** The fund coins
+reach the reserve, a hostile frame leaves the driver lock, the guard
+set can rotate at the witnessed line, and the transaction formats are
+measured against each other.
+(1) Fund sweep (items 1/7, partial; `bridge/FUND_SWEEP_DECISION.md`):
+a compelled canonical vault paid a 116-satoshi fund coin and an
+11-cent claim while the reserve stayed 0, and no operation moved
+either -- the one sweep burned pending SATD, an asset that coin never
+was. Coins are now derived from the exit log, never presented
+(recovery, legacy and zero-fund tails make no coin); 1-64 coins are
+checked in one chain pass and swept by a confirmed transaction
+spending exactly those coins alone into one reserve output committed
+to the exact set, fee capped at 1,000 satoshis, the engine re-judging
+the presigned leg, the whole open claim and conservation to the
+satoshi (canonical 116+116, fee 32, 200 in reserve, holder pool
+untouched). Replay re-proves every sweep at load. Dust is said
+plainly: one coin does not pay a CET-sized fee, batching is the
+point. Releasing the frozen unresolved accrual stays named with exact
+reasons -- cents without named coins, no verdict threshold, share or
+price rule exists, and release would take holder or hedge-provider
+satoshis at a price someone must choose; the mechanism a deciding
+slice needs is specified, and a test pins the accrual frozen against
+this sweep (bridge 227 by loader).
+(2) Hostile-frame ceiling (item 3, partial; `frost/SLOT_BUDGET.md`):
+14 forged records held the driver lock for 2.27 CPU seconds, and two
+defects worse than named -- valid-but-capped records were verified
+before the cap and spent no budget at all, repeatable for all 256
+frames of a slot, and an invalid-budget refusal raised mid-frame so
+forged-first could abort honest records behind it. The lock now
+contains zero signature verifications (verify outside in fair chunks,
+commit between), capped records refused by comparison before crypto,
+budgets judged at frame end with honest records already stored:
+at most 28 verifications a frame, 60 unproductive a peer a slot, a
+forged-first frame deciding the identical honest root even with the
+budget exhausted; lock hold 2.27 CPU s to a 0.3 ms maximum. The
+signature memo is partitioned by answer and key, so forged records
+can never evict a verified honest answer. Gossip is priced in code
+and does not fit the 60 at derived defaults (zero slack; 28 s of
+gossip leaves a 3-second phase, 49 s or more refused by arithmetic)
+-- a priced refusal like the second epoch, no window invented.
+FROST signing CPU, one shared interpreter and wide area stay named
+(frost 652 by loader).
+(3) Guard-set rotation (item 5, partial; `guard/guard_set_rotation.py`):
+reproduced first, a successor key over the identical store signed the
+identical act again, because the statement digest folds in the set
+id. Mechanism only: a certificate of at least 5 of the 7 current
+guards over the exact current set, whole successor set, boundary
+generation per changed guard, fresh keys never in any earlier set,
+replay/fork/gap/rollback refused by name; the custodian applies it
+only at the last witnessed generation and chains the rotation receipt
+into the same digest chain, decision memory bridged over every
+witnessed set so the reproduced double-signing is refused by name.
+Who chooses a successor and recovery below quorum remain the author's
+open decisions, below-quorum refused with no recovery flag; vault
+scripts still pin the old set on chain, so rotating service keys moves
+no coins and old keys stay necessary while old vaults live -- vault
+migration is designed nowhere yet (guard 127 by loader).
+(4) Transaction-format parity (cross-cutting, partial;
+`prototype/txformat/`): not one format -- wire bytes with 9 parsers,
+bridge emulation canonical JSON, PSBT inside Rust only, and FROST with
+no transaction serialization at all. An independent oracle pins the
+agreements on real bytes (funding, CET, refund, roll, CPFP child and
+the Rust-printed CETs field-for-field identical in all importable
+parsers; trailing bytes refused everywhere; hostile count claims
+refuse in hundredths of a millisecond with no allocation by the claim)
+and names eleven divergences as tests asserting current behaviour, so
+a fix breaks them on purpose. High: the tribunal reader accepts
+non-canonical varints and reports the canonical txid for bent bytes,
+and the anchor-CPFP verifier blesses a non-canonical child end to end
+under a txid no node relays. Medium: any non-zero segwit flag, the CLI
+refusing the witnessed anchor child, duplicate outpoints and kin
+refused only by the CLI, and the bridge item id in internal byte order
+against display order everywhere else. No module was fixed from this
+front and no adoption invented; unifying bridge JSON with wire bytes
+is a design decision stated, not made (txformat 23).
+Next named residues: D1/D2 non-canonical varints in their owning
+modules, then D4/D8 layering and D11 before any bridge-to-wire work;
+the frozen accrual's verdict rule; FROST signing CPU inside the
+allowance; vault migration at guard rotation; liquidity with a book
+and a fourth source; the full suites on an uncontended tree.
+Integration verification on the merged tree (2026-12-18, shared
+contended CPU, four branches disjoint except the engine the bridge
+front touched, merged sequentially with no conflict): fund sweep 8/8,
+hostile-frame ceiling 8/8, guard-set rotation 8/8, txformat parity
+23/23; loader counts bridge 227, frost 652, guard 127, txformat 23
+(newly counted). The full bridge, frost, engine, guard and backtest
+suites, cargo, regtest and a whole check_docs run were NOT rerun here
+under contention -- the fronts' own evidence stands as theirs, and the
+sample above is not those suites. Denominator unchanged: **0 of 8
+closed without qualification**, 8 partial with smaller named
+remainders; items 9-11 honest external limits, never a denominator.
+No new percentage is claimed, and "100%" remains only the declared
+v1.0 scope (design plus prototypes), never a deployable stablecoin.
+The author's open decisions are unchanged: rollup/L2 and wrapped-BTC
+direction, and who decides a roster or guard successor plus any
+recovery rule below quorum. Nothing deployed, no real funds, no
+mainnet.
+
 1. **Stability buffer and HP-leg escrow: transaction half built and
    regtest-proved (2026-12-17); wiring remains.** Rust
    `satd-vault/src/buffered.rs`: 2C + buffer in one joint UTXO, five
