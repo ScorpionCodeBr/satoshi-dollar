@@ -91,7 +91,9 @@ Limits, kept declared
 - Supply cap, fees, buffer, BULL2 and the engine's books are out of
   scope here (other fronts); mint cents are whatever the verified
   commitment says. Wiring this verifier into the engine in place of
-  attested proof ids is integration work, not done by this module.
+  attested proof ids is ``engine_wiring.py`` (2026-12-17), for mint
+  and roll in emulation; escrow, burns and forced exit against engine
+  balances are not wired there or here.
 - Persistence is one checksummed JSON file written atomically.
   Rolling the file back to an older copy un-burns nullifiers; no
   external monotonic witness exists here, same limit as the
@@ -346,6 +348,18 @@ class Bridge:
         state = envelope["state"]
         if hashlib.sha256(canonical(state)).hexdigest() != envelope["checksum"]:
             raise BridgeError("bridge state checksum mismatch; refusing")
+        self.restore_state(state)
+
+    def state_dict(self):
+        """The whole verifier state, for a caller that persists it
+        atomically beside other books (engine_wiring.py)."""
+        return copy.deepcopy(self._state())
+
+    def restore_state(self, state):
+        """Restore ``state_dict`` output, re-validating both chains
+        and the issuance replay; a state that does not re-derive is
+        refused, never repaired."""
+        state = copy.deepcopy(state)
         self.mints = state["mints"]
         self.lock_outpoints = set(state["lock_outpoints"])
         self.escrow_outpoints = set(state["escrow_outpoints"])
@@ -377,8 +391,21 @@ class Bridge:
         return self.l1.blocks
 
     # -- mint: L1 lock in, SATD out --
-    def mint(self, l1_blocks, proof, vout, vault_id, mint_cents,
-             recipient, terms_hash):
+    def verify_lock(self, l1_blocks, proof, vout, vault_id, mint_cents,
+                    recipient, terms_hash):
+        """Verify a lock whole WITHOUT claiming its nullifiers.
+
+        Canonical-chain adoption still happens (a node follows the
+        most-work valid chain whether or not a mint follows), but no
+        nullifier is spent and nothing is issued, so a caller that
+        must also verify price, shard and coverage can refuse first
+        without bricking the vault (engine_wiring.py).  Returns only
+        facts read from the verified chain: the outpoint, the locked
+        satoshis, the inputs the lock transaction spent, heights and
+        the block timestamps of the lock and the tip.  Timestamps are
+        what the emulated headers claim; on Bitcoin they would be
+        miner-claimed and bounded by median-time-past, not a clock
+        this code trusts beyond that."""
         check_id(vault_id, "vault_id")
         check_int(mint_cents, "mint cents", lo=1, hi=MAX_CENTS)
         check_hex(recipient, "recipient")
@@ -403,16 +430,54 @@ class Bridge:
             raise BridgeError("lock outpoint already minted (nullifier)")
         if vault_id in self.mints:
             raise BridgeError("vault already minted (nullifier)")
-        record = {"kind": "mint", "vault_id": vault_id,
-                  "outpoint": outpoint, "recipient": recipient,
-                  "cents": mint_cents}
-        self.mints[vault_id] = record
-        self.lock_outpoints.add(outpoint)
-        self.issuance.add_block([canonical(record)])
-        self._save()
         return {"vault_id": vault_id, "cents": mint_cents,
                 "l1_height": height, "confirmations": confs,
-                "outpoint": outpoint}
+                "outpoint": outpoint, "collateral_sats": out["sats"],
+                "inputs": [f"{t}:{v}" for t, v in tx["inputs"]],
+                "lock_timestamp": l1_blocks[height]["header"]["timestamp"],
+                "tip_height": len(l1_blocks) - 1,
+                "tip_timestamp": l1_blocks[-1]["header"]["timestamp"]}
+
+    def _claim_lock(self, l1_blocks, proof, vout, vault_id, mint_cents,
+                    recipient, terms_hash, *, issue_record):
+        # Re-verify at claim time, never trust a dict a caller carried
+        # back from verify_lock: the check and the claim see the same
+        # chain, in one step.
+        verified = self.verify_lock(l1_blocks, proof, vout, vault_id,
+                                    mint_cents, recipient, terms_hash)
+        record = {"kind": "mint", "vault_id": vault_id,
+                  "outpoint": verified["outpoint"],
+                  "recipient": recipient, "cents": mint_cents}
+        self.mints[vault_id] = record
+        self.lock_outpoints.add(verified["outpoint"])
+        if issue_record:
+            self.issuance.add_block([canonical(record)])
+        self._save()
+        return verified
+
+    def mint(self, l1_blocks, proof, vout, vault_id, mint_cents,
+             recipient, terms_hash):
+        verified = self._claim_lock(l1_blocks, proof, vout, vault_id,
+                                    mint_cents, recipient, terms_hash,
+                                    issue_record=True)
+        return {"vault_id": vault_id, "cents": mint_cents,
+                "l1_height": verified["l1_height"],
+                "confirmations": verified["confirmations"],
+                "outpoint": verified["outpoint"]}
+
+    def claim_lock_for_engine(self, l1_blocks, proof, vout, vault_id,
+                              mint_cents, recipient, terms_hash):
+        """Claim the nullifiers with NO issuance-chain mint record.
+
+        The wired path (engine_wiring.py) books SATD in the engine and
+        nowhere else; also minting here would be two supplies for one
+        lock.  The authorised-mint entry still stands, so escrow for
+        a vault that never locked is refused exactly as before, and
+        this bridge's holder balances stay empty in that mode --
+        burns against engine balances are not wired by this claim."""
+        return self._claim_lock(l1_blocks, proof, vout, vault_id,
+                                mint_cents, recipient, terms_hash,
+                                issue_record=False)
 
     # -- issuance side --
     def submit_record(self, raw: bytes):

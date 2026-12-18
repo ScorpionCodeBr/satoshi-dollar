@@ -1,0 +1,699 @@
+"""Bridge to engine, wired: the mandatory regime in emulation.
+
+Items 6 and 7 of AUDIT_REMEDIATION_2026-12-17.md met at a seam.
+The engine had a stake-coverage gate and an issuance state machine,
+but both regimes were declared at genesis or absent, because the
+records reaching it carried no shard, no price and no oracle set --
+a caller could mint against an opaque ``lock_proof_id``, and even
+under the declared regime the price, the shard and the attestation
+id were numbers the caller typed (reproduced before this module: an
+invented price of 999,999,999 cents activated a vault).  The bridge
+beside it verified an emulated L1 lock whole and wired to nothing.
+
+This module is that wiring, and in this path the regime is not
+opt-in.  There is no flag: constructing :class:`WiredBridgeEngine`
+requires the pinned oracle set, the pinned Round 0 identity roster
+and at least one bonded shard, declares stake coverage and the
+oracle set on a fresh ledger, and the only births it offers are
+:meth:`WiredBridgeEngine.mint` and :meth:`WiredBridgeEngine.roll`,
+each taking one sequenced issuance record plus the L1 chain and
+inclusion proof.  A mint or a roll without a valid, fresh record
+does not happen.  The raw engine and the Phase 1 bridge keep their
+undeclared regimes for the prototypes that predate the records;
+that is stated in the README, not hidden, and nothing here calls
+those paths covered.
+
+Rollup-agnostic, exactly as the bridge is.  No L2, no wrapped-BTC
+design and no vendor is chosen or presupposed; that direction is
+the author's undecided decision.  The issuance side here is the
+engine's own books plus whatever a real chain would have to carry
+to order these records -- a sequence number -- and the L1 side is
+the bridge's emulated chain.  Choosing a real L2 replaces the
+carrier and the finality rule; it must not replace these checks.
+
+What a record must prove, all of it, fail-closed
+-------------------------------------------------
+1. **A verified lock, not a proof id.** ``Bridge.verify_lock``
+   re-validates the emulated L1 whole (canonical work, Merkle
+   branch, six confirmations, commitment, unspent outpoint,
+   nullifiers).  The engine's ``lock_proof_id`` is then the verified
+   outpoint itself.  The locked satoshis are read from the output
+   and must equal, to the satoshi, the exposure the coverage gate
+   charges for -- 2C plus buffer at the attested price.  An
+   underfunded lock is unbacked mint; an overfunded one puts more
+   satoshis within a stealing coalition's reach than the bonds were
+   charged for, so both are refused rather than averaged.
+2. **A Round 0 price, re-derived.** The record carries the signed
+   proposals and acceptances themselves.  This module re-runs
+   ``price_consensus.select_consensus`` against the pinned identity
+   roster (the existing 10 bps coherence band, policy not
+   measurement, never widened) and ``verify_quorum_certificate`` at
+   the normal 5-of-7 threshold, and the price, session and evidence
+   root in the record must be the ones re-derived.  The session
+   binds the pinned oracle set, this vault, ``entry`` for a mint or
+   ``roll_check`` for a roll, the normal tier and the window, so
+   evidence cannot be replayed across vaults, kinds or sets.  The
+   window is the 3,600-second normal TWAP, at least three venues
+   common to the quorum, fresh at funding (it ends at most 600
+   seconds before the lock block, the section 5.3 bound), and the
+   coverage gate still refuses it when it is over an hour old at
+   the chain tip -- a lock presented long after its price does not
+   mint at that price.  No FROST tier signature is checked here:
+   the proposals and the quorum certificate are the evidence the
+   v3 attestation commits to, verified directly; the stress window
+   and tier are not wired, which is a limit, stated below.
+3. **A shard that consented, judge by judge.** Every judge of the
+   named shard signs (BIP 340, pinned identity keys) one consent
+   binding the sequence, kind, vault and predecessor, shard, oracle
+   set, outpoint, terms hash, parties, amounts, liability end,
+   price, session and evidence root.  Every judge, not a threshold:
+   the tribunal design begins liability only when every named judge
+   consents.  A ghost shard has no pinned keys, a wrong shard's
+   judges did not sign this body, and a missing or forged consent
+   refuses the birth.  The terms hash in the lock commitment is
+   likewise re-derived from the record's terms, so the lock on L1
+   and the record in the engine are the same vault or nothing.
+4. **The current oracle set.** ``oracle_set_id`` is derived from
+   the pinned tier keys by the v3 construction, never typed, must
+   equal the record's and the issuance machine's current set.  A
+   divergent, retired or not-yet-active set issues nothing.
+5. **Order, once.** Records apply in strict sequence.  A gap, a
+   replay of an applied sequence and a reordered pair are refused;
+   a refused record consumes no sequence number and no nullifier,
+   so a bad presentation cannot brick a vault or burn its lock.
+   The bridge nullifiers, the engine's single-use vault ids and the
+   sequence are persisted in one atomic file, so a restart replays
+   nothing.
+6. **A roll spends its predecessor.** The successor lock
+   transaction must spend the predecessor's verified outpoint.  A
+   "roll" funded beside a still-live vault -- two locks, one supply,
+   the old collateral free to settle elsewhere -- is refused.  The
+   successor names the same notional and the same user, is charged
+   coverage beside its predecessor by the engine's existing rule,
+   and the breaker still never blocks it.
+
+Then, and only then, the engine's own gates run unchanged: supply
+cap, buffer, stake coverage (disjoint shards, summed charges, 1.5
+margin), and the issuance machine (breaker stops mint only, a
+failed set stops mint and roll, an adjudicated theft halts births
+terminally).  SATD is booked in the engine and nowhere else: the
+bridge claims nullifiers with no issuance-chain mint record, so one
+lock never becomes two supplies.
+
+Atomicity: canonical-chain adoption happens first, as a node would,
+and everything after it is all-or-nothing across bridge, engine,
+sequence and registry, persisted in the same step when a path was
+given.  The store is this module's own version 1; the engine store
+(version 6) is untouched and needs no migration, because the wired
+books ride inside this file whole and are restored through the
+ledger's own audit replay.
+
+Limits, kept declared
+---------------------
+- **Emulation is not a rollup and not Bitcoin.** Eight-bit proof of
+  work, tag scripts, unsigned inputs, miner-claimed timestamps with
+  no median-time-past rule, no data availability, no validity or
+  fraud proof, no sequencer, no L1 inbox.  A sequence number in a
+  Python object is not ordering by a chain; whoever presents
+  records chooses the order they are offered in, and the checks
+  only refuse gaps and replays.
+- **Censorship is open.** A presenter who never offers a record, or
+  a real sequencer that never includes one, is not solved here;
+  neither is the exit lock's censorship in the bridge.  Forced
+  exit, escrow and burns against engine balances are NOT wired by
+  this slice: mint and roll are.  Exits stay where they were, in
+  the engine's attested paths and the bridge's own emulation.
+- **Custody is open.** Five guards still custody escrow proceeds,
+  the fund still needs keys and a seed, and shard bonds are pinned
+  genesis numbers, not verified tribunal locks -- no tribunal chain
+  exists in this emulation to verify them against.  Judge consents
+  prove who agreed to be liable, not that a bond is locked
+  anywhere seizable.  "No custodian" remains false.
+- **Rotation is not wired.** The roster and tier keys are pinned at
+  construction; the issuance machine can refuse a divergent set,
+  but rotating to a new pinned roster in this path is not built, so
+  a failed set stops births here until that exists.  Fail-closed,
+  and a real liveness limit.
+- The stress TWAP window and stress tier are not wired; a crash
+  roll uses the normal window or waits.  The 10 bps band is policy.
+  Two Byzantine oracles inside the band can still move the lower
+  median inside the honest spread -- bounded, not zero, and the
+  tests measure the bound instead of claiming immunity.
+- The breaker and theft verdict inputs remain attestations with the
+  asymmetry ``issuance_state.py`` states: they can stop births,
+  never move money.  Accounts are x-only keys named in the record;
+  no user or hedge-provider signature is checked here (signed
+  intents are a separate layer).  In-process Python privacy is not
+  a security boundary.  Persistence rollback un-burns everything,
+  as in every store here; no external monotonic witness exists.
+- A deep reorg can still un-back a mint (Bitcoin's own finality
+  limit); the nullifiers still refuse a second one.
+
+No real money, no mainnet, no deploy, no token.  Test keys only.
+"""
+
+from __future__ import annotations
+
+import copy
+import hashlib
+import importlib.util
+import json
+import os
+import sys
+
+_HERE = os.path.dirname(os.path.abspath(__file__))
+for _path in (_HERE, os.path.join(_HERE, "..", "engine"),
+              os.path.join(_HERE, "..", "frost"),
+              os.path.join(_HERE, "..", "keeper")):
+    if _path not in sys.path:
+        sys.path.insert(0, _path)
+
+import price_consensus  # noqa: E402
+import threshold_policy  # noqa: E402
+from attestation_v3 import tier_oracle_set_id_v3  # noqa: E402
+from bridge import Bridge, BridgeError  # noqa: E402
+from chains import ChainError, canonical  # noqa: E402
+from stake_coverage import exposure_sats  # noqa: E402
+from token_ledger import TokenLedger, TokenLedgerError  # noqa: E402
+
+_spec = importlib.util.spec_from_file_location(
+    "satd_bip340", os.path.join(_HERE, "..", "satd-oracle", "bip340.py"))
+_bip340 = importlib.util.module_from_spec(_spec)
+_spec.loader.exec_module(_bip340)
+
+FORMAT = "satd-wired-bridge-engine"
+VERSION = 1
+ORACLE_THRESHOLD = threshold_policy.V3_TIER_THRESHOLDS["normal"]  # 5 of 7
+TWAP_WINDOW_SECONDS = threshold_policy.NORMAL_WINDOW_SECONDS       # 3600
+FRESH_AT_FUNDING_SECONDS = threshold_policy.FRESHNESS_BOUND_SECONDS  # 600
+MIN_COMMON_SOURCES = 3
+_KIND_TYPE = {"mint": "entry", "roll": "roll_check"}
+
+_TERMS_FIELDS = ("vault_id", "old_vault_id", "shard_id", "oracle_set_id",
+                 "recipient", "hp", "mint_cents", "mint_fee_bps",
+                 "stability_bps_annual", "stability_cycle_days",
+                 "stability_buffer_cents", "liability_end",
+                 "price_cents_per_btc", "session_id", "evidence_root")
+_BODY_FIELDS = ("version", "kind", "seq", "outpoint", "terms_hash",
+                "twap_start", "twap_end") + _TERMS_FIELDS
+_RECORD_FIELDS = frozenset(_BODY_FIELDS) | {
+    "proposals", "acceptances", "consents"}
+_HEX = frozenset("0123456789abcdef")
+
+
+class WiringRefused(ValueError):
+    """A record, a genesis or a store this path refuses, by name."""
+
+
+def _is_int(value):
+    return isinstance(value, int) and not isinstance(value, bool)
+
+
+def _is_hex(value, length):
+    return (isinstance(value, str) and len(value) == length
+            and all(c in _HEX for c in value))
+
+
+def terms_hash_for(terms):
+    """The lock commitment's terms hash, from the record's terms.
+
+    Sequence and outpoint are excluded on purpose: the lock is funded
+    before its outpoint exists and must not brick if presentation
+    order changes.  Price, session and evidence root are included,
+    so a lock funded at one price cannot be presented at another."""
+    missing = [f for f in _TERMS_FIELDS if f not in terms]
+    if missing:
+        raise WiringRefused(f"terms are missing {missing}")
+    body = {f: terms[f] for f in _TERMS_FIELDS}
+    return hashlib.sha256(
+        b"satd-wired-terms-v1\x00" + canonical(body)).hexdigest()
+
+
+def consent_digest(record):
+    """What every judge of the shard signs: the whole body.  The
+    proposals are committed by the evidence root inside it; the
+    acceptances are verified against that root separately."""
+    body = {f: record[f] for f in _BODY_FIELDS}
+    return hashlib.sha256(
+        b"satd-wired-judge-consent-v1\x00" + canonical(body)).digest()
+
+
+def sign_consent(secret, record):
+    """Judge-side helper (test keys in this repository)."""
+    return _bip340.schnorr_sign(
+        secret, consent_digest(record), aux_rand=b"\x00" * 32).hex()
+
+
+class WiredBridgeEngine:
+    """One emulated system: verified locks in, covered births out.
+
+    Genesis is the whole trust pin and none of it is optional:
+    ``tier_pubkeys`` (the v3 normal/stress x-only keys the oracle
+    set id is derived from), ``oracle_identity_pubkeys`` (ids 1..7,
+    the Round 0 roster), and ``shards`` mapping shard id to
+    ``{"threshold", "bonds_sats", "judge_pubkeys"}`` with a pinned
+    identity key per judge.  Whoever pins these is still a real
+    decision, exactly as in the v3 attestation; what this class
+    removes is the caller choosing them per mint."""
+
+    def __init__(self, *, tier_pubkeys, oracle_identity_pubkeys, shards,
+                 genesis_block=0, path=None):
+        self._path = path
+        self._tier = dict(tier_pubkeys)
+        try:
+            self.oracle_set_id = tier_oracle_set_id_v3(self._tier).hex()
+        except ValueError as exc:
+            raise WiringRefused(str(exc)) from exc
+        if not isinstance(oracle_identity_pubkeys, dict) or \
+                set(oracle_identity_pubkeys) != set(
+                    range(1, threshold_policy.ORACLE_COUNT + 1)):
+            raise WiringRefused(
+                "the pinned Round 0 roster is oracle ids 1..7, whole; "
+                "a partial roster is a smaller set wearing the name")
+        self._oracles = dict(oracle_identity_pubkeys)
+        if len(set(self._oracles.values())) != len(self._oracles) or not all(
+                isinstance(k, bytes) and len(k) == 32
+                for k in self._oracles.values()):
+            raise WiringRefused("oracle identity keys must be distinct "
+                                "32-byte x-only keys")
+        if not isinstance(shards, dict) or not shards:
+            raise WiringRefused(
+                "at least one bonded shard is pinned at genesis; "
+                "coverage with no shard is the uncovered regime")
+        self._shards = copy.deepcopy(shards)
+        seen_keys = {}
+        for shard_id, shard in self._shards.items():
+            if not isinstance(shard, dict) or set(shard) != {
+                    "threshold", "bonds_sats", "judge_pubkeys"}:
+                raise WiringRefused(f"shard {shard_id!r} has wrong shape")
+            if set(shard["judge_pubkeys"]) != set(shard["bonds_sats"]):
+                raise WiringRefused(
+                    f"shard {shard_id!r}: every bonded judge pins an "
+                    "identity key, and no key stands for nobody")
+            for judge, key in shard["judge_pubkeys"].items():
+                if not isinstance(key, bytes) or len(key) != 32:
+                    raise WiringRefused(f"judge {judge!r} key is not "
+                                        "32-byte x-only")
+                if key in seen_keys:
+                    raise WiringRefused(
+                        f"one key judges as both {seen_keys[key]!r} and "
+                        f"{judge!r}: disjoint names over one person "
+                        "rejoin the blast radius")
+                seen_keys[key] = judge
+        self._fingerprint = hashlib.sha256(
+            b"satd-wired-genesis-v1\x00" + canonical({
+                "oracle_set_id": self.oracle_set_id,
+                "oracles": {str(i): k.hex()
+                            for i, k in sorted(self._oracles.items())},
+                "shards": {s: {"threshold": v["threshold"],
+                               "bonds_sats": v["bonds_sats"],
+                               "judges": {j: k.hex() for j, k in
+                                          sorted(v["judge_pubkeys"].items())}}
+                           for s, v in sorted(self._shards.items())},
+                "genesis_block": genesis_block})).hexdigest()
+        self._bridge = Bridge()
+        self._ledger = TokenLedger(genesis_block=genesis_block)
+        self._next_seq = 1
+        self._registry = {}   # vault_id -> verified birth, in order
+        if path and os.path.exists(path):
+            self._load()
+            return
+        pin = f"wired-genesis:{self._fingerprint[:32]}"
+        try:
+            self._ledger.require_stake_coverage(pin)
+            self._ledger.declare_oracle_set(self.oracle_set_id, pin, 1)
+            for shard_id in sorted(self._shards):
+                shard = self._shards[shard_id]
+                self._ledger.register_coverage_shard(
+                    shard_id, dict(shard["bonds_sats"]),
+                    shard["threshold"], pin)
+        except TokenLedgerError as exc:
+            raise WiringRefused(str(exc)) from exc
+        self._save()
+
+    # -- views ------------------------------------------------------------
+
+    @property
+    def next_seq(self):
+        return self._next_seq
+
+    def state(self):
+        return {"oracle_set_id": self.oracle_set_id,
+                "next_seq": self._next_seq,
+                "registry": copy.deepcopy(self._registry),
+                "satd_supply_cents": self._ledger.satd_supply(),
+                "issuance": self._ledger.issuance_state(),
+                "stake_coverage": self._ledger.stake_coverage_state(),
+                "bridge_balances": self._bridge.balances(),
+                "emulation": "labelled emulation; no rollup chosen, "
+                             "no Bitcoin, no token"}
+
+    def vault_record(self, vault_id):
+        return self._ledger.vault_record(vault_id)
+
+    def satd_balance(self, account):
+        return self._ledger.satd_balance(account)
+
+    @staticmethod
+    def account_for(xonly_hex):
+        return f"xonly:{xonly_hex}"
+
+    # -- attested stops (they can only stop births) ------------------------
+
+    def record_breaker(self, active, attestation_id, event_seq=None):
+        try:
+            result = self._ledger.record_breaker(
+                active, attestation_id, event_seq)
+        except TokenLedgerError as exc:
+            raise WiringRefused(str(exc)) from exc
+        self._save()
+        return result
+
+    def record_oracle_set_failed(self, attestation_id, event_seq):
+        try:
+            result = self._ledger.record_oracle_set_failed(
+                self.oracle_set_id, attestation_id, event_seq)
+        except TokenLedgerError as exc:
+            raise WiringRefused(str(exc)) from exc
+        self._save()
+        return result
+
+    def record_adjudicated_theft(self, vault_id, verdict_id, theft_txid,
+                                 event_seq):
+        try:
+            result = self._ledger.record_adjudicated_theft(
+                vault_id, verdict_id, theft_txid, event_seq)
+        except TokenLedgerError as exc:
+            raise WiringRefused(str(exc)) from exc
+        self._save()
+        return result
+
+    # -- persistence --------------------------------------------------------
+
+    def _save(self):
+        if not self._path:
+            return
+        state = {"genesis_fingerprint": self._fingerprint,
+                 "next_seq": self._next_seq, "registry": self._registry,
+                 "ledger": self._ledger.to_dict(),
+                 "bridge": self._bridge.state_dict()}
+        envelope = {"format": FORMAT, "version": VERSION, "state": state,
+                    "checksum": hashlib.sha256(canonical(state)).hexdigest()}
+        tmp = self._path + ".tmp"
+        with open(tmp, "wb") as fh:
+            fh.write(canonical(envelope))
+            fh.flush()
+            os.fsync(fh.fileno())
+        os.replace(tmp, self._path)
+
+    def _load(self):
+        with open(self._path, "rb") as fh:
+            envelope = json.loads(fh.read())
+        if not isinstance(envelope, dict) or \
+                envelope.get("format") != FORMAT or \
+                envelope.get("version") != VERSION:
+            raise WiringRefused("not a wired bridge-engine store, or a "
+                                "version this code does not read")
+        state = envelope["state"]
+        if hashlib.sha256(canonical(state)).hexdigest() != \
+                envelope["checksum"]:
+            raise WiringRefused("wired store checksum mismatch; refusing")
+        if state["genesis_fingerprint"] != self._fingerprint:
+            raise WiringRefused(
+                "the pinned genesis does not match this store; keys, "
+                "shards or bonds changed under existing vaults")
+        try:
+            self._ledger = TokenLedger.from_dict(state["ledger"])
+            self._bridge.restore_state(state["bridge"])
+        except (TokenLedgerError, BridgeError, ChainError,
+                KeyError, TypeError) as exc:
+            raise WiringRefused(f"wired store does not re-derive: {exc}") \
+                from exc
+        self._next_seq = state["next_seq"]
+        self._registry = state["registry"]
+        # Cross-checks, because three books that merely load are not
+        # one system: the regime is on, the set is the pinned one,
+        # and every engine vault is exactly one claimed lock in order.
+        if not self._ledger.stake_coverage_state()["required"] or \
+                self._ledger.issuance_state()["oracle_set_id"] != \
+                self.oracle_set_id:
+            raise WiringRefused("stored ledger is not under the pinned "
+                                "mandatory regime")
+        if set(self._registry) != set(self._ledger.vault_ids()) or \
+                set(self._registry) != set(self._bridge.mints) or \
+                self._next_seq != len(self._registry) + 1 or any(
+                    self._bridge.mints[v]["outpoint"] != r["outpoint"]
+                    or r["seq"] != i + 1
+                    for i, (v, r) in enumerate(sorted(
+                        self._registry.items(),
+                        key=lambda kv: kv[1]["seq"]))):
+            raise WiringRefused("engine, bridge and sequence disagree; "
+                                "refusing to start from three stories")
+
+    # -- record verification --------------------------------------------------
+
+    def _check_shape(self, record, kind):
+        if not isinstance(record, dict) or set(record) != _RECORD_FIELDS:
+            raise WiringRefused(
+                "an issuance record has exactly the wired fields; "
+                "a birth with no shard, price or oracle set is not "
+                "a shorter record, it is no record")
+        if record["version"] != 1 or record["kind"] != kind:
+            raise WiringRefused(f"record is not a version 1 {kind}")
+        if not _is_int(record["seq"]) or record["seq"] != self._next_seq:
+            raise WiringRefused(
+                f"record seq {record['seq']!r} is not the next "
+                f"sequence {self._next_seq}: gaps, replays and "
+                "reordering are refused, and a refusal consumes "
+                "no sequence number")
+        for field in ("vault_id", "oracle_set_id", "recipient", "hp",
+                      "terms_hash", "session_id", "evidence_root"):
+            if not _is_hex(record[field], 64):
+                raise WiringRefused(f"{field} must be 64 lowercase hex")
+        old = record["old_vault_id"]
+        if kind == "mint" and old is not None:
+            raise WiringRefused("a mint names no predecessor")
+        if kind == "roll" and not _is_hex(old, 64):
+            raise WiringRefused("a roll names its predecessor vault")
+        if kind == "roll" and old == record["vault_id"]:
+            raise WiringRefused("a vault does not roll into itself")
+        for field in ("mint_cents", "mint_fee_bps", "stability_bps_annual",
+                      "stability_cycle_days", "stability_buffer_cents",
+                      "liability_end", "price_cents_per_btc",
+                      "twap_start", "twap_end"):
+            if not _is_int(record[field]):
+                raise WiringRefused(f"{field} must be an integer")
+        if record["price_cents_per_btc"] <= 0 or record["mint_cents"] <= 0:
+            raise WiringRefused("price and notional are positive")
+        if kind == "roll" and record["mint_fee_bps"] != 0:
+            raise WiringRefused("rolls are fee-free by decision; a roll "
+                                "record carrying a mint fee is refused")
+        if record["oracle_set_id"] != self.oracle_set_id:
+            raise WiringRefused(
+                "record names another oracle set than the pinned one; "
+                "a divergent set issues nothing here")
+        if not isinstance(record["shard_id"], str) or \
+                record["shard_id"] not in self._shards:
+            raise WiringRefused(
+                f"shard {record['shard_id']!r} was never pinned; a "
+                "ghost shard guarantees nothing")
+        if record["terms_hash"] != terms_hash_for(record):
+            raise WiringRefused("terms hash does not re-derive from "
+                                "the record's own terms")
+        if not isinstance(record["proposals"], list) or \
+                not isinstance(record["acceptances"], list) or \
+                not isinstance(record["consents"], dict):
+            raise WiringRefused("proposals and acceptances are lists, "
+                                "consents a mapping")
+        if len(record["proposals"]) > 28 or \
+                len(record["acceptances"]) > 14:
+            raise WiringRefused("evidence past any honest roster's "
+                                "size is a denial-of-service shape")
+        if record["twap_start"] < 0:
+            raise WiringRefused("price window starts before time")
+        if not isinstance(record["outpoint"], str) or \
+                ":" not in record["outpoint"]:
+            raise WiringRefused("outpoint must be txid:vout")
+
+    def _check_price(self, record, verified):
+        start, end = record["twap_start"], record["twap_end"]
+        if end - start != TWAP_WINDOW_SECONDS or start % 60 or end % 60:
+            raise WiringRefused(
+                f"the wired price is the {TWAP_WINDOW_SECONDS}-second "
+                "aligned normal TWAP; the stress window is not wired")
+        if end > verified["lock_timestamp"] or \
+                verified["lock_timestamp"] - end > FRESH_AT_FUNDING_SECONDS:
+            raise WiringRefused(
+                f"price window ended at {end}, lock funded at "
+                f"{verified['lock_timestamp']}: stale or future at "
+                f"funding, past the {FRESH_AT_FUNDING_SECONDS}-second "
+                "bound, and a stale high price is unbacked mint")
+        session = price_consensus.session_id_for(
+            oracle_set_id=self.oracle_set_id,
+            vault_id=record["vault_id"],
+            attestation_type=_KIND_TYPE[record["kind"]], tier="normal",
+            twap_start=start, twap_end=end)
+        if record["session_id"] != session:
+            raise WiringRefused("session does not bind this set, vault, "
+                                "kind and window")
+        try:
+            result = price_consensus.select_consensus(
+                record["proposals"], session_id=session,
+                twap_start=start, twap_end=end,
+                identity_pubkeys=self._oracles,
+                threshold=ORACLE_THRESHOLD)
+            price_consensus.verify_quorum_certificate(
+                record["acceptances"], result=result,
+                identity_pubkeys=self._oracles,
+                threshold=ORACLE_THRESHOLD)
+        except ValueError as exc:
+            raise WiringRefused(f"no Round 0 price: {exc}") from exc
+        if result.price_usd_cents != record["price_cents_per_btc"] or \
+                result.evidence_root != record["evidence_root"]:
+            raise WiringRefused(
+                "record price or evidence root is not the one the "
+                "signed proposals re-derive; the presenter does not "
+                "get to type the number")
+        if len(result.sources) < MIN_COMMON_SOURCES or \
+                set(result.sources) - threshold_policy.KNOWN_SOURCES:
+            raise WiringRefused(
+                f"quorum shares {list(result.sources)}: at least "
+                f"{MIN_COMMON_SOURCES} known venues common to it, or "
+                "there is no price")
+        return result
+
+    def _check_consents(self, record):
+        judges = self._shards[record["shard_id"]]["judge_pubkeys"]
+        if set(record["consents"]) != set(judges):
+            raise WiringRefused(
+                "every judge of the shard consents, and nobody else: "
+                f"need {sorted(judges)}, got "
+                f"{sorted(record['consents'])}")
+        digest = consent_digest(record)
+        for judge, key in judges.items():
+            sig = record["consents"][judge]
+            if not _is_hex(sig, 128) or not _bip340.schnorr_verify(
+                    key, digest, bytes.fromhex(sig)):
+                raise WiringRefused(
+                    f"judge {judge!r} did not consent to this body; "
+                    "a forged, replayed or wrong-shard consent "
+                    "guarantees nothing")
+
+    # -- births -----------------------------------------------------------------
+
+    def mint(self, record, l1_blocks, proof, vout=0):
+        return self._birth(record, l1_blocks, proof, vout, "mint")
+
+    def roll(self, record, l1_blocks, proof, vout=0):
+        return self._birth(record, l1_blocks, proof, vout, "roll")
+
+    def _birth(self, record, l1_blocks, proof, vout, kind):
+        self._check_shape(record, kind)
+        try:
+            verified = self._bridge.verify_lock(
+                l1_blocks, proof, vout, record["vault_id"],
+                record["mint_cents"], record["recipient"],
+                record["terms_hash"])
+        except (BridgeError, ChainError) as exc:
+            raise WiringRefused(f"lock does not verify: {exc}") from exc
+        # Adoption above stands, as a node's would.  Everything from
+        # here is all-or-nothing, and a refusal burns no nullifier.
+        backup = (copy.deepcopy(self._bridge),
+                  copy.deepcopy(self._ledger),
+                  self._next_seq, copy.deepcopy(self._registry))
+        try:
+            if verified["outpoint"] != record["outpoint"]:
+                raise WiringRefused("record outpoint is not the "
+                                    "verified lock outpoint")
+            price = self._check_price(record, verified)
+            self._check_consents(record)
+            exposure = exposure_sats(
+                record["mint_cents"], record["stability_buffer_cents"],
+                record["price_cents_per_btc"])
+            if verified["collateral_sats"] != exposure:
+                raise WiringRefused(
+                    f"lock holds {verified['collateral_sats']} sats, "
+                    f"2C plus buffer at the attested price is "
+                    f"{exposure}: underfunded is unbacked mint, "
+                    "overfunded puts uncharged satoshis within a "
+                    "stealing coalition's reach")
+            coverage = {
+                "shard_id": record["shard_id"],
+                "price_cents_per_btc": record["price_cents_per_btc"],
+                "price_attested_at": record["twap_end"],
+                "attested_now": verified["tip_timestamp"],
+                "liability_end": record["liability_end"],
+                "attestation_id": f"round0:{record['evidence_root']}",
+            }
+            if kind == "mint":
+                booked = self._ledger.activate_vault(
+                    record["vault_id"],
+                    self.account_for(record["recipient"]),
+                    self.account_for(record["hp"]),
+                    record["mint_cents"], verified["outpoint"],
+                    mint_fee_bps=record["mint_fee_bps"],
+                    stability_bps_annual=record["stability_bps_annual"],
+                    stability_cycle_days=record["stability_cycle_days"],
+                    stability_buffer_cents=record[
+                        "stability_buffer_cents"],
+                    coverage=coverage,
+                    oracle_set_id=self.oracle_set_id)
+            else:
+                old_id = record["old_vault_id"]
+                predecessor = self._registry.get(old_id)
+                if predecessor is None:
+                    raise WiringRefused(
+                        "predecessor was never born in this path; a "
+                        "roll from an attested vault is refused")
+                if predecessor["outpoint"] not in verified["inputs"]:
+                    raise WiringRefused(
+                        "successor lock does not spend the "
+                        "predecessor's outpoint: two live locks for "
+                        "one supply is not a roll")
+                old = self._ledger.vault_record(old_id)
+                if record["mint_cents"] != old["mint_cents"] or \
+                        self.account_for(record["recipient"]) != old["user"]:
+                    raise WiringRefused(
+                        "a roll keeps the notional and the user; "
+                        "anything else is a new mint in costume")
+                booked = self._ledger.roll_vault(
+                    old_id, record["vault_id"], verified["outpoint"],
+                    new_hp_of_record=self.account_for(record["hp"]),
+                    stability_bps_annual=record["stability_bps_annual"],
+                    stability_cycle_days=record["stability_cycle_days"],
+                    stability_buffer_cents=record[
+                        "stability_buffer_cents"],
+                    coverage=coverage,
+                    oracle_set_id=self.oracle_set_id)
+            self._bridge.claim_lock_for_engine(
+                l1_blocks, proof, vout, record["vault_id"],
+                record["mint_cents"], record["recipient"],
+                record["terms_hash"])
+            self._registry[record["vault_id"]] = {
+                "seq": record["seq"], "kind": kind,
+                "old_vault_id": record["old_vault_id"],
+                "shard_id": record["shard_id"],
+                "outpoint": verified["outpoint"],
+                "collateral_sats": verified["collateral_sats"],
+                "price_cents_per_btc": record["price_cents_per_btc"],
+                "evidence_root": record["evidence_root"],
+                "l1_height": verified["l1_height"]}
+            self._next_seq += 1
+            self._save()
+        except Exception as exc:
+            (self._bridge, self._ledger, self._next_seq,
+             self._registry) = backup
+            if isinstance(exc, WiringRefused):
+                raise
+            if isinstance(exc, (TokenLedgerError, BridgeError, ChainError)):
+                raise WiringRefused(str(exc)) from exc
+            raise
+        return {"kind": kind, "seq": record["seq"],
+                "vault_id": record["vault_id"],
+                "outpoint": verified["outpoint"],
+                "collateral_sats": verified["collateral_sats"],
+                "price_cents_per_btc": price.price_usd_cents,
+                "oracle_ids": list(price.oracle_ids),
+                "engine": booked,
+                "emulation": "verified in labelled emulation; no "
+                             "rollup, no Bitcoin, no token"}
