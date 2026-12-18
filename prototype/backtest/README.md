@@ -28,6 +28,11 @@ regimes, the fund, and every limit attached to the numbers — is
   1, lag over 2% and the combined line caught all 4, the one refused
   hour the most violent — a descriptive count of dependent hours in
   one in-sample quartile, never a probability; no constant changed.
+- `twap_price_channel_backtest.py` — the lagged TWAP price combined
+  with declared execution delays on all 25 locked minute months:
+  attested staleness single digits and conditional on attesting, the
+  stress window never attested on a clock hour, delay past the
+  freshness bounds unhedged exposure; liquidity sized, never invented.
 - `data/` — the committed snapshots and their manifests
   (`PROVENANCE.json`, `PROVENANCE_OHLC.json`), which the loaders
   enforce (source, collection date, hash, declared gaps).
