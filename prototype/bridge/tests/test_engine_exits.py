@@ -40,7 +40,7 @@ from engine_exits import (HP_LEG_SCRIPT, WiredExitsEngine,  # noqa: E402
 import breaker_evidence  # noqa: E402
 from engine_wiring import WiringRefused  # noqa: E402
 import price_consensus  # noqa: E402  (path set by engine_wiring)
-from test_engine_wiring import (BASE, MINT, ORACLE_SECRETS, PRICE,  # noqa: E402
+from test_engine_wiring import (BASE, BOND_UNITS, MINT, ORACLE_SECRETS, PRICE,  # noqa: E402
                                 SOURCES, STEP, USER, World, buffer_for,
                                 ceil_div, config, exposure_for, secret,
                                 vault_id)
@@ -55,8 +55,9 @@ def fee_for(cents):
 
 
 class ExitWorld(World):
-    def __init__(self, path=None, bonds=10 ** 10):
-        self.cfg = config(bonds)
+    def __init__(self, path=None, bonds=BOND_UNITS):
+        self.cfg = config()
+        self._pin_bonds(bonds)
         self.now = None
         self.l1 = L1Chain()
         self.l1.add_block(timestamp=BASE)

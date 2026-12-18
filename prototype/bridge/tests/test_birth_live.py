@@ -53,6 +53,10 @@ class LiveAtBirthTests(unittest.TestCase):
         self.assertEqual(w.system.state()["satd_supply_cents"], 0)
         self.assertEqual(w.system.next_seq, 1)
         w.now = self.tip(w) + WINDOW          # the boundary itself
+        # The L1 boundary is 7,200 s; bond evidence is fresher
+        # (3,600 s), so an honest presenter refreshes the tribunal
+        # chain to the birth instant rather than the gate bending.
+        record["tribunal_blocks"] = w.tribunal_blocks(until=w.now)
         out = w.system.mint(record, w.l1.blocks, w.proof(tx))
         self.assertEqual(w.system.state()["satd_supply_cents"], MINT)
         live = out["live_at_birth"]

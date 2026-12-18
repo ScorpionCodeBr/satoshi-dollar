@@ -115,6 +115,41 @@ What a record must prove, all of it, fail-closed
    certificate, and names the residues (one transaction format, the
    raw engine door, exits without a wall-clock gate).
 
+8. **Bonds re-derived at the birth instant.**  Since 2026-12-18
+   genesis pins no bond number at all: a shard is its threshold
+   and its judges' keys (the BIP 340 consent key and the compressed
+   bond key, checked to be one key by their shared x-coordinate),
+   plus the pinned tribunal contract id.  Every record (version 3)
+   carries the whole emulated tribunal chain, and
+   ``verified_bonds.verify_bond_state`` re-derives the shard's
+   locks at the operator's birth instant -- whole-chain validation,
+   judge-signed, maturity reaching this vault's liability end,
+   six confirmations, fresh tip -- on a chain that must descend
+   from the last tip a birth accepted, so a fork cannot un-seize a
+   bond.  Before this, measured: pinned 10,000,000,000 sats per
+   judge, no tribunal chain anywhere in the record, minted 100,000
+   cents against a 1,500,435-sat charge.  Units become satoshis
+   floored at the record's re-derived bitcoin price and the
+   *operator's* bond-asset price attestation (pinned at
+   construction like the clock, refused stale or future; the
+   presenter types no price, so inflating the bond is not a field
+   edit).  The ledger's shard is then registered from the derived
+   numbers, or moved to them, before its coverage gate charges: a
+   seized, absent, immature or price-shrunk bond below what it
+   already answers for refuses the birth, and the certificate
+   (units, outpoints, prices, tip) is persisted in the registry.
+   The ledger's own top-up/withdrawal events record the deltas
+   this module derived, named by the tribunal tip; the raw ledger
+   door keeps its attested regime, labelled there, and nothing in
+   this path calls it with a caller's number.  What this is not: a
+   contract state proof, a chosen L2, a bond price with Round 0's
+   property, or a check between births -- price drift and seizure
+   are seen at the next birth, not the instant they happen.
+   Stores written before this change carry a different genesis
+   fingerprint and are refused, not migrated: no live system
+   exists to migrate, and silently adopting pinned bonds would
+   keep the defect.
+
 Then, and only then, the engine's own gates run unchanged: supply
 cap, buffer, stake coverage (disjoint shards, summed charges, 1.5
 margin), and the issuance machine (breaker stops mint only, a
@@ -146,12 +181,13 @@ Limits, kept declared
   exit, escrow and burns against engine balances are NOT wired by
   this slice: mint and roll are.  Exits stay where they were, in
   the engine's attested paths and the bridge's own emulation.
-- **Custody is open.** Five guards still custody escrow proceeds,
-  the fund still needs keys and a seed, and shard bonds are pinned
-  genesis numbers, not verified tribunal locks -- no tribunal chain
-  exists in this emulation to verify them against.  Judge consents
-  prove who agreed to be liable, not that a bond is locked
-  anywhere seizable.  "No custodian" remains false.
+- **Custody is open.** Five guards still custody escrow proceeds
+  and the fund still needs keys and a seed.  Shard bonds are no
+  longer pinned numbers (2026-12-18, item 8 above), but the tribunal
+  chain they are re-derived from is labelled emulation, not the
+  real contract under a finality rule the author has not chosen,
+  and the bond-asset price is the operator's attestation, not a
+  Round 0 price.  "No custodian" remains false.
 - **Rotation is not wired.** The roster and tier keys are pinned at
   construction; the issuance machine can refuse a divergent set,
   but rotating to a new pinned roster in this path is not built, so
@@ -202,12 +238,15 @@ for _path in (_HERE, os.path.join(_HERE, "..", "engine"),
         sys.path.insert(0, _path)
 
 import breaker_evidence  # noqa: E402
+import signed_intents  # noqa: E402
+import verified_bonds  # noqa: E402
 import price_consensus  # noqa: E402
 import threshold_policy  # noqa: E402
 from attestation_v3 import tier_oracle_set_id_v3  # noqa: E402
 from bridge import Bridge, BridgeError  # noqa: E402
 from chains import ChainError, canonical, decode_tx  # noqa: E402
-from stake_coverage import exposure_sats  # noqa: E402
+from stake_coverage import (MAX_PRICE_AGE_SECONDS,  # noqa: E402
+                            CoverageRefused, exposure_sats)
 from token_ledger import TokenLedger, TokenLedgerError  # noqa: E402
 
 _spec = importlib.util.spec_from_file_location(
@@ -241,7 +280,9 @@ _TERMS_FIELDS = ("vault_id", "old_vault_id", "shard_id", "oracle_set_id",
 _BODY_FIELDS = ("version", "kind", "seq", "outpoint", "terms_hash",
                 "twap_start", "twap_end") + _TERMS_FIELDS
 _RECORD_FIELDS = frozenset(_BODY_FIELDS) | {
-    "proposals", "acceptances", "consents", "breaker_reference"}
+    "proposals", "acceptances", "consents", "breaker_reference",
+    "tribunal_blocks"}
+MAX_TRIBUNAL_BLOCKS = 100_000   # whole-chain re-validation stays bounded
 _HEX = frozenset("0123456789abcdef")
 
 
@@ -299,12 +340,17 @@ class WiredBridgeEngine:
     ``tier_pubkeys`` (the v3 normal/stress x-only keys the oracle
     set id is derived from), ``oracle_identity_pubkeys`` (ids 1..7,
     the Round 0 roster), and ``shards`` mapping shard id to
-    ``{"threshold", "bonds_sats", "judge_pubkeys"}`` with a pinned
-    identity key per judge.  Whoever pins these is still a real
-    decision, exactly as in the v3 attestation; what this class
-    removes is the caller choosing them per mint."""
+    ``{"threshold", "judge_pubkeys", "judge_bond_keys"}`` -- keys,
+    never a bond number -- plus ``tribunal_contract_id`` and
+    ``bond_price_source``, the operator's bond-asset price
+    attestation (``now -> {"price_cents", "attested_at"}``), pinned
+    like the clock so the presenter cannot type it.  Whoever pins
+    these is still a real decision, exactly as in the v3
+    attestation; what this class removes is the caller choosing
+    them per mint."""
 
     def __init__(self, *, tier_pubkeys, oracle_identity_pubkeys, shards,
+                 tribunal_contract_id, bond_price_source,
                  genesis_block=0, path=None, clock=None):
         self._path = path
         # The operator's clock, pinned at construction and never a
@@ -316,6 +362,19 @@ class WiredBridgeEngine:
         if clock is not None and not callable(clock):
             raise WiringRefused("clock must be callable or None")
         self._clock = clock or (lambda: int(time.time()))
+        if not isinstance(tribunal_contract_id, str) or \
+                not 1 <= len(tribunal_contract_id) <= 128 or any(
+                    ord(c) < 33 or ord(c) > 126
+                    for c in tribunal_contract_id):
+            raise WiringRefused("tribunal_contract_id is a short "
+                                "printable ASCII id, pinned")
+        self._contract_id = tribunal_contract_id
+        if not callable(bond_price_source):
+            raise WiringRefused(
+                "bond_price_source must be the operator's callable; "
+                "a bond price the presenter types, or none, births "
+                "nothing")
+        self._bond_price_source = bond_price_source
         self._tier = dict(tier_pubkeys)
         try:
             self.oracle_set_id = tier_oracle_set_id_v3(self._tier).hex()
@@ -341,12 +400,34 @@ class WiredBridgeEngine:
         seen_keys = {}
         for shard_id, shard in self._shards.items():
             if not isinstance(shard, dict) or set(shard) != {
-                    "threshold", "bonds_sats", "judge_pubkeys"}:
-                raise WiringRefused(f"shard {shard_id!r} has wrong shape")
-            if set(shard["judge_pubkeys"]) != set(shard["bonds_sats"]):
+                    "threshold", "judge_pubkeys", "judge_bond_keys"}:
                 raise WiringRefused(
-                    f"shard {shard_id!r}: every bonded judge pins an "
-                    "identity key, and no key stands for nobody")
+                    f"shard {shard_id!r} has wrong shape; genesis pins "
+                    "keys and a threshold, never a bond number -- a "
+                    "pinned bonds_sats is the defect this path removed")
+            if not shard["judge_pubkeys"] or \
+                    set(shard["judge_pubkeys"]) != \
+                    set(shard["judge_bond_keys"]):
+                raise WiringRefused(
+                    f"shard {shard_id!r}: every judge pins a consent "
+                    "key and a bond key, and no key stands for nobody")
+            if not _is_int(shard["threshold"]) or not \
+                    1 <= shard["threshold"] <= len(shard["judge_pubkeys"]):
+                raise WiringRefused(f"shard {shard_id!r}: threshold "
+                                    "within the roster, whole")
+            for judge, bond_key in shard["judge_bond_keys"].items():
+                try:
+                    signed_intents._parse_account(bond_key)
+                except Exception as exc:
+                    raise WiringRefused(
+                        f"judge {judge!r} bond key: {exc}") from None
+                consent = shard["judge_pubkeys"][judge]
+                if not isinstance(consent, bytes) or \
+                        bond_key[5:] != consent.hex():
+                    raise WiringRefused(
+                        f"judge {judge!r}: bond key and consent key "
+                        "are not one key (shared x-coordinate); a bond "
+                        "locked by somebody else guarantees nobody")
             for judge, key in shard["judge_pubkeys"].items():
                 if not isinstance(key, bytes) or len(key) != 32:
                     raise WiringRefused(f"judge {judge!r} key is not "
@@ -358,12 +439,14 @@ class WiredBridgeEngine:
                         "rejoin the blast radius")
                 seen_keys[key] = judge
         self._fingerprint = hashlib.sha256(
-            b"satd-wired-genesis-v1\x00" + canonical({
+            b"satd-wired-genesis-v2\x00" + canonical({
+                "tribunal_contract_id": self._contract_id,
                 "oracle_set_id": self.oracle_set_id,
                 "oracles": {str(i): k.hex()
                             for i, k in sorted(self._oracles.items())},
                 "shards": {s: {"threshold": v["threshold"],
-                               "bonds_sats": v["bonds_sats"],
+                               "bond_keys": dict(sorted(
+                                   v["judge_bond_keys"].items())),
                                "judges": {j: k.hex() for j, k in
                                           sorted(v["judge_pubkeys"].items())}}
                            for s, v in sorted(self._shards.items())},
@@ -379,11 +462,9 @@ class WiredBridgeEngine:
         try:
             self._ledger.require_stake_coverage(pin)
             self._ledger.declare_oracle_set(self.oracle_set_id, pin, 1)
-            for shard_id in sorted(self._shards):
-                shard = self._shards[shard_id]
-                self._ledger.register_coverage_shard(
-                    shard_id, dict(shard["bonds_sats"]),
-                    shard["threshold"], pin)
+            # No shard is registered here: the ledger first sees a
+            # shard at its first birth, at the bond sizes that
+            # birth re-derived from the tribunal chain.
         except TokenLedgerError as exc:
             raise WiringRefused(str(exc)) from exc
         self._save()
@@ -488,6 +569,7 @@ class WiredBridgeEngine:
                 from exc
         self._next_seq = state["next_seq"]
         self._registry = state["registry"]
+        self._check_bond_certificates()
         # Cross-checks, because three books that merely load are not
         # one system: the regime is on, the set is the pinned one,
         # and every engine vault is exactly one claimed lock in order.
@@ -507,6 +589,21 @@ class WiredBridgeEngine:
             raise WiringRefused("engine, bridge and sequence disagree; "
                                 "refusing to start from three stories")
 
+    def _check_bond_certificates(self):
+        """Every stored birth carries its verified-bonds certificate;
+        a registry without one is a pinned-bond story, refused."""
+        for vault, entry in self._registry.items():
+            cert = entry.get("verified_bonds") \
+                if isinstance(entry, dict) else None
+            if not isinstance(cert, dict) or \
+                    cert.get("contract_id") != self._contract_id or \
+                    not _is_int(cert.get("tip_height")) or \
+                    not _is_hex(cert.get("tip_hash"), 64):
+                raise WiringRefused(
+                    f"vault {vault!r} has no verified-bonds "
+                    "certificate for the pinned contract; refusing "
+                    "a store whose births no bond ever proved")
+
     # -- record verification --------------------------------------------------
 
     def _check_shape(self, record, kind):
@@ -515,12 +612,20 @@ class WiredBridgeEngine:
                 "an issuance record has exactly the wired fields; "
                 "a birth with no shard, price or oracle set is not "
                 "a shorter record, it is no record")
-        if record["version"] != 2 or record["kind"] != kind:
+        if record["version"] != 3 or record["kind"] != kind:
             raise WiringRefused(
-                f"record is not a version 2 {kind}; version 1 carried "
-                "no tier and no breaker-at-time evidence, and keeping "
-                "it acceptable would keep the omission loophole -- a "
-                "crash record simply not mentioning the breaker")
+                f"record is not a version 3 {kind}; version 2 carried "
+                "no tribunal chain and charged pinned genesis bonds, "
+                "and version 1 no tier or breaker-at-time evidence -- "
+                "keeping either acceptable would keep the omission "
+                "loophole, a record simply not mentioning the bond")
+        if not isinstance(record["tribunal_blocks"], list) or \
+                not 1 <= len(record["tribunal_blocks"]) \
+                <= MAX_TRIBUNAL_BLOCKS:
+            raise WiringRefused(
+                "tribunal_blocks is the whole emulated tribunal "
+                "chain, bounded; a bond total, an outpoint list or "
+                "an empty chain is a claim, and claims do not mint")
         if not _is_int(record["seq"]) or record["seq"] != self._next_seq:
             raise WiringRefused(
                 f"record seq {record['seq']!r} is not the next "
@@ -680,6 +785,103 @@ class WiredBridgeEngine:
                     "a forged, replayed or wrong-shard consent "
                     "guarantees nothing")
 
+    def _derive_bonds(self, record, live):
+        """Re-derive the shard's bonds at this birth, sync the ledger.
+
+        Fail-closed on every side: the operator's bond price stale,
+        future or malformed; a tribunal chain that does not validate
+        whole, is stale at the birth instant, forks away from the
+        last accepted tip, or holds no qualifying lock for a judge;
+        a derived bond below what the judge already answers for.
+        Only then are the ledger's numbers moved to the derived
+        ones, so its coverage gate charges what stands now, never
+        what stood at genesis.  A refusal is rolled back with the
+        whole birth, and the next birth re-derives again -- the
+        remembered number authorizes nothing by itself."""
+        now = live["observed_at"]
+        price = self._bond_price_source(now)
+        if not isinstance(price, dict) or set(price) != {
+                "price_cents", "attested_at"} or \
+                not _is_int(price["price_cents"]) or \
+                price["price_cents"] < 1 or \
+                not _is_int(price["attested_at"]):
+            raise WiringRefused(
+                "the operator's bond price source did not return a "
+                "positive dated attestation; no price, no birth")
+        if price["attested_at"] > now or \
+                now - price["attested_at"] > MAX_PRICE_AGE_SECONDS:
+            raise WiringRefused(
+                f"bond-asset price attested at {price['attested_at']}, "
+                f"birth at {now}: future or past the "
+                f"{MAX_PRICE_AGE_SECONDS}-second bound, and a stale "
+                "high bond price is uncovered mint")
+        shard_id = record["shard_id"]
+        blocks = record["tribunal_blocks"]
+        try:
+            state = verified_bonds.verify_bond_state(
+                blocks, self._contract_id, shard_id,
+                self._shards[shard_id]["judge_bond_keys"], now,
+                record["liability_end"])
+        except CoverageRefused as exc:
+            raise WiringRefused(f"bonds do not verify: {exc}") from exc
+        if self._registry:
+            last = max(self._registry.values(),
+                       key=lambda e: e["seq"])["verified_bonds"]
+            height = last["tip_height"]
+            if len(blocks) <= height or \
+                    verified_bonds.TribunalChain.header_hash(
+                        blocks[height]["header"]) != last["tip_hash"]:
+                raise WiringRefused(
+                    "tribunal chain does not descend from the last "
+                    f"accepted tip at height {height}: a fork or "
+                    "regression cannot un-seize a bond a birth "
+                    "already saw standing")
+        bonds = {j: verified_bonds.units_to_sats(
+                     u, price["price_cents"],
+                     record["price_cents_per_btc"])
+                 for j, u in state["units"].items()}
+        empty = sorted(j for j, b in bonds.items() if b < 1)
+        if empty:
+            raise WiringRefused(
+                f"judges {empty} have no verified bond standing for "
+                "this contract, shard and liability at the birth "
+                "instant: seized, absent, immature or unburied, an "
+                "empty seat births nothing")
+        tip = f"tribunal:{state['tip_hash']}"
+        standing = self._ledger.stake_coverage_state()["shards"]
+        if shard_id not in standing:
+            self._ledger.register_coverage_shard(
+                shard_id, dict(bonds),
+                self._shards[shard_id]["threshold"], tip)
+        else:
+            for judge, bond in sorted(bonds.items()):
+                committed = standing[shard_id]["committed_sats"][judge]
+                if bond < committed:
+                    raise WiringRefused(
+                        f"judge {judge!r} verified bond is {bond} "
+                        f"sats, below the {committed} already "
+                        "committed: seized, shrunk or fallen in "
+                        "price, it stops births instead of borrowing "
+                        "credibility")
+                delta = bond - standing[shard_id]["bonds_sats"][judge]
+                if delta > 0:
+                    self._ledger.top_up_bond(shard_id, judge, delta, tip)
+                elif delta < 0:
+                    self._ledger.withdraw_bond(
+                        shard_id, judge, -delta, tip)
+        return {"contract_id": self._contract_id,
+                "units": state["units"],
+                "outpoints": state["outpoints"], "bonds_sats": bonds,
+                "bond_price_cents": price["price_cents"],
+                "bond_price_attested_at": price["attested_at"],
+                "tip_height": state["tip_height"],
+                "tip_hash": state["tip_hash"],
+                "tip_timestamp": state["tip_timestamp"],
+                "emulation": "bonds re-derived at birth from an "
+                             "emulated tribunal chain; no contract "
+                             "state proof, no L2 chosen, bond price "
+                             "the operator's attestation"}
+
     # -- births -----------------------------------------------------------------
 
     def mint(self, record, l1_blocks, proof, vout=0, mempool=()):
@@ -798,6 +1000,7 @@ class WiredBridgeEngine:
                     f"{exposure}: underfunded is unbacked mint, "
                     "overfunded puts uncharged satoshis within a "
                     "stealing coalition's reach")
+            bonds = self._derive_bonds(record, live)
             coverage = {
                 "shard_id": record["shard_id"],
                 "price_cents_per_btc": record["price_cents_per_btc"],
@@ -863,7 +1066,7 @@ class WiredBridgeEngine:
                 "breaker_reference_price_cents_per_btc":
                     breaker["reference_price_cents_per_btc"],
                 "l1_height": verified["l1_height"],
-                "live_at_birth": live}
+                "live_at_birth": live, "verified_bonds": bonds}
             self._next_seq += 1
             self._save()
         except Exception as exc:
@@ -881,7 +1084,7 @@ class WiredBridgeEngine:
                 "price_cents_per_btc": price.price_usd_cents,
                 "oracle_ids": list(price.oracle_ids),
                 "tier": record["tier"], "breaker": breaker,
-                "live_at_birth": live,
+                "live_at_birth": live, "verified_bonds": bonds,
                 "engine": booked,
                 "emulation": "verified in labelled emulation; no "
                              "rollup, no Bitcoin, no token"}

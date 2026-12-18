@@ -207,8 +207,9 @@ time — and the defect was reproduced before fixing it: a settlement
 at half the entry price booked at 5-of-7, because omission was the
 loophole. The breaker is a function of signed prices (`delta_hoh`,
 strict >20% hour over hour) and the record's own re-derived price is
-the current hour, so every priced record (version 2: mint, roll,
-escrow, compelled settlement) now carries the signed reference hour
+the current hour, so every priced record (mint and roll, version 3
+since the verified bonds below; escrow and compelled settlement,
+version 2) now carries the signed reference hour
 immediately before its window, bound to the pinned roster, the vault
 and the derived window, and the verifier computes the state nobody
 states. Active refuses a mint by the prices themselves and books a
@@ -258,12 +259,34 @@ five-paired liveness guarantee, and a record carrying both the
 What that does not close: the raw engine and the Phase 1 bridge keep
 their undeclared, attested regimes and are not covered paths;
 a set that cannot sign cannot rotate (above);
-the 900-second stress window is not wired (below); shard
-bonds are pinned genesis numbers, not verified tribunal locks, and a
-judge consent proves liability was accepted, not that a bond is
-seizable anywhere; a sequence number in a Python object is not chain
+the 900-second stress window is not wired (below); a
+sequence number in a Python object is not chain
 ordering, and censorship of a record is open. No L2 is chosen or
 presupposed by any of it.
+
+Shard bonds stopped being pinned genesis numbers on 2026-12-18
+(`engine_wiring.py`, `tests/test_bridge_verified_bonds.py`).
+Measured before: 10,000,000,000 sats per judge typed at genesis, no
+bond or tribunal field in the record, 100,000 cents minted against a
+1,500,435-sat charge. Genesis now pins keys, a threshold and the
+tribunal contract id only; every version 3 record carries the whole
+emulated tribunal chain, and mint and roll re-derive the shard's
+judge-signed, maturity-bound, buried locks at the operator's birth
+instant (the engine's `verified_bonds.py`, one verifier), on a chain
+that must descend from the last accepted tip, converting units to
+satoshis floored at the re-derived bitcoin price and the operator's
+bond-price attestation -- pinned at construction, so the presenter
+has no price field to inflate. The ledger's shard is registered from,
+or moved to, the derived numbers before its coverage gate charges,
+and the certificate (units, outpoints, prices, tip) persists in the
+registry. A seized, absent, stale, forked-away or price-shrunk bond
+refuses the birth and burns nothing. What remains, named: the real
+contract's state proof under a finality rule nobody has chosen (no L2
+decided here), a bond-asset price with Round 0's property instead of
+an operator attestation, seizure only on a theft proof, drift seen
+at the next birth rather than the instant it happens, the raw
+ledger's attested door, and pre-change stores refused by fingerprint
+rather than migrated (no live system exists).
 
 ## Run
 
