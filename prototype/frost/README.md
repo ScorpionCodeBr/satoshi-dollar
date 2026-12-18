@@ -1211,9 +1211,24 @@ New modules, each carrying its own honest limits in the docstring:
   offer re-derived and compared field for field, the distributed
   FROST session bound to the v3 message hash and Round 0 session
   id, the result verified whole. No v2 mode; downgrade refused,
-  not negotiated. Labelled local emulation: no live oracle set or
-  coordinator replacement, and the 10 bps band remains policy, not
-  measured venue behaviour.
+  not negotiated. Coordinator replacement lives here too
+  (2026-12-17): a pinned succession of coordinator identities --
+  epoch 0 the primary (id 0), standbys further pinned keys holding
+  no share, three epochs recommended (two failures tolerated, the
+  5-of-7 tier's f = 2 budget), eight a sanity cap under the 600 s /
+  180 s freshness bounds. The epoch is the authenticated identity's
+  position in that order, never a wire field, and an oracle's epoch
+  is monotonic, so a replaced coordinator is never spoken to again.
+  No state passes between coordinators: oracles re-frame their
+  identical signed proposal and burned acceptance, a set that would
+  move the burned root is refused, the signer set freezes once a
+  FROST participant exists, and that participant is minted at most
+  once per session. Split brain is fail-closed by the burn plus
+  quorum intersection -- at most no certificate that window, never
+  two. Labelled local emulation: no live oracle set, no gossip, the
+  succession order and standby addresses are deployment
+  configuration nothing here checks, and the 10 bps band remains
+  policy, not measured venue behaviour.
 - `round0_socket.py` — those v3 sessions over real TCP sockets
   (2026-12-17), reusing `socket_transport.py` framing, deadlines,
   junk budgets and exact last-frame retransmission: proposals, set,
@@ -1223,13 +1238,21 @@ New modules, each carrying its own honest limits in the docstring:
   retry as identical-frame retransmission only (never re-signing,
   never re-burning). Tampered, duplicated, truncated,
   cross-session and v2-downgrade bytes are refused on the wire.
-  Still labelled local emulation: loopback, roles in threads of one
-  process in the tests, no discovery or wide-area network, deadline
-  numbers are policy not measurements, retry does not recover a
-  tampered coordinator-to-oracle frame, and coordinator replacement
-  is not built (one pinned coordinator identity; an oracle adapter
-  cannot yet re-handshake or re-frame its identical signed records
-  on a fresh channel).
+  Replacement is driven here as a fresh epoch per pinned identity
+  (`ReplacingRound0Oracle`): a coordinator killed after the
+  acceptances or after the FROST partials, silenced past a phase
+  deadline, relaying a regression view, replaying another epoch's
+  bytes, impersonated, splitting the views, or asking for a second
+  partial under one nonce pair ends that epoch with the reason
+  recorded, and the standby finishes the same session from the
+  identical records -- the same aggregate signature when the
+  partials were already signed. Still labelled local emulation:
+  loopback, roles in threads of one process in the tests, no
+  discovery, NAT or wide-area network, deadline numbers are policy
+  not measurements, a tampered coordinator-to-oracle frame is
+  recovered only by the next epoch (no acknowledgement wire), a
+  view-splitting coordinator can still poison a window, and who
+  runs a standby or keeps its key is not answered here.
 - CET step selection is direct in cents in both Python copies
   (AUD-12): minimise `|price*10000 - P0*(5000+50k)|` exactly,
   midpoint ties to the even step -- checked identical to the Rust

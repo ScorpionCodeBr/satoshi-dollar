@@ -55,6 +55,51 @@ What each step does and does not trust:
    with ``attestation_v3.verify_attestation_v3`` against the pinned
    tier keys, and its unsigned fields must equal the ones the oracle
    agreed to sign.
+6. **A dead or malicious coordinator is replaced, never trusted
+   harder** (``CoordinatorSuccession``, driven over sockets by
+   ``round0_socket.py``).  The decision, with its numbers: the
+   roster pins an ordered list of coordinator identities, epoch 0
+   being the primary (id 0) and each standby a further pinned
+   identity holding no oracle share (ids 1..7 are refused in the
+   plan); three epochs are the recommended shape -- two coordinator
+   failures tolerated, the same ``f = 2`` budget the 5-of-7 tier
+   already assumes -- and eight is a sanity cap, because freshness
+   is the real bound (600 s normal, 180 s stress, and one epoch
+   failing by silence costs about one phase deadline, so the stress
+   tier needs shorter deadlines to afford the same epochs).  The
+   epoch is the position of the *authenticated* coordinator
+   identity in that pinned order; it is never a wire field, so
+   there is no epoch claim to forge -- a peer is its pinned key or
+   the handshake fails, and an envelope carrying an ``epoch`` field
+   is refused by the exact-field rule.  An oracle's epoch is
+   monotonic: it may re-handshake the same epoch (a restart of the
+   same key) but never an earlier one, so a replaced coordinator
+   that comes back is refused before any socket is opened.  There
+   is no coordinator-to-coordinator state transfer and no channel
+   between them to trust: the replacement rebuilds its state from
+   the oracles, who re-frame their *identical* signed proposal and,
+   when the relayed set still recomputes to the burned
+   ``(evidence_root, price)``, their identical burned acceptance on
+   the fresh channel.  Committed state never regresses: a set that
+   recomputes to a different root is refused outright (the original
+   consensus object is kept), the verified unsigned fields never
+   change, the selected signer set freezes the moment a FROST
+   participant exists, and that participant is minted at most once
+   per session -- a replacement therefore collects the identical
+   nonce commitment, regenerates the byte-identical round-2 request
+   if it relays the identical list, and receives the identical
+   partial, while a different round-2 list after signing is refused
+   by ``coordinator.py`` exactly as in one epoch.  The offer now
+   goes to every acceptor, selected or not, so every oracle learns
+   the verified fields and can wait for the result instead of
+   guessing whether an epoch finished; only a selected oracle can
+   mint a participant.  Split brain is fail-closed by those same
+   rules, not by an election: one channel per oracle, monotonic
+   epochs, the durable single-acceptance burn and quorum
+   intersection mean two coordinators serving different views can
+   at most leave the session with no quorum certificate (liveness,
+   retried next window), never with two conflicting certificates
+   or two partials under one nonce pair from an honest signer.
 
 Downgrade is refused, not negotiated.  Decision, with reasons: there
 is no v2 compatibility mode on this wire.  v2 has no Round 0
@@ -88,11 +133,23 @@ discovery, wide-area latency or deployment exists, and the deadline
 numbers are policy, not measurements.  Each phase (Round 0, FROST signing) runs on its
 own in-memory endpoint under the same pinned identities; sequential
 reuse of one durable roster-state endpoint across phases, and
-rotation between them, is not exercised here.  The coordinator is a
-single relay: it can withhold (liveness), it cannot forge, alter or
-lower the threshold (safety) -- but no coordinator-replacement or
-gossip protocol is built.  The 10 bps coherence band remains policy,
-not measured venue behaviour; nothing here measures a venue.
+rotation between them, is not exercised here.  Coordinator
+replacement recovers a crash, silence or a malicious relay only
+while the committed state stays compatible: a coordinator that
+first splits the views so no root can collect a certificate has
+poisoned that window, and the honest outcome is no attestation and
+the next window, never a second acceptance.  Which addresses serve
+which epoch, and that every oracle pins the same succession order
+(the roster digest binds the keys, not their order), is deployment
+configuration this module cannot check; disagreeing orders cost
+liveness, not safety.  No gossip protocol is built: oracles still
+speak only to the current coordinator.  The epoch, the signed
+proposal and the FROST participant are in memory: an oracle process
+that restarts mid-session is not resumed here, and only the durable
+burn store still refuses it a second root (a pre-existing restart
+limit replacement does not widen or close).  The 10 bps coherence band
+remains policy, not measured venue behaviour; nothing here measures
+a venue.
 Pure-Python crypto, not constant-time, not audited.
 
 Signet/test design only: no mainnet, no real funds, no token.
@@ -118,9 +175,10 @@ import threshold_policy  # noqa: E402
 
 __all__ = [
     "Round0TransportError", "Round0Session", "Round0Coordinator",
-    "Round0Oracle", "decode_round0_message", "encode_round0_message",
+    "Round0Oracle", "CoordinatorSuccession",
+    "decode_round0_message", "encode_round0_message",
     "signing_coordinator",
-    "WIRE_TAG", "MAX_WIRE_BYTES",
+    "WIRE_TAG", "MAX_WIRE_BYTES", "MAX_COORDINATOR_EPOCHS",
 ]
 
 WIRE_TAG = "SATD-ROUND0-TRANSPORT/v3"
@@ -302,12 +360,90 @@ class Round0Session:
             breaker_active=breaker_active, now=now)
 
 
-def _check_roster(session, roster):
+#: Sanity cap on succession length.  Three epochs (primary plus two
+#: standbys, the 5-of-7 tier's f = 2 budget) is the recommended
+#: shape; freshness, not this number, is what really bounds epochs.
+MAX_COORDINATOR_EPOCHS = 8
+
+
+@dataclass(frozen=True)
+class CoordinatorSuccession:
+    """The pinned coordinator order; an epoch is a position in it.
+
+    Epoch 0 is the primary coordinator (id 0); every standby is a
+    further identity the roster must pin, never an oracle id -- a
+    coordinator holding a share or an oracle identity key would blur
+    the one separation the relay design relies on, and a dual-role
+    oracle could not even open a channel to itself.  The epoch is
+    derived from the handshake-authenticated identity, never read
+    from the wire, so it cannot be claimed, only held.  The default
+    single epoch is exactly the pre-replacement behaviour.
+    """
+
+    coordinator_ids: tuple = (auth.COORDINATOR_ID,)
+
+    def __post_init__(self):
+        ids = self.coordinator_ids
+        if isinstance(ids, list):
+            ids = tuple(ids)
+            object.__setattr__(self, "coordinator_ids", ids)
+        if not isinstance(ids, tuple) \
+                or not 1 <= len(ids) <= MAX_COORDINATOR_EPOCHS \
+                or not all(_is_int(i) and 0 <= i <= 0xFFFFFFFF
+                           for i in ids):
+            raise Round0TransportError(
+                f"succession must be 1..{MAX_COORDINATOR_EPOCHS} "
+                "coordinator ids")
+        if ids[0] != auth.COORDINATOR_ID:
+            raise Round0TransportError(
+                "epoch 0 is the pinned primary coordinator, id 0")
+        if len(set(ids)) != len(ids):
+            raise Round0TransportError(
+                "succession ids must be distinct; one key is one epoch")
+        oracles = sorted(set(ids) & set(_ORACLE_IDS))
+        if oracles:
+            raise Round0TransportError(
+                f"oracle id(s) {oracles} cannot coordinate; the relay "
+                "holds no share and no oracle identity key")
+
+    def __len__(self):
+        return len(self.coordinator_ids)
+
+    def id_at(self, epoch):
+        if not _is_int(epoch) or not 0 <= epoch < len(self):
+            raise Round0TransportError(
+                f"epoch {epoch!r} is outside the succession of "
+                f"{len(self)} epoch(s); there is no coordinator "
+                "beyond the pinned order")
+        return self.coordinator_ids[epoch]
+
+    def epoch_of(self, coordinator_id):
+        if coordinator_id not in self.coordinator_ids:
+            raise Round0TransportError(
+                f"identity {coordinator_id!r} is not in the pinned "
+                "succession; a pinned key is not a mandate to relay")
+        return self.coordinator_ids.index(coordinator_id)
+
+
+def _succession(succession):
+    if succession is None:
+        return CoordinatorSuccession()
+    if not isinstance(succession, CoordinatorSuccession):
+        raise Round0TransportError(
+            "succession must be a CoordinatorSuccession")
+    return succession
+
+
+def _check_roster(session, roster, succession):
     """The transport roster and the evidence roster are one roster."""
     if not isinstance(roster, auth.Roster):
         raise Round0TransportError("roster must be an auth_transport.Roster")
-    if auth.COORDINATOR_ID not in roster:
-        raise Round0TransportError("roster pins no coordinator")
+    for coordinator_id in succession.coordinator_ids:
+        if coordinator_id not in roster:
+            raise Round0TransportError(
+                f"roster pins no key for coordinator {coordinator_id} "
+                f"(epoch {succession.epoch_of(coordinator_id)}); a "
+                "standby nobody pinned is an impostor with a title")
     for oracle_id in _ORACLE_IDS:
         if oracle_id not in roster or roster.pubkey_for(oracle_id) \
                 != session.identity_pubkeys[oracle_id]:
@@ -340,10 +476,15 @@ class Round0Coordinator(auth._EndpointClaimedAdapter):
     signed, and every receiver recomputes.
     """
 
-    def __init__(self, session, identity, roster, *, endpoint=None):
-        if identity.participant_id != auth.COORDINATOR_ID:
-            raise Round0TransportError("coordinator identity must be id 0")
-        _check_roster(session, roster)
+    def __init__(self, session, identity, roster, *, endpoint=None,
+                 succession=None):
+        self._succession = _succession(succession)
+        # Raises unless this identity holds a place in the pinned
+        # order; which epoch this relay is, is then a fact about its
+        # key, not a parameter it could lie about.
+        self._epoch = self._succession.epoch_of(identity.participant_id)
+        self._coordinator_id = identity.participant_id
+        _check_roster(session, roster, self._succession)
         self._session = session
         self._endpoint, self._endpoint_claim_token = \
             auth._adapter_endpoint(identity, roster, endpoint, self)
@@ -355,6 +496,18 @@ class Round0Coordinator(auth._EndpointClaimedAdapter):
     @property
     def session(self):
         return self._session
+
+    @property
+    def epoch(self):
+        return self._epoch
+
+    @property
+    def coordinator_id(self):
+        return self._coordinator_id
+
+    @property
+    def succession(self):
+        return self._succession
 
     @property
     def endpoint(self):
@@ -536,7 +689,7 @@ class Round0Oracle(auth._EndpointClaimedAdapter):
     """
 
     def __init__(self, session, identity, roster, burn_store, *,
-                 endpoint=None):
+                 endpoint=None, succession=None):
         if identity.participant_id not in _ORACLE_IDS:
             raise Round0TransportError("oracle identity must be 1..7")
         if burn_store is None or not callable(
@@ -544,7 +697,8 @@ class Round0Oracle(auth._EndpointClaimedAdapter):
             raise Round0TransportError(
                 "a durable burn store is required; an oracle that can "
                 "forget an acceptance can accept two roots")
-        _check_roster(session, roster)
+        self._succession = _succession(succession)
+        _check_roster(session, roster, self._succession)
         if identity.pubkey != session.identity_pubkeys[identity.participant_id]:
             raise Round0TransportError(
                 "identity key is not the pinned key for this oracle")
@@ -555,10 +709,13 @@ class Round0Oracle(auth._EndpointClaimedAdapter):
             auth._adapter_endpoint(identity, roster, endpoint, self)
         self._pending = None
         self._channel = None
+        self._epoch = None          # highest epoch ever attempted
         self._proposal = None
         self._consensus = None
+        self._acceptance = None
         self._unsigned = None
         self._selected = None
+        self._participant = None
 
     @property
     def oracle_id(self):
@@ -572,13 +729,66 @@ class Round0Oracle(auth._EndpointClaimedAdapter):
     def channel(self):
         return self._channel
 
-    def begin_handshake(self, context_id=None, ephemeral_secret=None):
+    @property
+    def epoch(self):
+        """Highest epoch attempted, or None before the first."""
+        return self._epoch
+
+    @property
+    def succession(self):
+        return self._succession
+
+    @property
+    def proposal(self):
+        return None if self._proposal is None else dict(self._proposal)
+
+    @property
+    def acceptance(self):
+        return None if self._acceptance is None \
+            else dict(self._acceptance)
+
+    def begin_handshake(self, epoch=None, context_id=None,
+                        ephemeral_secret=None):
+        """Handshake to one epoch's pinned coordinator identity.
+
+        ``epoch=None`` is epoch 0 first, then the current epoch
+        again (a restart of the same key).  An earlier epoch is
+        refused here, before any socket exists: once this oracle
+        has moved to a replacement, the replaced coordinator cannot
+        come back and collect anything, however alive it turns out
+        to be.  One channel at a time -- abandon the old one first,
+        so an oracle is never in two coordinators' sessions at once.
+        """
         if self._pending is not None or self._channel is not None:
-            raise Round0TransportError("handshake already started")
+            raise Round0TransportError(
+                "a channel or handshake is already live; "
+                "abandon_channel() before re-handshaking")
+        if epoch is None:
+            epoch = 0 if self._epoch is None else self._epoch
+        coordinator_id = self._succession.id_at(epoch)
+        if self._epoch is not None and epoch < self._epoch:
+            raise Round0TransportError(
+                f"epoch {epoch} is behind this oracle's epoch "
+                f"{self._epoch}; epochs are monotonic and a replaced "
+                "coordinator is never spoken to again")
         self._pending = self._endpoint.initiate(
-            auth.COORDINATOR_ID, context_id=context_id,
+            coordinator_id, context_id=context_id,
             ephemeral_secret=ephemeral_secret)
+        self._epoch = epoch
         return self._pending.hello
+
+    def abandon_channel(self):
+        """Drop the channel or pending handshake; keep every record.
+
+        The proposal, the burned consensus and acceptance, the
+        verified offer and the FROST participant all survive: they
+        are the committed state a replacement must be compatible
+        with, not connection state to be forgotten with the socket.
+        """
+        if self._channel is not None:
+            self._channel.close()
+        self._channel = None
+        self._pending = None
 
     def accept_response(self, response, aux_rand=None):
         if self._pending is None:
@@ -618,6 +828,19 @@ class Round0Oracle(auth._EndpointClaimedAdapter):
             closes_cents=closes_cents, sources=sources,
             twap_start=self._session.twap_start,
             twap_end=self._session.twap_end)
+        return self.identical_proposal_frame()
+
+    def identical_proposal_frame(self):
+        """The already-signed proposal, framed on the current channel.
+
+        What a replacement coordinator is offered: the identical
+        record under fresh channel keys and sequence numbers, never
+        a re-signing -- a second different proposal would be
+        equivocation, and even a re-signed identical claim would be
+        a second signed record nobody needs.
+        """
+        if self._proposal is None:
+            raise Round0TransportError("no proposal signed yet")
         return self._require_channel().send(encode_round0_message(
             _envelope(self._session, "proposal", proposal=self._proposal)))
 
@@ -626,7 +849,13 @@ class Round0Oracle(auth._EndpointClaimedAdapter):
 
         Consensus is recomputed here from signed records; the set
         must carry this oracle's own exact proposal, and the
-        acceptance is durably burned before it is signed.
+        acceptance is durably burned before it is signed.  In a
+        later epoch the set must additionally recompute to the
+        burned ``(evidence_root, price)``: a replacement relaying a
+        view that would move this oracle to another root is refused
+        with the original consensus kept, and a compatible view is
+        answered with the identical burned acceptance record, never
+        a re-burn or a re-signing.
         """
         message = self._receive(frame, "proposal_set")
         proposals = message["proposals"]
@@ -639,19 +868,43 @@ class Round0Oracle(auth._EndpointClaimedAdapter):
             raise Round0TransportError(
                 "the relayed set does not carry this oracle's own exact "
                 "proposal; silent exclusion is refused, not accepted")
-        self._consensus = self._session.consensus_from(proposals)
-        acceptance = pc.make_acceptance(
-            identity_secret=self._identity.secret,
-            oracle_id=self.oracle_id, result=self._consensus,
-            burn_store=self._burn_store)
+        candidate = self._session.consensus_from(proposals)
+        if self._consensus is not None:
+            if (candidate.evidence_root, candidate.price_usd_cents) != (
+                    self._consensus.evidence_root,
+                    self._consensus.price_usd_cents):
+                raise Round0TransportError(
+                    "this coordinator's set recomputes to a different "
+                    "root than the one this oracle durably burned; "
+                    "committed state does not regress for a "
+                    "replacement, and no second acceptance exists")
+            # Compatible view (the root commits to the selected
+            # proposals, so the price and sources are the burned
+            # ones too); keep the original consensus object.
+        else:
+            self._consensus = candidate
+            self._acceptance = pc.make_acceptance(
+                identity_secret=self._identity.secret,
+                oracle_id=self.oracle_id, result=self._consensus,
+                burn_store=self._burn_store)
         return self._require_channel().send(encode_round0_message(
-            _envelope(self._session, "acceptance", acceptance=acceptance)))
+            _envelope(self._session, "acceptance",
+                      acceptance=self._acceptance)))
 
     def receive_signing_offer_frame(self, frame, *, breaker_active, now):
         """Verify the offer against this oracle's own consensus.
 
         Returns ``(unsigned, selected_signer_ids)``; anything else
-        raises before a signing participant can exist.
+        raises before a signing participant can exist.  Every
+        acceptor is offered the same fields, selected or not, so
+        each oracle can tell a finished epoch from a dead one and
+        verify the result; only a selected oracle can mint a
+        participant.  Across epochs the unsigned fields never
+        change (they are derived from the burned consensus), and
+        the selected set may still move only while no FROST
+        participant exists -- after that a different set is a
+        different signing session under a published nonce
+        commitment, and is refused.
         """
         if self._consensus is None:
             raise Round0TransportError("no consensus judged yet")
@@ -666,9 +919,10 @@ class Round0Oracle(auth._EndpointClaimedAdapter):
             threshold=self._session.threshold)
         selected = _checked_selected(message["selected_signer_ids"],
                                      acceptors, self._session.threshold)
-        if self.oracle_id not in selected:
+        if self.oracle_id not in acceptors:
             raise Round0TransportError(
-                "offer does not select this oracle; it signs nothing")
+                "the certificate in this offer does not carry this "
+                "oracle's acceptance; it is not this oracle's epoch")
         unsigned = self._session.unsigned_from(
             self._consensus, acceptances,
             breaker_active=breaker_active, now=now)
@@ -677,6 +931,15 @@ class Round0Oracle(auth._EndpointClaimedAdapter):
                 "offered v3 fields are not the fields this oracle "
                 "derived from its own Round 0 consensus; one changed "
                 "cent, root, window or vault collects no partials")
+        if self._unsigned is not None and unsigned != self._unsigned:
+            raise Round0TransportError(
+                "verified v3 fields do not change across epochs")
+        if self._participant is not None and selected != self._selected:
+            raise Round0TransportError(
+                f"a FROST participant already exists for signer set "
+                f"{list(self._selected)}; a replacement offering "
+                f"{list(selected)} is asking for a second signing "
+                "session under one nonce pair, and is refused")
         self._unsigned, self._selected = unsigned, selected
         return unsigned, selected
 
@@ -685,19 +948,29 @@ class Round0Oracle(auth._EndpointClaimedAdapter):
 
         Bound to the v3 message hash and the Round 0 session id: the
         FROST wire itself carries no price, so this binding is what
-        makes its commitments and partials v3-only.
+        makes its commitments and partials v3-only.  Minted at most
+        once per session: a replacement epoch gets this same
+        participant -- the identical commitment, the identical
+        partial for the identical round-2 list, refusal for any
+        other -- never a fresh nonce pair for the same message.
         """
         if self._unsigned is None:
             raise Round0TransportError("no verified signing offer")
+        if self.oracle_id not in self._selected:
+            raise Round0TransportError(
+                "the verified offer does not select this oracle; "
+                "it signs nothing")
         if public.group_pubkey != \
                 self._session.tier_pubkeys[self._session.tier]:
             raise Round0TransportError(
                 "group public parameters are not the pinned tier key")
-        return signing.SigningParticipant(
-            self._session.tier, public,
-            bytes.fromhex(self._session.session_id),
-            attestation_v3.message_hash_v3(self._unsigned),
-            self._selected, signer)
+        if self._participant is None:
+            self._participant = signing.SigningParticipant(
+                self._session.tier, public,
+                bytes.fromhex(self._session.session_id),
+                attestation_v3.message_hash_v3(self._unsigned),
+                self._selected, signer)
+        return self._participant
 
     def receive_attestation_result_frame(self, frame, *,
                                          breaker_active, now):

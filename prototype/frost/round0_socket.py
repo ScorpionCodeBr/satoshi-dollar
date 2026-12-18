@@ -52,29 +52,44 @@ The policy, named so it can be disagreed with:
   oversized prefix or a whole-frame timeout closes the connection
   (``socket_transport`` semantics).  There is no v2 mode, no
   plaintext mode and no unauthenticated mode to fall back to.
+- **Replacement is a fresh epoch, not a resumed connection**
+  (``ReplacingRound0Oracle``; the succession rule and its numbers
+  are ``round0_transport.CoordinatorSuccession``).  One attempt is
+  the whole session against one epoch's pinned coordinator --
+  re-handshake, the identical signed proposal re-framed, the set
+  judged against the burned root, the identical acceptance, the
+  offer, the same single FROST participant on a signing channel
+  authenticated as that same epoch's identity, the result.  A
+  crash (EOF), silence past a phase deadline, a tampered frame, a
+  regression set, a tampered offer or a different round-2 list
+  ends that attempt with the reason recorded and advances to the
+  next pinned identity; it never re-signs, re-burns or mints a
+  second nonce pair, and a burn refusal or a local crypto failure
+  aborts instead of advancing, because those are this oracle's own
+  state, not a coordinator's fault.  Exhausting the pinned order
+  is a named failure carrying every epoch's reason -- no result is
+  invented and no unpinned coordinator is tried.
 
 Honest limits.  This is labelled local emulation over real sockets:
 loopback TCP on one machine, roles in threads of one process in the
 tests, is not a live oracle network -- no discovery, no NAT, no
 wide-area latency or loss, no independent machines or clocks, and
 the deadline numbers are policy defaults, not measurements of any
-deployment.  Coordinator replacement is *not* built: the roster
-pins one coordinator identity (id 0), so a replacement holding that
-key is a restart of the same party, and even that needs adapter
-support that does not exist yet (an oracle adapter cannot
-re-handshake after its channel dies, nor re-frame its identical
-signed proposal/acceptance on a fresh channel).  A dead coordinator
-therefore still ends the session (liveness), while forging,
-altering, excluding silently or lowering the threshold remain
-refused (safety).  Each phase group (Round 0, FROST signing) still
-runs on its own connections under the same pinned identities, as in
-``round0_transport``.  Retry is also one-directional: it recovers a
-lost or tampered oracle-to-coordinator frame and a slow reply, but a
-tampered coordinator-to-oracle frame is refused and ends that
-oracle's session -- the coordinator has no signal to resend the set
-or the offer, and inventing an acknowledgement wire is a protocol
-change, not a driver detail.  Pure-Python crypto, not constant-time, not
-audited.
+deployment.  Coordinator replacement is built to exactly that
+extent: pinned standbys on loopback, killed, silenced or malicious
+in tests, not independent operators -- who runs a standby, how its
+key is kept, how oracles learn its address and that every oracle
+pins the same order are deployment questions nothing here answers.
+A coordinator that splits the views before dying can still poison
+the window (no certificate, next window), and a session whose
+signer set froze around a signer who then vanishes is not patched
+mid-flight.  Each phase group (Round 0, FROST signing) still runs
+on its own connections under the same pinned identities, as in
+``round0_transport``.  Exact-frame retry is still one-directional
+inside an epoch: a tampered coordinator-to-oracle frame is refused
+and ends that epoch, and recovery is the next pinned coordinator,
+not an acknowledgement wire.  Pure-Python crypto, not
+constant-time, not audited.
 
 Signet/test design only: no mainnet, no real funds, no token.
 """
@@ -93,8 +108,10 @@ for _path in (_HERE, _HERE.parent / "keeper", _HERE.parent / "satd-oracle"):
     if str(_path) not in sys.path:
         sys.path.insert(0, str(_path))
 
+import attestation_v3  # noqa: E402
 import auth_transport as auth  # noqa: E402
 import coordinator as signing  # noqa: E402
+import price_consensus as pc  # noqa: E402
 import round0_transport as rt  # noqa: E402
 import socket_transport as st  # noqa: E402
 
@@ -102,6 +119,7 @@ __all__ = [
     "SocketPolicy", "Round0SocketError", "PhaseOutcome",
     "SocketRound0Coordinator", "SocketRound0Oracle",
     "SocketSigningCoordinator", "SocketSigningParticipant",
+    "EpochAddresses", "ReplacingRound0Oracle",
 ]
 
 #: Authenticated but protocol-violating: drop the peer from the phase.
@@ -193,9 +211,14 @@ def _wrap(sock, channel, policy):
         max_consecutive_rejected_frames=policy.max_rejected_frames))
 
 
-def _connect_adapter(adapter, address, policy):
-    """Initiator handshake for any adapter with the shared shape."""
-    hello = adapter.begin_handshake()
+def _connect_adapter(adapter, address, policy, **handshake):
+    """Initiator handshake for any adapter with the shared shape.
+
+    The hello is built before the socket is opened, so an adapter
+    refusal (an epoch behind the oracle's monotonic epoch, say)
+    means no connection to that coordinator ever existed.
+    """
+    hello = adapter.begin_handshake(**handshake)
     sock = st.connect_socket(address, timeout=policy.io_timeout)
     try:
         st.write_framed(sock, hello, timeout=policy.io_timeout)
@@ -344,9 +367,9 @@ class _Client:
         self._conn = None
         self.retransmissions = 0
 
-    def connect(self, address):
+    def connect(self, address, **handshake):
         self._conn = _connect_adapter(self._adapter, address,
-                                      self._policy)
+                                      self._policy, **handshake)
         return self
 
     @property
@@ -457,13 +480,20 @@ class SocketRound0Oracle:
     def connection(self):
         return self._client.connection
 
-    def connect(self, address):
-        self._client.connect(address)
+    def connect(self, address, epoch=None):
+        self._client.connect(address, epoch=epoch)
         return self
 
     def propose(self, closes_cents, sources):
         self._client.send(self.oracle.proposal_frame(closes_cents,
                                                      sources))
+
+    def propose_or_resend(self, closes_cents, sources):
+        """Sign once, in whichever epoch comes first; re-frame after."""
+        if self.oracle.proposal is None:
+            self.propose(closes_cents, sources)
+        else:
+            self._client.send(self.oracle.identical_proposal_frame())
 
     def judge_set_and_accept(self):
         """Wait for the set (retrying the identical proposal frame),
@@ -568,3 +598,136 @@ class SocketSigningParticipant:
 
     def close(self):
         self._client.close()
+
+
+# --- Coordinator replacement --------------------------------------------------
+
+#: Failures a coordinator can cause -- crash, silence, tampering,
+#: a regression view, a tampered offer, a different round-2 list --
+#: end the epoch and advance.  A burn refusal or a local FROST
+#: failure is deliberately not here: that is this oracle's own
+#: state, and trying the next coordinator would only repeat it.
+_EPOCH_FAILURES = (Round0SocketError, rt.Round0TransportError,
+                   auth.AuthTransportError, signing.CoordinatorError,
+                   pc.ConsensusRefusal,
+                   attestation_v3.AttestationV3Error)
+
+
+@dataclass(frozen=True)
+class EpochAddresses:
+    """Where one epoch's coordinator listens, per phase group.
+
+    An address is routing, never identity: whoever answers must
+    still handshake as that epoch's pinned key, so a wrong or
+    hostile address costs the epoch, not the session's safety.
+    """
+
+    round0: tuple
+    signing: tuple = None
+
+
+class ReplacingRound0Oracle:
+    """One oracle's whole session, epoch by pinned epoch.
+
+    ``run`` attempts the session against epoch 0, then each standby
+    in the pinned order, until a verified result exists or the
+    order is exhausted.  The ``rt.Round0Oracle`` -- proposal, burned
+    consensus and acceptance, verified offer, single FROST
+    participant -- is the same object in every epoch; only sockets,
+    channels and the signing adapter are fresh, and the signing
+    channel must authenticate as the current epoch's coordinator,
+    so the phases can never be split across two relays.
+    """
+
+    def __init__(self, oracle, identity, roster, policy=SocketPolicy()):
+        if identity.participant_id != oracle.oracle_id:
+            raise Round0SocketError(
+                "signing identity is not this oracle's identity")
+        self.oracle = oracle
+        self._identity = identity
+        self._roster = roster
+        self._policy = policy
+        self.failures = ()      # ((epoch, reason), ...), in order
+
+    def run(self, epochs, *, closes_cents, sources, breaker_active,
+            now, public=None, signer=None, policies=None):
+        """The verified attestation, or a named exhaustion.
+
+        ``epochs`` is one ``EpochAddresses`` per epoch, from epoch 0;
+        fewer than the succession is allowed (a standby may simply
+        have no known address), more is refused -- there is no
+        coordinator beyond the pinned order to try.  ``policies``
+        optionally gives one ``SocketPolicy`` per epoch, so a short
+        silence deadline for a suspect primary need not starve the
+        honest standby's crypto.
+        """
+        epochs = tuple(epochs)
+        if not 1 <= len(epochs) <= len(self.oracle.succession) \
+                or not all(isinstance(e, EpochAddresses)
+                           for e in epochs):
+            raise Round0SocketError(
+                "epochs must be EpochAddresses for epoch 0 up to at "
+                "most the pinned succession")
+        if self.oracle.epoch is not None:
+            raise Round0SocketError(
+                "this oracle already attempted an epoch; one run "
+                "owns the whole succession, so epochs cannot be "
+                "replayed by calling run again")
+        policies = (self._policy,) * len(epochs) \
+            if policies is None else tuple(policies)
+        if len(policies) != len(epochs):
+            raise Round0SocketError("one policy per epoch, or none")
+        failures = []
+        for epoch, (addresses, policy) in enumerate(
+                zip(epochs, policies)):
+            try:
+                attestation = self._attempt(
+                    epoch, addresses, policy,
+                    closes_cents=closes_cents, sources=sources,
+                    breaker_active=breaker_active, now=now,
+                    public=public, signer=signer)
+            except _EPOCH_FAILURES as exc:
+                failures.append(
+                    (epoch, f"{type(exc).__name__}: {exc}"))
+                self.failures = tuple(failures)
+                self.oracle.abandon_channel()
+                continue
+            self.failures = tuple(failures)
+            return attestation
+        raise Round0SocketError(
+            "every pinned coordinator epoch failed and no result is "
+            f"invented: {failures}")
+
+    def _attempt(self, epoch, addresses, policy, *, closes_cents,
+                 sources, breaker_active, now, public, signer):
+        client = SocketRound0Oracle(self.oracle, policy)
+        try:
+            client.connect(addresses.round0, epoch=epoch)
+            client.propose_or_resend(closes_cents, sources)
+            client.judge_set_and_accept()
+            _, selected = client.receive_offer(
+                breaker_active=breaker_active, now=now)
+            if self.oracle.oracle_id in selected:
+                self._sign(epoch, addresses, policy, public, signer)
+            return client.receive_result(
+                breaker_active=breaker_active, now=now)
+        finally:
+            client.close()
+
+    def _sign(self, epoch, addresses, policy, public, signer):
+        if addresses.signing is None or public is None or signer is None:
+            raise Round0SocketError(
+                "selected to sign, but this epoch has no signing "
+                "address or the oracle was given no signer")
+        adapter = auth.AuthenticatedParticipant(
+            self.oracle.signing_participant(public, signer),
+            self._identity, self._roster,
+            coordinator_id=self.oracle.succession.id_at(epoch))
+        participant = SocketSigningParticipant(adapter, policy)
+        try:
+            participant.connect(addresses.signing)
+            participant.commit()
+            participant.answer_round2()
+        finally:
+            participant.close()
+            adapter.close()
