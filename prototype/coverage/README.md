@@ -54,6 +54,29 @@ what remains unwired are in [DECISION.md](DECISION.md).
   Still open: the Rust producer, refund updates and the roll. The
   unbuffered shape is a proof artifact since the funding refusal
   (`funding/UNBUFFERED_DECISION.md`).
+- `announcement_provenance.py` — verifiable provenance for the
+  announced points (2026-12-18, item 2): the pin `guard_crypto.py`
+  required is now produced, never accepted from a caller. Each of
+  the seven operators BIP-340-signs, with its pinned identity key,
+  one statement over the digest of its whole canonical nonce list
+  (15 subsets x 603 = 9,045 FROST pairs) bound to vault, v3 set id,
+  roster epoch, `P0` and announcement time; the gate derives the
+  set id from the pinned tier keys, refuses substituted, partial,
+  reordered, unpinned, replayed (vault/epoch/`P0`/set), late,
+  backdated, future, stale and nonce-reused announcements (reuse
+  keyed on x-coordinate, so the negated point the v2 byte check
+  cannot see is refused too), then re-derives every point with the
+  frost module's own binding factors, group nonce and adaptor
+  construction over the v3 outcome message, and wires the result
+  into the buffered funding hook with no point injection left.
+  Graded by real `frost` signing sessions (trusted-dealer test
+  group, labelled) whose scalars land exactly on the derived
+  points; whole gate measured 2026-12-18 at 251.6 s CPU for 12,663
+  derivations in stdlib Python (`measure_announcement_provenance.py`),
+  a prototype upper bound. Still open, named in the module: the
+  distributed producer and transport, the Rust bundle builder and
+  its signing time, proof of nonce possession (liveness only),
+  external time anchoring, cross-vault nonce freshness.
 - `measure_guard_crypto.py` — one whole bundle of real signatures,
   built and verified, with measured times.
 - `measure_setup.py` — the setup numbers, enumerated.
