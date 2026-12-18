@@ -287,6 +287,42 @@ wallet act by design. Denominator unchanged: **0 of 8 closed without
 qualification**, 8 partial with smaller named remainders; items 9-11
 honest external limits. Nothing deployed, no real funds, no mainnet.
 
+**Update 2026-12-18 (fifth parallel round).** (1) Announcement
+provenance: the pinned adaptor points are now produced by the gate,
+never accepted from a caller -- each operator BIP-340-signs its whole
+canonical nonce list (9,045 pairs, bound to vault, set, epoch, P0,
+time) and all 12,663 points are re-derived; before this a caller could
+pin points from scalars it knew and settle any CET at will. Hidden
+flaw named, not yet fixed in its home: the frost v2 nonce-reuse check
+compares whole encoded points, so a negated nonce point passes there
+(the new gate keys on x and refuses it). Distributed announcement
+transport, the Rust producer and an external time anchor remain.
+(2) Breaker-at-time evidence wired in the emulated bridge: priced
+records v2 carry the signed previous hour, the tier is re-derived and
+enforced exactly (breaker: 6-of-7, no mint; calm: 5-of-7; omission and
+v1 priced records refused). The 900s window is a different 20%
+trigger (intra-hour spot, not hour-over-hour TWAP), so gating it on
+breaker evidence would have been a silent policy change; it stays
+unwired pending signed endpoint evidence and a council aggregation
+rule, and a crash still prices the 1-hour TWAP with its whole lag.
+(3) Funding confirmation tracking: broadcast is not alive. Live only
+at 6 confirmations re-derived from headers, merkle and raw bytes;
+reorg demotes, double-spend abort is terminal, and a stuck funding's
+free option on P0 expires at 6 hours (Core regtest 14/14). No minter
+calls require_live yet -- the gate exists, the mint wiring does not.
+(4) Calm false positives and manipulation shape measured on the locked
+real series without inventing a calm-month rate (no calm minutes are
+locked): 0 firings of any candidate line in 885 calm attested hours,
+exact 4h impossibility bounds for calm months, and a lag-over-1% line
+disqualified by attacker choosability (3,345 of 3,346 silent hours),
+not by false positives. No constant moved; calm-minute collection and
+dollar manipulation cost (no volume or book in the data) still owed,
+and a spec table's round 1.00% two-source cap is really 1.0101% up /
+0.9901% down, recorded in the backtest area. Denominator unchanged:
+**0 of 8 closed without qualification**, 8 partial with smaller named
+remainders; items 9-11 honest external limits. Nothing deployed, no
+real funds, no mainnet.
+
 1. **Stability buffer and HP-leg escrow: transaction half built and
    regtest-proved (2026-12-17); wiring remains.** Rust
    `satd-vault/src/buffered.rs`: 2C + buffer in one joint UTXO, five
