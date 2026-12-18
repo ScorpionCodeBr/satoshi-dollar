@@ -88,6 +88,13 @@ The rules, fail-closed
    for its own effective block to keep the full timelock refuses;
    activation a block early refuses; cancellation at or after the
    effective block refuses (the engine's rule, on a real height).
+   Since the exit wall-clock gate (``EXIT_CLOCK_DECISION.md``) that
+   tip must also be live against the operator's clock, 7,200
+   seconds either way, because the heights come through the same
+   ``_canonical`` choke point: an announcement timed from a stale
+   tip could name an effective block the real chain had already
+   passed, and the cancellation window would have evaporated
+   before anyone saw it open.
 5. **Replay dies with the epoch.** The certificate binds genesis,
    outgoing set and epoch, so it authorises exactly one transition of
    exactly one system.  A cancelled certificate's digest is burned

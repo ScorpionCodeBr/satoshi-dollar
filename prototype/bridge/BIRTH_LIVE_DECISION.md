@@ -105,3 +105,9 @@ certificate, which is the truth about those births.
   slice: they pay against verified chains whose staleness can delay
   or misprice, and whether the same freshness policy should bind
   them is a named next question, not silently assumed either way.
+  **Answered 2026-12-18, `EXIT_CLOCK_DECISION.md`:** yes, the same
+  policy at the exits' one `_canonical` choke point, because every
+  exit rests on an absence a stale tip cannot prove and no exit
+  expires, so freshness delays and never forfeits. The residues
+  that remain are named there (mempool absence, the un-wired
+  doors, censorship unchanged).

@@ -113,7 +113,8 @@ What a record must prove, all of it, fail-closed
    ``BIRTH_LIVE_DECISION.md`` states with numbers why live is
    re-derived here rather than read from the funding tracker or its
    certificate, and names the residues (one transaction format, the
-   raw engine door, exits without a wall-clock gate).
+   raw engine door; the exits gained the same clock at their own
+   choke point, ``EXIT_CLOCK_DECISION.md``).
 
 8. **Bonds re-derived at the birth instant.**  Since 2026-12-18
    genesis pins no bond number at all: a shard is its threshold
