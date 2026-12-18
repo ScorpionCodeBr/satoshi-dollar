@@ -755,6 +755,7 @@ class Round0Oracle(auth._EndpointClaimedAdapter):
         self._participant = None
         self._minted = False
         self._peer_acceptances = []
+        self._peer_proposals = []
         self._restore()
 
     def _persist(self, **fields):
@@ -780,8 +781,29 @@ class Round0Oracle(auth._EndpointClaimedAdapter):
         if not isinstance(state, dict) or not set(state) <= {
                 "epoch", "proposal", "judged_proposals", "acceptance",
                 "unsigned", "selected", "participant_minted",
-                "peer_acceptances"}:
+                "peer_acceptances", "peer_proposals"}:
             raise bad
+        if "peer_proposals" in state:
+            # Disk is a claim here too: every record re-verified
+            # under the pinned keys for this session and window
+            # (the size cap rides in that verifier), at most two
+            # claims per oracle, in the one bounded form the writer
+            # produces -- a tampered price, a foreign session, a
+            # third claim or a duplicate dressed as evidence all
+            # refuse construction, checksum or no checksum.
+            held = state["peer_proposals"]
+            if not isinstance(held, list) \
+                    or len(held) > len(_ORACLE_IDS) \
+                    * _MAX_RECORDS_PER_ORACLE \
+                    or not all(pc.verify_proposal(
+                        r, session_id=self._session.session_id,
+                        twap_start=self._session.twap_start,
+                        twap_end=self._session.twap_end,
+                        identity_pubkeys=self._session.identity_pubkeys)
+                        for r in held) \
+                    or self._bounded_proposals(held) != held:
+                raise bad
+            self._peer_proposals = [dict(r) for r in held]
         if "peer_acceptances" in state:
             held = state["peer_acceptances"]
             if not isinstance(held, list) \
@@ -893,6 +915,10 @@ class Round0Oracle(auth._EndpointClaimedAdapter):
     def peer_acceptances(self):
         return tuple(dict(r) for r in self._peer_acceptances)
 
+    @property
+    def peer_proposals(self):
+        return tuple(dict(r) for r in self._peer_proposals)
+
     @staticmethod
     def _bounded_acceptances(records):
         """At most two claims per oracle, smallest signature each.
@@ -917,6 +943,58 @@ class Round0Oracle(auth._EndpointClaimedAdapter):
             out.extend(mine[:_MAX_RECORDS_PER_ORACLE])
         return out
 
+    @staticmethod
+    def _proposal_claim(record):
+        return (record["oracle_id"], json.dumps(
+            {k: v for k, v in record.items() if k != "signature"},
+            sort_keys=True, separators=(",", ":")).encode())
+
+    @classmethod
+    def _bounded_proposals(cls, records):
+        """At most two claims per oracle, smallest signature each.
+
+        Two different claims are the complete equivocation proof; a
+        third is storage.  Deterministic order -- oracle, then the
+        unsigned claim bytes -- so a restored store can be checked
+        byte for byte, exactly as for acceptances.
+        """
+        claims = {}
+        for record in records:
+            key = cls._proposal_claim(record)
+            held = claims.get(key)
+            if held is None or record["signature"] < held["signature"]:
+                claims[key] = dict(record)
+        out = []
+        for oracle_id in _ORACLE_IDS:
+            mine = sorted((r for r in claims.values()
+                           if r["oracle_id"] == oracle_id),
+                          key=cls._proposal_claim)
+            out.extend(mine[:_MAX_RECORDS_PER_ORACLE])
+        return out
+
+    @staticmethod
+    def _grow(held_records, records, bounded, claim):
+        """Evidence only grows, and only into a free slot.
+
+        Claims already held are never displaced by later ones, and
+        an oracle at two claims gains no third -- the burn store
+        refuses a shrinking list outright, this keeps the honest
+        path inside it.  A smaller re-signature of a held claim
+        still converges, because the evidence root commits to
+        signature bytes.
+        """
+        held_claims = {claim(r) for r in held_records}
+        counts = {i: sum(1 for c in held_claims if c[0] == i)
+                  for i in _ORACLE_IDS}
+        fresh = []
+        for record in bounded(records):
+            if claim(record) in held_claims:
+                fresh.append(record)
+            elif counts[record["oracle_id"]] < _MAX_RECORDS_PER_ORACLE:
+                counts[record["oracle_id"]] += 1
+                fresh.append(record)
+        return bounded(held_records + fresh)
+
     def note_peer_acceptances(self, records):
         """Keep verified acceptances learned from peers, durably.
 
@@ -937,39 +1015,72 @@ class Round0Oracle(auth._EndpointClaimedAdapter):
         already holds.  Returns the records now held.
         """
         records = list(records)
+        # A record byte-identical to one already verified into the
+        # store is not re-verified: the window persists on every
+        # change, and pure-Python signatures are the expensive part.
+        # Anything one byte different verifies in full.
         if len(records) > len(_ORACLE_IDS) * _MAX_RECORDS_PER_ORACLE \
-                or not all(pc.verify_acceptance(
-                    r, session_id=self._session.session_id,
-                    identity_pubkeys=self._session.identity_pubkeys)
-                    for r in records):
+                or not all(r in self._peer_acceptances
+                           or pc.verify_acceptance(
+                               r, session_id=self._session.session_id,
+                               identity_pubkeys=(
+                                   self._session.identity_pubkeys))
+                           for r in records):
             raise Round0TransportError(
                 "peer acceptances must be a bounded list of records "
                 "that verify for this session under the pinned keys; "
                 "nothing unverified is kept, and no batch is half-kept")
-        # Evidence only grows: claims already held are never
-        # displaced by later ones, and an oracle at two claims
-        # gains no third -- the burn store refuses a shrinking
-        # list outright, this keeps the honest path inside it.
-        held_claims = {(r["oracle_id"], r["evidence_root"],
-                        r["price_usd_cents"])
-                       for r in self._peer_acceptances}
-        counts = {i: sum(1 for c in held_claims if c[0] == i)
-                  for i in _ORACLE_IDS}
-        fresh = []
-        for record in self._bounded_acceptances(records):
-            claim = (record["oracle_id"], record["evidence_root"],
-                     record["price_usd_cents"])
-            if claim in held_claims:
-                fresh.append(record)
-            elif counts[record["oracle_id"]] < _MAX_RECORDS_PER_ORACLE:
-                counts[record["oracle_id"]] += 1
-                fresh.append(record)
-        merged = self._bounded_acceptances(
-            self._peer_acceptances + fresh)
+        merged = self._grow(
+            self._peer_acceptances, records, self._bounded_acceptances,
+            lambda r: (r["oracle_id"], r["evidence_root"],
+                       r["price_usd_cents"]))
         if merged != self._peer_acceptances:
             self._persist(peer_acceptances=merged)
             self._peer_acceptances = merged
         return self.peer_acceptances
+
+    def note_peer_proposals(self, records):
+        """Keep verified proposals learned from peers, durably.
+
+        The proposal half of ``note_peer_acceptances``, measured
+        before it existed (2026-12-18 probe): a node holding all
+        seven proposals plus oracle 7's equivocating second record
+        restarted with exactly one proposal, its own, missing
+        (2, 3, 4, 5, 6, 7) and the equivocation proof gone --
+        evidence only it had seen died with the process, and a set
+        complete but never quiet, judged after the window, could
+        not be re-served by the restart that burned from it.
+        Records noted here are signature-checked under the pinned
+        keys for this session and window, size cap included (a
+        forged, foreign or oversize one refuses the whole batch,
+        nothing is kept), bounded at two claims per oracle, and
+        persisted beside the burn in the same file, so the burn
+        and the evidence around it are not separable by restoring
+        one file without the other.  Restore re-verifies every
+        record; the store's unkeyed checksum is never the defence.
+        Returns the records now held.
+        """
+        records = list(records)
+        if len(records) > len(_ORACLE_IDS) * _MAX_RECORDS_PER_ORACLE \
+                or not all(r in self._peer_proposals
+                           or pc.verify_proposal(
+                               r, session_id=self._session.session_id,
+                               twap_start=self._session.twap_start,
+                               twap_end=self._session.twap_end,
+                               identity_pubkeys=(
+                                   self._session.identity_pubkeys))
+                           for r in records):
+            raise Round0TransportError(
+                "peer proposals must be a bounded list of records "
+                "that verify for this session under the pinned keys; "
+                "nothing unverified is kept, and no batch is half-kept")
+        merged = self._grow(self._peer_proposals, records,
+                            self._bounded_proposals,
+                            self._proposal_claim)
+        if merged != self._peer_proposals:
+            self._persist(peer_proposals=merged)
+            self._peer_proposals = merged
+        return self.peer_proposals
 
     def begin_handshake(self, epoch=None, context_id=None,
                         ephemeral_secret=None):

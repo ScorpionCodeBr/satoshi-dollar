@@ -106,16 +106,27 @@ before this, a coordinator hiding one oracle's rival-root
 acceptance got its offer accepted, and one presenting 4 of 7
 existing acceptances left an oracle unable to tell a quorum
 existed; neither edit works on records a node already holds.
+Proposals are persisted the same way, on every change inside the
+window and not only after it: measured before, a node holding all
+seven proposals plus an equivocation proof restarted with one
+proposal and no proof, and a set complete but never quiet could
+not be re-served by the restart that burned from it.  Restore
+re-verifies every record under the pinned keys -- a tampered
+price with the unkeyed checksum fixed, a foreign session or a
+third claim per oracle refuses construction -- and a store that
+cannot be written ends the window loudly.
 
 Honest limits.  Loopback only, by construction: this is labelled
 local emulation, not a live network -- no discovery (pinned roster,
 by design), no NAT, no DNS, no independent machines, and a non-loopback endpoint
 is refused rather than half-supported.  Gossip peers must configure
-each other (an unconfigured pinned oracle is refused inbound), the proposal store is in-memory per
-session (acceptances learned from peers are persisted beside the
-burn; proposals only this node had seen are not), a set complete
-but never quiet is judged after the window with its acceptance
-reaching no peer, gossip proves a quorum in hand, never that no
+each other (an unconfigured pinned oracle is refused inbound), a
+set complete but never quiet is judged after the window with its
+acceptance reaching no peer in that run -- the durable proposal
+and acceptance store beside the burn re-announces both in the
+first inventory of the next run, but nothing here restarts a node
+on its own, and a session whose freshness has passed is not
+healed by remembering it -- gossip proves a quorum in hand, never that no
 double acceptance exists anywhere, and gossip cannot relay
 evidence into a coordinator: one that omits a proposal every
 oracle holds, or withholds the offer entirely, loses the epoch
@@ -715,13 +726,13 @@ def _run_gossip(config, session, oracle, closes, sources):
     pinned = config.gossip
     if oracle.proposal is None:
         oracle.sign_proposal(closes, sources)
-    node = gossip.GossipNode(session, config.identity, config.roster,
-                             succession=config.succession)
-    node.add_proposal(oracle.proposal)
-    if oracle.acceptance is not None:
-        node.add_acceptance(oracle.acceptance)
-    for record in oracle.peer_acceptances:
-        node.add_acceptance(record)   # a restart re-serves evidence
+    # A restart re-serves everything durable -- its own records and
+    # every proposal and acceptance verified from peers -- so a set
+    # complete but never quiet in the last run is in this run's
+    # first inventory, burned acceptance included.
+    node = gossip.node_for_oracle(session, config.identity,
+                                  config.roster, oracle,
+                                  succession=config.succession)
 
     def judge(store):
         if oracle.acceptance is None:
@@ -734,16 +745,18 @@ def _run_gossip(config, session, oracle, closes, sources):
             burned.evidence_root, burned.price_usd_cents)) \
             >= session.threshold
 
-    driver = rgs.SocketGossipNode(node, pinned.listen, config.policy,
-                                  interval=pinned.interval,
-                                  quiet=pinned.quiet, judge=judge,
-                                  acceptance_target=quorum_in_hand)
+    driver = rgs.SocketGossipNode(
+        node, pinned.listen, config.policy,
+        interval=pinned.interval, quiet=pinned.quiet, judge=judge,
+        acceptance_target=quorum_in_hand,
+        persist=lambda store: gossip.persist_node_store(oracle, store))
     outcome = driver.run(pinned.peers, pinned.window)
-    # Verified evidence is kept durably whatever the window did:
-    # the offer is later judged against the union, so a coordinator
-    # hiding a double acceptance or suppressing records this node
-    # holds edits nothing.
-    oracle.note_peer_acceptances(node.acceptances)
+    # The window persisted every change as it landed; this is the
+    # backstop for a store that never changed in it.  The offer is
+    # later judged against the union, so a coordinator hiding a
+    # double acceptance or suppressing records this node holds
+    # edits nothing.
+    gossip.persist_node_store(oracle, node)
     print(f"gossip: complete={outcome.complete} "
           f"missing={list(outcome.missing)} "
           f"connected={list(outcome.connected)} "
@@ -757,8 +770,10 @@ def _run_gossip(config, session, oracle, closes, sources):
     if outcome.complete and oracle.acceptance is None:
         # Complete but never quiet inside the window: judged and
         # burned exactly as before, but this acceptance reached no
-        # peer -- the coordinator path collects it, and the log
-        # above says judged=False rather than hiding that.
+        # peer in this run -- the coordinator path collects it, the
+        # log above says judged=False rather than hiding that, and
+        # the durable store puts set and acceptance in the first
+        # inventory of the next run instead of losing both.
         oracle.judge_proposal_set(list(node.proposals))
     return outcome
 

@@ -1470,3 +1470,55 @@ per session; a coordinator withholding the offer entirely still
 loses the epoch, because the FROST session itself needs one;
 window, quiet and cap numbers are policy. Signet/test design only:
 no mainnet, no real funds.
+
+## Durable proposal store (2026-12-18)
+
+The "proposal store in-memory per session" residue above is closed
+for the wired node, and with it most of "a set complete but never
+quiet reaches no peer". Measured before it was built: a node holding
+all seven proposals plus oracle 7's equivocating second record
+restarted, by the node seeding of the day, with exactly one proposal
+-- its own -- missing (2, 3, 4, 5, 6, 7) and the equivocation proof
+gone, because acceptances learned from peers were persisted beside
+the burn and proposals were not. Now verified proposals take the
+same road as acceptances, in the same burn-store file so the burn
+and the evidence around it are not separable by restoring one file
+without the other: at most two claims per oracle, smallest signature
+each, claims only growing (the store refuses a shrinking list by
+unsigned claim), a forged, foreign or oversize record refusing its
+whole batch, and the window persisting every inventory change as it
+lands -- before quiet counts it, a write failure ending the window
+loudly instead of gossiping on in the belief that evidence was kept
+-- so a crash mid-window loses at most the frame in flight. Restore
+re-verifies every record under the pinned keys for that session and
+window and demands the one bounded form the writer produces: a
+tampered price with the unkeyed checksum and anchor fixed, a foreign
+session, or a third claim per oracle all refuse construction. One
+seeding path (`node_for_oracle`) puts own and learned records alike
+into the next run's first inventory, so a set complete but never
+quiet, judged after the window with its acceptance reaching no peer
+in that run, is re-announced whole after a restart. `sources` was
+the one unbounded proposal field, so the single verifier now caps a
+proposal at 4,096 canonical bytes (an honest one measured 472;
+policy, with headroom) -- gossip ingest, judging and disk restore
+cannot disagree about which records exist, and a session store is
+at most 14 such records. Proof:
+`tests/test_round0_proposal_store.py` -- restart re-serves the
+complete set and the equivocation proof to a peer holding only its
+own record; the never-quiet set and its burned acceptance let a peer
+that never saw oracle 7 judge the identical, independently
+recomputed root after restart; the window hook persists each change
+and a broken store ends the window; tampered, foreign and
+over-bounded disk refuse; batches are whole, capped and never
+shrink; re-signatures converge on disk; an oversize proposal is
+invalid everywhere. Honest residue: loopback on one machine, no NAT,
+DNS, wide-area latency or independent machines; nothing restarts a
+node on its own, and a session whose freshness has passed is not
+healed by remembering it; a driver built without the persist
+callback, or a caller that skips `persist_node_store`, still keeps
+evidence in memory only; the frame in flight at a crash is lost;
+rolling back store and anchor together still un-learns, the burn
+store's recorded limit; gossip proves a quorum in hand, never that
+no double acceptance exists anywhere; a coordinator withholding the
+offer entirely still loses the epoch; window, quiet and cap numbers
+are policy. Signet/test design only: no mainnet, no real funds.

@@ -106,10 +106,15 @@ protocol over authenticated channels; ``round0_gossip_socket.py``
 drives it over real loopback TCP and ``round0_node.py`` version 2
 wires it into the pinned node configuration, with the limits named
 there -- no NAT, DNS, wide-area latency or independent machines,
-and the budget numbers are policy.  The store is in-memory per session: a
-restarted node re-converges by inventory and its own proposal and
-acceptance survive in the burn store, but evidence only it had
-seen is gone until a peer re-sends it.  Gossip cannot make a
+and the budget numbers are policy.  This module's store is the
+in-memory working set; durability is the caller's wiring, and the
+node does it -- every verified proposal and acceptance persisted
+beside the burn on each change, re-verified on restore, and
+re-seeded by ``node_for_oracle`` -- because measured before that,
+a node holding all seven proposals plus an equivocation proof
+restarted with one proposal and no proof.  A caller that skips
+``persist_node_store`` still loses its window with the process.
+Gossip cannot make a
 silent oracle propose, cannot distinguish crashed from partitioned,
 and a partition that never heals inside the freshness window still
 costs that window.  Metadata privacy is not claimed: peers learn
@@ -137,6 +142,7 @@ import round0_transport as rt  # noqa: E402
 
 __all__ = [
     "GossipError", "GossipNode", "record_id",
+    "node_for_oracle", "persist_node_store",
     "encode_gossip_message", "decode_gossip_message",
     "WIRE_TAG", "MAX_WIRE_BYTES", "MAX_RECORDS",
     "MAX_FRAMES_PER_PEER", "MAX_MALFORMED_PER_PEER",
@@ -574,3 +580,47 @@ class GossipNode:
             replies.append(self._frame(
                 peer, "request", record_ids=sorted(theirs - mine)))
         return replies
+
+
+def node_for_oracle(session, identity, roster, oracle, *,
+                    succession=None):
+    """One oracle's gossip node, seeded with everything durable.
+
+    The one seeding path, so a restart cannot forget a category the
+    way the in-memory proposal store did: the oracle's own proposal
+    and burned acceptance, plus every proposal and acceptance it
+    had verified from peers and persisted beside the burn.  A set
+    that was complete but never quiet -- judged after the window,
+    its acceptance reaching no peer in that run -- is therefore in
+    the first inventory of the next run, set and acceptance alike,
+    and a peer that never saw one oracle converges from this node
+    alone.  Records pass the store's own verification again on the
+    way in; restore already re-verified them, and a disagreement
+    between the two would raise here rather than gossip.
+    """
+    node = GossipNode(session, identity, roster,
+                      succession=succession)
+    if oracle.proposal is not None:
+        node.add_proposal(oracle.proposal)
+    for record in oracle.peer_proposals:
+        node.add_proposal(record)
+    if oracle.acceptance is not None:
+        node.add_acceptance(oracle.acceptance)
+    for record in oracle.peer_acceptances:
+        node.add_acceptance(record)
+    return node
+
+
+def persist_node_store(oracle, node):
+    """Make the verified store durable beside the burn, whole.
+
+    Proposals first, then acceptances: a crash between the two
+    leaves evidence without the acceptance that judged it, which
+    the next window re-learns or re-derives, never an acceptance
+    whose set this node can no longer show.  Both notes are
+    monotonic and bounded in ``round0_transport.py``; calling this
+    on every inventory change costs verification only for records
+    not already held byte for byte.
+    """
+    oracle.note_peer_proposals(node.proposals)
+    oracle.note_peer_acceptances(node.acceptances)
