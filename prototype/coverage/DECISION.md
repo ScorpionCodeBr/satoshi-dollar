@@ -151,6 +151,13 @@ instead of a 301-grid step.
    envelope field/hook, named there.
 3. A regtest rehearsal settling a CET from a non-designated subset
    (two operators offline) and a tail outcome under that subset.
+   Run 2026-12-18 (`prototype/regtest/rehearse_subset_tail.py`,
+   Bitcoin Core 32.1.0, 26/26): subset (2, 4, 5, 6, 7), grid 151,
+   tail-low 0.40x and tail-high 9.0x clamped to 8.0x confirmed
+   exact, 4 accepted (including the declared live-guard control),
+   11 refused. Trusted-dealer test group, three entries not a whole
+   bundle; distributed DKG, announcement provenance and the Rust
+   producer remain items 1-2 above.
 4. Spec text: `DLC_ORACLE_SPEC.md` section 5.1 still gives each tier its
    own CET grid; the integrator should record this decision there and in
    the remediation record. Stress-tier booking rules are unchanged.

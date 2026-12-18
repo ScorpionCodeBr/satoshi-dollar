@@ -177,13 +177,24 @@ One list, so nobody has to reconstruct it from four fronts:
    witness, a one-satoshi mis-stated prevout, the buffer moved to the
    change after signing, and the pair with fewer than five guards.
    The driver plain-signs guards, so that proves the transaction, not
-   the policy. Still open, named: fund
-   custody (item 9), guard policy for the buffered form and its roll
-   (item 5's guard checks the unbuffered form; no successor bundle or
-   entry attestation is checked at roll time, and the rehearsal price
-   is a scenario constant), guard-set rotation at the roll, engine
-   cents-versus-satoshis buffer reconciliation, v3 tier/subset
-   wiring, and minimum-vault figures re-derived from the new weights.
+   the policy. That policy was built 2026-12-18
+   (`prototype/guard/buffered_guard.py`, item 5): the buffer is policy
+   (300 bps/yr for seven days, 6,393 sats canonical), inside the Rust
+   buffered `P0` signature beside the exact v3 entry, escrows
+   re-derived and the fund pinned, exactly 602 distinct transactions
+   as a setup admissibility gate -- an 8,760-sat pre-signed fee at
+   20 sats/vB eats the canonical buffer and is refused -- the whole
+   21 x 603 bundle plus 603 CET bytes, refund clamped only above
+   8.0x, and the multi-input roll at an attested price with the
+   successor verified whole against output 0 of the re-derived roll
+   and change only to the successor HP of record. Still open, named:
+   fund custody (item 9), holder- and HP-leg-escrow observation and
+   distribution (BULL2 burn evidence undefined), guard-set rotation
+   at the roll, chain verification of top-up prevouts, sighash and
+   adaptor cryptography in the guard itself, the v3 message carrying
+   the buffer (two attestations until then), engine
+   cents-versus-satoshis buffer reconciliation, and minimum-vault
+   figures re-derived from the new weights.
    This item is partial, not closed. The funding/coverage verifiers were
    rebuilt against the buffered bundle the same day (items 2 and 4):
    `coverage/buffered_coverage.py` checks 21 x 603 plus the 603 CET
@@ -212,9 +223,16 @@ One list, so nobody has to reconstruct it from four fronts:
    subset into outcome message v3, and verifies a bundle whole,
    refusing missing subsets or tails, duplicates, off-grid
    outcomes and reused points. Still open, named in DECISION.md:
-   porting the v3 message into Rust and the FROST outcome path,
-   and a regtest rehearsal settling from a non-designated subset
-   and a tail. Cryptographic verification of every guard signature
+   porting the v3 message into Rust and the FROST outcome path. The
+   regtest rehearsal was run 2026-12-18
+   (`prototype/regtest/rehearse_subset_tail.py`, Bitcoin Core 32.1.0,
+   26/26): non-designated subset (2, 4, 5, 6, 7), real FROST v3
+   message, grid 151, tail-low at 0.40x and tail-high at 9.0x
+   clamped to the 8.0x split confirmed exact, 4 accepted (including
+   the declared live-guard-outside-the-setup-set control) and 11
+   refused by Core; trusted-dealer test group and three entries, not
+   a whole bundle, so distributed DKG, announcement provenance and
+   the Rust producer remain. Cryptographic verification of every guard signature
    was built the same day (`coverage/guard_crypto.py`): musig2
    single-key adaptor equation over the real BIP-342 CET sighash,
    announced points pinned per (subset, outcome) -- the equation
@@ -223,9 +241,14 @@ One list, so nobody has to reconstruct it from four fronts:
    bundle (12,663 entries, 63,315 signatures) verified and
    measured, and the real funding hook. Still open: announcement
    provenance (FROST v3 wiring), the Rust producer and its signing
-   time, the unbuffered envelope carrying txids only, party
-   (U+HP) signatures absent from the bundle format, refund/roll
-   outside. This item is not closed.
+   time, the unbuffered envelope carrying txids only, and
+   refund/roll outside. The party (U+HP) signatures were built
+   2026-12-18 (`coverage/party_signatures.py`): plain BIP-340
+   `SIGHASH_DEFAULT`, one pair per distinct transaction (602
+   buffered, 601 unbuffered) over the real BIP-342 sighash,
+   Rust-vector locked, 65-byte `NONE`/`SINGLE` sighash types and
+   reused nonces refused; the funding envelope field and hook are
+   the main remainder (item 4). This item is not closed.
 3. **v3 transport over real loopback TCP; not a live network.** Round 0
    proposals on the proposer's own authenticated channel, the
    relayed set judged by each oracle (silent exclusion refused),
@@ -272,11 +295,15 @@ One list, so nobody has to reconstruct it from four fronts:
    must carry the 603 CET transactions themselves (txids alone are
    refused), the published digest commits the CET bytes, and the joint
    output pays 2C + buffer with the issuer pre-funding the buffer.
-   Also open: refund contents (txid only, both forms), escrow script
-   derivation in Rust, real
-   announcement provenance for the guard cryptography now verified
-   (item 2), and a regtest rehearsal of this
-   builder. Partial, not closed.
+   Also open: the funding envelope field, digest and hook for the
+   party (U+HP) signature set built 2026-12-18
+   (`coverage/party_signatures.py`) -- the format verifies whole,
+   but this builder does not yet require it before funding -- refund
+   contents (txid only, both forms), the txid-only unbuffered
+   envelope, escrow script derivation in Rust, the Rust producer,
+   real announcement provenance for the guard cryptography now
+   verified (item 2), and a regtest rehearsal of this builder.
+   Partial, not closed.
 5. **Live guard policy executable in emulation; still not a running
    service.** `prototype/guard/` (2026-12-17) is a guard node with its
    own key and durable, burn-first state that signs or refuses every
@@ -296,13 +323,18 @@ One list, so nobody has to reconstruct it from four fronts:
    escrow) are decided with reasons there. Still open, so this item
    is partial: no transport, operators, keeper or oracle set;
    signatures are over policy statements, not tapscript sighashes;
-   adaptor-signature cryptography is the Rust gate; settlement and
-   burn evidence are observer-signed until wired to the bridge
-   emulation (item 7, built the same day, not yet connected);
-   the buffered splits (item 1, built in Rust the same day) are not
-   in this guard's re-derivation yet, which checks the unbuffered form; scripts
-   are not yet pinned byte-for-byte against a Rust run; a guard
-   offline during a roll has no state catch-up.
+   adaptor-signature cryptography is the coverage/Rust gate;
+   settlement and burn evidence are not yet connected to the bridge
+   emulation (item 7). The buffered form joined this guard
+   2026-12-18 (`buffered_guard.py`, item 1): setup, whole bundle,
+   refund and multi-input roll re-derived, the buffer as policy and
+   inside the signed entry, a fee that eats the buffer refused at
+   setup, successor whole at an attested price. Still open there:
+   buffered escrow observation and distribution (BULL2 burn evidence
+   undefined), guard-set rotation at the roll, chain verification of
+   top-up prevouts, the v3 buffer port, and transport; scripts in
+   the unbuffered path are not yet pinned byte-for-byte against a
+   Rust run; a guard offline during a roll has no state catch-up.
 6. **Supply cap and stake gate wired under a declared regime
    (2026-12-17); the regime is not yet the only one.** The autonomous
    tier refuses a mint past it, and the engine now charges mint and
@@ -329,7 +361,11 @@ One list, so nobody has to reconstruct it from four fronts:
    resume method, all under strictly sequenced, replay-safe events
    persisted with the ledger. The verdict remains an attestation, not
    verification -- its guarantee is the asymmetry (it only stops
-   births, never exits). Partial, not closed.
+   births, never exits). That asymmetry was tested against engine
+   balances 2026-12-18 (`bridge/engine_exits.py`, item 7): escrow,
+   burns and forced exit stay open under the breaker, a failed set
+   and the terminal halt. Roster rotation, verified tribunal bonds
+   and the stress tier remain. Partial, not closed.
 7. **Bridge protocol demonstrated in rollup-agnostic emulation
    (2026-12-17); mint and roll wired to the engine, no L2 chosen.** `prototype/bridge/`:
    verified L1 inclusion instead of attested proof ids (pinned
@@ -355,11 +391,25 @@ One list, so nobody has to reconstruct it from four fronts:
    store (the engine store needed no migration). In that path stake
    coverage and the oracle set are mandatory, not opt-in; the raw
    engine and the Phase 1 bridge keep their undeclared attested
-   regimes and are not covered paths. Still open: escrow, burns and
-   forced exit against engine balances, rotation to a new pinned
-   roster (a failed set stops births there), the stress window and
-   tier, verified tribunal bonds, record and lock censorship,
-   deep-reorg bounds, and threshold custody of escrow proceeds.
+   regimes and are not covered paths. Exits followed 2026-12-18
+   (`engine_exits.py`, a subclass; wiring, bridge and engine
+   untouched): escrow only from a settlement spending the verified
+   lock whole, obligation equal to the engine's remaining notional,
+   satoshis from the outputs priced into cent books at a re-derived
+   Round 0 price fresh when L1 settled, holder leg capped at par,
+   shortfall socialised; holder-signed burn batches against real
+   balances, permanent (account, nonce) nullifiers, floored pro-rata
+   on net cents with largest-remainder exactness; forced exit
+   reserving its obligation against later burns and paying the same
+   pool share after 1,008 blocks; one sequence, one atomic version 2
+   store, exits open under breaker, failed set and terminal halt.
+   Still open: funded escrow only (a direct redeem or compelled
+   settlement of a live vault and FIFO are not wired), the
+   settlement split bounded rather than re-derived from tag scripts,
+   signed transfers, rotation to a new pinned roster (a failed set
+   stops births there), the stress window and tier, verified
+   tribunal bonds, record and lock censorship, deep-reorg bounds,
+   and threshold custody of escrow proceeds. No L2 is chosen.
    Partial, not closed.
 8. **Historical backtest: data half closed, limits named.**
    [prototype/backtest/HISTORICAL_BACKTEST.md](prototype/backtest/HISTORICAL_BACKTEST.md)

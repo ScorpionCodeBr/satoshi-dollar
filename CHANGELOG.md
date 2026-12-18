@@ -6,6 +6,46 @@ contract exists, and no real funds have ever been involved. Dates
 are commit dates; details live in the linked documents and in git
 history.
 
+## 2026-12-18 — Buffered guard, engine exits, subset tails in regtest, party signatures
+
+- **Buffered guard policy** (gaps 1/5, partial): `BufferedGuardNode`
+  signs or refuses the 2C + buffer form re-deriving it -- buffer as
+  policy (300 bps/yr, seven days) inside the signed entry, exactly
+  602 distinct transactions at setup (a 20 sats/vB pre-signed fee
+  eats the canonical buffer and is refused), whole 21 x 603 bundle
+  plus 603 CET bytes, refund clamped only above 8.0x, multi-input
+  roll at an attested price with the successor whole against output
+  0 and change only to the successor HP. Buffered escrow
+  distribution (BULL2 burn evidence undefined), guard-set rotation,
+  chain-verified top-up prevouts, sighash/adaptor cryptography in
+  the guard, the v3 buffer port and transport remain open.
+- **Bridge exits against engine balances** (gaps 6/7, partial,
+  rollup-agnostic emulation): funded escrow only from a settlement
+  spending the verified lock whole, holder-signed burns with
+  permanent nullifiers and floored pro-rata on net cents, forced
+  exit reserving its share over 1,008 blocks, one sequence and one
+  atomic store, exits tested open under breaker, failed set and
+  terminal halt. Live-vault redeem/FIFO, split re-derivation,
+  signed transfers, roster rotation, censorship and threshold
+  custody remain open; no L2 chosen.
+- **Non-designated subset and tails in regtest** (gap 2): subset
+  (2, 4, 5, 6, 7), real FROST v3 message, grid 151, tail-low 0.40x
+  and tail-high 9.0x clamped to 8.0x confirmed exact by Bitcoin
+  Core 32.1.0, 26/26 (4 accepted including the declared live-guard
+  control, 11 refused). Trusted-dealer test group, three entries
+  not a whole bundle; distributed DKG, announcement provenance and
+  the Rust producer remain open.
+- **Party (U+HP) CET signatures** (gaps 2/4, partial): plain
+  BIP-340 `SIGHASH_DEFAULT`, one pair per distinct transaction
+  (602 buffered, 601 unbuffered) over the real BIP-342 sighash,
+  Rust-vector locked; 65-byte `NONE`/`SINGLE` sighash types and
+  reused nonces refused. The funding envelope field/digest/hook,
+  Rust producer, txid-only unbuffered envelope and refund/roll
+  signatures remain open.
+- All eight code-only gaps remain partial with named remainders;
+  limits 9-11 unchanged. Nothing deployed, no real funds, no
+  mainnet.
+
 ## 2026-12-17 — Buffered bundle verified, TCP Round 0, issuance state machine, intra-bar truth
 
 - **Buffered whole-bundle verifier and funding wiring** (gaps 1/2/4):
