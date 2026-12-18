@@ -600,6 +600,89 @@ wrapped-BTC direction, and who decides a roster successor plus any
 recovery rule below five signing keys. Nothing deployed, no real funds,
 no mainnet.
 
+**Update 2026-12-18 (eleventh parallel round).** (1) Escrow change
+re-booking in the well-defined case only
+(`prototype/bridge/CHANGE_REBOOKING_DECISION.md`): one confirmed
+pooled coin alone, outputs exactly the outstanding instructions it
+executes (nullifier, holder-signed destination and satoshis from the
+books, in nullifier order) plus at most one committed change output,
+fee capped, parent = executed + change + fee re-proved on every load;
+a theft, a redirected or invented instruction or one satoshi moved
+books nothing, and the live-tip and mempool gates stay in front.
+Measured before: the guards' honest first payout (99,900 satoshis,
+500 fee, 899,600 change) stranded every later record on "no longer
+unspent" -- the first payout was also the last; after, that execution
+re-books exactly 899,600, a second burn pays its floored share and
+change of change re-books too (bridge 132 by loader). Residues named:
+custody is still the guards (tag scripts, unsigned inputs; a stolen
+pool stays frozen until tribunal recovery exists as a path), execution
+censorship, one coin at a time (no multi-coin consolidation, batching
+or fee bumping), policy fee cap and plain destination id. (2)
+Acceptance gossip (`prototype/frost/`): version 2 judging inside the
+gossip window, the burned acceptance entering the same window until a
+threshold of verified acceptances of the burned root is in hand and
+quiet; learned records persisted, re-served after restart, and the
+coordinator's offer judged against the union of held and presented
+records. Measured before: a coordinator hiding a rival-root acceptance
+got its offer accepted, and presenting 4 of 7 left an oracle unable to
+tell a quorum existed; both attacks are replayed and refused or healed,
+five oracles converge a threshold over real loopback TCP with no
+coordinator, and two socket defects under shared-CPU load (a reader
+closing a channel mid-mint, one timed-out read cutting a link
+permanently) were measured and fixed (frost 530 by loader). Residues
+named: loopback on one machine, gossip proves a quorum in hand and
+never that no double acceptance exists anywhere, a set complete but
+never quiet reaches no peer, the proposal store in-memory per session,
+a coordinator withholding the offer still loses the epoch. (3) The
+calm interior whole, and the complete calm quartile measured at real
+minutes: the 12 interior months outside the batch collected in 4h rank
+order under a rule declared before any of their minutes were fetched
+(a 429 a hard stop, never retried; none occurred), 8,832 attested of
+8,832 clock hours, 0 refused, and 1 material hour the 4h bounds could
+not exclude was real (ending 2024-10-15 14:00 UTC, +2.82% endpoint to
+endpoint, lag 2.095%). Complete quartile, 20 months: 14,759 attested
+of 14,760 clock hours, the one refused hour still the violent 2023-08
+one, 4 material hours; endpoint 5% fired 1 and missed 3, endpoint 3%
+fired 5 and missed 1, lag over 2% and the combined line caught all 4,
+0 false positives on every line, and lag over 1% inducible in 14,684 of
+14,686 silent no-material hours -- disqualified on choosability, which
+is the price of the lag lines, not false positives (backtest 126 by
+loader). A complete descriptive count of dependent hours in one
+in-sample quartile of one series, never a probability or a future
+rate, and no subset divided into one; three sources, candle closes, the
+lag line's zero false positives partly by construction; the fourth
+source, live sampler spot, attack cost in dollars and the council
+decision remain, and no stress constant moved. (4) Birth certificate
+v3 binds coverage and the oracle set: the gate's own derived charge
+record (shard, judges, threshold, exposure, coverage and charge
+satoshis, price, instants, liability) and the issuing set id and epoch
+signed and re-derived in the same atomic booking, signed exposure
+required to reach the signed lock, v2 refused whole, and the funding
+minter reads both from the ledger and signs them. Measured before: one
+v2 certificate over a 22,228,615-satoshi lock, refused at the honest
+price, minted 1,000,000 cents at a presenter-typed ten-times price, and
+a certificate signed under oracle set A booked under set B after
+rotation (engine 252, funding 115 by loader). Limits exact: no oracle
+keys here (pinned id and epoch only), the price is the signer's
+attestation bounded by the lock, not a venue check, shard bonds at this
+gate are attested numbers (the verified-bond door is not this door), a
+cloned genesis is that ledger, custody and funding-side rolls remain.
+Verification at integration, stated rather than assumed: the new and
+directly affected test files green on the integrated tree (escrow
+change, acceptance gossip, gossip sockets, birth coverage/oracle, birth
+proof, funding birth certificate, stake coverage), the full backtest
+suite green in its front before merge, and `check_docs` run; the full
+bridge, frost, engine and funding suites, cargo and regtest were not
+rerun this round under shared-CPU load -- counts above are by loader.
+Denominator unchanged: **0 of 8 closed without qualification**, 8
+partial with smaller named remainders; items 9-11 honest external
+limits, never a denominator. No new percentage is claimed; "100%"
+remains only the declared v1.0 scope (design plus prototypes), never a
+deployable stablecoin. The author's open decisions are unchanged:
+rollup/L2 and wrapped-BTC direction, and who decides a roster successor
+plus any recovery rule below five signing keys. Nothing deployed, no
+real funds, no mainnet.
+
 1. **Stability buffer and HP-leg escrow: transaction half built and
    regtest-proved (2026-12-17); wiring remains.** Rust
    `satd-vault/src/buffered.rs`: 2C + buffer in one joint UTXO, five
