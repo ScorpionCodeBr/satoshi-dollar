@@ -377,3 +377,38 @@ to open here, by design rather than by cache, since a cached chain
 is a chain whoever edited the file chose; a real implementation
 pays microseconds a verification.  Per-act cost does not grow with
 epochs beyond the sub-millisecond bridge.
+
+## Vault migration at a rotation: drain and sweep (2026-12-18)
+
+`vault_migration.py` is the old keys' on-chain tail the rotation
+slice named, in labelled emulation: an inventory of an old epoch
+signed by five of its own guards, vaults draining at the natural
+roll or in settlement, escrows swept by the old quorum on their
+original fallback clock, retirement only at zero.  Measured on
+this shared, contended VM, so process CPU is the honest unit (wall
+ran roughly 5-10x CPU; pure-Python BIP 340 is the unit throughout):
+opening a ledger, one rotation epoch verified whole, ~1,371 ms;
+attesting a two-coin inventory, five verifications and both scripts
+re-derived, ~736 ms; a migration roll applied, seven verifications
+(five old guards, both parties), ~1,049 ms; an escrow sweep, five,
+~748 ms; the account, under a millisecond.  Per act the price is
+its quorum: coins are a dict by outpoint, and the live (vault,
+kind) name set is built once per act or inventory, never scanned
+per coin -- the first draft's per-admission scan would have priced
+a 4,096-coin inventory quadratically for a set lookup, caught in
+the adversarial pass before it shipped.
+
+Hostile, counts and shape before cryptography or derivation: a
+4,097-coin inventory, 10,000 signatures and a 5,000-digit integer
+refused together in ~0.5 ms CPU; a 4,096-coin inventory with no
+quorum refused in ~163 ms, which is cheap shape-checking of every
+coin and *no* script derivations -- the quorum is verified before
+any Taproot tweak, so an unauthenticated list cannot price the
+process at 4,096 tweaks.  Honest price of the authenticated path:
+ten distinct-party vault script derivations measured ~892 ms CPU
+including the fixture's own party-key derivation, so a genuinely
+signed inventory near the 4,096 ceiling is minutes of pure-Python
+curve work, linear in coins and paid once per epoch -- a real
+implementation pays microseconds a tweak.  No cache is trusted
+across processes for a script, for the same reason no chain is:
+a cached script is a script whoever edited the file chose.

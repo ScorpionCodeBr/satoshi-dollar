@@ -437,8 +437,8 @@ alternatives that lost:
   name, bodies carrying set-dependent bytes honestly excepted.
   Named limits: existing vault scripts pin the old 5-of-7 on chain,
   so rotating service keys moves no coins and cannot stop an old
-  key signing what an old script allows -- vault migration and the
-  old keys' on-chain tail are designed nowhere yet, and rotating
+  key signing what an old script allows -- vault migration is the
+  mechanism below, in emulation, and rotating
   while old vaults live keeps the old keys necessary; five colluding
   current guards can rotate to their own set, which is the threshold
   itself; a changed guard must be quiesced at its boundary; seven
@@ -447,6 +447,42 @@ alternatives that lost:
   uncustodied guards get none of this, no witness being able to prove
   their boundary.  At most 32 epochs, counts refused before
   cryptography (`SPEED.md`).
+- **Vault migration at a rotation: vaults drain, escrows are
+  swept** (`vault_migration.py`, 2026-12-18, labelled emulation).
+  The scripts decide the shape: the vault leaf is five guards *and*
+  both parties, so no quorum moves a live vault alone, and an early
+  same-terms re-lock would spend the outpoint 603 pre-signed CETs
+  stand on to shorten a tail of at most fourteen days -- council
+  decision, no early re-lock.  At the natural roll (maturity to the
+  refund era) the successor vault and the old HP-leg escrow are born
+  under the current set, signed by five old guards and both parties;
+  a vault whose parties will not roll settles through pre-signed
+  bytes into honestly old-set escrows, the one place the overlap
+  grows.  Escrows, the 180-day tail, are swept by five old guards
+  outside the fallback margin, satoshis preserved exactly (the fee
+  is a declared top-up, never shaved off holders) and the original
+  fallback clock never reset; distribution and the party's CLTV
+  claim are the other exits.  An old epoch's inventory is signed by
+  five of its own guards -- any five attesters overlap any vault's
+  five setup signers in at least three seats, and the same five
+  prove the old quorum alive when the overlap opened, load-bearing
+  when a rotation changed more than two seats and the unchanged
+  seats alone are below threshold.  Below quorum every act is
+  refused by name, no flag: recovery there is the author's open
+  decision, as is who chooses a successor.  Scripts re-derived per
+  epoch, outpoints created once ever, chained receipts, satoshis
+  conserved per event and in total, births under the current set
+  only, retirement signed by five current guards and refused while
+  one old coin lives or the inventory was never attested.  Every
+  drain order of a small fleet enumerated against the receipts
+  alone.  Named seams: policy statements, not tapscript sighashes
+  or transaction bytes; roll amounts conserved and capped here,
+  re-derived from an attested price by the buffered guard, and
+  wiring the two inside custodied decision memory is the residue;
+  trigger rolls before maturity not claimed; settlement is the
+  pinned observer's attestation; births and top-ups recorded, not
+  proved funded; a coin nobody broadcasts or claims keeps its
+  epoch unretired, honestly.
 - **Breaker and clock are inputs.** Deriving the breaker from the
   hour-over-hour TWAP is keeper work this emulation does not run.
 - Pure-Python crypto, not constant-time, not audited. No keeper or
