@@ -1383,3 +1383,49 @@ configuration are the next slice; no NAT, DNS, wide-area latency
 or independent machines; the store is in-memory per session;
 budget numbers are policy, not measurements. Signet/test design
 only: no mainnet, no real funds.
+
+## Gossip sockets and node wiring (2026-12-18)
+
+`round0_gossip_socket.py` plus `round0_node.py` version 2 close the
+"gossip sockets and node wiring" residue named above, as labelled
+local emulation. Measured before it was built: `GossipNode` reset a
+peer's flood counters on re-handshake (6 spent frames came back as
+0), so the moment reconnects existed every budget would have been
+infinite; counters are now per peer per session and the driver bans
+a budget-exhausted peer for the session, redial and inbound alike.
+The driver listens, dials only configured oracle peers (lower id
+dials, retries inside the window), refuses an unconfigured pinned
+oracle before the response flight, caps handshake attempts and
+pending handshakes, refuses a cadence that could spend a frame
+budget on honest inventories, and ends early only when the set is
+complete *and* quiet for several inventory rounds. Byte-identical
+duplicates of verified records are no longer re-verified (one
+pure-Python verification is about half a CPU second; records frames
+cross in flight). Version 2 configuration puts the gossip listen
+address, peers and window/quiet/interval inside the operator's
+digest, loopback and distinct from every epoch endpoint; version 1
+is unchanged. The liveness policy, decided in the node: only a
+complete set is judged and burned from gossip, before any
+coordinator is contacted, so an omitted or shopped relayed set is
+refused against the burned root and a complete set with no coherent
+quorum ends the session rather than letting a coordinator shop a
+subset; an incomplete window burns nothing and the coordinator path
+proceeds as version 1, missing ids logged. Proof:
+`tests/test_round0_gossip_socket.py` (12 tests) -- a path of real
+sockets converges and judging agrees on the independently
+recomputed root and median, the omitted proposal arrives, an
+equivocation is detected between nodes and excluded, unconfigured,
+coordinator and stranger get no channel, junk exhaustion bans,
+silent peers cost the window not a hang; and seven real node
+processes on a gossip path complete gossip and attest (bip340 and
+root checked independently), while a coordinator relaying 1..6 to
+nodes that hold all seven gets no acceptance at all -- the price
+250 cents lower is unsignable by them, the epoch is lost instead.
+Honest residue: loopback on one machine, no NAT, DNS, wide-area
+latency or independent machines; peers must configure each other;
+the store is in-memory per session; acceptances are still collected
+by the coordinator, and gossip cannot relay evidence into one, so a
+coordinator that omits loses the epoch instead of being forced;
+window, quiet and cap numbers are policy, and an equivocation
+arriving after the quiet burn can still cost that window. Signet/
+test design only: no mainnet, no real funds.

@@ -74,11 +74,38 @@ re-offers the identical signed proposal, and a node killed after
 its FROST participant was minted refuses to mint a second one, so
 no nonce pair is ever reused and none is re-rolled for the session.
 
+Version 2 wires peer gossip in, inside the same digest: a listen
+address, the configured oracle peers and their addresses, and the
+window/quiet/interval numbers, all loopback and distinct from every
+epoch endpoint.  Version 1 stays exactly what it was -- no gossip --
+so an operator adds gossip as a new generation, never by a file
+quietly growing fields.  A version 2 session signs (or restores) its
+one durable proposal first, exchanges evidence with its configured
+peers over real sockets (``round0_gossip_socket.py``), and then the
+liveness policy the protocol module left to the caller, decided
+here: **only a complete set is judged from gossip.**  A verified
+proposal from every pinned oracle, quiet for the configured
+interval, goes through the one ``judge_proposal_set`` path and burns
+its acceptance before any coordinator is contacted, so a coordinator
+that then relays an omitted or shopped set is refused against the
+burned root and recovery is the next pinned epoch; a complete set
+that reaches no coherent quorum refuses the session outright rather
+than letting a coordinator shop a subset of evidence this node
+already holds in full.  An incomplete window burns nothing and the
+coordinator path proceeds exactly as version 1 -- a silent oracle
+costs completeness, not the session, and the missing ids are logged,
+never silent.  A restarted node that already burned still serves
+its proposal and acceptance to peers, and never re-judges.
+
 Honest limits.  Loopback only, by construction: this is labelled
 local emulation, not a live network -- no discovery (pinned roster,
-by design), gossip built in ``round0_gossip.py`` but not yet wired
-into this node, no NAT, no DNS, no independent machines, and a non-loopback endpoint
-is refused rather than half-supported.  Addresses are static
+by design), no NAT, no DNS, no independent machines, and a non-loopback endpoint
+is refused rather than half-supported.  Gossip peers must configure
+each other (an unconfigured pinned oracle is refused inbound), the
+store is in-memory per session, acceptances are still collected by
+the coordinator rather than converged here, and gossip cannot relay
+evidence into a coordinator: one that omits a proposal every oracle
+holds loses the epoch instead of being forced.  Addresses are static
 configuration; how operators agree on them, distribute the pinned
 digest, or learn a standby moved is deployment work nothing here
 answers.  The high-water file's checksum is unkeyed, so rolling
@@ -117,13 +144,15 @@ import attestation_v3  # noqa: E402
 import auth_transport as auth  # noqa: E402
 import evidence_burn_store as burns  # noqa: E402
 import frost  # noqa: E402
+import round0_gossip as gossip  # noqa: E402
+import round0_gossip_socket as rgs  # noqa: E402
 import round0_socket as rs  # noqa: E402
 import round0_transport as rt  # noqa: E402
 import threshold_policy  # noqa: E402
 
 __all__ = [
-    "NodeConfigError", "DeploymentConfig", "load_config",
-    "config_digest", "NodeSupervisor", "run_node",
+    "NodeConfigError", "DeploymentConfig", "GossipConfig",
+    "load_config", "config_digest", "NodeSupervisor", "run_node",
 ]
 
 CONFIG_FORMAT = "satd-round0-deployment"
@@ -204,6 +233,17 @@ def config_digest(record):
 
 
 @dataclass(frozen=True)
+class GossipConfig:
+    """Version 2 peer gossip, all inside the operator's digest."""
+
+    listen: tuple
+    peers: dict                 # oracle_id -> (host, port)
+    window: float               # seconds, the whole exchange
+    quiet: float                # seconds unchanged before early stop
+    interval: float             # seconds between inventory rounds
+
+
+@dataclass(frozen=True)
 class DeploymentConfig:
     record: dict
     digest: str
@@ -217,6 +257,7 @@ class DeploymentConfig:
     policy: object              # rs.SocketPolicy
     identity: object            # auth.Identity, from the key file
     shares: dict                # tier -> frost.Share
+    gossip: object = None       # GossipConfig, version 2 only
 
     @property
     def identity_fingerprint(self):
@@ -295,11 +336,16 @@ def load_config(path, pinned_digest):
         raise NodeConfigError(
             "configuration digest is not the operator's pin; a "
             "divergent, forged or stale file starts nothing")
+    if record.get("format") != CONFIG_FORMAT \
+            or record.get("version") not in (1, 2) \
+            or isinstance(record.get("version"), bool):
+        raise NodeConfigError(
+            "not a version 1 or 2 deployment configuration")
     _exact(record, {"format", "version", "generation", "oracle_id",
                     "roster", "succession", "tiers", "endpoints",
-                    "paths", "policy"}, "configuration")
-    if record["format"] != CONFIG_FORMAT or record["version"] != 1:
-        raise NodeConfigError("not a version 1 deployment configuration")
+                    "paths", "policy"}
+           | ({"gossip"} if record["version"] == 2 else set()),
+           "configuration")
     generation, oracle_id = record["generation"], record["oracle_id"]
     if not _is_int(generation) or generation < 1:
         raise NodeConfigError("generation must be an integer >= 1")
@@ -383,6 +429,48 @@ def load_config(path, pinned_digest):
             seen.add(address)
         endpoints.append(pair)
 
+    gossip_config = None
+    if record["version"] == 2:
+        raw = _exact(record["gossip"],
+                     {"listen", "peers", "window_ms", "quiet_ms",
+                      "interval_ms"}, "gossip")
+        if not isinstance(raw["peers"], dict) or not raw["peers"]:
+            raise NodeConfigError(
+                "gossip.peers must name at least one oracle; a node "
+                "gossipping with nobody is version 1 with decoration")
+        peers = {}
+        for key, value in raw["peers"].items():
+            if not key.isdigit() or str(int(key)) != key \
+                    or int(key) not in _ORACLES or int(key) == oracle_id:
+                raise NodeConfigError(
+                    f"gossip peer {key!r} is not another oracle 1..7; "
+                    "coordinators and strangers get no peer channel")
+            peers[int(key)] = _endpoint(value, f"gossip peer {key}")
+        listen = _endpoint(raw["listen"], "gossip listen")
+        for address in (listen, *peers.values()):
+            if address in seen:
+                raise NodeConfigError(
+                    f"address {address} serves two roles; gossip, "
+                    "phases and epochs are not split by hope")
+            seen.add(address)
+        if not all(_is_int(raw[name]) and raw[name] > 0 for name in
+                   ("window_ms", "quiet_ms", "interval_ms")):
+            raise NodeConfigError(
+                "gossip window, quiet and interval must be positive "
+                "integer milliseconds")
+        if raw["quiet_ms"] > raw["window_ms"] \
+                or raw["quiet_ms"] < 4 * raw["interval_ms"] \
+                or raw["window_ms"] > rgs.MAX_INVENTORY_ROUNDS \
+                * raw["interval_ms"]:
+            raise NodeConfigError(
+                "gossip numbers refused: quiet inside the window and "
+                "spanning four inventory rounds, and the window "
+                "inside the honest frame budget "
+                "(round0_gossip_socket.py)")
+        gossip_config = GossipConfig(
+            listen, peers, raw["window_ms"] / 1000,
+            raw["quiet_ms"] / 1000, raw["interval_ms"] / 1000)
+
     raw_paths = _exact(record["paths"],
                        {"burn_store", "burn_anchor", "key_file",
                         "supervisor_state"}, "paths")
@@ -425,7 +513,8 @@ def load_config(path, pinned_digest):
                 f"burn store refused at startup: {exc}") from exc
     return DeploymentConfig(record, digest, generation, oracle_id,
                             roster, succession, tiers, tuple(endpoints),
-                            paths, policy, identity, shares)
+                            paths, policy, identity, shares,
+                            gossip_config)
 
 
 # --- supervisor -----------------------------------------------------------------
@@ -599,6 +688,39 @@ def _load_job(path, config):
     return session, closes, record
 
 
+def _run_gossip(config, session, oracle, closes, sources):
+    """One version 2 window; judge only a complete set (see header).
+
+    Returns the outcome.  A complete set with no coherent quorum
+    raises out of ``judge_proposal_set`` and the session ends: this
+    node holds every pinned proposal, so a coordinator subset could
+    only be a shopped one.  An incomplete window returns with
+    nothing burned.
+    """
+    pinned = config.gossip
+    if oracle.proposal is None:
+        oracle.sign_proposal(closes, sources)
+    node = gossip.GossipNode(session, config.identity, config.roster,
+                             succession=config.succession)
+    node.add_proposal(oracle.proposal)
+    if oracle.acceptance is not None:
+        node.add_acceptance(oracle.acceptance)
+    driver = rgs.SocketGossipNode(node, pinned.listen, config.policy,
+                                  interval=pinned.interval,
+                                  quiet=pinned.quiet)
+    outcome = driver.run(pinned.peers, pinned.window)
+    print(f"gossip: complete={outcome.complete} "
+          f"missing={list(outcome.missing)} "
+          f"connected={list(outcome.connected)} "
+          f"banned={list(outcome.banned)} "
+          f"equivocators="
+          f"{[p.oracle_id for p in node.equivocation_proofs()]} "
+          f"errors={list(outcome.errors)}", file=sys.stderr)
+    if outcome.complete and oracle.acceptance is None:
+        oracle.judge_proposal_set(list(node.proposals))
+    return outcome
+
+
 def run_node(config_path, pinned_digest, job_path):
     """One session, in this process; the verified attestation."""
     config = load_config(config_path, pinned_digest)
@@ -623,6 +745,9 @@ def run_node(config_path, pinned_digest, job_path):
                 anchor_path=config.paths["burn_anchor"],
                 create_if_absent=False),
             succession=config.succession)
+        if config.gossip is not None:
+            _run_gossip(config, session, oracle, closes,
+                        job["sources"])
         public = config.tiers[session.tier]
         return rs.ReplacingRound0Oracle(
             oracle, config.identity, config.roster, config.policy).run(
