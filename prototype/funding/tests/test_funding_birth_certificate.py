@@ -18,7 +18,7 @@ no ledger identity, a copy accepted by a second ledger pinning the
 same key -- closed with format v2 (2026-12-18): that test now proves
 the refusal, and the resolved mint fee is signed too.
 """
-import hashlib, inspect, json, sys, threading, unittest
+import hashlib, inspect, json, sys, threading, time, unittest
 from pathlib import Path
 from unittest import mock
 
@@ -465,6 +465,87 @@ class AdversarialEdges(Signing):
         self.assertEqual(self.signatures.call_count, 1)
         self.assertEqual(self.ledger.satd_supply(), 1_000_000)
         self.assertTrue(self.ledger.audit())
+
+class ThePolicyTightensOnly(Signing):
+    """2026-12-18, measured before: ``MintPolicy`` was caller-built and
+    checked only >= 1, so the published floors were one constructor
+    argument from gone -- a seven-day tip age signed a genuine
+    certificate over a tip 255,000 seconds old (1,000,000 cents
+    ACTIVE), and ``min_confirmations=1`` booked the same supply on
+    one confirmation.  Stricter stays legal; looser refuses whole."""
+
+    def test_every_loosened_bound_refuses_at_construction(self):
+        for kw in ({"max_tip_age_seconds": 7201},
+                   {"max_tip_future_seconds": 7201},
+                   {"min_confirmations": 5},
+                   {"min_confirmations": 10 ** 9 + 1},
+                   {"max_funding_window_seconds": 6 * 3600 + 1},
+                   {"max_tip_age_seconds": True},
+                   {"min_confirmations": "6"}):
+            with self.assertRaises(mw.MintRefused, msg=repr(kw)):
+                mw.MintPolicy(**kw)
+        # The published figures themselves, and stricter, stand.
+        self.assertEqual(mw.MintPolicy(), mw.MintPolicy(
+            max_tip_age_seconds=7200, max_tip_future_seconds=7200,
+            min_confirmations=6, max_funding_window_seconds=6 * 3600))
+        mw.MintPolicy(max_tip_age_seconds=1, min_confirmations=144)
+
+    def test_the_three_day_old_tip_signs_nothing_now(self):
+        with self.assertRaises(mw.MintRefused):
+            mw.LiveMinter(self.ledger,
+                          mw.MintPolicy(max_tip_age_seconds=7 * 86400),
+                          verifier_secret=VERIFIER)
+        self.assertIn("255000 seconds old", self.refused(
+            self.funded_chain(6), [self.plan.raw],
+            at=CREATED + 3 * 86400))
+        self.assertEqual(self.signatures.call_count, 0)
+        self.assertEqual(self.ledger.satd_supply(), 0)
+
+    def test_one_confirmation_books_nothing_signed_or_opaque(self):
+        weak = ct.FundingTracker(self.plan, t.CHECKPOINT, ct.TrackingPolicy(
+            ct.REGTEST_BITS, required_confirmations=1,
+            confirm_within_seconds=7 * 86400))
+        self.assertIn("weaker than the mint floor", self.refused(
+            self.funded_chain(1), [self.plan.raw], tracker=weak))
+        opaque = mw.LiveMinter(TokenLedger())
+        with self.assertRaises(mw.MintRefused):
+            self.mint(self.funded_chain(1), [self.plan.raw],
+                      tracker=weak, minter=opaque)
+        self.assertEqual(self.signatures.call_count, 0)
+
+    def test_a_stricter_policy_still_books_and_bites(self):
+        # Tip at CREATED+4200, mint at CREATED+3600: 600 s of future.
+        tight = mw.LiveMinter(self.ledger, mw.MintPolicy(
+            max_tip_future_seconds=600), verifier_secret=VERIFIER)
+        booked = self.mint(self.funded_chain(6), [self.plan.raw],
+                           minter=tight)
+        self.assertTrue(signature_verifies(booked["birth_certificate"]))
+        other = self.declared()
+        tighter = mw.LiveMinter(other, mw.MintPolicy(
+            max_tip_future_seconds=599), verifier_secret=VERIFIER)
+        fresh = ct.FundingTracker(self.plan, t.CHECKPOINT, t.POLICY)
+        with self.assertRaises(mw.MintRefused):
+            self.mint(self.funded_chain(6), [self.plan.raw],
+                      tracker=fresh, minter=tighter)
+        self.assertEqual(other.satd_supply(), 0)
+        self.assertEqual(self.signatures.call_count, 1)
+
+    def test_hostile_integers_refuse_fast_and_by_name(self):
+        huge = 10 ** 200_000
+        start = time.perf_counter()
+        for kw in ({"max_tip_age_seconds": huge},
+                   {"min_confirmations": huge},
+                   {"max_funding_window_seconds": huge}):
+            with self.assertRaises(mw.MintRefused):
+                mw.MintPolicy(**kw)
+        # A tracker window with 200,000 digits: this refusal, not
+        # Python's integer-formatting error, and no formatting cost.
+        weak = ct.FundingTracker(self.plan, t.CHECKPOINT, ct.TrackingPolicy(
+            ct.REGTEST_BITS, confirm_within_seconds=huge))
+        self.assertIn("weaker than the mint floor", self.refused(
+            self.funded_chain(6), [self.plan.raw], tracker=weak))
+        self.assertLess(time.perf_counter() - start, 1.0)
+        self.assertEqual(self.signatures.call_count, 0)
 
 if __name__ == "__main__":
     unittest.main()

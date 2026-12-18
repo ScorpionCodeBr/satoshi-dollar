@@ -165,6 +165,14 @@ consent-checked coverage, oracle set and fee, which this module
 forwards untouched) or demand this module's certificate bound to the
 record's outpoint and terms hash before it books.  Until then:
 
+* The mint policy itself tightens only (2026-12-18): a loosened
+  ``MintPolicy`` once signed a certificate over a 255,000-second-old
+  tip and booked one-confirmation supply, measured; every bound now
+  refuses past its published figure at construction.  What that does
+  not close is named next, unchanged: the bridge caller and the
+  direct ledger door are other areas' work, and theft registration
+  is still not mandatory at birth -- this caller registers nothing
+  with any tribunal, signed or not.
 * ``TokenLedger.activate_vault`` called directly still accepts an
   opaque proof on a ledger that never declared the birth-proof
   regime.  The regime now exists (``engine/birth_proof.py``) and this
@@ -251,12 +259,36 @@ class MintPolicy:
     max_funding_window_seconds: int = 6 * 3600
 
     def __post_init__(self):
-        for name in ("max_tip_age_seconds", "max_tip_future_seconds",
-                     "min_confirmations", "max_funding_window_seconds"):
+        # Stricter only (2026-12-18).  Measured before: this policy was
+        # itself caller-built and only checked >= 1, so the floors the
+        # module docstring promises were one constructor argument from
+        # gone -- ``MintPolicy(max_tip_age_seconds=7*86400)`` signed a
+        # genuine birth certificate over a tip 255,000 seconds old
+        # (1,000,000 cents ACTIVE, ``verified_at`` three days past the
+        # headers), and ``min_confirmations=1`` beside a seven-day
+        # window booked the same supply on one confirmation.  A caller
+        # may tighten any bound; loosening one past the published
+        # figure is refused at construction, before any evidence,
+        # tracker or key is involved.  Bounds are named in the refusal,
+        # never the caller's value: a hostile integer with 200,000
+        # digits must refuse fast, not be formatted into the message
+        # (past Python's digit limit that formatting raises its own
+        # error, not this refusal).  The depth ceiling mirrors the
+        # engine's birth-proof bound (``birth_proof.py``).
+        bounds = {
+            "max_tip_age_seconds": (1, MAX_TIP_SKEW_SECONDS),
+            "max_tip_future_seconds": (1, MAX_TIP_SKEW_SECONDS),
+            "min_confirmations": (bp.MIN_CONFIRMATIONS_FLOOR, 10 ** 9),
+            "max_funding_window_seconds": (1, 6 * 3600),
+        }
+        for name, (low, high) in bounds.items():
             value = getattr(self, name)
             if not isinstance(value, int) or isinstance(value, bool) \
-                    or value < 1:
-                raise MintRefused(f"{name} must be an integer >= 1")
+                    or not low <= value <= high:
+                raise MintRefused(
+                    f"{name} must be an integer in {low}..{high}; a "
+                    "mint policy may tighten the published floors, "
+                    "never loosen them")
 
 
 class LiveMinter:
@@ -395,13 +427,16 @@ class LiveMinter:
                 < self.policy.min_confirmations \
                 or tracker.policy.confirm_within_seconds \
                 > self.policy.max_funding_window_seconds:
+            # The floors are named, the tracker's own numbers are not:
+            # they are caller integers with no bound, and formatting a
+            # 200,000-digit window into the refusal is the hostile
+            # cost, or past the digit limit a different exception.
             raise MintRefused(
                 f"tracker policy is weaker than the mint floor "
-                f"({tracker.policy.required_confirmations} confirmations, "
-                f"{tracker.policy.confirm_within_seconds}-second window, "
-                f"against {self.policy.min_confirmations} and "
-                f"{self.policy.max_funding_window_seconds}); a caller "
-                "who builds the gate does not get to lower it")
+                f"({self.policy.min_confirmations} confirmations, "
+                f"{self.policy.max_funding_window_seconds}-second "
+                "window); a caller who builds the gate does not get "
+                "to lower it")
 
     def _fresh_tip_time(self, chain, observed_at):
         # From the tip header the tracker just verified (linkage,
