@@ -6,6 +6,42 @@ contract exists, and no real funds have ever been involved. Dates
 are commit dates; details live in the linked documents and in git
 history.
 
+## 2026-12-18 — Whole grid or no birth, agreement socket driver, bounded refusal ledger
+
+- **Grid completeness for the presigned set** (gaps 2/7, partial):
+  record v6, v5 refused by name -- the presigned set is the guarded
+  vault's whole 603-outcome grid (tail-low, 301 core, 300 upper,
+  tail-high; constants parsed from the Rust sources in the tests),
+  indices 0..602 exact, every transaction re-derived byte for byte,
+  loader and theft registration demanding the same grid. Entry
+  price bounded, zero-output CET refused, authorized-txid ceiling
+  603. No adaptor signature, outcome selection not wired, continuous
+  settlement unchanged until the quantisation decision is taken
+  whole or not at all; rolls/refunds outside, no dust rule, the
+  368-satoshi floor discontinuity pinned. Integration pass: a
+  5,000-digit vout crashed past the refusal handlers; outpoints
+  are now bounded to what the chain decoder accepts, with
+  regression. Merged-tree verification: guard 90/90, bridge
+  grid+presigned 7/7, frost socket 5/5; full bridge/frost suites
+  not rerun whole under CPU contention, claimed as nothing more.
+- **Window-agreement socket driver and scheduled slot** (gap 3,
+  partial): pinned configured channels only, deadlines end the
+  slot, one durable result per slot never overwritten,
+  `ScheduledNode` running the agreement before its job, per-protocol
+  frame cap in the framing. Loopback emulation; the 60-second
+  deployment budget still unproven (no fetch, wide area, Round 0, or
+  uncontended hardware with a real BIP 340 library in the number).
+- **Bounded guard refusal ledger, compaction, manifest pins**
+  (gap 5, partial): 8 verbatim per bucket, 256 keys plus overflow,
+  exact counts and digest chains, crash-safe audit-first
+  `compact()`, v3 manifest counts and act-chain head. Same-count
+  rollback between audits and whole-store rollback remain named
+  limits; a store made unopenable for good by two vaults claiming
+  one bundle in one act, found and fixed.
+- Code-only queue items 1-8: 0 of 8 closed without qualification,
+  8 partial; limits 9-11 unchanged. Nothing deployed, no real
+  funds, no mainnet.
+
 ## 2026-12-18 — Unbuffered refused, four crash months, roster rotation, funding builder in regtest
 
 - **Oracle stamp and redeem fee fixed first**: candle closes stamped

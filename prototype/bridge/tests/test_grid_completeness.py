@@ -251,5 +251,23 @@ class GridBirthTests(unittest.TestCase):
         w.system._check_bond_certificates()   # the whole grid resumes
 
 
+class HostileOutpoint(unittest.TestCase):
+    def test_giant_or_unlandable_vout_is_refused_by_name(self):
+        # Integration adversarial pass, 2026-12-18: a 5,000-digit
+        # vout reached int() and crashed with a plain ValueError
+        # past every CetRefused handler; decode_tx also accepts no
+        # vout past 10,000 and no non-hex txid.
+        for bad in ("bb" * 32 + ":" + "9" * 5000,
+                    "bb" * 32 + ":10001",
+                    "zz" * 32 + ":0",
+                    "bb" * 32 + ":\u0661"):
+            with self.assertRaises(cet_terms.CetRefused):
+                cet_terms.presigned_grid_txs(
+                    VAULT, MINT, PRICE, TOTAL, bad)
+        whole = cet_terms.presigned_grid_txs(
+            VAULT, MINT, PRICE, TOTAL, LOCK)
+        self.assertEqual(len(whole), 603)
+
+
 if __name__ == "__main__":
     unittest.main()

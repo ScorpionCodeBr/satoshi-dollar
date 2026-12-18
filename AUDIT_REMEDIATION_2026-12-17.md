@@ -1458,6 +1458,118 @@ rollup/L2 and wrapped-BTC direction, and who decides a roster
 successor plus any recovery rule below five signing keys. Nothing
 deployed, no real funds, no mainnet.
 
+**Update 2026-12-18 (twentieth parallel round).** Grid
+completeness, the agreement socket driver and a bounded guard
+refusal ledger; no queue item closes here, items 2, 3, 5 and 7 keep
+smaller named remainders. (1) The presigned set is the whole grid,
+or no birth (`prototype/bridge/GRID_COMPLETENESS_DECISION.md`):
+measured before, a birth carrying one true CET at the entry price,
+signed by every shard judge, was accepted whole, 602 outcomes with
+no presigned settlement and an unbooked legitimate exit at any of
+them indistinguishable from a theft. Record version 6 (version 5
+refused by name) demands the guarded vault's own 603 outcomes --
+tail-low, 301 core steps 0.5x-2.0x, 300 upper steps to 8.0x,
+tail-high, the Rust constants parsed from the sources in the tests
+so a drift in either copy fails a test instead of becoming two
+grids -- indices 0..602 exact and in order, each transaction
+re-derived from the record's terms and matched byte for byte, the
+judge-signed set exactly the distinct txids. The loader re-derives
+the grid from stored terms (the store carries no presigned prices
+or transactions to trust) and post-hoc theft registration demands
+the same grid, so a store born on bare txids or edited down to one
+true CET does not resume. Defects fixed on the way: the entry price
+itself was unbounded (a 200,000-digit integer reached the terms
+hash), a terms set whose 8.0x holder share is zero satoshis would
+have presigned a zero-output CET, and the authorized-txid ceiling
+tightens from the 10,000 emulation placeholder to the grid's 603.
+Measured on the front, shared CPU: the whole honest 603-outcome
+verification 0.049 s in isolation; 100,000 entries, a
+200,000-digit outcome and a 100 KB transaction each refused under
+0.0001 s, the worst honest-shaped cost 0.058 s, declared (bridge
+179 by loader, after the integration
+regression below). Qualifications exact: no adaptor signature and no
+script enforcing who may spend, the guarded vault's selection rule
+(`outcome_for_price_v2`) not wired into this module, rolls and
+refunds outside the set, no dust rule or fee bumping, the
+368-satoshi floor discontinuity pinned by test, and the continuous
+settlement path unchanged -- restricting exits to the presigned
+grid is the quantisation decision, a pending technical decision
+taken whole or not at all, not taken this round; until it is, the
+grid narrows the theft ambiguity by exactly the 603 outcomes, not
+to zero. (2) The window agreement has its socket driver and its
+scheduled slot (`prototype/frost/window_agreement_socket.py`,
+`WINDOW_AGREEMENT.md`): listen, dial configured higher peers,
+accept configured pinned peers only over the existing authenticated
+channels, push the verified store on connect and on change, decide
+when every observation is in hand and quiet or at the observation
+deadline -- never earlier on a merely sufficient set -- deadlines,
+not peers, end the slot, one durable JSON result per slot that a
+rerun never overwrites, `ScheduledNode(agreement=...)` running it
+before the job build with a refusal as the slot's silence, never
+the solo window, and a one-slot CLI. A real defect found: the
+socket framing buffered its roughly 1 MiB wire maximum for
+protocols whose frames are kilobytes; framing now takes the
+protocol's own cap, refused from the length prefix (frost 615 by
+loader). Measured on the front, loopback, shared contended CPU,
+pure-Python BIP 340: per-node driver CPU 5.5-6.8 s in a five-node
+ring; the 86.6 s wall is five nodes' crypto serialised by one
+interpreter and must not be quoted as a slot time, and seven nodes
+at roughly 8-10 s a node is a labelled extrapolation, not a
+measurement. The 60-second deployment budget stays unproven,
+exactly: venue fetch, wide-area rounds and independent machines,
+Round 0 after the agreement, and uncontended hardware with a real
+BIP 340 library are in no number here. Loopback is labelled
+emulation: no NAT, DNS, independent operators. (3) Bounded guard
+refusal ledger, compaction and manifest pins
+(`prototype/guard/SPEED.md`): refusals were one segment file per
+refusing act with no ceiling; a refusal is audit, not security
+state, so it gets declared ceilings -- 8 verbatim per (act, reason)
+bucket, 256 keys then one overflow bucket, exact counts, first and
+last time and a digest chain over every refusal -- and a flood of
+one reason evicts no other reason's evidence and no decision or
+claim. `compact()` absorbs legacy segments crash-safely, audit
+first, never rewriting decisions, vaults or markers; the v3
+manifest pins file counts and the act-chain head, `snapshot()`
+carrying head and refusal summary for an operator to pin elsewhere.
+Partial rollback is named at audit; a same-count rollback of one
+file between audits and manifest-plus-store rollback stay named
+limits (per-file pins, and the external monotonic witness,
+respectively), no backup tool, no time-based rate limit by recorded
+decision. A real defect fell out: two vaults changed in one act
+claiming one bundle passed the disk check, reached the journal and
+refused in apply -- a store unopenable for good, reproduced before
+the fix; claims are now judged against each other before the
+journal (guard 90 by loader, the whole guard suite green on the
+front). Measured: 300 same-reason refusals, +102,215 bytes and +300
+files before, +571 bytes and +0 files after, the ledger then
+stable; a refusing act pays the small ledger, signing never does.
+Next named residues: one transaction format across bridge, funding,
+regtest vault and FROST with a spendable adaptor signature, the
+quantisation decision and the outcome-selection wiring, the
+deployment budget's missing halves, per-file guard pins and a
+backup tool. Integration verification on the merged tree (2026-12-18, shared
+contended CPU): guard whole suite 90/90; bridge grid completeness
+5/5 and presigned set 2/2; frost agreement socket 5/5 (five-node
+loopback ring per-node CPU 5.4-6.4 s this run, GIL-serialised wall
+115.2 s, not a slot time; hostile prefix caps under 1 ms). The full
+bridge suite (179 by loader) and full frost suite (615 by loader)
+were NOT rerun whole on the merged tree: the bridge run was stopped
+at 9 passing tests in about six minutes under contention and is
+claimed as nothing more. One defect found and fixed in the
+integration adversarial pass, with regression: a 5,000-digit vout
+in a record outpoint reached int() and crashed with a plain
+ValueError past every CetRefused handler; the outpoint is now
+bounded to what the chain decoder accepts (lowercase hex txid,
+vout at most 10,000) before any conversion. Denominator unchanged: **0 of
+8 closed without qualification**, 8 partial with smaller named
+remainders; items 9-11 honest external limits, never a denominator.
+No new percentage is claimed, and "100%" remains only the declared
+v1.0 scope (design plus prototypes), never a deployable stablecoin.
+The author's open decisions are unchanged: rollup/L2 and
+wrapped-BTC direction, and who decides a roster successor plus any
+recovery rule below five signing keys. Nothing deployed, no real
+funds, no mainnet.
+
 1. **Stability buffer and HP-leg escrow: transaction half built and
    regtest-proved (2026-12-17); wiring remains.** Rust
    `satd-vault/src/buffered.rs`: 2C + buffer in one joint UTXO, five

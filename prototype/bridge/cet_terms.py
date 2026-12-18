@@ -190,7 +190,15 @@ def cet_tx(vault_id, mint_cents, p0_cents, total_sats, p1_cents,
 
 def _tx_from_split(vault_id, mint_cents, split, outpoint):
     txid, sep, vout = str(outpoint).rpartition(":")
-    if not sep or len(txid) != 64 or not vout.isdigit():
+    # Bounded before int(): a 5,000-digit vout crashed with a plain
+    # ValueError past every CetRefused handler (integration pass,
+    # 2026-12-18), and decode_tx accepts no vout past 10,000 and no
+    # non-hex txid, so a CET built past either could never land.
+    if (not sep or len(txid) != 64
+            or any(c not in "0123456789abcdef" for c in txid)
+            or not 1 <= len(vout) <= 5
+            or any(c not in "0123456789" for c in vout)
+            or int(vout) > 10_000):
         raise CetRefused("outpoint must be txid:vout")
     return encode_tx("escrow", [(txid, int(vout))],
                      cet_outputs(vault_id, mint_cents, split))
