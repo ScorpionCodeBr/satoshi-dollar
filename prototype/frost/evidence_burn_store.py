@@ -38,6 +38,19 @@ restoring a whole machine image, still un-burns: only an external
 monotonic witness (HSM counter, transparency log, on-chain anchor)
 closes that, and none is implemented or claimed here.
 
+The same file also carries the Round 0 oracle's committed session
+state (``round0_sessions``, format version 2; a version 1 store
+opens and gains the namespace on its next write), because the burn
+and the state it justifies must not be separable by restoring one
+file without the other.  Saves are merges checked under the lock
+against what is already stored -- epochs only rise, signed records
+never change, a minted participant is never un-minted -- so two live
+copies of one oracle cannot diverge silently either.  The checksum
+is unkeyed, so this store never claims the state is true: the oracle
+re-verifies every signed record against the pinned keys on restore
+(``round0_transport.py``).  No secret is ever stored here, least of
+all a FROST nonce.
+
 Signet/test design only: no mainnet, no real funds, no token.
 """
 
@@ -52,7 +65,14 @@ from pathlib import Path
 __all__ = ["BurnStoreError", "BurnRefusal", "EvidenceBurnStore"]
 
 _FORMAT = "satd-evidence-burn-store"
-_NAMESPACES = ("acceptances", "nonce_commitments", "outcomes")
+_NAMESPACES = ("acceptances", "nonce_commitments", "outcomes",
+               "round0_sessions")
+_V1_NAMESPACES = _NAMESPACES[:3]
+#: Round 0 fields that, once stored, may only be repeated identically.
+_ROUND0_IMMUTABLE = ("proposal", "judged_proposals", "acceptance",
+                     "unsigned")
+_ROUND0_FIELDS = frozenset(_ROUND0_IMMUTABLE) | {
+    "epoch", "selected", "participant_minted"}
 
 
 class BurnStoreError(ValueError):
@@ -124,7 +144,7 @@ class EvidenceBurnStore:
         return _Lock()
 
     def _write(self, generation, payload):
-        body = {"format": _FORMAT, "version": 1,
+        body = {"format": _FORMAT, "version": 2,
                 "signer_id": self._signer_id, "generation": generation,
                 "payload": payload}
         digest = hashlib.sha256(_canonical(body)).hexdigest()
@@ -146,9 +166,12 @@ class EvidenceBurnStore:
         if not isinstance(record, dict) or set(record) != {
                 "format", "version", "signer_id", "generation",
                 "payload", "sha256"} \
-                or record["format"] != _FORMAT or record["version"] != 1 \
+                or record["format"] != _FORMAT \
+                or record["version"] not in (1, 2) \
                 or record["signer_id"] != self._signer_id \
-                or set(record["payload"]) != set(_NAMESPACES) \
+                or set(record["payload"]) != set(
+                    _V1_NAMESPACES if record["version"] == 1
+                    else _NAMESPACES) \
                 or not all(isinstance(v, dict)
                            for v in record["payload"].values()):
             raise BurnStoreError("malformed burn store envelope")
@@ -168,7 +191,10 @@ class EvidenceBurnStore:
                 raise BurnStoreError(
                     "burn store is behind or forked from its anchor "
                     "(rollback); refusing to sign from it")
-        return record["generation"], record["payload"]
+        payload = record["payload"]
+        for name in _NAMESPACES:       # version 1 gains the namespace
+            payload.setdefault(name, {})
+        return record["generation"], payload
 
     def _burn(self, namespace, key, value):
         with self._locked():
@@ -210,6 +236,65 @@ class EvidenceBurnStore:
         """One released outcome per vault/tier across every subset grid."""
         return self._burn("outcomes", f"{vault_id}:{tier}",
                           {"step": step, "evidence_root": evidence_root})
+
+    # -- committed Round 0 session state ----------------------------------
+    def round0_session(self, session_id):
+        """The stored committed state for one session, or ``None``."""
+        with self._locked():
+            _, payload = self._load()
+        state = payload["round0_sessions"].get(session_id)
+        return None if state is None else json.loads(_canonical(state))
+
+    def save_round0_session(self, session_id, fields):
+        """Merge committed fields, refusing any regression.
+
+        Checked under the lock against the stored state, not the
+        caller's memory: a second live copy of the oracle, or a
+        restarted one that somehow derived different records, is
+        refused here instead of overwriting what was already
+        released to a coordinator.
+        """
+        if not isinstance(fields, dict) or not fields \
+                or not set(fields) <= _ROUND0_FIELDS \
+                or any(value is None for value in fields.values()):
+            raise BurnStoreError(
+                f"round0 session fields must be a non-empty subset of "
+                f"{sorted(_ROUND0_FIELDS)} with no None values")
+        with self._locked():
+            generation, payload = self._load()
+            state = payload["round0_sessions"].setdefault(session_id, {})
+            if not isinstance(state, dict):
+                raise BurnStoreError("stored round0 session is not a dict")
+            epoch = fields.get("epoch")
+            if epoch is not None and (not isinstance(epoch, int)
+                                      or isinstance(epoch, bool)
+                                      or epoch < state.get("epoch", 0)):
+                raise BurnRefusal(
+                    f"epoch {epoch!r} regresses the stored epoch "
+                    f"{state.get('epoch')!r}; epochs are monotonic "
+                    "across restarts too")
+            for name in _ROUND0_IMMUTABLE:
+                if name in fields and name in state \
+                        and fields[name] != state[name]:
+                    raise BurnRefusal(
+                        f"round0 {name} is already committed "
+                        "differently; released records do not change")
+            if state.get("participant_minted"):
+                if "selected" in fields \
+                        and fields["selected"] != state.get("selected"):
+                    raise BurnRefusal(
+                        "the signer set froze when the FROST "
+                        "participant was minted; a restart does not "
+                        "unfreeze it")
+                if fields.get("participant_minted") is False:
+                    raise BurnRefusal("a minted participant is not "
+                                      "un-minted")
+            merged = {**state, **fields}
+            if merged == state:
+                return False
+            payload["round0_sessions"][session_id] = merged
+            self._write(generation + 1, payload)
+            return True
 
     def snapshot(self):
         with self._locked():

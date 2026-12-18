@@ -143,14 +143,44 @@ which epoch, and that every oracle pins the same succession order
 (the roster digest binds the keys, not their order), is deployment
 configuration this module cannot check; disagreeing orders cost
 liveness, not safety.  No gossip protocol is built: oracles still
-speak only to the current coordinator.  The epoch, the signed
-proposal and the FROST participant are in memory: an oracle process
-that restarts mid-session is not resumed here, and only the durable
-burn store still refuses it a second root (a pre-existing restart
-limit replacement does not widen or close).  The 10 bps coherence band
+speak only to the current coordinator.  An oracle process that
+restarts mid-session is resumed from the burn store's committed
+state (below), with one deliberate exception: a FROST participant
+minted before the crash is never re-minted, because nonce secrets
+are never persisted -- that window may die, it does not sign twice.
+The 10 bps coherence band
 remains policy, not measured venue behaviour; nothing here measures
 a venue.
 Pure-Python crypto, not constant-time, not audited.
+
+Durable restart (2026-12-18).  Every committed step is persisted in
+the mandatory burn store *before* the bytes it justifies are
+released: the epoch before the hello, the signed proposal before
+its frame, the judged set and burned acceptance before the
+acceptance frame, the verified unsigned fields and signer set
+before the offer is answered, and the participant-minted mark --
+with the nonce commitment durably burned, which this path never
+did before -- before the participant is handed out.  A fresh
+``Round0Oracle`` over the same store therefore resumes instead of
+starting over: it cannot equivocate against itself with a revised
+candle, cannot speak to a replaced coordinator again, cannot move
+a signer set frozen by a minted participant, and two live copies
+cannot diverge, because the store checks each save against what is
+already committed.  Restore trusts nothing from disk: the checksum
+is unkeyed, so the proposal and acceptance are re-verified against
+the pinned keys, consensus is recomputed from the judged set, and
+the acceptance must match the durable burn.  The unsigned fields
+are restored only as a commitment to compare against -- signing
+still needs a fresh offer verified in this process, so freshness
+and the quorum certificate are re-checked after every restart.
+Crash windows, honestly: a crash between the acceptance burn and
+the state save leaves the burn standing, and re-judging the same
+set re-derives the identical acceptance while a different root is
+refused by the burn; a crash after the minted mark but before the
+partial was delivered loses that window (no acknowledgement wire
+exists to learn otherwise), and the next window is the retry.
+Rolling the store and its anchor back together still un-commits,
+exactly as it un-burns; no external witness is claimed.
 
 Signet/test design only: no mainnet, no real funds, no token.
 """
@@ -692,11 +722,15 @@ class Round0Oracle(auth._EndpointClaimedAdapter):
                  endpoint=None, succession=None):
         if identity.participant_id not in _ORACLE_IDS:
             raise Round0TransportError("oracle identity must be 1..7")
-        if burn_store is None or not callable(
-                getattr(burn_store, "burn_acceptance", None)):
+        if burn_store is None or not all(callable(
+                getattr(burn_store, name, None)) for name in (
+                    "burn_acceptance", "burn_nonce_commitment",
+                    "round0_session", "save_round0_session", "snapshot")):
             raise Round0TransportError(
-                "a durable burn store is required; an oracle that can "
-                "forget an acceptance can accept two roots")
+                "a durable burn store with committed Round 0 state is "
+                "required; an oracle that can forget an acceptance "
+                "can accept two roots, and one that forgets its "
+                "proposal can equivocate against itself")
         self._succession = _succession(succession)
         _check_roster(session, roster, self._succession)
         if identity.pubkey != session.identity_pubkeys[identity.participant_id]:
@@ -714,8 +748,100 @@ class Round0Oracle(auth._EndpointClaimedAdapter):
         self._consensus = None
         self._acceptance = None
         self._unsigned = None
+        self._committed_unsigned = None
         self._selected = None
         self._participant = None
+        self._minted = False
+        self._restore()
+
+    def _persist(self, **fields):
+        self._burn_store.save_round0_session(
+            self._session.session_id, fields)
+
+    def _restore(self):
+        """Resume committed state, re-verifying everything signed.
+
+        The store checksum is unkeyed, so disk is a claim, not a
+        fact: signatures against the pinned keys, consensus
+        recomputed, the acceptance matched against the durable
+        burn.  Anything inconsistent refuses construction -- an
+        oracle that cannot prove what it already released must not
+        release anything else in this session.
+        """
+        state = self._burn_store.round0_session(self._session.session_id)
+        if not state:
+            return
+        bad = Round0TransportError(
+            "stored Round 0 state does not re-verify; refusing to "
+            "resume a session whose released records cannot be proved")
+        if not isinstance(state, dict) or not set(state) <= {
+                "epoch", "proposal", "judged_proposals", "acceptance",
+                "unsigned", "selected", "participant_minted"}:
+            raise bad
+        if "epoch" in state:
+            self._succession.id_at(state["epoch"])   # in the order, or raise
+            self._epoch = state["epoch"]
+        if "proposal" in state:
+            proposal = state["proposal"]
+            if not isinstance(proposal, dict) \
+                    or proposal.get("oracle_id") != self.oracle_id \
+                    or not pc.verify_proposal(
+                        proposal, session_id=self._session.session_id,
+                        twap_start=self._session.twap_start,
+                        twap_end=self._session.twap_end,
+                        identity_pubkeys=self._session.identity_pubkeys):
+                raise bad
+            self._proposal = proposal
+        if ("judged_proposals" in state) != ("acceptance" in state):
+            raise bad
+        if "acceptance" in state:
+            judged, acceptance = (state["judged_proposals"],
+                                  state["acceptance"])
+            if self._proposal is None or not isinstance(judged, list) \
+                    or len(judged) > len(_ORACLE_IDS) \
+                    * _MAX_RECORDS_PER_ORACLE \
+                    or self._proposal not in judged:
+                raise bad
+            try:
+                consensus = self._session.consensus_from(judged)
+            except Exception as exc:
+                raise bad from exc
+            burned = self._burn_store.snapshot()["payload"][
+                "acceptances"].get(self._session.session_id)
+            if not pc.verify_acceptance(
+                    acceptance, session_id=self._session.session_id,
+                    identity_pubkeys=self._session.identity_pubkeys) \
+                    or acceptance["oracle_id"] != self.oracle_id \
+                    or (acceptance["evidence_root"],
+                        acceptance["price_usd_cents"]) != (
+                            consensus.evidence_root,
+                            consensus.price_usd_cents) \
+                    or burned != {"evidence_root": consensus.evidence_root,
+                                  "price_usd_cents":
+                                      consensus.price_usd_cents}:
+                raise bad
+            self._consensus, self._acceptance = consensus, acceptance
+        if "unsigned" in state or "selected" in state:
+            unsigned, selected = state.get("unsigned"), state.get("selected")
+            if self._consensus is None or not isinstance(unsigned, dict) \
+                    or not isinstance(selected, list) \
+                    or selected != sorted(set(selected)) \
+                    or not self._session.threshold <= len(selected) \
+                    <= len(_ORACLE_IDS) \
+                    or not all(_is_int(i) and i in _ORACLE_IDS
+                               for i in selected):
+                raise bad
+            # A commitment to compare a fresh offer against, never
+            # signable by itself: _unsigned stays None until an offer
+            # is verified in this process.
+            self._committed_unsigned = unsigned
+            self._selected = tuple(selected)
+        if "participant_minted" in state:
+            if state["participant_minted"] is not True \
+                    or self._selected is None \
+                    or self.oracle_id not in self._selected:
+                raise bad
+            self._minted = True
 
     @property
     def oracle_id(self):
@@ -774,6 +900,11 @@ class Round0Oracle(auth._EndpointClaimedAdapter):
         self._pending = self._endpoint.initiate(
             coordinator_id, context_id=context_id,
             ephemeral_secret=ephemeral_secret)
+        try:
+            self._persist(epoch=epoch)   # before the hello is released
+        except Exception:
+            self._pending = None
+            raise
         self._epoch = epoch
         return self._pending.hello
 
@@ -822,12 +953,18 @@ class Round0Oracle(auth._EndpointClaimedAdapter):
             raise Round0TransportError(
                 "this oracle already proposed in this session; a second "
                 "different proposal is equivocation, not a retry")
-        self._proposal = pc.make_proposal(
+        proposal = pc.make_proposal(
             identity_secret=self._identity.secret,
             oracle_id=self.oracle_id, session_id=self._session.session_id,
             closes_cents=closes_cents, sources=sources,
             twap_start=self._session.twap_start,
             twap_end=self._session.twap_end)
+        # Durable before released: a crash after this frame must find
+        # the identical proposal waiting, not a blank oracle free to
+        # sign a revised candle and equivocate against itself.  A
+        # second live copy is refused by the store, unassigned here.
+        self._persist(proposal=proposal)
+        self._proposal = proposal
         return self.identical_proposal_frame()
 
     def identical_proposal_frame(self):
@@ -882,11 +1019,13 @@ class Round0Oracle(auth._EndpointClaimedAdapter):
             # proposals, so the price and sources are the burned
             # ones too); keep the original consensus object.
         else:
-            self._consensus = candidate
-            self._acceptance = pc.make_acceptance(
+            acceptance = pc.make_acceptance(
                 identity_secret=self._identity.secret,
-                oracle_id=self.oracle_id, result=self._consensus,
+                oracle_id=self.oracle_id, result=candidate,
                 burn_store=self._burn_store)
+            self._persist(judged_proposals=proposals,
+                          acceptance=acceptance)
+            self._consensus, self._acceptance = candidate, acceptance
         return self._require_channel().send(encode_round0_message(
             _envelope(self._session, "acceptance",
                       acceptance=self._acceptance)))
@@ -931,16 +1070,20 @@ class Round0Oracle(auth._EndpointClaimedAdapter):
                 "offered v3 fields are not the fields this oracle "
                 "derived from its own Round 0 consensus; one changed "
                 "cent, root, window or vault collects no partials")
-        if self._unsigned is not None and unsigned != self._unsigned:
+        if self._committed_unsigned is not None \
+                and unsigned != self._committed_unsigned:
             raise Round0TransportError(
-                "verified v3 fields do not change across epochs")
-        if self._participant is not None and selected != self._selected:
+                "verified v3 fields do not change across epochs "
+                "or restarts")
+        if self._minted and selected != self._selected:
             raise Round0TransportError(
                 f"a FROST participant already exists for signer set "
                 f"{list(self._selected)}; a replacement offering "
                 f"{list(selected)} is asking for a second signing "
                 "session under one nonce pair, and is refused")
-        self._unsigned, self._selected = unsigned, selected
+        self._persist(unsigned=unsigned, selected=list(selected))
+        self._unsigned = self._committed_unsigned = unsigned
+        self._selected = selected
         return unsigned, selected
 
     def signing_participant(self, public, signer):
@@ -965,11 +1108,29 @@ class Round0Oracle(auth._EndpointClaimedAdapter):
             raise Round0TransportError(
                 "group public parameters are not the pinned tier key")
         if self._participant is None:
-            self._participant = signing.SigningParticipant(
+            if self._minted:
+                raise Round0TransportError(
+                    "a FROST participant was already minted for this "
+                    "session before a restart; nonce secrets are never "
+                    "persisted, so it is not re-minted under a fresh "
+                    "or an identical pair -- this window may die, it "
+                    "does not sign twice")
+            participant = signing.SigningParticipant(
                 self._session.tier, public,
                 bytes.fromhex(self._session.session_id),
                 attestation_v3.message_hash_v3(self._unsigned),
                 self._selected, signer)
+            # The raw commitment points, not the session-bound wire:
+            # the identical caller-injected pair in another session
+            # must burn to the identical refusal.  Burned and marked
+            # before the participant is handed out.
+            commitment = signer.commitment()
+            self._burn_store.burn_nonce_commitment(
+                bytes([commitment.signer_id]) + commitment.hiding
+                + commitment.binding)
+            self._persist(participant_minted=True)
+            self._minted = True
+            self._participant = participant
         return self._participant
 
     def receive_attestation_result_frame(self, frame, *,

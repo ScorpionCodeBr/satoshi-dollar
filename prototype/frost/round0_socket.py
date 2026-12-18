@@ -83,7 +83,11 @@ pins the same order are deployment questions nothing here answers.
 A coordinator that splits the views before dying can still poison
 the window (no certificate, next window), and a session whose
 signer set froze around a signer who then vanishes is not patched
-mid-flight.  Each phase group (Round 0, FROST signing) still runs
+mid-flight.  An oracle that restarts resumes at its durably
+restored epoch (``round0_transport.py``) and never replays a
+replaced coordinator, but a participant minted before the crash is
+not re-minted, and no process supervisor, discovery or address
+configuration is built here.  Each phase group (Round 0, FROST signing) still runs
 on its own connections under the same pinned identities, as in
 ``round0_transport``.  Exact-frame retry is still one-directional
 inside an epoch: a tampered coordinator-to-oracle frame is refused
@@ -648,6 +652,7 @@ class ReplacingRound0Oracle:
         self._roster = roster
         self._policy = policy
         self.failures = ()      # ((epoch, reason), ...), in order
+        self._ran = False
 
     def run(self, epochs, *, closes_cents, sources, breaker_active,
             now, public=None, signer=None, policies=None):
@@ -668,11 +673,24 @@ class ReplacingRound0Oracle:
             raise Round0SocketError(
                 "epochs must be EpochAddresses for epoch 0 up to at "
                 "most the pinned succession")
-        if self.oracle.epoch is not None:
+        if self._ran:
             raise Round0SocketError(
-                "this oracle already attempted an epoch; one run "
-                "owns the whole succession, so epochs cannot be "
-                "replayed by calling run again")
+                "this driver already ran; one run owns the whole "
+                "succession, so epochs cannot be replayed by calling "
+                "run again")
+        self._ran = True
+        # A restarted oracle resumes at its durably restored epoch --
+        # retrying that epoch first, because the crash may have been
+        # the oracle's and the coordinator may be alive -- and never
+        # replays an earlier, replaced one.  A participant minted
+        # before the crash still ends the signing step fail-closed
+        # in round0_transport.py; no driver can sign twice for it.
+        start = self.oracle.epoch or 0
+        if start >= len(epochs):
+            raise Round0SocketError(
+                f"this oracle already reached epoch {start}, but no "
+                "address for that epoch was supplied; a replaced "
+                "coordinator is not retried for want of an address")
         policies = (self._policy,) * len(epochs) \
             if policies is None else tuple(policies)
         if len(policies) != len(epochs):
@@ -680,6 +698,8 @@ class ReplacingRound0Oracle:
         failures = []
         for epoch, (addresses, policy) in enumerate(
                 zip(epochs, policies)):
+            if epoch < start:
+                continue
             try:
                 attestation = self._attempt(
                     epoch, addresses, policy,
