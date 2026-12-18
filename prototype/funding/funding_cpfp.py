@@ -252,9 +252,19 @@ def verify_anchor_cpfp(plan, raw, bumper_inputs, change_script,
         return out
 
     def varint():
+        # TX_FORMAT.md D2: canonical or refused.  The loose reader
+        # plus field comparison verified bent bytes as the one
+        # honest child, under a txid no node would relay them with.
         first = take(1)[0]
-        return first if first < 0xFD else int.from_bytes(
-            take({0xFD: 2, 0xFE: 4, 0xFF: 8}[first]), "little")
+        if first < 0xFD:
+            return first
+        size = {0xFD: 2, 0xFE: 4, 0xFF: 8}[first]
+        value = int.from_bytes(take(size), "little")
+        if value < {2: 0xFD, 4: 0x1_0000, 8: 0x1_0000_0000}[size]:
+            raise fv.FundingError(
+                f"non-canonical varint in child bytes: {value} in "
+                f"{size}-byte form; no node relays that serialization")
+        return value
 
     version = int.from_bytes(take(4), "little")
     if version != 2:

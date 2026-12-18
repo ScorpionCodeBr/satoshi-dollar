@@ -1373,7 +1373,7 @@ _MAX_RAW_TX_BYTES = 100_000
 _MAX_MONEY_SATS = 21_000_000 * 100_000_000
 
 
-def _raw_tx_txid(raw_hex):
+def _raw_tx_txid(raw_hex, anchor_input=None):
     """The txid of a signed raw transaction, or a clean refusal.
 
     Premise check 2026-12-14: WP5's broadcast step had no tool --
@@ -1517,19 +1517,41 @@ def _raw_tx_txid(raw_hex):
             "every witness empty (superfluous witness record, "
             "BIP 144); no node relays it -- re-serialize it "
             "in legacy form")
+    # TX_FORMAT.md D4, by layering: a P2A anchor input is empty by
+    # design and the bytes do not show the previous output, so
+    # signature material is caller policy for exactly one declared
+    # input.  The declaration is not proof the coin is an anchor --
+    # the node judges that, and a misdeclared draft is refused
+    # there -- but it covers one input only, that input must be
+    # exactly empty (an anchor spend with material is not one), and
+    # --expect-txid still binds the hex to the verified txid.
+    if anchor_input is not None and (
+            type(anchor_input) is not int
+            or not 0 <= anchor_input < n_in):
+        raise LedgerError(
+            f"anchor input {anchor_input!r} is not an input index "
+            f"of this {n_in}-input transaction")
     for i in range(n_in):
+        if i == anchor_input:
+            if script_sigs[i] or witnesses[i]:
+                raise LedgerError(
+                    f"raw transaction input {i} is declared the "
+                    f"P2A anchor but carries scriptSig or witness "
+                    f"material; an anchor spend is exactly empty")
+            continue
         if not script_sigs[i] and not any(witnesses[i]):
             raise LedgerError(
                 f"raw transaction input {i} carries no "
                 f"signature material; refusing to broadcast an "
-                f"unsigned draft")
+                f"unsigned draft (declare a P2A anchor input "
+                f"with --anchor-input if that is what it is)")
     stripped = version + raw[body_start:body_end] + locktime
     digest = hashlib.sha256(
         hashlib.sha256(stripped).digest()).digest()
     return digest[::-1].hex()
 
 
-def _broadcast(raw_hex, expect_txid, source="node"):
+def _broadcast(raw_hex, expect_txid, source="node", anchor_input=None):
     """Broadcast one signed raw Signet tx, gated, or refuse.
 
     The computed txid must equal --expect-txid before anything
@@ -1540,7 +1562,7 @@ def _broadcast(raw_hex, expect_txid, source="node"):
     answer after submission is reported as an uncertain outcome
     to check by txid, never as a clean failure to retry."""
     _require_txid(expect_txid)
-    txid = _raw_tx_txid(raw_hex)
+    txid = _raw_tx_txid(raw_hex, anchor_input=anchor_input)
     if txid != expect_txid:
         raise LedgerError(
             f"raw transaction computes txid {txid}, not the "
@@ -2108,6 +2130,12 @@ def main(argv=None):
                    help="the txid the Rust gates verified for "
                         "this hex; broadcast refuses unless the "
                         "hex computes exactly this txid")
+    p.add_argument("--anchor-input", type=_canonical_int,
+                   help="index of the one P2A anchor input, empty "
+                        "by design (the CPFP child); every other "
+                        "input still needs signature material, "
+                        "and the node still judges whether the "
+                        "coin really is an anchor")
 
     p = sub.add_parser("signet-balance")
     p.add_argument("addresses", nargs="+",
@@ -2152,7 +2180,8 @@ def main(argv=None):
             # must neither block it nor be mutated by it. Booking
             # still happens only via fund/settle read-back.
             _print(_broadcast(args.raw_hex, args.expect_txid,
-                              args.signet_source))
+                              args.signet_source,
+                              anchor_input=args.anchor_input))
             return 0
         if args.cmd == "signet-tip":
             # No ledger either: a chain-clock read. Public API

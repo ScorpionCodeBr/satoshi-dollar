@@ -168,6 +168,32 @@ class Refusals(unittest.TestCase):
         with self.assertRaises(fv.FundingError):   # fee above the coins
             fc.build_anchor_cpfp(self.plan, (COIN,), P2WPKH("back"), 200_241)
 
+    def test_noncanonical_child_refused_end_to_end(self):
+        # TX_FORMAT.md D2: the inline reader accepted long-form
+        # varints and the verifier compared fields, not bytes, so
+        # bent bytes verified as the one honest child under a txid
+        # no node would relay them with.  Every varint position.
+        child = fc.build_anchor_cpfp(self.plan, (COIN,), P2WPKH("back"), 50_000)
+        raw = child.raw
+        n_out = 4 + 1 + 2 * 41            # two empty-scriptSig inputs
+        bent = (
+            raw[:4] + b"\xfd\x02\x00" + raw[5:],              # input count
+            raw[:4] + b"\xff" + (2).to_bytes(8, "little") + raw[5:],
+            raw[:41] + b"\xfd\x00\x00" + raw[42:],            # scriptSig length
+            raw[:n_out] + b"\xfd" + raw[n_out:n_out + 1] + b"\x00"
+            + raw[n_out + 1:],                                # output count
+            raw[:n_out + 9] + b"\xfd" + raw[n_out + 9:n_out + 10] + b"\x00"
+            + raw[n_out + 10:],                               # script length
+        )
+        for bad in bent:
+            with self.assertRaisesRegex(fv.FundingError, "non-canonical"):
+                fc.verify_anchor_cpfp(self.plan, bad, (COIN,),
+                                      P2WPKH("back"), 50_000)
+        # The honest bytes still verify, under their own txid.
+        s = fc.verify_anchor_cpfp(self.plan, raw, (COIN,),
+                                  P2WPKH("back"), 50_000)
+        self.assertEqual(s["child_txid_hex"], child.txid_hex)
+
     def test_zero_change_child_of_a_bumper_is_exact(self):
         child = fc.build_anchor_cpfp(self.plan, (COIN,), P2WPKH("back"), 200_240)
         s = fc.verify_anchor_cpfp(self.plan, child.raw, (COIN,),

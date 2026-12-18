@@ -68,12 +68,34 @@ def display(internal): return internal[::-1].hex()
 
 # ------------------------------------------------------------ parsing
 
+# TX_FORMAT.md D1/D3/D8, settled at this owner: canonical compact
+# sizes, segwit flag exactly 1, counts bounded by the bytes present
+# before any loop, and the consensus shape no block can violate
+# (non-empty lists, no duplicate outpoint, no superfluous witness,
+# values inside the money supply).  Hostile bytes are named
+# ValueErrors, never struct/overflow crashes a caller catching
+# ValueError would miss.  Coinbase shape and version stay caller
+# policy on purpose: the tribunal needs coinbases, and version is
+# relay policy (the CLI's gate), not chain evidence.  With canonicity
+# enforced, stripped_tx re-encoding is the identity on parsed bytes,
+# so the txid is the serialized transaction's, never a reassigned one.
+MAX_MONEY_SATS = 21_000_000 * 100_000_000
+
+def _need(data, off, n, what):
+    if n < 0 or off < 0 or off + n > len(data):
+        raise ValueError(f"transaction ends inside {what}")
+
 def _varint(data, off):
+    _need(data, off, 1, "a varint")
     n = data[off]
     if n < 0xfd: return n, off + 1
-    if n == 0xfd: return struct.unpack_from("<H", data, off + 1)[0], off + 3
-    if n == 0xfe: return struct.unpack_from("<I", data, off + 1)[0], off + 5
-    return struct.unpack_from("<Q", data, off + 1)[0], off + 9
+    size, floor = {0xfd: (2, 0xfd), 0xfe: (4, 0x1_0000),
+                   0xff: (8, 0x1_0000_0000)}[n]
+    _need(data, off + 1, size, "a varint")
+    value = int.from_bytes(data[off + 1:off + 1 + size], "little")
+    if value < floor:
+        raise ValueError(f"non-canonical varint: {value} in {size}-byte form")
+    return value, off + 1 + size
 
 def _put_varint(n):
     if n < 0xfd: return bytes([n])
@@ -81,38 +103,76 @@ def _put_varint(n):
     if n <= 0xffffffff: return b"\xfe" + struct.pack("<I", n)
     return b"\xff" + struct.pack("<Q", n)
 
+def _count(data, off, minimum, what):
+    """A count that cannot fit in the bytes present refuses before
+    any loop or allocation is sized by the claim."""
+    n, off = _varint(data, off)
+    if n > (len(data) - off) // minimum + 1:
+        raise ValueError(f"{what} count {n} is impossible for "
+                         f"{len(data) - off} remaining bytes")
+    return n, off
+
+def _bytes(data, off, what):
+    n, off = _varint(data, off)
+    _need(data, off, n, what)
+    return data[off:off + n], off + n
+
 def parse_tx_at(data, off=0):
     """Parse one transaction at `off`; return (tx dict, next offset).
 
     Txids inside inputs stay in internal order, as serialized."""
+    data = bytes(data)
     start = off
+    _need(data, off, 4, "the version")
     version = struct.unpack_from("<i", data, off)[0]; off += 4
-    segwit = data[off] == 0x00 and data[off + 1] != 0x00
-    if segwit: off += 2  # marker + flag
-    n_in, off = _varint(data, off)
-    inputs = []
+    _need(data, off, 1, "the input count")
+    segwit = data[off] == 0x00 and off + 1 < len(data) and data[off + 1] != 0x00
+    if segwit:
+        if data[off + 1] != 0x01:
+            raise ValueError(f"unknown segwit flag {data[off + 1]}; "
+                             "exactly 1 is the serialization Bitcoin relays")
+        off += 2  # marker + flag
+    n_in, off = _count(data, off, 41, "input")
+    if n_in == 0: raise ValueError("transaction with no inputs")
+    inputs, seen = [], set()
     for _ in range(n_in):
+        _need(data, off, 36, "an input outpoint")
         prev, vout = data[off:off + 32], struct.unpack_from("<I", data, off + 32)[0]
         off += 36
-        n, off = _varint(data, off)
-        script = data[off:off + n]; off += n
+        if (prev, vout) in seen:
+            raise ValueError("duplicate input outpoint; the same coin "
+                             "cannot be spent twice in one transaction")
+        seen.add((prev, vout))
+        script, off = _bytes(data, off, "a scriptSig")
+        _need(data, off, 4, "an input sequence")
         seq = struct.unpack_from("<I", data, off)[0]; off += 4
         inputs.append({"prev_txid_internal": prev, "vout": vout,
                        "script_sig": script, "sequence": seq})
-    n_out, off = _varint(data, off)
-    outputs = []
+    n_out, off = _count(data, off, 9, "output")
+    if n_out == 0: raise ValueError("transaction with no outputs")
+    outputs, total = [], 0
     for _ in range(n_out):
+        _need(data, off, 8, "an output value")
         value = struct.unpack_from("<q", data, off)[0]; off += 8
-        n, off = _varint(data, off)
-        outputs.append({"value_sats": value, "script_pubkey": data[off:off + n]})
-        off += n
+        if not 0 <= value <= MAX_MONEY_SATS:
+            raise ValueError(f"output value {value} sats is outside "
+                             "the money supply")
+        total += value
+        if total > MAX_MONEY_SATS:
+            raise ValueError("outputs exceed the money supply")
+        script, off = _bytes(data, off, "an output script")
+        outputs.append({"value_sats": value, "script_pubkey": script})
     witness = [[] for _ in inputs]
     if segwit:
         for i in range(len(inputs)):
-            n, off = _varint(data, off)
+            n, off = _count(data, off, 1, "witness item")
             for _ in range(n):
-                m, off = _varint(data, off)
-                witness[i].append(data[off:off + m]); off += m
+                item, off = _bytes(data, off, "a witness item")
+                witness[i].append(item)
+        if not any(witness):
+            raise ValueError("superfluous witness record (BIP 144): "
+                             "segwit serialization with every stack empty")
+    _need(data, off, 4, "the locktime")
     locktime = struct.unpack_from("<I", data, off)[0]; off += 4
     tx = {"version": version, "segwit": segwit, "inputs": inputs,
           "outputs": outputs, "witness": witness, "locktime": locktime,
@@ -153,7 +213,7 @@ def parse_header(raw, height=None):
 
 def parse_block(raw):
     header = parse_header(raw[:80])
-    n, off = _varint(raw, 80)
+    n, off = _count(raw, 80, 60, "block transaction")
     txs = []
     for _ in range(n):
         tx, off = parse_tx_at(raw, off)
