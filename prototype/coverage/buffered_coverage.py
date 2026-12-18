@@ -64,9 +64,11 @@ asks for that freedom.  Varying it is a design change, not a
 parameter this verifier silently accepts.
 
 Honest limits: adaptor points and guard signatures are checked for
-completeness and uniqueness here, never cryptographically -- Rust
-``verify_guard_adaptor`` per signature remains item 2's wiring, and
-the funding session fails closed without an injected verifier.  The
+completeness and uniqueness here, never cryptographically -- that is
+``guard_crypto.py`` beside this file (2026-12-17: every signature
+over its CET's real sighash, announced points pinned, the funding
+hook included), and a caller who runs only this module has checked
+the form, not the signatures.  The
 settlement scripts must be pairwise-distinct P2TR (the Rust rule),
 but proving the escrow scripts really are the guarded escrows is
 Rust's derivation, not this module's.  Refunds and the cooperative
