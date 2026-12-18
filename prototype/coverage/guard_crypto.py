@@ -69,9 +69,11 @@ txids only and refuses CET bytes, so its guard signatures cannot be
 verified by anyone from that envelope -- the generic verifier below
 works for either form *given the CET bytes*, and the buffered form,
 which carries them, is wired whole (``verify_buffered_bundle_crypto``
-and a funding-hook factory).  The parties' plain CET signatures are
-not in the bundle format at all (``BundleEntry`` carries guards
-only), refunds are still txid-only, and announced-point provenance
+and a funding-hook factory).  The parties' plain CET signatures
+were not in the bundle format at all (``BundleEntry`` carries
+guards only); ``party_signatures.py`` beside this file closed that
+half 2026-12-18, leaving its Rust producer and funding hook.
+Refunds are still txid-only, and announced-point provenance
 is the FROST wiring above.  None of those is papered over here.
 
 Signet/test design only: no mainnet, no real funds, no token.

@@ -33,8 +33,24 @@ what remains unwired are in [DECISION.md](DECISION.md).
   signatures pass the repo's BIP-340 verifier. Still open, named in
   the module: announced-point provenance (the FROST v3 wiring), the
   unbuffered envelope (txids only, so nobody can verify its
-  signatures from it), the parties' CET signatures (not in the
-  bundle format), refunds.
+  signatures from it), refunds. The parties' CET signatures closed
+  2026-12-18, below.
+- `party_signatures.py` — the user and HP plain CET signatures
+  (2026-12-18, items 2/4): format and real verification. Plain
+  BIP-340 `SIGHASH_DEFAULT` over each CET's BIP-342 tapscript
+  sighash under the guarded leaf (adaptor encryption is the guards',
+  per the design), one pair per **distinct transaction** keyed by
+  txid — **602 buffered, 601 unbuffered**, exact shared-outcome
+  groups enforced — with a context digest over form, leaf, vault,
+  amount and the 603 CETs, a canonical wire form and digest, and
+  refusal of missing/extra/swapped/tampered/wrong-key signatures,
+  65-byte sighash types (`NONE`/`SINGLE` are reusable over
+  uncommitted outputs) and reused signature nonces. Locked to
+  Rust-printed sighashes and plain signatures in both forms and the
+  BIP-340 vector 0; the whole 602 x 2 set is verified in the tests.
+  Still open, named in the module: the Rust producer, the funding
+  envelope field and hook (`prototype/funding`), the txid-only
+  unbuffered envelope, refund/roll signatures.
 - `measure_guard_crypto.py` — one whole bundle of real signatures,
   built and verified, with measured times.
 - `measure_setup.py` — the setup numbers, enumerated.

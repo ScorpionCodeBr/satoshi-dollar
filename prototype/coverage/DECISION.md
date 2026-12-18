@@ -142,9 +142,13 @@ instead of a 301-grid step.
    this item is the producer and the provenance: FROST v3
    announcements to pin the points from, the Rust bundle builder
    signing 63,315 signatures (its time still to measure then, not
-   extrapolated now), the parties' plain CET signatures (absent
-   from the bundle format), and the unbuffered envelope, which
-   carries txids only.
+   extrapolated now), and the unbuffered envelope, which carries
+   txids only. The parties' plain CET signatures closed 2026-12-18
+   (`party_signatures.py`): format and whole-set verification, one
+   BIP-340 `SIGHASH_DEFAULT` pair per distinct transaction over its
+   real tapscript sighash — 602 buffered, 601 unbuffered, the
+   shared tails exact — leaving the Rust producer and the funding
+   envelope field/hook, named there.
 3. A regtest rehearsal settling a CET from a non-designated subset
    (two operators offline) and a tail outcome under that subset.
 4. Spec text: `DLC_ORACLE_SPEC.md` section 5.1 still gives each tier its
