@@ -1030,6 +1030,116 @@ author's open decisions are unchanged: rollup/L2 and wrapped-BTC direction,
 and who decides a roster successor plus any recovery rule below five
 signing keys. Nothing deployed, no real funds, no mainnet.
 
+
+**Update 2026-12-18 (sixteenth parallel round).** Response speed and
+cadence residues only; no queue item closes here. (1) Bridge chain and
+store ceilings (`prototype/bridge/CHAIN_CAP_DECISION.md`): the birth
+record capped tribunal blocks at 100,000 but chain validation capped
+nothing -- measured before, under shared CPU, a 200,000-item block
+validated and was accepted in 6.689 s, a single 20 MB item validated
+too, and all four store loaders read the whole file with unguarded
+`json.loads`, so deeply nested JSON escaped as `RecursionError` and
+malformed or giant-integer JSON as a bare `ValueError`, crashes rather
+than the named refusal. Validation itself was already linear in bytes;
+the defect was the missing ceiling, so no verification was weakened or
+skipped to buy speed. Ceilings now live in `chains.py`, each derived
+from a published bound and enforced by lengths alone before hex
+decoding or hashing, on the verifier and on the producer alike, so no
+producer here mines what no verifier will read: 100,000 blocks for
+every emulated chain (the birth record's published tribunal ceiling,
+now the single source), 100,000 bytes per item, 10,000 items and
+1,000,000 item bytes per block, a 256,000,000-byte store ceiling
+refused from `fstat` before reading and before the atomic replace, so
+growth leaves the last loadable store standing instead of bricking it,
+and JSON depth 64. After: the 200,000-item block refused in 0.0002 s,
+the 20 MB item in under 0.0001 s, an over-ceiling chain, block and
+store each in at most 0.001 s with the store unread; valid chains,
+including chains at the item cap and with 1,000-item blocks, validate
+identically and the existing bridge tests pass unmodified (bridge 160
+by loader). Limits exact: replay is still whole-chain and linear in
+chain length up to the ceiling -- a maximum-length chain in every
+birth is bounded now, not cheap, and about ten maximum empty copies
+fill the store ceiling, reached by a named refusal with the last
+loadable store intact rather than by an OOM; a presenter can still
+spend a verifier's time proportional to a ceiling-sized
+legitimate-looking chain, and bounding that further is the state-proof
+design for cheap replay, not a larger or smaller cap. (2) Funding
+evidence caps (`prototype/funding/`): raw-transaction evidence is the
+transactions touching the vault's outpoints, a whole-mempool dump
+proving no more, completeness being unprovable either way, so policy
+caps of 128 transactions and 1,000,000 raw bytes per set (the widest
+honest case, a roll, has 19 roles), 4,032 blocks from the pinned
+checkpoint (28 days: funding window, seven-day vault, refund horizon,
+slack), and consensus 16,666 txids per block and 4,000,000 raw bytes
+per transaction, funding and roll trackers alike. Past any cap the
+observation is refused whole with state unmoved, never truncated,
+because the dropped transaction could be exactly the conflict.
+Measured before on shared CPU: 5,000 junk mempool transactions 1.28 s,
+20,000 in 5.58 s, one 8.2 MB transaction 4.19 s, a 100,001-txid block
+merkle-checked in 1.77 s; after, each refused under a millisecond and
+the valid live path unchanged (funding 138 by loader). Honest limit:
+chain verification stays linear in the real txid lists inside the
+caps, because full lists are the merkle proof -- the caps bound it,
+they do not make a 28-day window of full blocks cheap; a total-txid
+ceiling or a funding checkpoint is its own slice if the council wants
+one, not smuggled in here. (3) FROST next-session scheduler
+(`prototype/frost/session_scheduler.py`): supervision restarted a
+crashed or stuck job but the operator was the cadence, and the only
+window derivation anchored to the minute the caller woke up, so
+oracles waking at T+59 and T+61 derived windows 60 seconds apart, two
+sessions by construction, and an honest set that woke across a minute
+boundary could not meet. The scheduler reuses the published 600-second
+per-vault grid rather than reinventing one, opens a slot 60 seconds
+after `twap_end`, and cuts starts at freshness minus a 60-second
+reserve (+540 normal, +120 stress; on-time-only for stress is
+arithmetic, not a softened choice), so nodes inside the join window
+derive the identical slot, missed slots are counted and skipped, never
+backfilled, and off-grid, unpublished-span, early or late jobs are
+refused before any socket -- every extra session is an extra proposal
+an oracle can be made to sign -- while settlement, maturity, entry and
+default are refused by name, being event times nobody put on a grid.
+Durable resolved-slot state recorded only after the callback returns,
+atomic and size-capped, corrupted, foreign-vault, oversized or future
+state refusing startup instead of resetting; sliced waits that notice
+suspends and clock steps; watchdog and restart policy unchanged inside
+every slot. Measured on shared CPU: `next_session` about 15-33
+microseconds and the same order across a decade-long sleep (missed
+slots are arithmetic), `validate_job_window` about 21 microseconds,
+10,000 fake-clock slots in 432 ms, a 10 MB state file refused in
+0.21 ms by size before a byte is read (57.8 ms when it was read first,
+fixed) (frost 577 by loader). Residues named, the next ones included:
+wiring the scheduler to the supervisor with a real job builder (no
+price data is fetched here, so the builder remains the caller's), one
+vault's stream per scheduler with multiplexing colliding slots named
+not solved, the scheduler not surviving its own death beyond the state
+file, an unkeyed checksum, session duration on a real network
+unmeasured so the reserve is policy not a completion guarantee; and
+unchanged from earlier rounds, the state proof for cheap bridge
+replay, fee bumping and package relay beyond bookkeeping, the bridge
+caller still not pinning a key or signing a birth certificate, no SPV
+relay or challenge window, and theft registration not mandatory at
+birth. Verification at integration, stated rather than assumed:
+directed tests green on the integrated tree between merges (bridge
+chain caps plus bridge 33, then the verified-bonds file 6 -- the front
+had not run it, killed by timeout under shared CPU; at integration it
+ran whole, 440.7 s under load, so the bond batches through `add_block`
+are inside the new ceilings as measured, not assumed -- funding
+confirmation tracking plus funding roll 54, frost scheduler plus
+watchdog 28, the timing-shaped failure seen once in a combined run
+before merge not reappearing in that same combination here, recorded
+rather than silenced and no assertion weakened) and `check_docs` run;
+the full bridge, frost, engine and funding suites, birth-certificate,
+v2 and CPFP funding files, cargo and regtest were not rerun on the
+integrated tree under shared-CPU load -- counts above are by loader.
+Denominator unchanged: **0 of 8 closed without qualification**, 8
+partial with smaller named remainders; items 9-11 honest external
+limits, never a denominator. These are speed and scheduling residues;
+no new percentage is claimed, and "100%" remains only the declared
+v1.0 scope (design plus prototypes), never a deployable stablecoin.
+The author's open decisions are unchanged: rollup/L2 and wrapped-BTC
+direction, and who decides a roster successor plus any recovery rule
+below five signing keys. Nothing deployed, no real funds, no mainnet.
+
 1. **Stability buffer and HP-leg escrow: transaction half built and
    regtest-proved (2026-12-17); wiring remains.** Rust
    `satd-vault/src/buffered.rs`: 2C + buffer in one joint UTXO, five
