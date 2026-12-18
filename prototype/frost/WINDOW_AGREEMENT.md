@@ -62,17 +62,44 @@ stated rather than hidden behind "fast":
 
 ## Honest limits and open residue
 
-- **Not wired to a transport.** Records are dicts; no socket carries
-  observations or acceptances yet, the scheduled node does not run
-  the agreement before `run_slot`, and it fetches again at job build
-  (window fixed by the agreement; revised closes are Round 0's to
-  judge). Wiring it into the authenticated channels is the named
-  next slice, not claimed here.
-- **The 60-second stress budget is unproven in deployment.** A
-  900-second slot opens at +60s and must start by +120s; fetch plus
-  two agreement rounds plus Round 0 must fit, and local emulation
-  with injected series proves nothing about wide-area rounds or venue
-  latency. Late is silence, as tested.
+- **Wired to the authenticated channels (2026-12-18, later round).**
+  `window_agreement_transport.py` carries observations and
+  acceptances over the same mutually authenticated, sequenced
+  channels as Round 0 gossip: pinned oracles only, verified store
+  only (at most two records per oracle per kind), whole-store frames
+  capped at 32 KiB with every bound before the work it bounds,
+  per-peer slot budgets that survive reconnection, replay refused
+  by the channel, and a named gate
+  (`proposal_outside_agreed_window`) refusing any Round 0 proposal
+  whose window or tier is not the agreed one. Tested: seven oracles
+  in a ring at the 19.9/20.1% boundary converge to one 900-second
+  decision root and a seven-acceptance certificate; a silent oracle
+  plus an equivocator still yields one five-acceptance certificate
+  with the equivocation in hand; below quorum, forged, other-slot,
+  replayed and wrong-agreement records are named refusals; one
+  handshake plus records frame runs over real TCP loopback through
+  `socket_transport` framing. Still **not** built: a socket driver
+  for the agreement window (listen/dial cadence and deadlines, the
+  `round0_gossip_socket.py` shape), and `scheduled_node.run_slot`
+  running the agreement before building its job — it still fetches
+  again at job build (window fixed by the agreement; revised closes
+  are Round 0's to judge). The in-memory driver is labelled
+  emulation, not a network.
+- **The 60-second stress budget is measured locally, unproven in
+  deployment.** A 900-second slot opens at +60s and must start by
+  +120s; fetch plus agreement plus Round 0 must fit. Measured
+  2026-12-18 on shared, contended CPU with pure-Python BIP340:
+  per-node agreement CPU 14.3-18.1 s (converge, decide, accept,
+  converge, certify; six exchange rounds in a ring), ring handshakes
+  16.8 s for seven serialised in one process (about 2.4 s per node
+  for its two), serialised seven-node wall 111.2 s — that last
+  number is one process playing seven nodes, not latency. So the
+  agreement's own local CPU is roughly a third of the budget even
+  contended and unoptimised; fetch, wide-area rounds and Round 0
+  are **not** in that number and remain unproven. Hostile wire:
+  5 MB refused by length, a 30,000-digit integer refused by the
+  parser hook in about 0.2 ms, 5,000 records refused by length in
+  about 13 ms. Late is silence, as tested.
 - Liveness needs five present oracles (six under the breaker)
   converging on one observation set, and honest dispersion inside
   the one-percentage-point band; wider dispersion, split views or a

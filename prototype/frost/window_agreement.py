@@ -67,9 +67,11 @@ The protocol, one roll-check slot, before any Round 0 proposal:
    and honest single acceptance they cannot both exist.  A presented
    double acceptance refuses the certificate outright.
 
-What this does not do, stated plainly.  It is labelled emulation of
-the agreement step, not a wired transport: records are dicts, no
-socket carries them yet, no live venue fetch is exercised, and the
+What this does not do, stated plainly.  This module is the protocol
+only; ``window_agreement_transport.py`` carries its records over the
+authenticated channels (in-memory driver and TCP loopback tested, no
+socket driver or scheduled-node wiring yet), no live venue fetch is
+exercised, and the
 scheduled node still fetches again when building the job (the agreed
 window is fixed, so revised candles can change closes -- Round 0's
 coherence band judges those -- but never the session).  Timing is
