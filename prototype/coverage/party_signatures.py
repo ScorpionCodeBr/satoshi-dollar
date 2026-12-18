@@ -88,15 +88,14 @@ Stdlib reference verifier, not constant-time; it handles no secret.
 
 Honest limits, named: this is the format and the verifier, not the
 producer (the Rust bundle builder signing 2 x 602, and its
-transport, remain), and not the funding hook -- the funding
-envelope has no party-signature field and its digest does not commit
-one, which is ``prototype/funding`` work; what that front needs is
-here (``verify_buffered_bundle_with_parties``,
-``party_signatures_digest``).  The unbuffered envelope still carries
-txids only, so nobody can verify party (or guard) signatures from
-that envelope; the generic verifier below covers either form *given
-the CET bytes*.  CETs only: the refund's plain party and guard
-signatures and the cooperative roll are not in this format.  The
+transport, remain).  The funding hook was wired 2026-12-18:
+``prototype/funding`` carries this set in its envelope, commits its
+digest, and refuses a buffered bundle without it, beside the signed
+initial refund it re-derives there.  The unbuffered envelope still
+carries txids only, so nobody can verify party (or guard) signatures
+from that envelope; the generic verifier below covers either form
+*given the CET bytes*.  CETs only here: refund updates and the
+cooperative roll are not in this format.  The
 parties' signatures over the funding terms hash are a different
 object again and prove nothing about any CET.
 
