@@ -27,8 +27,11 @@ funded" therefore runs as a state machine with no shortcut states:
    lock, so the user side owes `C + buffer`; change per side, omitted only
    when exactly zero and refused when dust; a 240-sat P2A anchor
    last). SegWit inputs only, so witnesses cannot move the txid.
-   Sequences are final: no RBF, because a replacement would orphan
-   the whole bundle. The anchor is the fee-bump path that survives
+   Sequences are final — no RBF offered, because a replacement would
+   orphan the whole bundle, though a full-RBF mempool still lets a
+   party double-spend its own input and abort the vault (measured,
+   Core v32.1; abort, never steal). The anchor is the fee-bump path
+   that survives
    freezing — anyone can CPFP a stale fee without changing the txid,
    which matters because the vault output deliberately cannot be
    spent cooperatively. Fee and anchor are split by a fixed rule
@@ -121,10 +124,21 @@ signatures and the initial refund (11,111,111 / 11,109,871 / 5,115 /
   expectation. One declared pre-signed CET fee for all 603; the
   anchor and CPFP are the fee-market path.
 - Entry-price attestation (`verify_p0` / v3), UTXO existence,
-  confirmation tracking, and stuck-funding policy beyond the anchor
-  are not done. The builder's regtest rehearsal ran (above) with its
-  seams: no witness in the builder, guard adaptors labelled doubles,
-  no CET settlement, no CPFP of a stuck funding transaction.
+  confirmation tracking are not done. The builder's regtest rehearsal
+  ran (above) with its seams: no witness in the builder, guard
+  adaptors labelled doubles, no CET settlement. The stuck-funding
+  bump is done and spent in regtest (`funding_cpfp.py`,
+  `regtest/rehearse_funding_cpfp.py`, 13/13): a 300-sat parent
+  (264 vB, 1.14 sat/vB) pinned by a stranger's final-sequence
+  anchor-only child, the honest 151-vB child (bumper's own coin,
+  50,000-sat fee, RBF-signalling, v2 — Core refuses v3 here as
+  TRUC-violation) replacing the pin, package 50,300 sats over 415 vB,
+  parent and child in one block, txid and 22,228,615-sat vault exact.
+  Residue, exact: only the anchor-only pin was replaced (a large or
+  descendant-chained pin is untested), the parent was above minimum
+  relay (below it, package submission/relay is untested), no live fee
+  market, and input signing is still a wallet act — the builder emits
+  non-witness bytes plus witness assembly, never keys.
 
 ## Run
 

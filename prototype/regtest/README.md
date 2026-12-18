@@ -174,6 +174,32 @@ hash-tag doubles of the funding tests, because no producer announces
 and signs 21 x 603 oracle points yet -- a session with no verifier is
 shown failing closed, and this rehearsal never claims a vault whose
 guard adaptor signatures nobody checked is safe to fund. No CET
-settlement here (that shape is `rehearse_subset_tail.py`), no CPFP of
-a stuck funding transaction (anchor created, not spent), no transport
-or confirmation tracking. Regtest only, no real money.
+settlement here (that shape is `rehearse_subset_tail.py`), no transport
+or confirmation tracking; the anchor it only created is spent in the
+next rehearsal. Regtest only, no real money.
+
+## Stuck funding, CPFP-bumped (`rehearse_funding_cpfp.py`)
+
+The same builder's transaction frozen at 300 sats (264 vB,
+1.14 sat/vB), signed by both wallets and left unconfirmed, then bumped
+the only way that does not orphan the pre-signed bundle: a child
+spending the 240-sat P2A anchor (`funding/funding_cpfp.py`). Run
+2026-12-18, Core 32.1.0: **13/13 checks**, height 103, 25.1 s on a
+loaded VM. Core refused a v3 child over the v2 parent
+(TRUC-violation); accepted a stranger's final-sequence anchor-only pin
+(66 vB, the anchor's whole 240 sats — a bare OP_RETURN child is
+61 bytes and was refused tx-size-small, so the builder pads it); then
+accepted the honest child replacing that pin (151 vB, bumper's own
+200,000-sat coin, 50,000-sat fee, RBF-signalling, empty anchor
+witness), priced the package whole at 50,300 sats over 415 vB
+(121.2 sat/vB; 50 sat/vB would have needed 20,450), and confirmed
+parent and child in one block with the funding txid unmoved and the
+22,228,615-sat vault exact and live. The uncomfortable verdict is
+kept: despite final sequences, Core's full-RBF mempool accepted a
+party double-spending its own funding input — an abort, never a steal,
+and the design text no longer claims otherwise. Limits: blocks are
+made by hand, so no live fee market and no package relay between
+nodes; the parent was above minimum relay; only the anchor-only pin
+was replaced, a large or descendant-chained pin is untested; the bundle
+is not rebuilt here (the builder rehearsal owns it) — what survived is
+exactly what it commits, txid and vault output.
