@@ -3,8 +3,9 @@ direct inequalities, history pinned to the committed snapshot.
 
 The recount does not reuse the interval machinery the module
 imports: every line is re-derived as a strict inequality in cents.
-The pins are what the locked December 2022 (floor) and
-January 2026 (quartile edge) snapshots measured; a
+The pins are what the locked snapshots measured -- floor, edge,
+the interior batch, the rest of the interior whole, and the
+complete calm quartile they union into; a
 changed snapshot, oracle rule, selection rule or definition must
 fail loudly. No pin moves a design constant, and one test says so.
 """
@@ -62,14 +63,15 @@ class SelectionAndSnapshot(unittest.TestCase):
              "2023-08": 8, "2026-08": 4})
         self.assertTrue(all(
             chosen["interior_bounds_by_month"][m]["possible"]
-            ["endpoint>5%"] == 0 for m in chosen["interior_owed"]))
+            ["endpoint>5%"] == 0 for m in chosen["interior_rest"]))
         self.assertEqual((chosen["floor"], chosen["edge"]),
                          ("2022-12", "2026-01"))
-        # The rest of the interior is owed, not measured: 12 months.
-        self.assertEqual(len(chosen["interior_owed"]), 12)
-        self.assertEqual(chosen["interior_owed"][0], "2025-09")
-        self.assertEqual(chosen["interior_owed"][-1], "2024-06")
-        self.assertNotIn("2026-01", chosen["interior_owed"])
+        # The rest of the interior, since collected whole (the
+        # class below): 12 months, in 4h rank order.
+        self.assertEqual(len(chosen["interior_rest"]), 12)
+        self.assertEqual(chosen["interior_rest"][0], "2025-09")
+        self.assertEqual(chosen["interior_rest"][-1], "2024-06")
+        self.assertNotIn("2026-01", chosen["interior_rest"])
         self.assertEqual((MONTH["rank"], EDGE["rank"]), (0, 19))
         self.assertAlmostEqual(MONTH["rms_4h"], 0.00533, places=5)
         self.assertAlmostEqual(EDGE["rms_4h"], 0.00802, places=5)
@@ -276,9 +278,9 @@ class MeasuredEdge(unittest.TestCase):
         self.assertAlmostEqual(float(best["push"]), 0.00933, places=5)
         # Combined calm record, batch included.
         lag1 = RUN["combined_lines"]["lag>1%"]
-        # The unmeasured interior stays a bound: endpoint 5% is
-        # bounded to zero on source A's path by the batch rule
-        # itself, the lag lines are not bounded to anything small.
+        # The rest's 4h bound, kept beside its minutes below:
+        # endpoint 5% bounded to zero on source A's path by the
+        # batch rule itself, the lag lines to nothing small.
         b = RUN["interior_bounds_4h"]
         self.assertEqual((len(b["months"]), b["clock_hours"],
                           b["unmeasured_hours"]), (12, 8832, 0))
@@ -472,6 +474,292 @@ class MeasuredInteriorBatch(unittest.TestCase):
         lag1 = RUN["combined_lines"]["lag>1%"]
         self.assertEqual(lag1["hours"] - lag1["fired"], 5892)
 
+
+
+class MeasuredInteriorRestAndQuartile(unittest.TestCase):
+    """The rest whole, and the complete calm quartile, exact.
+
+    Collected under the rule declared before any of its minutes
+    were fetched (every interior month outside the batch, 4h rank
+    order, a 429 a hard stop that would have closed only the
+    completed prefix; none occurred). The headline: the material
+    hour the batch bound could not exclude was real -- one, lag
+    only, missed even by endpoint 3% -- and the complete quartile
+    is a descriptive count of dependent hours in one pinned
+    series' in-sample quartile, never a probability.
+    """
+
+    # month: (rank, grid, clock, sha256); contested and missing are
+    # zero for every month of the rest, attested equals clock.
+    SNAPSHOTS = {
+        "2025-09": (1, 43261, 720,
+                    "bedfcaafb360c3144749a02d9ce09210f92c5df8029"
+                    "bc78f67fb200cf266719f"),
+        "2023-09": (2, 43261, 720,
+                    "60fb836551b6908e5b43f247512e2093d41dd4996b7"
+                    "be6ad80f0978a6e6b1da6"),
+        "2023-07": (3, 44701, 744,
+                    "7c5f101fefb8beaaaef90e9ddc537043ef3d19aad3c"
+                    "d5f3b0e9ef1f8559de2f2"),
+        "2025-07": (4, 44701, 744,
+                    "bba70e9a21b774b2372660f8857505d195ed0c8a76d"
+                    "74623a4c1fa01a5ed5862"),
+        "2026-05": (5, 44701, 744,
+                    "7d7f06dc35d3cd888c5dd3166235a962f75ec07c187"
+                    "f99eb3c7679a2053e90b6"),
+        "2022-10": (6, 44701, 744,
+                    "0539c13d243bca47cd86b36f9c4fe5cb404b408ea21"
+                    "9afbd7760c6726f57561e"),
+        "2026-10": (7, 44701, 744,
+                    "690ebcd4751f4278aa6c49b533a7587898595ac6a7c"
+                    "be73707f5098321083c6e"),
+        "2026-07": (8, 44701, 744,
+                    "b47fb9d47adfa635b9169a6ad179e4e266b6b50422a"
+                    "ec4657354e67c8d8acf7d"),
+        "2025-06": (10, 43261, 720,
+                    "4c7f9a2553c891f63af9c922c7b0a3d6dcdb103dd09"
+                    "c4656c412d510a0750c4f"),
+        "2024-10": (14, 44701, 744,
+                    "8a9446e177412882ceb38471d7ae2590a3e36f335265"
+                    "1610aee14449ae29a1a8"),
+        "2025-05": (16, 44701, 744,
+                    "c6db8d1080f2dc0b16d8c74a828239bf894228af835"
+                    "81cb13a875b32e0d94707"),
+        "2024-06": (18, 43261, 720,
+                    "621568fede38fbcfdb4eccf1f2b685af1388401ba7b"
+                    "64bf169a4788579c0cc46"),
+    }
+    # month: fired per line, in fp.LINES order
+    FIRED = {
+        "2025-09": (0, 0, 0, 0, 0, 0, 1, 0),
+        "2023-09": (0, 0, 0, 0, 0, 0, 0, 0),
+        "2023-07": (0, 0, 0, 0, 0, 0, 4, 0),
+        "2025-07": (0, 0, 0, 0, 0, 0, 2, 0),
+        "2026-05": (0, 0, 0, 0, 0, 0, 4, 0),
+        "2022-10": (0, 0, 0, 0, 0, 0, 6, 0),
+        "2026-10": (0, 0, 0, 0, 0, 0, 2, 0),
+        "2026-07": (0, 0, 0, 0, 0, 0, 4, 0),
+        "2025-06": (0, 0, 0, 0, 0, 0, 1, 0),
+        "2024-10": (0, 0, 0, 0, 1, 1, 5, 1),
+        "2025-05": (0, 0, 0, 0, 0, 0, 4, 0),
+        "2024-06": (0, 0, 0, 0, 0, 0, 5, 0),
+    }
+
+    def test_rest_snapshots_complete_and_cross_checked(self):
+        rest = RUN["rest"]["months"]
+        self.assertEqual([m["month"] for m in rest],
+                         list(self.SNAPSHOTS))
+        self.assertEqual(tuple(m["month"] for m in rest),
+                         RUN["selection"]["interior_rest"])
+        for m in rest:
+            rank, grid, clock, sha = self.SNAPSHOTS[m["month"]]
+            man, ev, cc = m["manifest"], m["evidence"], \
+                m["cross_check"]
+            self.assertEqual((m["rank"], m["hours"], m["attested"]),
+                             (rank, clock, clock), m["month"])
+            self.assertEqual(m["refused_detail"], [], m["month"])
+            self.assertEqual(man["sha256"], sha, m["month"])
+            self.assertEqual(man["source_labels"], ["A", "B", "D"])
+            self.assertEqual([p["rows_in_month"]
+                              for p in man["source_c_probe"]], [0, 0])
+            self.assertEqual({k: len(v) for k, v in
+                              man["declared_missing_open_s"].items()},
+                             {"A": 0, "B": 0, "D": 0}, m["month"])
+            self.assertEqual((ev["grid_minutes"], ev["samples"],
+                              len(ev["insufficient_close_s"]),
+                              len(ev["contested_close_s"])),
+                             (grid, grid, 0, 0), m["month"])
+            # Two collections, different intervals, same history.
+            self.assertEqual((cc["matched"], cc["disagreed"],
+                              cc["missing_minute_open_s"]),
+                             (cc["bars"], [], []), m["month"])
+            self.assertEqual(m["min_samples_in_attested_hour"], 61)
+
+    def test_rest_lines_exact_and_recounted_directly(self):
+        for m in RUN["rest"]["months"]:
+            self.assertEqual(
+                tuple(m["line_classes"][line]["fired"]
+                      for line in fp.LINES),
+                self.FIRED[m["month"]], m["month"])
+            for line, table in m["line_classes"].items():
+                self.assertEqual(table["false_positives"], 0,
+                                 (m["month"], line))
+                self.assertEqual((table["refused_quarter"],
+                                  table["useless"]), (0, 0))
+                self.assertEqual(
+                    table["fired"],
+                    sum(direct_fires(r, line) for r in m["records"]),
+                    (m["month"], line))
+            for line, bound in m["bounds_4h"]["possible"].items():
+                # Inside the source-A bound here too, pinned, not
+                # assumed: the median can print outside that bar.
+                self.assertLessEqual(m["line_classes"][line]["fired"],
+                                     bound, (m["month"], line))
+        rest = RUN["rest"]
+        self.assertEqual((rest["clock_hours"],
+                          rest["attested_hours"]), (8832, 8832))
+        self.assertEqual(
+            {line: (t["fired"], t["false_positives"], t["grey"],
+                    t["missed_material"], t["no_material_hours"],
+                    t["material_hours"])
+             for line, t in rest["combined_lines"].items()},
+            {"endpoint>20% (published)": (0, 0, 0, 1, 8794, 1),
+             "endpoint>10%": (0, 0, 0, 1, 8794, 1),
+             "endpoint>7.5%": (0, 0, 0, 1, 8794, 1),
+             "endpoint>5%": (0, 0, 0, 1, 8794, 1),
+             "endpoint>3%": (1, 0, 1, 1, 8794, 1),
+             "lag>2%": (1, 0, 0, 0, 8794, 1),
+             "lag>1%": (38, 0, 37, 0, 8794, 1),
+             "lag>2% or endpoint>5%": (1, 0, 0, 0, 8794, 1)})
+        self.assertEqual(rest["combined_lines"]["lag>1%"]["weak"], 5)
+        # What the bars allowed against what the minutes measured:
+        # lag over 2% at most 636 hours, exactly 1; endpoint 3%
+        # at most 113, exactly 1, and not the material one.
+        self.assertEqual(RUN["interior_bounds_4h"]["possible"], {
+            "endpoint>20% (published)": 0, "endpoint>5%": 0,
+            "endpoint>3%": 113, "lag>2%": 636, "lag>1%": 3105})
+
+    def test_the_material_hour_the_bound_could_not_exclude(self):
+        # 2024-10-15 14:00 UTC: endpoint move +2.82%, lag 2.095%.
+        # No endpoint line at 3% or above saw it; endpoint 3% fired
+        # an hour later, grey, on the move's continuation. That
+        # ends endpoint 3%'s clean calm record from the batch.
+        d = RUN["rest"]["discrimination"]
+        self.assertEqual((d["hours"], d["both"], d["endpoint_only"],
+                          d["lag_only"], d["neither"],
+                          d["material_hours"],
+                          d["endpoint_missed_material"],
+                          d["lag_missed_material"]),
+                         (8832, 0, 0, 1, 8831, 1, 1, 0))
+        self.assertEqual(len(d["disagreements"]), 1)
+        h = d["disagreements"][0]
+        self.assertEqual(h["end_s"], 1729000800)
+        self.assertAlmostEqual(h["move"], 0.0282, delta=0.0001)
+        self.assertAlmostEqual(h["lag"], 0.02095, delta=0.0001)
+        records = RUN["rest"]["records"]
+        self.assertEqual(
+            [r["hour"]["end_s"] for r in records
+             if direct_fires(r, "endpoint>3%")], [1729004400])
+        self.assertEqual(
+            [r["hour"]["end_s"] for r in records
+             if direct_fires(r, "lag>2%")], [1729000800])
+        self.assertAlmostEqual(d["max_abs_move"], 0.0336, delta=0.0001)
+        self.assertAlmostEqual(d["max_lag"], 0.02095, delta=0.0001)
+
+    def test_complete_quartile_is_the_union_and_nothing_more(self):
+        q, chosen = RUN["quartile"], RUN["selection"]
+        # Exactly the quartile, once each, in rank order: the
+        # selected months and the rest are disjoint and exhaustive,
+        # which is the only reason a quartile count exists at all.
+        self.assertEqual([m["month"] for m in q["months"]],
+                         [m["month"] for m in chosen["calm"]])
+        self.assertEqual([m["rank"] for m in q["months"]],
+                         list(range(20)))
+        self.assertEqual((q["clock_hours"], q["attested_hours"]),
+                         (14760, 14759))
+        refused = [h for m in q["months"] for h in m["refused_detail"]]
+        self.assertEqual([h["end_s"] for h in refused], [1692309600])
+        self.assertEqual(
+            {line: (t["fired"], t["false_positives"], t["grey"],
+                    t["missed_material"], t["no_material_hours"],
+                    t["material_hours"], t["useless"],
+                    t["refused_quarter"])
+             for line, t in q["combined_lines"].items()},
+            {"endpoint>20% (published)":
+                 (0, 0, 0, 4, 14686, 4, 0, 0),
+             "endpoint>10%": (0, 0, 0, 4, 14686, 4, 0, 0),
+             "endpoint>7.5%": (0, 0, 0, 4, 14686, 4, 0, 0),
+             "endpoint>5%": (1, 0, 0, 3, 14686, 4, 0, 0),
+             "endpoint>3%": (5, 0, 2, 1, 14686, 4, 0, 0),
+             "lag>2%": (4, 0, 0, 0, 14686, 4, 0, 0),
+             "lag>1%": (73, 0, 69, 0, 14686, 4, 0, 0),
+             "lag>2% or endpoint>5%": (4, 0, 0, 0, 14686, 4, 0, 0)})
+        self.assertEqual(q["combined_lines"]["lag>1%"]["weak"], 10)
+        # Every line recounted from direct inequalities in cents,
+        # false positives and grey from the exact lag of each
+        # firing, material from the lag line's own inequality.
+        for line in fp.LINES:
+            fired = [r for r in q["records"] if direct_fires(r, line)]
+            lags = [Fraction(abs(r["hour"]["hour_twap_cents"]
+                                 - r["hour"]["end_spot_cents"]),
+                             r["hour"]["end_spot_cents"])
+                    for r in fired]
+            table = q["combined_lines"][line]
+            self.assertEqual(table["fired"], len(fired), line)
+            self.assertEqual(table["false_positives"],
+                             sum(l <= Fraction(1, 100) for l in lags),
+                             line)
+            self.assertEqual(table["grey"],
+                             sum(Fraction(1, 100) < l
+                                 <= Fraction(1, 50) for l in lags),
+                             line)
+            self.assertEqual(
+                table["missed_material"],
+                sum(direct_fires(r, "lag>2%")
+                    and not direct_fires(r, line)
+                    for r in q["records"]), line)
+
+    def test_quartile_discrimination_and_choosability(self):
+        q = RUN["quartile"]
+        d = q["discrimination"]
+        self.assertEqual((d["hours"], d["both"], d["endpoint_only"],
+                          d["lag_only"], d["neither"],
+                          d["material_hours"],
+                          d["endpoint_missed_material"],
+                          d["lag_missed_material"]),
+                         (14759, 1, 0, 3, 14755, 4, 3, 0))
+        # Lag-only hours in rank order of their months, and the
+        # cells recounted directly, not through the interval code.
+        self.assertEqual([h["end_s"] for h in d["disagreements"]],
+                         [1595869200, 1729000800, 1787302800])
+        cells = {(e, l): 0 for e in (False, True)
+                 for l in (False, True)}
+        for r in q["records"]:
+            cells[(direct_fires(r, "endpoint>5%"),
+                   direct_fires(r, "lag>2%"))] += 1
+        self.assertEqual((cells[(True, True)], cells[(True, False)],
+                          cells[(False, True)],
+                          cells[(False, False)]),
+                         (1, 0, 3, 14755))
+        attacks = q["attacks"]
+        self.assertEqual(
+            {k: (v["feasible_induce"], v["feasible_suppress"],
+                 v["feasible_prize_over_1pct"])
+             for k, v in attacks.items()},
+            {"endpoint>20% (published)": (0, 0, 0),
+             "endpoint>5%": (2, 1, 3), "endpoint>3%": (34, 3, 22),
+             "lag>2%": (67, 4, 28), "lag>1%": (14684, 68, 26),
+             "lag>2% or endpoint>5%": (67, 4, 28)})
+        # Lag over 1% stays disqualified quartile-wide: inducible
+        # in all but two of its silent attested hours. In the rest
+        # alone it was inducible in every silent hour.
+        lag1 = q["combined_lines"]["lag>1%"]
+        self.assertEqual(lag1["hours"] - lag1["fired"], 14686)
+        rest_attacks = RUN["rest"]["attacks"]
+        self.assertEqual(
+            {k: (v["feasible_induce"], v["feasible_suppress"])
+             for k, v in rest_attacks.items()},
+            {"endpoint>20% (published)": (0, 0),
+             "endpoint>5%": (0, 0), "endpoint>3%": (16, 1),
+             "lag>2%": (34, 1), "lag>1%": (8794, 37),
+             "lag>2% or endpoint>5%": (34, 1)})
+        # The endpoint clause still buys only the harder suppress
+        # of the one hour both caught; no constant moved for it.
+        lag = attacks["lag>2%"]["best_feasible"]
+        both = attacks["lag>2% or endpoint>5%"]["best_feasible"]
+        self.assertEqual((lag["state"], both["state"], lag["end_s"],
+                          both["end_s"]),
+                         ("suppress", "suppress", 1693321200,
+                          1693321200))
+        self.assertAlmostEqual(float(lag["push"]), 0.00332,
+                               delta=0.00001)
+        self.assertAlmostEqual(float(both["push"]), 0.00687,
+                               delta=0.00001)
+        self.assertAlmostEqual(float(lag["prize"]), 0.02107,
+                               delta=0.00001)
+        e3 = attacks["endpoint>3%"]["best_feasible"]
+        self.assertEqual((e3["state"], e3["end_s"]),
+                         ("induce", 1789740000))
 
 if __name__ == "__main__":
     unittest.main()

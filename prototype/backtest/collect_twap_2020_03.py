@@ -87,6 +87,11 @@ def _get_json(url, attempts=4):
                     raise ValueError(f"status {resp.status} for {url}")
                 return json.loads(resp.read().decode(), parse_float=str)
         except (urllib.error.URLError, TimeoutError, ValueError) as exc:
+            # A 429 is the source saying stop: a hard stop for that
+            # source, never retried, in this or any later round.
+            if getattr(exc, "code", None) == 429:
+                raise RuntimeError(
+                    f"rate limited (429), hard stop, not retried: {url}")
             last = exc
             if attempt + 1 < attempts:
                 time.sleep(2 * (attempt + 1))

@@ -860,6 +860,89 @@ refused violent hour could too. Volume or order-book data for a
 dollar attack cost and the four-source price remain owed exactly as
 before.
 
+## The rest of the interior, and the complete calm quartile
+
+The batch round left 12 interior months (8,832 clock hours) as 4h
+bounds: endpoint 5% at most 0 on source A's path, but lag over 2%
+at most 636, so a lag-only material hour could sit there, and a
+refused violent hour could too. One did; the other did not. The
+rule was declared before any of the new minutes were fetched
+(2026-12-18, and `calm_months_backtest.py` carries it): every
+interior month outside the batch, in 4h rank order, same collector;
+a 429 a hard stop for that source, never retried, any stop closing
+only the completed prefix in that order, never a subset chosen by
+result. One transient non-429 timeout was re-attempted in the same
+order before any new minute was measured; no 429 occurred, so the
+rest is complete: September 2025, September and July 2023, July
+2025, May 2026, October 2022, October and July 2026, June 2025,
+October 2024, May 2025 and June 2024. Sources A, B and D, source C
+probed at 0 rows in month for all twelve, every grid complete,
+nothing missing or contested in any month, every pinned 4h close
+identical to the source A minute ending its bar, and **no refused
+hour at all: 8,832 attested of 8,832 clock hours**, 8,794
+no-material.
+
+**The material hour the bound could not exclude was real, and it
+ends endpoint 3%'s clean calm record.** 2024-10-15 14:00 UTC:
+endpoint move +2.82%, hour-TWAP lag 2.095%, range 2.86%. Lag over
+2% and the combined line fired it; endpoint 5% could not see it, as
+its bound promised on source A's path, and neither could endpoint
+3% — whose one firing in the rest came an hour later, grey, on the
+continuation (+3.36% that hour, the rest's largest move). Rest
+alone: published 20%, 10%, 7.5% and endpoint 5% fired 0 and missed
+the 1 material hour; endpoint 3% fired 1 grey and missed it too;
+lag over 2% fired 1, missed 0 (by construction); lag over 1% fired
+38 (37 grey, 5 weak). **False positives 0 for every line of 8,794
+no-material hours, useless 0, refused quarters 0.** Against the
+bounds the minutes were fetched to settle: lag over 2% at most 636
+hours, exactly 1; endpoint 3% at most 113, exactly 1; lag over 1%
+at most 3,105, exactly 38. Eleven of the twelve months fired
+nothing but lag over 1% at most (September 2023 not even that: its
+largest lag was 0.993%). Choosability in the rest (labelled model
+unchanged): endpoint 5% no feasible flip at all, endpoint 3%
+induced in 16 hours and suppressed in its 1, lag over 2% induced
+in 34 and suppressed in its 1, the combined line the same 34 and 1,
+lag over 1% induced in every one of its 8,794 silent hours.
+
+**The complete calm quartile, all 20 months: 14,759 attested of
+14,760 clock hours, 1 refused, 14,686 no-material, 4 material.**
+Published 20%, 10% and 7.5% fired 0 and missed all 4; **endpoint
+5% fired 1, missed 3; endpoint 3% fired 5 (2 grey), missed 1; lag
+over 2% fired 4, missed 0 by construction; the combined line fired
+the same 4; lag over 1% fired 73 (69 grey, 10 weak). False
+positives 0 for every line, useless 0, refused quarters 0.** Hour
+by hour: both candidates 1, lag only 3, endpoint only 0, neither
+14,755. The one refused hour of the whole quartile remains August
+2023's violent hour above, scored for nobody. Choosability
+quartile-wide: endpoint 5% induced in 2 hours, suppressed in its
+1; endpoint 3% induced in 34, suppressed in 3 of 5; lag over 2%
+induced in 67, suppressed in all 4; the combined line the same
+counts, still buying only the harder suppress of the hour both
+caught (0.687% push against lag's 0.332%, same 2.107% prize); lag
+over 1% induced in 14,684 of its 14,686 silent hours, disqualified
+quartile-wide, not only in selected months.
+
+Recommendation, with no constant moved: the calm side of the
+stress-line question is now measured entire for this series, and it
+points the same way as the crash evidence. No endpoint line covers
+calm material hours — 5% missed three of four, 3% missed one at
+34 inducible hours — while lag over 2%, alone or combined, covered
+all four at zero false positives, its price being choosability (67
+inducible hours, every natural firing suppressible), not false
+positives. Limits, plainly: this is a complete descriptive count
+of dependent hours in one pinned series' quartile, defined
+in-sample by a 4h RMS rank — never a probability, a future rate or
+a rate for calm months in general, and no subset of it (the batch
+was chosen because it could fire) may be divided into a quartile
+rate. Three sources, never the four-source price; candle closes,
+not boundary spot samples; lag over 2% has zero primary false
+positives by construction, so that zero is a definition, not a
+finding; the refused hour is blindness, not silence. What the calm
+record no longer owes is minutes. What it still owes is named
+below: the fourth source, a live sampler's spot samples, volume or
+order-book data for a dollar attack cost, and the council decision
+itself.
+
 ## What item 8 still owes
 
 Closed: a real series in the repository with enforced provenance, the
@@ -897,10 +980,13 @@ whose 4h bound allowed an endpoint-5% hour: calm firings do
 discriminate after all -- 3 material hours in 5,927 attested calm
 hours, endpoint 5% missed 2, lag over 2% and the combined line
 caught all 3 at 0 false positives, and the batch's one refused hour
-was its most violent) but which still owes the calm quartile's 12
-remaining interior months at minutes (4h bounds only: endpoint-5%
-at most 0 on source A's path, lag-2% at most 636 hours of 8,832),
-and any volume or order-book data
+was its most violent, and now the remaining 12 interior months
+whole, so the calm quartile is complete at minutes: 14,759 attested
+of 14,760 clock hours, 4 material hours, 0 false positives on every
+line, endpoint 5% missed 3, endpoint 3% missed 1, lag over 2% and
+the combined line caught all 4 -- a descriptive count of dependent
+hours in one in-sample quartile, never a probability) but which
+still owes any volume or order-book data
 for a dollar attack cost, before any constant moves
 (the oracle bootstrap's open-time stamp for a candle close, named
 above, was fixed in the oracle on 2026-12-18 to this same close

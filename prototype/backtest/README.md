@@ -17,13 +17,17 @@ regimes, the fund, and every limit attached to the numbers — is
   `stress_false_positives_backtest.py` — where the 20% stress line
   sits against the crash months, calm-day false positives, calm-month
   4h bounds, and the manipulation shape; no constant changed.
-- `calm_months_backtest.py` — the calmest month of the pinned series
-  (December 2022), the calm quartile's edge (January 2026) and the
-  six interior months whose 4h bound allowed an endpoint-5% hour, at
-  real one-minute closes, same collector, engine and line
-  definitions; 3 material calm hours, endpoint 5% missed 2, lag over
-  2% caught all 3 at 0 false positives, the one refused hour the
-  most violent, 12 interior months still owed, no constant changed.
+- `calm_months_backtest.py` — the calm quartile of the pinned series
+  whole at real one-minute closes: the calmest month (December 2022),
+  the quartile's edge (January 2026), the six interior months whose
+  4h bound allowed an endpoint-5% hour, then the remaining 12
+  interior months under a rule declared before fetching, same
+  collector, engine and line definitions. Complete quartile:
+  14,759 attested of 14,760 clock hours, 4 material hours, 0 false
+  positives on every line, endpoint 5% missed 3, endpoint 3% missed
+  1, lag over 2% and the combined line caught all 4, the one refused
+  hour the most violent — a descriptive count of dependent hours in
+  one in-sample quartile, never a probability; no constant changed.
 - `data/` — the committed snapshots and their manifests
   (`PROVENANCE.json`, `PROVENANCE_OHLC.json`), which the loaders
   enforce (source, collection date, hash, declared gaps).
