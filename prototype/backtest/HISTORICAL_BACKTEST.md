@@ -699,6 +699,84 @@ ever face; volume or order-book data for a dollar attack cost, the
 four-source price, and the interior calm months remain owed exactly
 as before.
 
+## The quartile edge at minutes: January 2026, and what it cannot settle
+
+The floor round owed exactly this month, because a floor month
+cannot discriminate endpoint 5% from lag over 2%. The same code now
+measures it, with nothing adjusted: `selection` recomputes the
+ranking and picks the floor and the edge by rule (January 2026 is
+rank 20 of 83 complete months, RMS 4h log return 0.00802 against
+December 2022's 0.00533, about 1.5x), the crash collector unchanged
+collected it on 2026-12-18 (sources A, B and D; source C probed and
+serving 0 rows in month at both intervals, recorded in
+`data/PROVENANCE_TWAP_2026_01.json`; exact close text, no filling),
+and the engine, line definitions and attack model are the earlier
+rounds' unchanged. Three sources under the three-of-four minimum,
+never the four-source price. The snapshot is again complete:
+44,701 grid minutes, none missing from any source, none
+insufficient, none contested, and all 186 pinned 4h closes of the
+month identical to the source A minute that ends each bar.
+
+**Harder than the floor, still silent.** 744 clock hours, 744
+attested, 0 refused, 61 samples in every attested hour. Hour-TWAP
+lag: median 0.087%, p95 0.460%, p99 0.893%, max 1.795% (ending
+2026-01-21 17:00 UTC, that hour's endpoint move -2.96%, also the
+largest endpoint move of the month); the widest intra-hour range
+was 4.28% (ending 2026-01-31 19:00 UTC), so the edge month
+contained a 4% hour that no endpoint line saw, because the move did
+not survive to the endpoints. Exactly, at minutes, same definitions
+(739 no-material hours, 5 grey, 0 material): **published 20%
+endpoint, 10/7.5/5/3% endpoint, lag over 2% and the combined line
+all fired 0 of 744, false positives 0 (0.00% of 739). Only lag over
+1% spoke: 5 firings (0.67%), all grey, 0 weak, 0 useless, 0 refused
+quarters.** Its 4h bounds had allowed at most 4 endpoint-5%, 17
+endpoint-3%, 70 lag-2% and 319 lag-1% hours on source A's path; the
+minutes measured 0, 0, 0 and 5.
+
+**The discrimination answer is no, by firings -- and the margins
+say why that is not equivalence.** Hour by hour on the same attested
+hours: endpoint over 5% and lag over 2% agreed in all 744 edge hours
+(both 0, endpoint only 0, lag only 0, neither 744; 0 material hours
+for either to miss), and in all 1,488 calm hours measured so far.
+So calm-month firings, even at the quartile edge, do not
+discriminate the two candidates at all, and no calm month of this
+quartile should be expected to be asked to: the choice rests on the
+crash months, where material hours exist and lag covered the ones
+endpoint missed. What the edge does measure is distance and
+choosability, and they point opposite ways. The largest lag reached
+0.897 of its 2% line while the largest endpoint move reached only
+0.592 of its 5% line (floor: 0.662 against 0.544) -- lag lives
+closer to its line in calm weather, which is the same fact as its
+coverage in bad weather, not a second fact. Under the labelled
+selection-attack model, unchanged: **endpoint 5% (and the published
+line) has no feasible flip in the edge month either; lag over 2% and
+the combined line can be induced in 5 hours** (best prize 1.362% of
+settling notional, a 0.933% push ending 2026-01-30 02:00 UTC; floor:
+3 hours, 1.219%), endpoint 3% in 4, and **lag over 1% can be induced
+in 739 of its 739 silent hours and suppressed in all 5 natural
+ones**. The combined line buys nothing calm: it is exactly the lag
+line in both months, firings and flips alike.
+
+Recommendation, with no constant moved: the calm false-positive
+fear is now unsupported at both ends of the quartile for endpoint
+5%, lag over 2% and the combined line (0 of 1,488, 0 false
+positives of 1,480 no-material hours), lag over 1% stays
+disqualified by choosability, and the endpoint-versus-lag choice is
+a crash-month coverage question against a small, measured calm
+choosability price (5 inducible hours in the edge month, 0 for
+endpoint 5%) -- not a calm false-positive question. Limits, stated
+plainly: two selected endpoints are not a calm-quartile rate. The
+edge is hardest only by the 4h RMS rank, which does not promise the
+hardest hour of the quartile, and the 18 interior months (13,272
+clock hours) remain unmeasured at minutes, their 4h bars still
+allowing at most 24 endpoint-5%, 215 endpoint-3%, 982 lag-2% and
+4,621 lag-1% hours on source A's path -- bounds the two measured
+months showed to be very loose (70 allowed, 0 measured, at the
+edge), but loose is not zero, and an interior month could still
+contain a material hour neither endpoint of the quartile had.
+Volume or order-book data for a dollar attack cost and the
+four-source price remain owed exactly as before.
+
 ## What item 8 still owes
 
 Closed: a real series in the repository with enforced provenance, the
@@ -730,10 +808,14 @@ variable that prices the loss) whose calm false positives and manipulation
 shape are measured above (calm days exact at minutes, calm months
 as 4h bounds, flips priced against the discard cap, and now the
 calmest month, December 2022, exact at minutes: 744 of 744 hours
-attested, every candidate but lag over 1% at 0 firings) but which
-still owes the calm quartile's edge month (January 2026) and its
-interior at minutes, and any volume or order-book data for a
-dollar attack cost, before any constant moves
+attested, every candidate but lag over 1% at 0 firings, and now its quartile edge,
+January 2026, exact at minutes too: 744 of 744 attested, neither
+endpoint 5% nor lag over 2% fired even there, so calm firings do not
+discriminate them and the choice is crash coverage against 5
+inducible lag hours) but which still owes the calm quartile's 18
+interior months at minutes (4h bounds only: at most 24 endpoint-5%
+and 982 lag-2% hours of 13,272), and any volume or order-book data
+for a dollar attack cost, before any constant moves
 (the oracle bootstrap's open-time stamp for a candle close, named
 above, was fixed in the oracle on 2026-12-18 to this same close
 instant; no backtest number moved, because this replay already

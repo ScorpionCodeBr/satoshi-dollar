@@ -18,9 +18,11 @@ regimes, the fund, and every limit attached to the numbers — is
   sits against the crash months, calm-day false positives, calm-month
   4h bounds, and the manipulation shape; no constant changed.
 - `calm_months_backtest.py` — the calmest month of the pinned series
-  (December 2022) at real one-minute closes, same collector, engine
-  and line definitions; exact calm false positives at the floor, the
-  quartile edge still owed, no constant changed.
+  (December 2022) and the calm quartile's edge (January 2026) at real
+  one-minute closes, same collector, engine and line definitions;
+  exact calm false positives at both ends, endpoint 5% against lag
+  over 2% hour by hour (calm firings do not discriminate them), the
+  18 interior months still owed, no constant changed.
 - `data/` — the committed snapshots and their manifests
   (`PROVENANCE.json`, `PROVENANCE_OHLC.json`), which the loaders
   enforce (source, collection date, hash, declared gaps).
