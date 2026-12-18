@@ -123,13 +123,65 @@ the other.
   scenario-constant successor, underfunding, dust change, repeated
   or self top-up, fat fee.
 
-Still open in this form, exactly: holder- and HP-leg-escrow
-observation and distribution (the HP leg belongs to BULL2 holders of
-record, whose burn evidence no front has defined; the escrow amounts
-are committed to the satoshi before funding), guard-set rotation at
-the roll, chain verification of top-up prevouts (claimed here; a real
-sighash commits to them), the funding transaction itself (the funding
-builder's check), sighash and adaptor cryptography as below.
+- **Escrow observation and distribution, both legs (2026-12-18).**
+  The pinned chain observer signs, the guard computes: a CET
+  observation must name the exact txid the committed CET bytes
+  re-derive to, a refund the exact transaction of a slot this guard
+  signed at or after its locktime, a roll the exact roll this guard
+  signed — the old HP leg of a roll is an escrow too, and observing
+  only CETs would strand it. Amounts and outpoints are re-derived;
+  the holder obligation in cents is the one issuance-side field
+  (bounded by the mint), and the BULL2 denominator needs no observer:
+  one unit per cent of notional, series burned whole at settlement,
+  so the total is the mint. Burn evidence is defined here for SATD
+  and BULL2 alike, rollup-agnostic (no L2 chosen): the pinned burn
+  observer signs a domain-separated statement per leg binding form,
+  leg, asset, vault, BULL2 series, settlement txid, escrow outpoint
+  and script, account, nonce, amount and destination, every field
+  but the last four built by the guard from its own state. The
+  nullifier is `(account, nonce)`, the bridge's rule, checked across
+  every vault and leg in memory — one nonce pays once, anywhere, so
+  the issuance side must keep one nonce space per account across
+  assets. Payouts are cumulative-entitlement pro-rata: a batch's pool
+  is the floored entitlement of all gross burned so far minus what
+  was paid, split by largest remainder with ties by nullifier (judged
+  against the bridge allocator in the tests), so the last BULL2 batch
+  closes the escrow to the satoshi and presentation order buys nobody
+  more than a satoshi. Decisions, with the numbers: the holder leg's
+  10 bps redeem fee sits **inside the cumulative rational**, not in a
+  per-burn floored cents fee — at 10 bps a 999-cent burn floors to a
+  zero fee, so the engine's and the unbuffered guard's fee is dodged
+  whole in 999-cent pieces; here a 999-cent burn on the canonical
+  CET-300 escrow pays 5,558 sats against 5,563 fee-free, and closing
+  leaves the fee itself (5,570 sats on 5,569,479) named in the escrow,
+  never distributed by this act because the keeper and oracle pool
+  scripts are pinned nowhere yet. A closing residual at or below dust
+  folds to the claimants (a $2,000 vault at 8.0x leaves 279 sats;
+  refusing dust change would strand the closing batch), while dust
+  change on an open leg is refused, never folded out of a later
+  holder. BULL2 pays no redeem fee: the engine distributes the whole
+  leg and the stability fee already left as its own output. Refused by
+  name in the tests: distribution before observation, unpinned
+  observers, look-alike txid, one satoshi of amount, unconfirmed,
+  obligation past the mint, leg swapped either way, amount or
+  destination edited after signing, nonce reused in the batch, the
+  other leg, after restart and under a second vault, evidence signed
+  for another vault, burns past what remains, dust payout, dust
+  change, fee out of the escrow, and anything inside the CLTV margin.
+  Signing a refund or roll over a settlement-observed vault is now
+  refused too; it was not before this slice.
+
+Still open in this form, exactly: guard-set rotation at the roll,
+chain verification of top-up prevouts (claimed here; a real sighash
+commits to them), the funding transaction itself (the funding
+builder's check), sighash and adaptor cryptography as below, and the
+observer seam itself — the bridge front verifies L1 inclusion and
+replays an issuance chain in its own emulation, and wiring that
+verifier in place of the two pinned observer keys, with the engine's
+cents pool (its per-burn floored fee included) reconciled to these
+satoshis, is named, not claimed. The holder fee residual also waits
+on pinned keeper/oracle pool scripts, and a claim whose payout is
+dust still cannot relay.
 
 ## What the signature proves, and does not
 

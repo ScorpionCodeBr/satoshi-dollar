@@ -72,6 +72,61 @@ The acts, and what is re-derived:
    doing its job, as in Rust -- but a short holder settles, and
    above 8.0x the clamp CET pays holders more than a roll would
    lock, so both are refused.
+5. **Buffered settlement observation** (2026-12-18, items 1/5's
+   named residue).  Intake, not a signing act, in the unbuffered
+   guard's labelled pattern: the pinned chain observer signs, the
+   guard computes.  A CET observation must name the exact txid the
+   committed CET bytes re-derive to (funding outpoint, scripts and
+   pre-signed fee are all in this guard's memory), a refund the
+   exact transaction of a slot this guard signed, at or after its
+   locktime, and a roll the exact roll transaction this guard
+   signed -- the old HP leg of a roll is an escrow too, and a slice
+   that observed only CETs would strand it.  Both escrow amounts
+   and outpoints are re-derived, never taken from the evidence;
+   the one field the guard cannot re-derive is the holder
+   obligation in cents (issuance-side state), bounded by the mint
+   and labelled as the observer seam it is.  The BULL2 denominator
+   needs no observer at all: the engine issues one unit per cent
+   of notional and burns the series whole at settlement, so the
+   series total is the mint, to the unit.
+6. **Buffered escrow distribution, both legs.**  Burn evidence is
+   defined here, for SATD and for BULL2 alike, rollup-agnostic:
+   the pinned burn observer signs a domain-separated statement
+   (one domain per leg) binding the form, leg, asset, vault, BULL2
+   series where the leg has one, settlement txid, escrow outpoint
+   and script, account, nonce, amount and destination -- every
+   field but account, nonce, amount and destination constructed
+   by the guard from its own state, so evidence for one vault,
+   leg, escrow or amount cannot be presented as another.  The
+   nullifier is ``(account, nonce)``, the bridge's rule, checked
+   across every vault and leg in this guard's memory: two forks
+   attesting two burns under one nonce are paid once, anywhere.
+   The nonce space is therefore account-global across assets, a
+   requirement this policy places on whatever issuance side a
+   real bridge wires in.  Payouts are cumulative-entitlement
+   pro-rata in satoshis: a batch's pool is the floored entitlement
+   of all gross burned so far minus what was already paid, split
+   inside the batch by largest remainder, ties by nullifier, so
+   presentation order and batch grouping buy nobody more than a
+   satoshi of rounding and the last BULL2 batch closes the escrow
+   to the satoshi (payouts sum to the escrow exactly).  The holder
+   leg charges the engine's 10 bps redeem fee inside the
+   cumulative rational, not as a per-burn floored cents fee --
+   per-burn flooring is a fee a holder dodges whole by burning in
+   999-cent pieces, which the engine and the unbuffered guard
+   still do and this form does not copy.  What remains when the
+   holder obligation closes is that fee, named, still in the
+   escrow: this act never distributes it, because the keeper and
+   oracle pool scripts it splits to are pinned nowhere yet.  A
+   closing residual at or below dust folds to the claimants
+   instead (the CET dust rule), since a dust change output relays
+   nowhere and refusing it would strand the closing batch itself.
+   BULL2 pays no redeem fee: the engine distributes the whole leg,
+   and the stability fee already left as its own HP-fee output.
+   Distributions stop inside the CLTV fallback margin, the miner
+   fee is an external keeper input, and dust payouts or dust
+   change on a leg that stays open are refused, not folded out of
+   a later holder's share.
 
 What this is not, exactly: signatures are over re-derived policy
 statements (the roll statement carries the exact transaction bytes),
@@ -85,12 +140,17 @@ mis-stated prevout fails there, as regtest showed -- this emulation
 has no chain to check them against); the funding transaction itself
 is the funding builder's check, not repeated here; guard-set
 rotation at the roll is not implemented (same pinned set, as the
-Rust builder); holder- and HP-leg-escrow observation and
-distribution for the buffered form are not in this slice -- the
-HP leg belongs to BULL2 holders of record, whose burn evidence no
-front has defined yet, and inventing it here would be a label, not a
-policy.  Escrow amounts a CET or refund pays are nevertheless fully
-committed above, to the satoshi, before funding.
+Rust builder); settlement and burn evidence are observer-signed
+emulation, not inclusion proofs -- the bridge front verifies L1
+inclusion and replays an issuance chain in its own emulation, and
+wiring that verifier in place of the two pinned observer keys,
+with the engine's cents pool reconciled to these satoshis, is the
+named seam, not claimed here.  No rollup or L2 is chosen by the
+evidence format: an account is a 32-byte key and a nonce, which is
+all the bridge emulation assumes either.  Five guards alone can
+still take escrow proceeds; this is honest-guard policy, not a
+script constraint, and the CLTV fallback pays the original party,
+not the holders.
 
 Test keys only: no mainnet, no real funds, no token, no operators.
 """
@@ -118,7 +178,11 @@ import taproot_scripts  # noqa: E402
 __all__ = [
     "BufferedGuardNode", "rust_guard_set_id", "p0_message_buffered",
     "outcome_message_buffered", "roll_shares", "roll_transaction",
+    "buffered_settlement_evidence_digest",
+    "buffered_burn_evidence_fields", "buffered_burn_evidence_digest",
+    "burn_nullifier", "cumulative_entitlement", "largest_remainder",
     "STABILITY_FEE_BPS_ANNUAL", "BUFFER_DAYS", "MAX_TOPUP_INPUTS",
+    "ESCROW_LEGS",
 ]
 
 #: The published stability rate (engine ``token_ledger`` and the CLI
@@ -135,6 +199,23 @@ P0_MAX_AGE_SECONDS = 600       # guarded.rs, pinned by test
 #: input list is unbounded weight a guard would sign blind.
 MAX_TOPUP_INPUTS = 16
 _KIND_BYTE = {"tail_low": 0, "grid": 1, "tail_high": 2}   # buffered.rs
+#: The two escrow legs of a buffered settlement, and what burns
+#: against each.  The holder leg owes SATD cents and charges the
+#: engine's redeem fee; the HP leg owes BULL2 units (one per cent
+#: of notional, engine ``token_ledger``) and charges none -- the
+#: engine distributes the whole leg, and the stability fee already
+#: left the vault as its own HP-fee output.
+ESCROW_LEGS = {
+    "holder": {"asset": "SATD", "amount_unit": "gross_cents",
+               "amount_field": "gross_cents",
+               "script": "holder_escrow",
+               "fee_bps": gp.REDEEM_FEE_BPS,
+               "domain": "SATD-GUARD-BUFFERED-HOLDER-BURN-v1"},
+    "hp_leg": {"asset": "BULL2", "amount_unit": "bull2_units",
+               "amount_field": "units",
+               "script": "hp_leg_escrow", "fee_bps": 0,
+               "domain": "SATD-GUARD-BUFFERED-BULL2-BURN-v1"},
+}
 
 _require, _refuse = gp._require, gp._refuse
 _exact_keys, _int, _hex = gp._exact_keys, gp._int, gp._hex
@@ -209,12 +290,15 @@ def _varint(n):
     return b"\xfe" + n.to_bytes(4, "little")
 
 
-def roll_transaction(inputs, outputs):
-    """Non-witness bytes of Rust ``roll_tx_buffered``'s transaction.
+def roll_transaction(inputs, outputs, locktime=0):
+    """Non-witness bytes of a Rust ``spend_tx``-shaped transaction.
 
     Version 2, every input empty scriptSig at sequence
-    ``0xfffffffe``, locktime 0, outputs in the order given.  The
-    txid of these bytes is what the successor's CETs must spend.
+    ``0xfffffffe``, outputs in the order given.  Locktime 0 is the
+    roll (``roll_tx_buffered``; the txid of these bytes is what the
+    successor's CETs must spend); a refund passes its slot locktime
+    (``refund_tx_buffered`` is the same shape, one input, anchor
+    last), which is how an observed refund is re-derived whole.
     """
     b = bytearray((2).to_bytes(4, "little"))
     b += _varint(len(inputs))
@@ -227,10 +311,109 @@ def roll_transaction(inputs, outputs):
     for value, script in outputs:
         b += value.to_bytes(8, "little")
         b += _varint(len(script)) + script
-    b += (0).to_bytes(4, "little")
+    b += locktime.to_bytes(4, "little")
     raw = bytes(b)
     txid = hashlib.sha256(hashlib.sha256(raw).digest()).digest()[::-1].hex()
     return raw, txid
+
+
+# ------------------------------------------------- escrow evidence
+def buffered_settlement_evidence_digest(fields):
+    """Digest the pinned chain observer signs for a buffered vault.
+
+    Its own domain: an unbuffered settlement observation for the
+    same vault id (the id derives from parties, price, mint and
+    creation, not from the form) can never replay here.
+    """
+    return gp._digest("SATD-GUARD-BUFFERED-SETTLEMENT-EVIDENCE-v1", fields)
+
+
+def burn_nullifier(account, nonce):
+    """The bridge's burn nullifier: ``(account, nonce)``, nothing else.
+
+    Deliberately not the record hash and not scoped to a vault or a
+    leg: a holder who signs two different burns with one nonce --
+    two forks, two vaults, SATD here and BULL2 there -- is paid
+    once, anywhere in a guard's memory.  The price, stated: the
+    issuance side must keep one nonce space per account across
+    assets, as the bridge emulation already does across transfer,
+    burn and exit lock.
+    """
+    return f"{account}:{nonce}"
+
+
+def buffered_burn_evidence_fields(*, leg, vault_id, settlement_txid,
+                                  escrow_vout, escrow_script, account,
+                                  nonce, amount, destination_script):
+    """The exact statement the burn observer signs for one burn.
+
+    This is the BULL2 burn evidence no front had defined, and the
+    holder leg's in the same shape: form, leg and asset, the vault,
+    the BULL2 series (the engine's series id is the vault id) where
+    the leg has one, the settlement transaction and the escrow
+    outpoint and script the payout spends, then the burn itself --
+    account, nonce, amount in the leg's own unit, destination.  In
+    the guard every field but the last four is constructed from its
+    own state, so a presenter cannot re-aim signed evidence at
+    another vault, leg, escrow or settlement; the amount and
+    destination are inside the signature, so neither can be edited
+    on the way.  Rollup-agnostic by construction: an account is a
+    32-byte key and a nonce, and no L2 is chosen here.
+    """
+    spec = ESCROW_LEGS[leg]
+    return {"form": "buffered", "leg": leg, "asset": spec["asset"],
+            "vault_id": vault_id,
+            "series": vault_id if leg == "hp_leg" else None,
+            "settlement_txid": settlement_txid,
+            "escrow_vout": escrow_vout, "escrow_script": escrow_script,
+            "account": account, "nonce": nonce, "amount": amount,
+            "amount_unit": spec["amount_unit"],
+            "destination_script": destination_script}
+
+
+def buffered_burn_evidence_digest(fields):
+    """Domain-separated per leg: a BULL2 burn is never a SATD burn."""
+    return gp._digest(ESCROW_LEGS[fields["leg"]]["domain"], fields)
+
+
+def cumulative_entitlement(total_sats, denominator, cumulative_gross,
+                           fee_bps):
+    """Satoshis ``cumulative_gross`` of ``denominator`` has earned.
+
+    One floored rational over the escrow as settled, fee inside it:
+    ``total * gross * (10000 - fee_bps) // (denominator * 10000)``.
+    A batch's pool is this at the new cumulative minus what earlier
+    batches were paid, so rounding remainder always stays with
+    those who have not redeemed, redeeming first is never an
+    advantage beyond a satoshi, and splitting a burn changes
+    nothing -- where a per-burn floored cents fee (the engine's,
+    and the unbuffered guard's) is dodged whole in 999-cent pieces
+    at 10 bps.  At the full denominator with no fee this is the
+    escrow itself, to the satoshi.
+    """
+    return (total_sats * cumulative_gross * (10_000 - fee_bps)
+            // (denominator * 10_000))
+
+
+def largest_remainder(pool_sats, claims):
+    """Split ``pool_sats`` over ``(nullifier, weight)`` claims exact.
+
+    Floors first, the leftover satoshis one each to the largest
+    fractional remainders, ties by nullifier -- the bridge
+    ``allocate_pro_rata`` rule, which the tests judge this against
+    as an independent oracle.  Presentation order pays nobody, and
+    the parts sum to the pool always.
+    """
+    total = sum(weight for _, weight in claims)
+    floors, remainders = {}, []
+    for nullifier, weight in claims:
+        exact = pool_sats * weight
+        floors[nullifier] = exact // total
+        remainders.append((-(exact % total), nullifier))
+    leftover = pool_sats - sum(floors.values())
+    for _, nullifier in sorted(remainders)[:leftover]:
+        floors[nullifier] += 1
+    return floors
 
 
 def _payout_dict(payout):
@@ -433,7 +616,7 @@ class BufferedGuardNode(gp.GuardNode):
             "refunds": {"0": {"slot": 0, "price_cents": terms["p0_cents"],
                               "locktime": schedule[0], "fee_sats": fee,
                               "outputs": initial}},
-            "rolled_to": None, "escrow": None,
+            "rolled_to": None, "escrow": None, "roll": None,
         }
         body = {"vault_id": terms["vault_id"], "form": "buffered",
                 "terms": terms, "buffer_sats": buffer,
@@ -543,7 +726,11 @@ class BufferedGuardNode(gp.GuardNode):
             _require(record["bundle_digest"] is not None,
                      "vault_not_funded_shape",
                      "no whole bundle, no funded vault, no refund")
-            _require(record["rolled_to"] is None, "vault_already_spent")
+            _require(record["rolled_to"] is None
+                     and record["escrow"] is None,
+                     "vault_already_spent",
+                     "a rolled or settlement-observed vault is spent; "
+                     "no live act signs over its outpoint again")
             slot = _int(request, "slot")
             signed = sorted(int(s) for s in record["refunds"])
             _require(slot == signed[-1] + 1 and slot <= gp.REFUND_UPDATES,
@@ -618,7 +805,11 @@ class BufferedGuardNode(gp.GuardNode):
             _require(record["bundle_digest"] is not None
                      and record["funding"] is not None,
                      "vault_not_funded_shape")
-            _require(record["rolled_to"] is None, "vault_already_spent")
+            _require(record["rolled_to"] is None
+                     and record["escrow"] is None,
+                     "vault_already_spent",
+                     "a rolled or settlement-observed vault is spent; "
+                     "no live act signs over its outpoint again")
             _require(now < terms["maturity"] + 7 * 86_400,
                      "roll_in_refund_era",
                      "the earliest refund is live; a roll now races it")
@@ -765,6 +956,350 @@ class BufferedGuardNode(gp.GuardNode):
                 new_record["bundle_guard_set"] = list(summary["guard_set"])
                 new_record["funding"] = {"txid": txid, "vout": 0}
                 p["vaults"][new["vault_id"]] = new_record
-                p["vaults"][terms["vault_id"]]["rolled_to"] = new["vault_id"]
+                old = p["vaults"][terms["vault_id"]]
+                old["rolled_to"] = new["vault_id"]
+                # The old HP leg is an escrow the moment this mines:
+                # keep the exact transaction and output, so observing
+                # it later re-derives from state, not from a claim.
+                old["roll"] = {
+                    "txid": txid, "successor": new["vault_id"],
+                    "hp_leg_escrow_sats": paid["hp_leg_sats"],
+                    "hp_leg_vout": 1 if paid["hp_leg_sats"] else None}
             return body, apply
         return self._run("buffered_cooperative_roll", now, work)
+
+    # -- escrow -----------------------------------------------------------
+    def _leg_state(self, record, leg, sats, vout, txid, denominator):
+        if not sats:
+            return None
+        return {"script": record["scripts"][ESCROW_LEGS[leg]["script"]],
+                "outpoint": {"txid": txid, "vout": vout},
+                "total_sats": sats, "current_sats": sats,
+                "denominator": denominator,
+                "remaining_gross": denominator, "gross_burned": 0,
+                "paid_sats": 0, "nullifiers": [], "distributions": 0}
+
+    def observe_buffered_settlement(self, evidence, *, now):
+        """Intake, not a signing act: both escrows funded, exactly.
+
+        The observer signature is the bridge seam; no amount, txid or
+        outpoint is taken from it.  A CET must be the transaction the
+        committed bytes re-derive to, a refund the slot this guard
+        signed at or after its locktime, a roll the roll this guard
+        signed (holder leg inside the successor, so no holder escrow
+        and no obligation -- the SATD rolled).  The holder obligation
+        in cents is the one issuance-side field, bounded by the mint;
+        the BULL2 denominator is the mint itself, derived.
+        """
+        def transact(payload):
+            try:
+                _exact_keys(evidence, {"vault_id", "source", "txid",
+                                       "confirmations",
+                                       "holder_escrow_sats",
+                                       "hp_leg_escrow_sats",
+                                       "obligation_cents", "signature"},
+                            "buffered settlement evidence")
+                fields = {k: v for k, v in evidence.items()
+                          if k != "signature"}
+                _require(bip340.schnorr_verify(
+                    self._chain_observer,
+                    buffered_settlement_evidence_digest(fields),
+                    _hex(evidence, "signature", 64)),
+                    "evidence_not_from_pinned_observer",
+                    "a settlement nobody pinned attested funds nothing")
+                record = self._vault(payload, evidence["vault_id"],
+                                     "buffered")
+                terms = record["terms"]
+                _require(record["bundle_digest"] is not None
+                         and record["funding"] is not None,
+                         "vault_not_funded_shape")
+                _require(record["escrow"] is None,
+                         "settlement_already_observed",
+                         "one vault, one settlement, one pair of escrows")
+                _hex(evidence, "txid", 32)
+                _require(_int(evidence, "confirmations", low=0,
+                              high=10**9)
+                         >= gp.MIN_SETTLEMENT_CONFIRMATIONS,
+                         "settlement_unconfirmed")
+                obligation = _int(evidence, "obligation_cents", low=0)
+                source = evidence["source"]
+                _require(isinstance(source, dict)
+                         and source.get("kind") in ("cet", "refund",
+                                                     "roll"),
+                         "malformed_request",
+                         "source kind cet, refund or roll")
+                holder_vout = hp_vout = None
+                if source["kind"] == "roll":
+                    _exact_keys(source, {"kind"}, "source")
+                    roll = record.get("roll")
+                    _require(record["rolled_to"] is not None
+                             and roll is not None, "vault_not_rolled",
+                             "this guard signed no roll of that vault")
+                    _require(roll["hp_leg_escrow_sats"] > 0,
+                             "no_escrow_output",
+                             "that roll paid the HP leg nothing (the "
+                             "buffer covered the holder); there is no "
+                             "escrow to observe")
+                    _require(obligation == 0, "obligation_out_of_range",
+                             "a roll touches no SATD: no holder "
+                             "obligation settles here")
+                    txid, holder = roll["txid"], 0
+                    hp_leg, hp_vout = (roll["hp_leg_escrow_sats"],
+                                       roll["hp_leg_vout"])
+                else:
+                    _require(record["rolled_to"] is None,
+                             "vault_already_spent",
+                             "a rolled vault settles only as its roll")
+                    _require(0 < obligation <= terms["mint_cents"],
+                             "obligation_out_of_range",
+                             "remaining obligation is positive and "
+                             "never above the mint")
+                    if source["kind"] == "cet":
+                        _exact_keys(source, {"kind", "outcome_index"},
+                                    "source")
+                        index = _int(source, "outcome_index", low=0,
+                                     high=602)
+                        cet = bc.expected_cets(
+                            _buffered_terms(record),
+                            _settlement_scripts(record["scripts"]),
+                            record["cet_fee_sats"],
+                            record["funding"]["txid"],
+                            record["funding"]["vout"])[index]
+                        txid = cet.txid_hex
+                        holder = cet.payout.holder_sats
+                        hp_leg = cet.payout.hp_leg_sats
+                        scripts = [s.hex() for _, s in cet.outputs]
+                        holder_vout = scripts.index(
+                            record["scripts"]["holder_escrow"])
+                        hp_vout = (scripts.index(
+                            record["scripts"]["hp_leg_escrow"])
+                            if hp_leg else None)
+                    else:
+                        _exact_keys(source, {"kind", "slot"}, "source")
+                        slot = str(_int(source, "slot"))
+                        _require(slot in record["refunds"],
+                                 "refund_never_signed",
+                                 "this guard signed no such refund slot")
+                        signed = record["refunds"][slot]
+                        _require(now >= signed["locktime"],
+                                 "refund_before_locktime")
+                        outputs = signed["outputs"]
+                        holder = outputs["holder_escrow_sats"]
+                        hp_leg = outputs["hp_leg_escrow_sats"]
+                        shaped = [(holder, "holder_escrow")]
+                        for name, key in (
+                                ("hp_leg_escrow_sats", "hp_leg_escrow"),
+                                ("hp_fee_sats", "hp_fee"),
+                                ("fund_sats", "fund")):
+                            if outputs[name] > 0:
+                                shaped.append((outputs[name], key))
+                        holder_vout = 0
+                        hp_vout = 1 if hp_leg else None
+                        _, txid = roll_transaction(
+                            [(record["funding"]["txid"],
+                              record["funding"]["vout"])],
+                            [(value, bytes.fromhex(record["scripts"][k]))
+                             for value, k in shaped]
+                            + [(bc.ANCHOR_SATS, bc.ANCHOR_SCRIPT)],
+                            locktime=signed["locktime"])
+                _require(evidence["txid"] == txid,
+                         "settlement_txid_mismatch",
+                         "the observed transaction is not the one this "
+                         "guard committed to; a look-alike settlement "
+                         "funds no escrow here")
+                _require(evidence["holder_escrow_sats"] == holder
+                         and evidence["hp_leg_escrow_sats"] == hp_leg,
+                         "escrow_amount_mismatch",
+                         f"the committed split pays holder {holder} and "
+                         f"HP leg {hp_leg} sats; an observation of "
+                         "other amounts is another transaction")
+                record["escrow"] = {
+                    "source": source, "txid": txid,
+                    "legs": {
+                        "holder": self._leg_state(
+                            record, "holder", holder, holder_vout, txid,
+                            obligation),
+                        "hp_leg": self._leg_state(
+                            record, "hp_leg", hp_leg, hp_vout, txid,
+                            terms["mint_cents"])}}
+                return ({"accepted": True, "guard_id": self.guard_id,
+                         "vault_id": terms["vault_id"], "source": source,
+                         "txid": txid, "holder_escrow_sats": holder,
+                         "hp_leg_escrow_sats": hp_leg,
+                         "obligation_cents": obligation,
+                         "bull2_units": terms["mint_cents"]}, True)
+            except gp._Refuse as refusal:
+                payload["refusals"].append(
+                    {"act": "observe_buffered_settlement", "at": now,
+                     "reason": refusal.reason, "detail": refusal.detail})
+                return ({"accepted": False, "guard_id": self.guard_id,
+                         "reason": refusal.reason,
+                         "detail": refusal.detail}, True)
+        return self._state.transact(transact)
+
+    def buffered_escrow_distribution(self, request, *, now):
+        """Pay one leg's burns pro-rata in satoshis, each nonce once.
+
+        See the module docstring for the evidence, the cumulative
+        entitlement and the dust rules.  One leg per act, because the
+        legs are two UTXOs with two fallbacks' worth of holders; a
+        batch that mixed them could net one leg's dust against the
+        other's money.  The statement carries the escrow outpoint it
+        spends and the change script, so five guards signing it are
+        signing one spend, not a family of them.
+        """
+        def work(payload):
+            _exact_keys(request, {"vault_id", "leg", "burns", "outputs",
+                                  "change_sats", "fee_sats",
+                                  "fee_input_sats"},
+                        "buffered distribution request")
+            leg = request["leg"]
+            _require(leg in ESCROW_LEGS, "malformed_request",
+                     "leg is holder or hp_leg")
+            spec = ESCROW_LEGS[leg]
+            record = self._vault(payload, request["vault_id"], "buffered")
+            terms, escrow = record["terms"], record["escrow"]
+            _require(escrow is not None, "escrow_not_funded",
+                     "no observed settlement, no distribution")
+            state = escrow["legs"][leg]
+            _require(state is not None, "escrow_leg_not_funded",
+                     "that settlement paid this leg nothing; the other "
+                     "leg's money is not this leg's")
+            _require(now < record["escrow_fallback_locktime"]
+                     - gp.DISTRIBUTION_MARGIN_SECONDS,
+                     "inside_fallback_margin",
+                     "distributions stop 7 days before the CLTV "
+                     "fallback to the original party; the two spends "
+                     "never race")
+            burns = request["burns"]
+            _require(isinstance(burns, list)
+                     and 1 <= len(burns) <= gp.MAX_BURNS_PER_BATCH,
+                     "malformed_request", "1..64 burns per batch")
+            # One nonce, one payout, anywhere in this guard's memory.
+            spent = {n for other in payload["vaults"].values()
+                     for leg_state in
+                     (other.get("escrow") or {}).get("legs", {}).values()
+                     if leg_state for n in leg_state["nullifiers"]}
+            claims, destinations, nullifiers = [], {}, []
+            gross_total = 0
+            for burn in burns:
+                _exact_keys(burn, {"account", "nonce",
+                                   "destination_script",
+                                   spec["amount_field"], "signature"},
+                            "burn")
+                account = _hex(burn, "account", 32)
+                _require(bip340._lift_x(int.from_bytes(account, "big"))
+                         is not None, "malformed_request",
+                         "an account is a 32-byte curve point")
+                nonce = _int(burn, "nonce", low=0, high=2**64 - 1)
+                amount = _int(burn, spec["amount_field"], low=1)
+                script = _hex(burn, "destination_script")
+                _require(1 <= len(script) <= 64
+                         and burn["destination_script"] not in
+                         (record["scripts"]["vault"],
+                          record["scripts"]["holder_escrow"],
+                          record["scripts"]["hp_leg_escrow"]),
+                         "bad_destination_script")
+                fields = buffered_burn_evidence_fields(
+                    leg=leg, vault_id=terms["vault_id"],
+                    settlement_txid=escrow["txid"],
+                    escrow_vout=state["outpoint"]["vout"],
+                    escrow_script=state["script"],
+                    account=burn["account"], nonce=nonce, amount=amount,
+                    destination_script=burn["destination_script"])
+                _require(bip340.schnorr_verify(
+                    self._burn_observer,
+                    buffered_burn_evidence_digest(fields),
+                    _hex(burn, "signature", 64)),
+                    "burn_evidence_not_from_pinned_observer",
+                    "evidence for another vault, leg, escrow, amount "
+                    "or destination -- or from nobody pinned -- pays "
+                    "nobody here")
+                nullifier = burn_nullifier(burn["account"], nonce)
+                _require(nullifier not in spent
+                         and nullifier not in nullifiers,
+                         "burn_evidence_reused",
+                         "single-use durably across vaults and legs: a "
+                         "restart, a fork, a second batch or a "
+                         "duplicate in this one re-pays nothing")
+                claims.append((nullifier, amount))
+                destinations[nullifier] = burn["destination_script"]
+                nullifiers.append(nullifier)
+                gross_total += amount
+            _require(gross_total <= state["remaining_gross"],
+                     "burns_exceed_remaining",
+                     f"{gross_total} {spec['amount_unit']} against "
+                     f"{state['remaining_gross']} remaining; burns "
+                     "above what the escrow owes pay nobody")
+            pool = (cumulative_entitlement(
+                        state["total_sats"], state["denominator"],
+                        state["gross_burned"] + gross_total,
+                        spec["fee_bps"])
+                    - state["paid_sats"])
+            change = state["current_sats"] - pool
+            dust_folded = 0
+            if gross_total == state["remaining_gross"] \
+                    and 0 < change <= gp.P2TR_DUST_SATS:
+                # The closing residual (a dust redeem fee) relays
+                # nowhere as change; it folds to the claimants, the
+                # CET dust rule, rather than stranding the batch.
+                pool, dust_folded, change = pool + change, change, 0
+            _require(change == 0 or change > gp.P2TR_DUST_SATS,
+                     "dust_change",
+                     "include the tail claim or leave a relayable "
+                     "change; a later holder's dust is not folded "
+                     "into this batch")
+            shares = largest_remainder(pool, claims) if pool > 0 else {}
+            _require(all(shares.get(n, 0) > gp.P2TR_DUST_SATS
+                         for n in nullifiers),
+                     "dust_payout",
+                     "accumulate the claim; dust does not relay")
+            outputs = [{"nullifier": n, "script": destinations[n],
+                        "sats": shares[n]} for n in sorted(nullifiers)]
+            _require(request["outputs"] == outputs,
+                     "distribution_outputs_mismatch",
+                     f"cumulative pro-rata, largest remainder, is "
+                     f"{outputs}")
+            _require(request["change_sats"] == change,
+                     "distribution_change_mismatch",
+                     "change returns to the escrow to the satoshi")
+            fee = _int(request, "fee_sats", low=1)
+            _require(request["fee_input_sats"] == fee,
+                     "fee_not_external",
+                     "the miner fee is a keeper input equal to the "
+                     "fee, never escrow collateral")
+            remaining = state["remaining_gross"] - gross_total
+            body = {"vault_id": terms["vault_id"], "form": "buffered",
+                    "leg": leg, "asset": spec["asset"],
+                    "settlement_txid": escrow["txid"],
+                    # The settlement outpoint; chaining change UTXOs
+                    # needs the distribution transaction itself, which
+                    # is the sighash wiring, not this statement.
+                    "settlement_escrow_outpoint": state["outpoint"],
+                    "distributions_before": state["distributions"],
+                    "outputs": outputs, "pool_sats": pool,
+                    "change_sats": change,
+                    "change_script": state["script"], "fee_sats": fee,
+                    "gross_total": gross_total,
+                    "amount_unit": spec["amount_unit"],
+                    "fee_bps": spec["fee_bps"],
+                    "dust_folded_sats": dust_folded,
+                    "escrow_total_sats": state["total_sats"],
+                    "denominator": state["denominator"],
+                    "remaining_after": remaining,
+                    "residual_sats": change if remaining == 0 else None,
+                    "residual":
+                        "the redeem fee, still in the escrow; this act "
+                        "never distributes it" if remaining == 0
+                        and change else None}
+            def apply(p):
+                kept = p["vaults"][terms["vault_id"]]["escrow"]["legs"][leg]
+                kept["current_sats"] = change
+                kept["remaining_gross"] = remaining
+                kept["gross_burned"] += gross_total
+                kept["paid_sats"] += pool
+                kept["nullifiers"] = sorted(kept["nullifiers"]
+                                            + nullifiers)
+                kept["distributions"] += 1
+            return body, apply
+        return self._run("buffered_escrow_distribution", now, work)
