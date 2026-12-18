@@ -64,6 +64,42 @@ window run, and locking only afterwards would otherwise give an exit
 with no operator window at all. The clock is L1 block height, not an
 attested timestamp.
 
+## Wired to the engine (2026-12-17)
+
+`engine_wiring.py` is the one emulated path where the regime is not
+opt-in. Constructing it requires the pinned v3 tier keys (the oracle
+set id is derived, never typed), the pinned Round 0 identity roster
+whole, and at least one bonded shard with a pinned key per judge; it
+declares stake coverage and the oracle set on a fresh ledger, and its
+only births are a mint and a roll, each taking one sequenced issuance
+record plus the L1 chain and inclusion proof. The lock is verified
+here, not attested, and its satoshis must equal 2C plus buffer at the
+attested price to the satoshi; the price is re-derived from the signed
+Round 0 proposals and quorum certificate in the record (existing
+coherence band, fresh at funding, refused when over an hour old at the
+tip); every judge of the named shard signs a consent binding sequence,
+vault, shard, set, outpoint, terms, price and evidence root; the terms
+hash in the lock commitment re-derives from the record; records apply
+in strict sequence, and a refusal consumes no sequence number and no
+nullifier; a roll's successor lock must spend its predecessor's
+outpoint. Then the engine's own gates run unchanged — supply cap,
+buffer, summed stake coverage, breaker, failed set, theft halt — and
+SATD is booked in the engine only, the bridge claiming nullifiers with
+no issuance-chain mint, so one lock is never two supplies. Bridge,
+engine, sequence and registry persist in one atomic version 1 file;
+the engine store (version 6) is untouched and needs no migration.
+
+What that does not close: the raw engine and the Phase 1 bridge keep
+their undeclared, attested regimes and are not covered paths; escrow,
+burns and forced exit against engine balances are not wired (mint and
+roll are); rotation to a new pinned roster is not built, so a failed
+set stops births here; the stress window and tier are not wired; shard
+bonds are pinned genesis numbers, not verified tribunal locks, and a
+judge consent proves liability was accepted, not that a bond is
+seizable anywhere; a sequence number in a Python object is not chain
+ordering, and censorship of a record is open. No L2 is chosen or
+presupposed by any of it.
+
 ## Run
 
 ```
@@ -98,10 +134,11 @@ implementation.
   from funded escrow; an exit with no escrow behind it stays a claim.
 - **The verifier is a full node** of both emulated chains.
   Light-client verification depends on the real L2's proofs.
-- **Not wired into the engine.** Supply cap, fees, buffer and BULL2
-  live in the engine, which still books attested proof ids until an
-  integration front replaces them with this verifier. That wiring,
-  and a real rollup testnet exit, are what remain of gap 7.
+- **Mint and roll are wired; the rest is not.** `engine_wiring.py`
+  above replaces the attested proof id with this verifier for births
+  in emulation. Escrow, burns and forced exit against engine
+  balances, oracle rotation to a new pinned roster, and a real
+  rollup testnet exit are what remain of gap 7.
 - **Persistence rollback.** One checksummed atomic file; restoring an
   older copy un-burns nullifiers. No external monotonic witness,
   same declared limit as the evidence burn store.

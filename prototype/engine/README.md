@@ -337,3 +337,22 @@ new ledger shape. All of this
 is emulation over attested proofs: the L1 half requires CET legs
 paying escrow addresses and an inclusion-proof queue, which this
 engine does not verify. Tests: `tests/test_audit_remediation.py`.
+
+## The wired path, where the regime is mandatory
+
+The statements above describe this engine raw, and the Phase 1 bridge:
+coverage and the oracle set declared at genesis or absent, prices and
+proof ids attested. `prototype/bridge/engine_wiring.py` (2026-12-17)
+is the emulated path where that stops being optional: pinned oracle
+set, Round 0 roster and bonded shards at construction, no flag, and
+mint and roll only against a sequenced record whose L1 lock the bridge
+verifier checks whole, whose price re-derives from signed Round 0
+proposals and a quorum certificate, and whose shard judges all signed
+a consent binding the vault, outpoint, terms and evidence. A stale or
+forged price, a ghost or wrong shard, a divergent set, a replay, a gap
+and a roll that does not spend its predecessor are all refused, and a
+refusal burns no nullifier. It chooses no rollup. Escrow, burns and
+forced exit against engine balances, rotation to a new pinned roster,
+the stress window, verified tribunal bonds, censorship and custody
+stay open there, stated in that module; nothing in the raw paths above
+becomes covered by association.

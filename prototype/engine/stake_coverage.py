@@ -65,7 +65,12 @@ declared at genesis or not at all -- a ledger that already minted
 uncovered cannot switch it on and call the result covered -- and a
 ledger that never declares it says so in its state, because the
 Phase 1 bridge records carry no shard, bond or price yet.  Making it
-the only regime is that bridge integration, not claimed here.
+the only regime is that bridge integration: built 2026-12-17 for mint
+and roll in ``prototype/bridge/engine_wiring.py``, where the records
+carry shard, Round 0 price and oracle set and the regime has no flag.
+This engine raw, and the Phase 1 bridge, keep the declared-or-absent
+shape above and are not covered paths; shard bonds remain pinned
+numbers, not verified tribunal locks.
 """
 
 SATS_PER_BTC = 100_000_000

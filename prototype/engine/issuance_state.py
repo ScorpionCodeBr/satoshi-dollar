@@ -91,8 +91,12 @@ Registered choices where the documents are silent
   a set says so in its state, mints name no set, and rotation and
   set-failure are unavailable rather than decorative.  Breaker and
   theft halt work in both regimes: neither needs to know which set
-  signs.  Making the set mandatory is bridge integration, not
-  claimed here, exactly as with coverage.
+  signs.  Making the set mandatory is bridge integration, built
+  2026-12-17 for mint and roll in ``prototype/bridge/
+  engine_wiring.py`` (the set is derived from pinned tier keys and a
+  divergent record is refused), exactly as with coverage; rotation
+  to a new pinned roster is not built there, so a failed set stops
+  births in that path, and this engine raw keeps the shape above.
 
 Ordering, replay, idempotence
 -----------------------------

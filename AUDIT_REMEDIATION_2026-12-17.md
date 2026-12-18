@@ -286,10 +286,12 @@ One list, so nobody has to reconstruct it from four fronts:
    price attestation refused when stale, future or backwards; a roll
    after a crash is charged beside its predecessor; bonds do not leave
    from under live coverage. A never-validated roll cycle (negative
-   days, negative buffer) was reproduced and fixed. Still open: the
-   regime is declared at genesis or absent — making coverage mandatory
-   waits on bridge records carrying shard, price and oracle set;
-   bonds and prices are attestations, not verified locks; depeg is an
+   days, negative buffer) was reproduced and fixed. In the raw engine the
+   regime is still declared at genesis or absent; the wired emulated
+   path built the same day (`prototype/bridge/engine_wiring.py`, item
+   7) is where bridge records carrying shard, price and oracle set
+   make it mandatory for mint and roll, with no flag. Shard bonds are
+   still pinned numbers, not verified tribunal locks; depeg is an
    attested event. Pause, oracle rotation and the incident halt became
    one explicit state machine the same day (`issuance_state.py`): the
    section 5.4 breaker stops mint only with no silent timeout, a failed
@@ -301,7 +303,7 @@ One list, so nobody has to reconstruct it from four fronts:
    verification -- its guarantee is the asymmetry (it only stops
    births, never exits). Partial, not closed.
 7. **Bridge protocol demonstrated in rollup-agnostic emulation
-   (2026-12-17); not wired, no L2 chosen.** `prototype/bridge/`:
+   (2026-12-17); mint and roll wired to the engine, no L2 chosen.** `prototype/bridge/`:
    verified L1 inclusion instead of attested proof ids (pinned
    genesis, canonical-chain tracking, Merkle branch, confirmations,
    lock commitment, unspent outpoint); permanent outpoint and vault
@@ -310,10 +312,27 @@ One list, so nobody has to reconstruct it from four fronts:
    (account, nonce) burn nullifier with exact pro-rata conservation
    and no first-come advantage; forced-exit lock-and-window over 1008
    L1 blocks. No rollup or L2 is chosen here — that direction is the
-   author's decision, untouched. Still open: wiring to the engine
-   (which still books attested proof ids), lock censorship, deep-reorg
-   bounds, and threshold custody of escrow proceeds. Partial, not
-   closed.
+   author's decision, untouched. Wired the same day for births
+   (`engine_wiring.py`): one sequenced record per mint or roll, the
+   lock verified instead of an attested proof id and its satoshis
+   equal to 2C plus buffer at the price to the satoshi, the price
+   re-derived from signed Round 0 proposals and a quorum certificate
+   under the pinned roster and the existing coherence band (fresh at
+   funding, refused over an hour old at the tip), every judge of the
+   named shard consenting by pinned key to the whole body, the oracle
+   set derived from the pinned tier keys and required to be the
+   current one, strict sequence with refusals burning no nullifier,
+   a roll required to spend its predecessor's outpoint, SATD booked
+   in the engine only, and bridge, engine and sequence in one atomic
+   store (the engine store needed no migration). In that path stake
+   coverage and the oracle set are mandatory, not opt-in; the raw
+   engine and the Phase 1 bridge keep their undeclared attested
+   regimes and are not covered paths. Still open: escrow, burns and
+   forced exit against engine balances, rotation to a new pinned
+   roster (a failed set stops births there), the stress window and
+   tier, verified tribunal bonds, record and lock censorship,
+   deep-reorg bounds, and threshold custody of escrow proceeds.
+   Partial, not closed.
 8. **Historical backtest: data half closed, limits named.**
    [prototype/backtest/HISTORICAL_BACKTEST.md](prototype/backtest/HISTORICAL_BACKTEST.md)
    (2026-12-17): a real 4h spot series, 2020-01-01 to 2026-12-17,
