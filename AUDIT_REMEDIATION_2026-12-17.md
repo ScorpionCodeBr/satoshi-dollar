@@ -746,6 +746,73 @@ open decisions are unchanged: rollup/L2 and wrapped-BTC direction, and
 who decides a roster successor plus any recovery rule below five
 signing keys. Nothing deployed, no real funds, no mainnet.
 
+**Update 2026-12-18 (thirteenth parallel round).** (1) External fee
+input (`prototype/bridge/EXTERNAL_FEE_INPUT_DECISION.md`): version 3
+spends the pooled coins in order plus one earmarked fee coin last, its
+commitment read from the canonical chain, each side conserving alone
+(pool fee zero, a one-satoshi mixed fee or donation refused), the
+external fee 1-1,000 satoshis under the same cap, payer change absent
+or at least 546 back to the coin's own commitment, the fee outpoint a
+nullifier re-proved on replay with reused fee change pinned to its
+booked satoshis and commitment. Measured before: a pool instructed to
+the last satoshi, paid exactly beside a 5,000-satoshi fee coin, was
+refused in both older versions and the coin stayed dead in the books;
+it now books exact, external fee 500, 4,500 to the payer (bridge 146
+by loader). Residues named: replacement fee bumping and package relay
+not emulated (only the bookkeeping half of child-pays-for-parent), the
+1,000 cap and 546 dust are pinned policy a deployment re-derives from
+weight, consent is the earmark, not a signature, no mixed fee by
+design, the live reorg guard on a spent fee coin has no live reorg
+test, guard custody and censorship unchanged. (2) Persistence
+mandatory (`prototype/frost/`): the persist callback is gone, a socket
+gossip node requires its durable oracle by name (same oracle, same
+derived session), the store is seeded durable before the bind, evidence
+is persisted before any frame carrying it leaves, a write failure
+latches and no reply follows it, a broken store refuses construction
+and the window. Measured before: without a callback, and with a no-op
+one, three proposals plus an equivocation proof restarted as one
+proposal and no proof, and the old broken-callback check was vacuous
+(it refused on the inventory budget first); no volatile mode exists
+(frost 541 by loader). Residues named: the pure in-memory protocol
+node remains a working set, never driven by socket without a durable
+oracle; the frame in flight at a crash is lost until re-gossip, no
+process supervision or self-restart, joint store-and-anchor rollback
+unlearns, loopback on one machine, window numbers are policy.
+(3) Seizure on a theft proof (`prototype/engine/`), in the verified
+regime: vault registration signed by every shard judge over terms
+re-derived from the ledger's own charge, the proof re-derived, not
+attested -- the emulated L1 revalidated whole, descendant of the
+signed tip, the unauthorized spend buried, threshold signatures of
+pinned keys over the exact transaction body, one forged or foreign
+signature refusing whole -- the contract sentence in bond units
+(signers whole, 100 bps bounty floored, compensation capped at the
+signed coverage, the rest to mutual reserve, conservation asserted,
+shortfall declared), slashed keys frozen forever with live charges
+standing against zero in numbers, idempotent, a second theft paid from
+reserve, seizure and terminal halt in one atomic step, and a late
+theft after the charge was released still heard, as the contract does.
+Measured before: no seizure door existed at all, and the attested halt
+touched no bond, charge or reserve (engine 266 by loader). Limits
+exact: the two seizure prices are dated caller attestations, never
+called verified -- they create no unit but move the pool-versus-reserve
+split and the shortfall; no collective slashing without script, no SPV
+relay, heaviest-chain rule or challenge window, no custody of the
+tribunal units, pools recorded without claims, and the bridge caller
+does not yet register vaults or present proofs. Verification at
+integration, stated rather than assumed: the new and directly affected
+files green on the integrated tree (escrow fee input 7, proposal store
+11, bond seizure 7, verified bonds 10) and `check_docs` run; the full
+bridge, frost and engine suites, cargo and regtest were not rerun on
+the integrated tree under shared-CPU load -- counts above are by
+loader. Denominator unchanged: **0 of 8 closed without
+qualification**, 8 partial with smaller named remainders; items 9-11
+honest external limits, never a denominator. No new percentage is
+claimed; "100%" remains only the declared v1.0 scope (design plus
+prototypes), never a deployable stablecoin. The author's open
+decisions are unchanged: rollup/L2 and wrapped-BTC direction, and who
+decides a roster successor plus any recovery rule below five signing
+keys. Nothing deployed, no real funds, no mainnet.
+
 1. **Stability buffer and HP-leg escrow: transaction half built and
    regtest-proved (2026-12-17); wiring remains.** Rust
    `satd-vault/src/buffered.rs`: 2C + buffer in one joint UTXO, five
