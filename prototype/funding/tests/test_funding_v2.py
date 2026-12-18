@@ -32,19 +32,65 @@ def H(*parts):
 def tag(*parts, n=65):  # test-only signature double
     return (H(*parts) + H(b"x", *parts) + H(b"y", *parts))[:n]
 
-USER, HP = b"\x02" + H("user"), b"\x03" + H("hp")
+P2TR = lambda s: b"\x51\x20" + H(s)
+SCRIPTS = bc.SettlementScripts(P2TR("holder-escrow"), P2TR("hp-leg-escrow"),
+                               P2TR("hp-fee"), P2TR("fund"))
+# Real keys for the buffered form: the party hook re-derives the
+# guarded leaf and vault script from the pinned keys, so hash-shaped
+# fake keys can no longer fund a buffered vault -- that is the point.
+_N, _G = bip340._N, bip340._G
+def _secret(name):
+    return int.from_bytes(H("funding-test-secret", name), "big") % (_N - 1) + 1
+def _pub(secret):
+    x, y = ec._jac_mul(secret, _G)
+    return (b"\x02" if y % 2 == 0 else b"\x03") + x.to_bytes(32, "big")
+def _signer(secret):
+    point = ec._jac_mul(secret, _G)
+    pub, d = point[0].to_bytes(32, "big"), secret if point[1] % 2 == 0 else _N - secret
+    def sign(msg):
+        t = int.from_bytes(bip340._tagged_hash("BIP0340/aux", bytes(32)), "big") ^ d
+        k = int.from_bytes(bip340._tagged_hash(
+            "BIP0340/nonce", t.to_bytes(32, "big") + pub + msg), "big") % _N
+        r_point = ec._jac_mul(k, _G)
+        k = k if r_point[1] % 2 == 0 else _N - k
+        r = r_point[0].to_bytes(32, "big")
+        e = int.from_bytes(bip340._tagged_hash(
+            "BIP0340/challenge", r + pub + msg), "big") % _N
+        return r + ((k + e * d) % _N).to_bytes(32, "big")
+    return sign
+GUARD_SECRETS = tuple(_secret(f"guard-{i}") for i in range(1, 8))
+GUARD_XONLY = tuple(_pub(s)[1:] for s in GUARD_SECRETS)
+PARTY_SECRETS = {"user": _secret("user"), "hp": _secret("hp")}
+REAL_USER, REAL_HP = _pub(PARTY_SECRETS["user"]), _pub(PARTY_SECRETS["hp"])
+REAL_VAULT = ts.vault_script(GUARD_XONLY, REAL_USER, REAL_HP)
+REAL_LEAF = ts.guarded_leaf(GUARD_XONLY, REAL_USER, REAL_HP)
+SIGN = {k: _signer(v) for k, v in PARTY_SECRETS.items()}
+GUARD_SIGN = tuple(_signer(s) for s in GUARD_SECRETS)
+
+def policy_buffer(p0_cents, mint_cents):
+    # The council amount, restated in the test (ceiling, 300 bps/yr,
+    # 7 days) so the harness never grades the builder with the
+    # builder's own function; the canonical 6,393 is pinned below.
+    c = mint_cents * 100_000_000 // p0_cents
+    return -(-(c * 300 * 7) // (10_000 * 365))
 def make_terms(**kw):
-    base = dict(user_pubkey=USER, hp_pubkey=HP, p0_cents=9_000_000,
+    # Buffered by construction: since UNBUFFERED_DECISION.md that is
+    # the only fundable form, so the default terms are the real one
+    # (policy buffer, settlement scripts, pinned guard keys, the
+    # guarded leaf itself) and attacks mutate it by name.
+    base = dict(user_pubkey=REAL_USER, hp_pubkey=REAL_HP, p0_cents=9_000_000,
                 mint_cents=1_000_000, created_at=1_700_000_000,
-                vault_script=b"\x51\x20" + H("guarded-leaf"))
+                vault_script=REAL_VAULT, settlement_scripts=SCRIPTS,
+                cet_fee_sats=1_000, guard_xonly=GUARD_XONLY)
     base.update(kw)
+    base.setdefault("buffer_sats",
+                    policy_buffer(base["p0_cents"], base["mint_cents"]))
     vid = kw.get("vault_id") or H(base["user_pubkey"], base["hp_pubkey"],
         *(base[k].to_bytes(8, "big") for k in ("p0_cents","mint_cents","created_at")))
     base["vault_id"] = vid
     return fv.VaultTermsV2(**base)
 
 C = make_terms().collateral_sats  # 11,111,111, Rust's canonical vector
-P2TR = lambda s: b"\x51\x20" + H(s)
 def make_plan(fee=2_001, terms=None, extra_user=500_000, extra_hp=400_000):
     t = terms or make_terms(); c = t.collateral_sats
     ins = [fv.FundingInput(H("hp-coin").hex(), 1, c + extra_hp, "hp", P2TR("hp-in")),
@@ -59,11 +105,11 @@ def entry(subset, idx):
 
 ENTRIES = tuple(entry(s, i) for s, i in cc.expected_entries())
 def envelope(plan, **kw):
-    base = dict(vault_id=plan.terms.vault_id, terms_hash=plan.terms.terms_hash,
-        funding_txid_hex=plan.txid_hex, funding_vout=0, entries=ENTRIES,
-        cet_txids_hex=tuple(H("cet", k).hex() for k in range(601)),
-        refund_txids_hex=(H("refund").hex(),))
-    base.update(kw); return fv.BundleEnvelope(**base)
+    # The honest whole bundle (CET bytes, real party signatures, the
+    # signed initial refund; signing is cached per frozen txid), so a
+    # mutated attack below fails at the gate it names, not at an
+    # earlier missing piece.  There is no txid-only envelope to build.
+    return buffered_envelope(plan, signed=True, **kw)
 
 def guard_ok(e, env):
     return all(s == tag("guard", g, tuple(e.subset), e.outcome_index, bytes(e.adaptor_point))
@@ -83,20 +129,20 @@ class HappyPath(unittest.TestCase):
         summary = s.verify_bundle(envelope(plan), sigs(plan))
         self.assertEqual((summary["entries"], summary["subsets"], summary["outcomes"]),
                          (12_663, 21, 603))
-        # Txid-only unbuffered: labelled, never a party-verified claim.
-        self.assertEqual(summary["party_signatures"],
-                         "not_verified_unbuffered_txid_only")
-        self.assertEqual(summary["refund_contents"], "txid_only")
+        # The only form there is: contents, parties and refund whole.
+        self.assertEqual(summary["party_signatures"], "verified_whole")
+        self.assertEqual(summary["refund_contents"],
+                         "re_derived_initial_refund")
         receipt = s.publish(lambda d, e: {"digest": d, "where": "emulated"})
         self.assertIs(s.publish(lambda d, e: self.fail("second publish")), receipt)
         out = s.fund(lambda raw: plan.txid_hex)
         self.assertEqual(s.state, "funded")
-        self.assertEqual(out["vault_sats"], 2 * C)
+        self.assertEqual(out["vault_sats"], 2 * C + 6_393)
         chk = out["independent_check"]
         self.assertEqual((chk["inputs"], chk["outputs"], chk["fee_sats"]), (2, 4, 2_001))
         # vault vout 0, anchor last, odd satoshi to the user
         tx = vf.parse_tx(plan.raw)
-        self.assertEqual(tx["outputs"][0], (2 * C, bytes(plan.terms.vault_script)))
+        self.assertEqual(tx["outputs"][0], (2 * C + 6_393, bytes(plan.terms.vault_script)))
         self.assertEqual(tx["outputs"][-1], (240, bytes.fromhex("51024e73")))
         self.assertEqual(plan.extra_shares, (1_121, 1_120))
     def test_input_listing_order_cannot_change_bytes(self):
@@ -106,7 +152,7 @@ class HappyPath(unittest.TestCase):
         self.assertEqual(a.raw, b.raw)
     def test_exact_change_omitted_not_dust(self):
         fee = 2_000; extra = fee + 240
-        p = make_plan(fee=fee, extra_user=extra - extra//2, extra_hp=extra//2)
+        p = make_plan(fee=fee, extra_user=6_393 + extra - extra//2, extra_hp=extra//2)
         self.assertEqual(len(p.outputs), 2)  # vault + anchor
         vf.verify_funding_tx(p.raw, p.declaration())
 
@@ -173,24 +219,31 @@ class BundleAttacks(unittest.TestCase):
                    "hp": tag("terms","user",p.terms.terms_hash,n=64)}
         self.refuse(envelope(p), swapped)
     def test_cet_and_refund_sets(self):
-        p = make_plan(); cets = tuple(H("cet",k).hex() for k in range(601))
-        self.refuse(envelope(p, cet_txids_hex=cets[:600]))
-        self.refuse(envelope(p, cet_txids_hex=cets[:600] + cets[:1]))
-        self.refuse(envelope(p, refund_txids_hex=()))
-        self.refuse(envelope(p, refund_txids_hex=(cets[0],)))
+        p = make_plan(); env = envelope(p); cets = env.cet_txids_hex
+        self.assertEqual(len(cets), 602)
+        self.refuse(replace(env, cet_txids_hex=cets[:601]))
+        self.refuse(replace(env, cet_txids_hex=cets[:601] + cets[:1]))
+        # 601 garbage txids -- the whole of the old unbuffered check --
+        # beside honest bytes fund nothing.
+        self.refuse(replace(env, cet_txids_hex=tuple(
+            H("cet", k).hex() for k in range(601))))
+        self.refuse(replace(env, cet_txs=()))
+        self.refuse(replace(env, refund_txids_hex=()))
+        self.refuse(replace(env, refund_txids_hex=(cets[0],)))
 
 class BuilderAndIndependentVerifier(unittest.TestCase):
     def test_builder_refusals(self):
-        # A buffer without committed scripts/fee is refused; the wired
-        # form is the Buffered class below (the old blanket refusal is
-        # gone because the whole-bundle verifier now exists).
+        # Terms without committed scripts/guards are refused: no CET
+        # output and no leaf could be checked against them.
         with self.assertRaisesRegex(fv.FundingError, "settlement"):
-            make_terms(buffer_sats=6_393)
+            make_terms(settlement_scripts=None)
+        with self.assertRaisesRegex(fv.FundingError, "guard keys"):
+            make_terms(guard_xonly=())
         with self.assertRaises(fv.FundingError): make_terms(vault_id=H("edited"))
         with self.assertRaises(fv.FundingError): make_terms(mint_cents=100)  # dust grid
         with self.assertRaises(fv.FundingError): make_plan(extra_user=0)     # short
         with self.assertRaisesRegex(fv.FundingError, "dust"):
-            make_plan(fee=2_000, extra_user=1_120 + 330)
+            make_plan(fee=2_000, extra_user=6_393 + 1_120 + 330)
         with self.assertRaisesRegex(fv.FundingError, "SegWit"):
             fv.FundingInput(H("c").hex(), 0, 10**7, "user", b"\x76\xa9\x14" + H("x")[:20] + b"\x88\xac")
         p = make_plan()
@@ -237,41 +290,9 @@ class MigrationAndConstants(unittest.TestCase):
         self.assertIn("MATURITY_SECONDS: u64 = 604_800", terms)
         self.assertEqual((fv.ANCHOR_SATS, vf.ANCHOR_SATS, fv.MIN_COLLATERAL_V2_SATS,
                           vf.MIN_COLLATERAL_SATS), (240, 240, 2648, 2648))
-        self.assertEqual(len(cc.grid_bps()), fv.DISTINCT_CETS)
-
-SCRIPTS = bc.SettlementScripts(P2TR("holder-escrow"), P2TR("hp-leg-escrow"),
-                               P2TR("hp-fee"), P2TR("fund"))
-# Real keys for the buffered form: the party hook re-derives the
-# guarded leaf and vault script from the pinned keys, so hash-shaped
-# fake keys can no longer fund a buffered vault -- that is the point.
-_N, _G = bip340._N, bip340._G
-def _secret(name):
-    return int.from_bytes(H("funding-test-secret", name), "big") % (_N - 1) + 1
-def _pub(secret):
-    x, y = ec._jac_mul(secret, _G)
-    return (b"\x02" if y % 2 == 0 else b"\x03") + x.to_bytes(32, "big")
-def _signer(secret):
-    point = ec._jac_mul(secret, _G)
-    pub, d = point[0].to_bytes(32, "big"), secret if point[1] % 2 == 0 else _N - secret
-    def sign(msg):
-        t = int.from_bytes(bip340._tagged_hash("BIP0340/aux", bytes(32)), "big") ^ d
-        k = int.from_bytes(bip340._tagged_hash(
-            "BIP0340/nonce", t.to_bytes(32, "big") + pub + msg), "big") % _N
-        r_point = ec._jac_mul(k, _G)
-        k = k if r_point[1] % 2 == 0 else _N - k
-        r = r_point[0].to_bytes(32, "big")
-        e = int.from_bytes(bip340._tagged_hash(
-            "BIP0340/challenge", r + pub + msg), "big") % _N
-        return r + ((k + e * d) % _N).to_bytes(32, "big")
-    return sign
-GUARD_SECRETS = tuple(_secret(f"guard-{i}") for i in range(1, 8))
-GUARD_XONLY = tuple(_pub(s)[1:] for s in GUARD_SECRETS)
-PARTY_SECRETS = {"user": _secret("user"), "hp": _secret("hp")}
-REAL_USER, REAL_HP = _pub(PARTY_SECRETS["user"]), _pub(PARTY_SECRETS["hp"])
-REAL_VAULT = ts.vault_script(GUARD_XONLY, REAL_USER, REAL_HP)
-REAL_LEAF = ts.guarded_leaf(GUARD_XONLY, REAL_USER, REAL_HP)
-SIGN = {k: _signer(v) for k, v in PARTY_SECRETS.items()}
-GUARD_SIGN = tuple(_signer(s) for s in GUARD_SECRETS)
+        # The unbuffered 601 is a coverage fact, not a funding form.
+        self.assertEqual(len(cc.grid_bps()), 601)
+        self.assertFalse(hasattr(fv, "DISTINCT_CETS"))
 
 def buffered_terms(**kw):
     base = dict(buffer_sats=6_393, settlement_scripts=SCRIPTS, cet_fee_sats=1_000,
@@ -293,7 +314,13 @@ def buffered_envelope(plan, signed=False, **kw):
                 cet_txids_hex=tuple(sorted({c.txid_hex for c in cets})))
     if signed:
         base.update(_signed_parts(plan, cets, base["cet_txs"]))
-    base.update(kw); return envelope(plan, **base)
+    whole = dict(vault_id=plan.terms.vault_id,
+                 terms_hash=plan.terms.terms_hash,
+                 funding_txid_hex=plan.txid_hex, funding_vout=0,
+                 entries=ENTRIES,
+                 refund_txids_hex=(H("refund").hex(),))
+    whole.update(base); whole.update(kw)
+    return fv.BundleEnvelope(**whole)
 
 _SIGNED = {}
 def _signed_parts(plan, cets, cet_txs):
@@ -326,9 +353,7 @@ class Buffered(unittest.TestCase):
     def test_terms_gate(self):
         with self.assertRaisesRegex(fv.FundingError, "pre-signed CET"):
             buffered_terms(cet_fee_sats=0)
-        with self.assertRaisesRegex(fv.FundingError, "without a buffer"):
-            make_terms(settlement_scripts=SCRIPTS, cet_fee_sats=1_000)
-        with self.assertRaises(fv.FundingError):
+        with self.assertRaisesRegex(fv.FundingError, "policy buffer"):
             buffered_terms(buffer_sats=2**63)          # past the supply
         t = buffered_terms()
         self.assertEqual(t.vault_sats, 22_228_615)     # Rust canonical total
@@ -338,7 +363,7 @@ class Buffered(unittest.TestCase):
                                      SCRIPTS.hp_fee, P2TR("other-fund"))
         self.assertNotEqual(t.terms_hash,
                             buffered_terms(settlement_scripts=other).terms_hash)
-        self.assertNotEqual(t.terms_hash, make_terms().terms_hash)
+        self.assertEqual(t.terms_hash, make_terms().terms_hash)  # one form
         # The seven guard keys are committed too, and mandatory.
         other_guards = (_pub(_secret("guard-8"))[1:],) + GUARD_XONLY[1:]
         self.assertNotEqual(t.terms_hash,
@@ -347,8 +372,6 @@ class Buffered(unittest.TestCase):
             buffered_terms(guard_xonly=GUARD_XONLY[:6])
         with self.assertRaisesRegex(fv.FundingError, "guard"):
             buffered_terms(guard_xonly=GUARD_XONLY[:6] + GUARD_XONLY[:1])
-        with self.assertRaisesRegex(fv.FundingError, "without a buffer"):
-            make_terms(guard_xonly=GUARD_XONLY)
     def test_whole_order_buffered(self):
         plan = make_plan(terms=buffered_terms())
         tx = vf.parse_tx(plan.raw)
@@ -432,10 +455,10 @@ class Buffered(unittest.TestCase):
         refuse(replace(env, cet_txids_hex=tuple(H("cet", k).hex()
                                                 for k in range(601))),
                "not the 602")
-        # Unchecked contents must not ride the unbuffered label.
-        plain = make_plan(); s = session(plain)
-        with self.assertRaisesRegex(fv.FundingError, "unbuffered"):
-            s.verify_bundle(envelope(plain, cet_txs=env.cet_txs), sigs(plain))
+        # And a txid-only envelope -- the old unbuffered whole -- is
+        # refused before any contents check could be skipped.
+        refuse(replace(env, cet_txs=(), party_signatures=None,
+                       initial_refund=None), "not txids alone")
     def test_collapsed_form_is_refused_not_funded_smaller(self):
         # A 100,000-sat pre-signed CET fee eats the 6,393-sat buffer:
         # floor collapses into tail-low, 601 distinct.  Refused by name.
@@ -537,14 +560,6 @@ class PartyAndRefundHook(unittest.TestCase):
         self.refuse(replace(self.env, initial_refund=replace(
             refund, guard_signatures=(adaptor[1:33] + H("s"),)
             + refund.guard_signatures[1:])), "nonce")
-    def test_unbuffered_cannot_carry_unchecked_party_or_refund(self):
-        plain = make_plan()
-        for kw in ({"party_signatures": self.env.party_signatures},
-                   {"initial_refund": self.env.initial_refund}):
-            s = session(plain)
-            with self.assertRaisesRegex(fv.FundingError, "txid"):
-                s.verify_bundle(envelope(plain, **kw), sigs(plain))
-            self.assertEqual(s.state, "frozen")
     def test_refund_schedule_pinned_to_policy_and_rust(self):
         policy = (HERE.parent.parent / "guard" / "guard_policy.py").read_text()
         self.assertIn("REFUND_UPDATES = 7", policy)
@@ -554,6 +569,89 @@ class PartyAndRefundHook(unittest.TestCase):
         self.assertEqual(fv.REFUND_UPDATES, 7)
         self.assertEqual(fv.initial_refund_locktime(self.plan.terms),
                          self.plan.terms.maturity + 14 * 86_400)
+
+
+class UnbufferedRefused(unittest.TestCase):
+    """The council gate (UNBUFFERED_DECISION.md), attacked.
+
+    Reproduced before the fix, canonical terms: 601 garbage CET
+    txids and a garbage refund txid reached state ``funded`` at
+    22,222,222 sats, and buffered terms carrying 1,653 of the
+    6,393 policy sats (the smallest buffer that still settles in
+    602 distinct transactions at a 1,000-sat CET fee) or 100,000
+    were accepted whole.  Every one of those is now a terms refusal,
+    and the independent verifier refuses the same declarations by
+    its own arithmetic.
+    """
+    def test_zero_shrunken_and_inflated_buffers_refused(self):
+        self.assertEqual(policy_buffer(9_000_000, 1_000_000), 6_393)
+        for bad in (0, 1, 330, 1_652, 1_653, 6_392, 6_394, 100_000):
+            with self.assertRaisesRegex(fv.FundingError, "policy buffer 6393"):
+                make_terms(buffer_sats=bad)
+        with self.assertRaises(fv.FundingError):
+            make_terms(buffer_sats=True)      # a bool is not a buffer
+        with self.assertRaises(fv.FundingError):
+            make_terms(buffer_sats=-6_393)
+        # The default field value cannot smuggle the old form in:
+        # terms built with no buffer named are refused, not zeroed.
+        with self.assertRaisesRegex(fv.FundingError, "policy buffer"):
+            fv.VaultTermsV2(make_terms().vault_id, REAL_USER, REAL_HP,
+                            9_000_000, 1_000_000, 1_700_000_000, REAL_VAULT)
+    def test_the_amount_follows_collateral_not_a_constant(self):
+        # Double the notional and a different price: the restated
+        # ceiling arithmetic is the oracle, one satoshi either side
+        # is refused, and the canonical 6,393 buys nothing here.
+        for p0, mint in ((9_000_000, 2_000_000), (6_123_456, 777_777),
+                         (15_000_000, 5_000_000)):
+            want = policy_buffer(p0, mint)
+            t = make_terms(p0_cents=p0, mint_cents=mint)
+            self.assertEqual((t.buffer_sats, fv.policy_buffer_sats(
+                t.collateral_sats)), (want, want))
+            for bad in (0, want - 1, want + 1, 6_393):
+                if bad != want:
+                    with self.assertRaisesRegex(fv.FundingError,
+                                                "policy buffer"):
+                        make_terms(p0_cents=p0, mint_cents=mint,
+                                   buffer_sats=bad)
+    def test_shrunken_buffer_really_would_have_settled(self):
+        # Why exact, not "above zero": at 1,653 sats the buffered
+        # form itself is admissible (602 distinct), so a nonzero
+        # check would have funded a 25.9%-of-policy buffer.  The
+        # coverage form still enumerates it; funding refuses it.
+        cets = bc.expected_cets(bc.BufferedTerms(9_000_000, 1_000_000,
+                                                 1_653),
+                                SCRIPTS, 1_000, H("funding").hex(), 0)
+        self.assertEqual(len({c.txid_hex for c in cets}), 602)
+        cets = bc.expected_cets(bc.BufferedTerms(9_000_000, 1_000_000,
+                                                 1_652),
+                                SCRIPTS, 1_000, H("funding").hex(), 0)
+        self.assertEqual(len({c.txid_hex for c in cets}), 601)
+    def test_independent_verifier_refuses_the_same_downgrades(self):
+        p = make_plan(); d = p.declaration()
+        vf.verify_funding_tx(p.raw, d)
+        for bad in (0, 1_653, 6_392, 6_394, 100_000):
+            with self.assertRaisesRegex(vf.FundingTxError,
+                                        "policy buffer 6393"):
+                vf.verify_funding_tx(p.raw, {**d, "buffer_sats": bad})
+        del d["buffer_sats"]      # a declaration that omits it, too
+        with self.assertRaisesRegex(vf.FundingTxError, "policy buffer"):
+            vf.verify_funding_tx(p.raw, d)
+    def test_rate_pinned_to_guard_and_engine(self):
+        root = HERE.parent.parent
+        guard = (root / "guard" / "buffered_guard.py").read_text()
+        engine = (root / "engine" / "token_ledger.py").read_text()
+        self.assertIn("STABILITY_FEE_BPS_ANNUAL = 300", guard)
+        self.assertIn("STABILITY_FEE_BPS_ANNUAL = 300", engine)
+        self.assertIn("BUFFER_DAYS = gp.MATURITY_SECONDS // 86_400", guard)
+        self.assertEqual((fv.STABILITY_FEE_BPS_ANNUAL, fv.BUFFER_DAYS,
+                          vf.STABILITY_FEE_BPS_ANNUAL, vf.BUFFER_DAYS),
+                         (300, 7, 300, 7))
+        # The guard signs only the exact amount and the engine refuses
+        # an underfunded cycle: the two facts the decision rests on,
+        # so a silent policy change there fails here first.
+        self.assertIn("cannot guard-sign a zero, shrunken or inflated",
+                      guard)
+        self.assertIn("underfunds the cycle", engine)
 
 
 if __name__ == "__main__": unittest.main()
