@@ -231,13 +231,16 @@ class StakeCoverage:
 
     # -- the mint gate --------------------------------------------------------
 
-    def commit(self, vault_id, mint_cents, stability_buffer_cents,
+    def derive(self, vault_id, mint_cents, stability_buffer_cents,
                cycle_days, coverage):
-        """Charge one vault against one shard, or refuse the birth.
+        """The exact charge record this birth would book, or a refusal.
 
-        Splitting a mint across vaults, epochs or rapid successive
-        mints changes nothing: the sum of charges is what is checked,
-        per judge, against the bond standing now."""
+        No state moves: the clock, the charges and the bonds are read
+        only, so a birth-certificate signer can commit to the record
+        before booking and the booking re-derives it against the
+        state standing then (birth_proof.py v3).  A record derived
+        against yesterday's shard, price or committed sum is not a
+        promise this gate keeps -- commit() derives again."""
         if not isinstance(coverage, dict) or set(coverage) != _COVERAGE_KEYS:
             raise CoverageRefused(
                 f"coverage must have exactly the keys "
@@ -245,7 +248,12 @@ class StakeCoverage:
         if vault_id in self.charges:
             raise CoverageRefused(f"vault {vault_id!r} already charged")
         shard = self._shard(coverage["shard_id"])
-        now = self._accept_now(coverage["attested_now"])
+        now = _int(coverage["attested_now"], "attested_now")
+        if now < self.clock:
+            raise CoverageRefused(
+                f"attested_now {now} regresses below the latest "
+                f"coverage attestation {self.clock}; a clock that runs "
+                "backwards makes every stale price fresh again")
         priced_at = _int(coverage["price_attested_at"], "price_attested_at")
         if priced_at > now:
             raise CoverageRefused("price attested in the future")
@@ -286,6 +294,20 @@ class StakeCoverage:
             "liability_end": liability_end,
             "attestation_id": coverage["attestation_id"],
         }
+        return record
+
+    def commit(self, vault_id, mint_cents, stability_buffer_cents,
+               cycle_days, coverage):
+        """Charge one vault against one shard, or refuse the birth.
+
+        Splitting a mint across vaults, epochs or rapid successive
+        mints changes nothing: the sum of charges is what is checked,
+        per judge, against the bond standing now.  Derivation is
+        derive() above, whole; committing only advances the clock
+        and books the charge it returned."""
+        record = self.derive(vault_id, mint_cents,
+                             stability_buffer_cents, cycle_days, coverage)
+        self.clock = coverage["attested_now"]
         self.charges[vault_id] = record
         return dict(record)
 

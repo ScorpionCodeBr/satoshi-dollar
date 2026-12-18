@@ -126,7 +126,7 @@ class OneSignedBirth(Signing):
         # Exactly the resolved birth, field by field, by hand.
         self.assertEqual(
             {k: cert[k] for k in cert if k not in ("verifier", "signature")},
-            {"version": 2, "domain": "satd-engine-birth-proof-v2",
+            {"version": 3, "domain": "satd-engine-birth-proof-v3",
              "ledger_id": self.ledger.birth_proof_state()["ledger_id"],
              "mint_fee_bps": 10,
              "kind": "mint", "vault_id": terms.vault_id.hex(),
@@ -137,7 +137,9 @@ class OneSignedBirth(Signing):
              "terms_hash": terms.terms_hash.hex(),
              "stability_bps_annual": 300, "stability_cycle_days": 7,
              "stability_buffer_cents": 576,   # ceil(1e6*300*7/(10^4*365))
-             "confirmations": 6, "verified_at": AT})
+             "confirmations": 6, "verified_at": AT,
+             "oracle_set_id": None, "oracle_epoch": 0,
+             "coverage": None})
         self.assertEqual(cert["verifier"], bp.verifier_for_secret(VERIFIER))
         self.assertTrue(signature_verifies(cert))
         self.assertFalse(signature_verifies({**cert, "mint_cents": 9_999_999}))
@@ -217,16 +219,20 @@ class NoLiveNoSignature(Signing):
         self.assertEqual(ledger.satd_supply(), 1_000_000)
 
     def test_a_ledger_refusal_hands_out_no_certificate(self):
-        # Format v2 signs the fee: an impossible one dies before any
-        # signature, so the ledger-refusal path is provoked with
-        # coverage decoration instead -- refused after signing.
+        # Format v2 signs the fee and v3 derives coverage before
+        # signing, so both die unsigned; the post-signing ledger
+        # refusal is provoked with an oracle set nobody declared.
         with self.assertRaises(mw.MintRefused):
             self.mint(self.funded_chain(6), [self.plan.raw],
                       mint_fee_bps=10_000)
         self.assertEqual(self.signatures.call_count, 0)
-        with self.assertRaises(TokenLedgerError) as caught:
+        with self.assertRaises(TokenLedgerError):
             self.mint(self.funded_chain(6), [self.plan.raw],
                       coverage={"shard_id": "s1"})
+        self.assertEqual(self.signatures.call_count, 0)
+        with self.assertRaises(TokenLedgerError) as caught:
+            self.mint(self.funded_chain(6), [self.plan.raw],
+                      oracle_set_id="never-declared")
         self.assertNotIn("signature", repr(caught.exception.args))
         self.assertEqual(self.ledger.satd_supply(), 0)
         # The retry re-observes and re-signs at its own instant; the
@@ -335,18 +341,57 @@ class TheEngineRefusesTheRest(Signing):
 
 
 
+class CoveredOracleBirth(Signing):
+    def test_live_funding_books_covered_under_the_pinned_set(self):
+        # V3 end to end: the frozen lock holds 22,228,615 sats; at
+        # the terms' own 9,000,000 cents/BTC the gate derives
+        # exposure 22,228,623 (hand arithmetic), which reaches the
+        # lock by 8 sats -- a ten-times price would not, whoever
+        # signed it (engine test_birth_coverage_oracle.py).
+        ledger = self.declared()
+        ledger.declare_oracle_set("set-a", "g", 1)
+        ledger.require_stake_coverage("g")
+        ledger.register_coverage_shard(
+            "s1", {"j1": 40_000_000, "j2": 40_000_000}, 2, "g")
+        minter = mw.LiveMinter(ledger, verifier_secret=VERIFIER)
+        offered = {"shard_id": "s1", "price_cents_per_btc": 9_000_000,
+                   "price_attested_at": AT, "attested_now": AT,
+                   "liability_end": AT + 14 * 86_400,
+                   "attestation_id": "a1"}
+        with self.assertRaises(TokenLedgerError):
+            self.mint(self.funded_chain(6), [self.plan.raw],
+                      minter=minter, oracle_set_id="set-a",
+                      coverage={**offered,
+                                "price_cents_per_btc": 90_000_000})
+        self.assertEqual(ledger.satd_supply(), 0)
+        booked = self.mint(self.funded_chain(6), [self.plan.raw],
+                           minter=minter, oracle_set_id="set-a",
+                           coverage=offered)
+        cert = booked["birth_certificate"]
+        self.assertEqual(cert["oracle_set_id"], "set-a")
+        self.assertEqual(cert["coverage"]["exposure_sats"], 22_228_623)
+        self.assertEqual(cert["coverage"]["charge_sats"], 16_671_468)
+        self.assertEqual(cert["coverage"]["judges"], ["j1", "j2"])
+        self.assertTrue(signature_verifies(cert))
+        self.assertFalse(signature_verifies(
+            {**cert, "coverage": {**cert["coverage"],
+                                  "shard_id": "s9"}}))
+        self.assertEqual(ledger.satd_supply(), 1_000_000)
+        self.assertTrue(ledger.audit())
+
+
 class AdversarialEdges(Signing):
     def test_a_provoked_refusal_leaks_no_certificate_anywhere(self):
         # The traceback is the leak a local does not close: walk the
         # whole chain, contexts included, for a signed dict.
         try:
-            # Coverage decoration on an uncovered ledger: refused by
-            # the ledger after the certificate is signed.  (An
-            # impossible fee no longer reaches the ledger at all --
-            # format v2 signs the fee, so it dies before signing.)
+            # An oracle set nobody declared: refused by the ledger
+            # after the certificate is signed.  (Fee and coverage
+            # decoration no longer reach the ledger at all -- v2/v3
+            # kill both before signing.)
             self.mint(self.funded_chain(6), [self.plan.raw],
-                      coverage={"shard_id": "s1"})
-            self.fail("coverage decoration booked")
+                      oracle_set_id="never-declared")
+            self.fail("undeclared oracle set booked")
         except TokenLedgerError as caught:
             exc = caught
         seen = []

@@ -126,11 +126,18 @@ by never being signed over stale evidence, and after booking by the
 nullifier, not by an engine expiry nobody built.  Key custody is a
 labelled prototype seam: the secret lives in this process, test keys
 only; no HSM or signing service exists.
-  The format binds no
-coverage or oracle set -- those are not in the frozen
-terms, so they stay the operator's and the bridge's consent checks,
-forwarded untouched, and a certificate must never be read as the
-verifier having priced them.  A failed live check leaves the
+  Format v3 (2026-12-18) binds
+coverage and the oracle set too, and the reading must stay exact:
+the coverage record signed here is the ledger gate's own derivation
+from standing state over the operator's shard and price inputs
+(never a caller satoshi), re-derived by the engine in the booking,
+with signed exposure required to reach the frozen lock's satoshis
+-- so the presenter can no longer swap shard, price or liability
+after the signature, and an inflated price cannot price the lock
+smaller than itself.  The price remains the operator's attestation
+this key co-signs, not a venue check, and the oracle set is the
+ledger's pinned id and epoch, no oracle signature; the engine
+module states both limits.  A failed live check leaves the
 tracker exactly where its evidence put it (a terminal abort is a
 fact, not a mint side effect to roll back); the regime, account and
 nullifier refusals all happen before the evidence is read, so they
@@ -485,9 +492,29 @@ class LiveMinter:
                     "under the declared depth")
             fee_bps = ENGINE_MINT_FEE_BPS if mint_fee_bps is None \
                 else mint_fee_bps
+            # V3 commitments, read from the ledger, never typed here:
+            # the issuing oracle set and epoch, and the coverage
+            # record its gate derives from standing state.  A
+            # lookalike without either surface signs nothing.
+            issuance = getattr(self._ledger, "issuance_state", None)
+            preview = getattr(self._ledger,
+                              "birth_coverage_commitment", None)
+            if not callable(issuance) or not callable(preview):
+                raise MintRefused(
+                    "the ledger declared the birth-proof regime but "
+                    "exposes no issuance state or coverage derivation; "
+                    "signing into a lookalike proves the lookalike")
+            state = issuance()
+            if not isinstance(state, dict) \
+                    or "oracle_set_id" not in state \
+                    or "oracle_epoch" not in state:
+                raise MintRefused("the ledger's issuance state is not "
+                                  "the engine's shape; refused whole")
             buffer_cents = -(-terms.mint_cents
                              * fv.STABILITY_FEE_BPS_ANNUAL
                              * fv.BUFFER_DAYS // (10_000 * 365))
+            commitment = preview(terms.vault_id.hex(), terms.mint_cents,
+                                 buffer_cents, fv.BUFFER_DAYS, coverage)
             try:
                 certificate = bp.sign_birth_proof(
                     self._verifier_secret, bp.build_birth_proof(
@@ -503,7 +530,10 @@ class LiveMinter:
                         stability_cycle_days=fv.BUFFER_DAYS,
                         stability_buffer_cents=buffer_cents,
                         confirmations=verdict["confirmations"],
-                        verified_at=observed_at))
+                        verified_at=observed_at,
+                        oracle_set_id=state["oracle_set_id"],
+                        oracle_epoch=state["oracle_epoch"],
+                        coverage=commitment))
             except bp.BirthProofRefused as exc:
                 raise MintRefused(str(exc)) from exc
             extra.update(stability_buffer_cents=buffer_cents,
