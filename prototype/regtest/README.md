@@ -135,3 +135,45 @@ group in one process, three signed entries not a whole 21 x 603
 bundle, no distributed DKG/announcement transport/provenance or
 Rust bundle producer, fund script a test key. Regtest only, no
 real money.
+
+## Funding v2 builder end to end (items 1/2/4, 2026-12-18)
+
+```
+python3 prototype/regtest/rehearse_funding_builder.py
+```
+
+The residue named in `prototype/funding/README.md` ("no regtest
+rehearsal of this builder has run"). `funding_v2.py` itself -- freeze,
+verify whole, publish, fund -- over confirmed P2WPKH coins in two
+Core wallets: buffered terms ($10,000 at P0 $90,000, 6,393-sat buffer,
+real escrow/payout/fund scripts, seven pinned guard keys), the frozen
+joint transaction (22,228,615 vault at vout 0 / 492,486 user change /
+398,880 HP change / 240 anchor, 2,001-sat fee, 210 non-witness bytes),
+the bundle verified whole against that outpoint before any coin moves
+(12,663 entries, 603 CETs byte for byte, 602 distinct, 1,204 real
+party signatures, real terms-hash signatures, initial refund with all
+nine setup signatures), a local injected publication receipt, then
+funding broadcast and mined at 264 vB with the txid the bundle signed
+against intact, and the bundle's own initial refund spent after its
+slot-0 locktime (maturity + 14 days, by mocktime) at 438 vB, outputs
+11,111,111 / 11,109,871 / 5,115 / 1,278 / 240 + 1,000 fee, exact.
+Core refused the unsigned frozen bytes, one-party signing, a
+one-satoshi tamper after signing (signature verdict, inputs still
+unspent), the refund as non-final before its locktime, four guards,
+and the same refund after confirmation; it accepted guards 3-7 as
+well as the broadcast 1-5.
+
+Run 2026-12-18, Bitcoin Core 32.1.0 regtest: **22/22 checks, Core
+accepted 3, rejected 6**, height 116, 62.4 s wall on a loaded VM
+(txids vary per run: terms are created at the chain's block time and
+the wallet keys are fresh). The exact seams, in the script: the
+builder builds no witness, so `fund()`'s broadcaster receives unsigned
+bytes and input signing is an external wallet act (here the two Core
+wallets); and the 63,315 guard adaptor signatures are the labelled
+hash-tag doubles of the funding tests, because no producer announces
+and signs 21 x 603 oracle points yet -- a session with no verifier is
+shown failing closed, and this rehearsal never claims a vault whose
+guard adaptor signatures nobody checked is safe to fund. No CET
+settlement here (that shape is `rehearse_subset_tail.py`), no CPFP of
+a stuck funding transaction (anchor created, not spent), no transport
+or confirmation tracking. Regtest only, no real money.
