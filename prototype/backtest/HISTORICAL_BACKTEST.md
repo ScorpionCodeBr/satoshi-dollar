@@ -1,15 +1,18 @@
 # Historical backtest — the vault cycle replayed on 2020–2026
 
 **Status: measured 2026-12-17 at 4h closes on one venue, with the
-intra-bar extremes of the same bars measured 2026-12-18 (UTC), under
+intra-bar extremes of the same bars measured 2026-12-18 (UTC), and
+March 2020 replayed at the design's hourly TWAP on three of its four
+sources (the fourth is not served for 2020; see that section), under
 the idealizations named below. This closes the data half of item 8 in
 [AUDIT_REMEDIATION_2026-12-17.md](../../AUDIT_REMEDIATION_2026-12-17.md)
 ("No historical backtest"); it does not prove a future peg, a live
 market, or a hedge provider who shows up. Not deployed, no token, no
 real funds.**
 
-Reproduce everything: `python3 prototype/backtest/historical_backtest.py`
-and `python3 prototype/backtest/intrabar_backtest.py` (no network; they
+Reproduce everything: `python3 prototype/backtest/historical_backtest.py`,
+`python3 prototype/backtest/intrabar_backtest.py` and
+`python3 prototype/backtest/twap_backtest.py` (no network; they
 read the committed snapshots) and
 `python3 -m unittest discover -s prototype/backtest/tests`, which pins
 the series hash and every headline number, so a changed series, engine,
@@ -207,6 +210,110 @@ follows it down. The converse holds too: 0 touches in 4h lows on one
 venue says nothing about the four-source median, the TWAP's own lag,
 a successor showing up at 4,800.00, or the future.
 
+## March 2020 at the design's own price: the floor was never attested, and the oracle was blind when it mattered
+
+The question the bars could not answer, answered as far as the public
+record still allows (`twap_backtest.py`, `collect_twap_2020_03.py`,
+`data/PROVENANCE_TWAP_2020_03.json`, sha256
+`d851d0cac6d6f8a2b978e3d60ee1d6846d9c47f17a0c7cdaa056ce6b2903fdc8`,
+collected 2026-12-18). An hourly bar cannot reconstruct a TWAP the spec
+defines over minute samples, so the snapshot is one-minute closes for
+March 2020 plus the preceding hour: 44,701 grid minutes, sources A
+(USDT), B and D (USD), from the public endpoints the repository already
+uses. **Source C is missing, and that is a measurement, not an
+oversight:** its public candle endpoint answered a March 2020 request
+with only its most recent 721 candles, at one-minute and at one-hour
+intervals alike, zero of them from March 2020 — probed and recorded in
+the manifest. This is therefore a three-source price under the spec's
+three-of-four minimum, never the four-source price, and the missing
+fourth source turns out to be most of the story. Source A's minutes tie
+to the pinned series exactly: at all 187 March 4h close instants its
+minute close is the pinned close, 0 divergences. The price itself is
+not re-implemented: median, 1% discard, fail-closed minimum, trapezoid
+TWAP and density gate are imported from the oracle prototype, the
+stress window and breaker from the keeper. Declared seams, in the
+module: a sample is stamped at its close instant (a candle close is the
+last trade of its minute, not a boundary spot sample; the oracle's live
+bootstrap stamps closes with the bar's open time, which this does not
+copy and names as a residual), attestations are clock hours, a refused
+hour has no fallback price, a leg exits at the first attestation that
+triggers or reaches maturity, execution is instant at the window end
+with a successor present — no freshness or roll-execution lag, slippage,
+quantization or fees.
+
+**The oracle refused the crash.** Of 744 March hours, 715 attested and
+29 were refused: 3 on 2020-03-04, when source A printed no minute for
+128 minutes in a calm market and three-present meant no price at all,
+and 26 across 2020-03-12 to 14. 735 minutes were contested (53 on the
+12th, 680 on the 13th, 2 on the 14th; worst three-venue spread 22.12%
+at 2020-03-13 02:33 UTC). In 608 of the 735 the USDT source was the lone
+outlier and the two USD sources agreed within 1% — exactly the round a
+fourth, agreeing source would have carried by discarding A, and exactly
+what three-present cannot: one outlier leaves two, under the minimum,
+so the minute dies and two dead minutes kill the hour's density gate.
+Whether source C would in fact have agreed is unknown; its March 2020
+prices are not in this record, and in the other 127 contested minutes
+even the USD pair was apart. The longest blind stretch was ten hours
+between attestations (2020-03-13 07:00 to 17:00 UTC). No attested hour
+was a stress hour and the breaker never fired (unknown in 5 hours whose
+predecessor was refused; largest within-hour move that did attest,
++14.57%): the 15-minute window the design built for crashes never got
+an hour to shorten, because the crash hours never produced a price.
+One reconstruction limit rides on all of this: minute closes give at
+most 61 samples in a window against a gate of 60, while a live sampler
+may sample oftener and reads spot, not last trades — the live oracle
+might have kept hours this snapshot refuses, and might have lost others.
+
+**With the trigger checked at every attestation, the 0.5x floor was
+never attested — and five legs still went through it in the dark.**
+Every attested entry whose maturity falls in March: 547 legs, 207
+trigger exits (168 down, 39 up), 0 legs at or below 0.5x at any
+attestation, worst exit **0.6248x** (entered 2020-03-10 15:00 UTC at
+8,080.72, exited 2020-03-13 07:00 at 5,049.03). Read that leg, not the
+zero: at 2020-03-12 23:00 it read 0.7198x, not triggered; the next
+seven hours were refused; at 02:14 the minute median printed
+**0.4968x** of its entry; the trigger fired at the first attestation
+that existed again, by when spot had rebounded enough that the holder
+marked 1.039 of $1 at the window-end spot. Five trigger legs had the
+minute median at or under the floor before they could exit, one minute
+each, all of them that minute. An attestation that does not exist is
+not a floor that held: it is a vault nobody could settle, marked under
+its dollar, saved in this instance by the rebound and not by the
+design. A sustained crash does not rebound on schedule.
+
+**Where it could see, the hourly TWAP was faster than 4h closes, and
+the lag still cost real percent.** The intra-bar hinge entry,
+2020-03-08 16:00 UTC: the TWAP leg entered at 8,473.19 and triggered
+2020-03-12 21:00 at 5,875.58, **0.6934x**, three hours before the 4h
+close trigger at 4,800.00, 0.5714x — and even that was late against its
+own minutes, which first printed the trigger level at 11:43, inside
+refused hours; the next attestation read 0.7014x and missed. Settling
+at the TWAP with spot already lower cost that holder 2.73% of $1 marked
+at the window-end spot (0.9727, before buffer, fees and quantization,
+instant execution); the worst exit of the month marked 0.9706, a calm
+maturity on 2020-03-28, and the worst attested-to-spot lag of any hour
+was 1.0303. Same leg rule on the pinned 4h closes for March alone: 145
+legs, worst trigger exit 0.5714x against the TWAP's 0.6248x — different
+denominators and entry prices, and one venue's close always exists
+precisely because nobody asked it to agree with anyone. Keeper-dead at
+the TWAP: the floor was still never attested (worst attestation inside
+a leg 0.5514x, against 0.5256x at 4h closes), 81 of 547 legs had the
+minute median at or under 0.5x (worst 0.4384x), and 26 maturities were
+delayed by refused hours, the worst by nine hours. The TWAP's smoothing
+and the gate's refusals point the same way in a crash: the attested
+record is calmer than the collateral was.
+
+What this proves, narrowly: on the three sources still obtainable, the
+design's trigger fired before the attested floor in March 2020, faster
+than 4h closes where it could see — and its price source set, at
+three-present with one USDT venue, went blind for most of the worst
+day, with collateral marked under the floor inside the blind stretch.
+Redundancy in the source set is not a deployment nicety; in this month
+it was the difference between a trigger and a hope. It does not prove
+the four-source price, a live sampler's hours, tick-level lows (a minute
+median close has no intra-minute low), a successor at 5,049.03, or any
+future crash.
+
 ## What item 8 still owes
 
 Closed: a real series in the repository with enforced provenance, the
@@ -214,13 +321,19 @@ existing engine replayed on it with declared denominators, tails,
 keeper-dead and missed-maturity windows, anchor sensitivity, the fund
 in BTC, L1 as labelled sensitivity, and **intra-bar extremes at 4h on
 one venue** (the floor gone through keeper-dead in 2020-03, never
-touched with the trigger checked at 4h closes, by one bar). Still
-open, named: finer bars and the other three sources (a 4h low has no
-duration, and whether the design's hourly TWAP trigger would have
-fired before the floor in 2020-03 needs minute-level multi-source
-data this snapshot does not hold); the
-design's actual price (four-source median, TWAP, hourly trigger check)
-instead of one venue's 4h USDT closes; roll-execution lag, slippage and
+touched with the trigger checked at 4h closes, by one bar), and
+**March 2020 at the design's hourly TWAP on the three sources still
+obtainable** (floor never attested in 547 trigger legs, worst exit
+0.6248x, five legs under the floor in minute medians inside refused
+hours; 29 of 744 hours refused, the stress window never reached).
+Still open, named: the fourth source (source C's March 2020 candles
+are not served by the endpoint this repository uses, so the
+four-source price, and whether it would have carried the 608 minutes
+where the USD pair agreed, remain unmeasured), a live sampler's spot
+samples instead of candle closes, tick-level lows, and the TWAP price
+for any month but March 2020; the oracle bootstrap's open-time stamp
+for a candle close, named above and not fixed from here;
+roll-execution lag, slippage and
 liquidity; a cleared stability rate instead of the 3% reference; real
 HP behaviour instead of always-present or a labelled walkaway rule;
 fee-rate history instead of assumed constants; and redistribution terms
