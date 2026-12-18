@@ -105,9 +105,10 @@ the window, quiet and cap numbers are policy, not measurements of
 any deployment.  Static configured addresses only; how operators
 agree on them is deployment work nothing here answers.  A crash
 still loses the frame in flight -- the peer re-gossips it next
-window, if a next window runs: nothing here restarts a node on its
-own, process supervision being deployment work, and a session
-whose freshness has passed is not healed by remembering it.  A
+window -- the node supervisor (``round0_node.run_supervised``) now
+starts that next window itself after a crash, though a session
+whose freshness has passed is not healed by remembering or
+restarting it.  A
 partition that never heals inside
 the window still costs completeness, and gossip still cannot relay
 evidence *into* a coordinator (its own-channel rule stands): a

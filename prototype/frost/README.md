@@ -1560,3 +1560,53 @@ window; rolling back store and anchor together still un-learns;
 loopback on one machine, no NAT, DNS, wide-area latency or
 independent machines; window, quiet and cap numbers are policy.
 Signet/test design only: no mainnet, no real funds.
+
+## Automatic node restart (2026-12-18)
+
+The "nothing restarts a node on its own -- process supervision is
+deployment work" residue above is closed for the wired node, in
+labelled loopback emulation. Measured before: a version 2 node
+SIGKILLed with its proposal durable was still dead three seconds
+later -- same pid, no result, nobody whose job it was; the durable
+store made a restart safe and nothing performed one. Now
+`NodeSupervisor.run_supervised` owns one job on a named policy, and
+the classification is the child's own atomic result file, never an
+exit-code guess: no result is a crash (signal, OOM, fatal exit --
+every outcome the child can declare writes one) and restarts with
+capped exponential backoff up to a finite cap, after which a crash
+loop stops and declares itself instead of spinning; a declared
+failure is never restarted, because the child already exhausted
+its own retries and deadlines and the identical job would re-read
+the identical refusal; a result already written wins over a signal
+landing after it; and an operator stop is intent, not a crash, even
+mid-backoff. Every restart is a full `start` -- pins, high-water
+mark and burn store re-validated before any socket -- so a store
+corrupted between crash and restart is a declared refusal with the
+corrupted bytes untouched, never a clean slate, and the
+single-copy lock means a rival copy that took the identity during
+backoff is met and declared, not raced. Proof:
+`tests/test_round0_supervision.py` -- the policy loop against a
+scripted child (real spawns and signals, real pinned configuration
+re-validated each attempt, injected sleep so backoff is asserted
+not waited out): capped delays, the loop cap, declared endings,
+corruption, stops, unbounded policies unspellable; and a real node
+process killed mid-gossip-window, restarted by nobody but the
+supervisor, judged from the burn-store file parsed in the test with
+every signature checked under bip340 and from the peer's store --
+exactly the seeded equivocation proof, what the first life learned,
+and a record the peer gained only while the node was down, which
+only re-gossip could deliver, with the one durable proposal
+identical across both lives despite a revised candle in the job.
+Honest residue: loopback on one machine, no NAT, DNS, wide-area
+latency or independent machines; nothing schedules the next
+session, watches a node alive yet hung (the child's own windows
+and deadlines are that bound), or survives the supervisor itself
+dying -- a supervisor of the supervisor is the operating system's
+job; a declared transient failure (every pinned coordinator
+unreachable) ends the job rather than being retried on a guess,
+and a session whose freshness has passed is not healed by
+restarting it; a kill landing exactly inside a store write is the
+burn store's atomic-replace claim, not separately timed here;
+rolling back store and anchor together still un-learns; restart,
+window, quiet and cap numbers are policy. Signet/test design only:
+no mainnet, no real funds.
