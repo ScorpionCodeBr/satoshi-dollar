@@ -114,8 +114,10 @@ import copy
 
 try:
     from supply_cap import CAP_TIERS_CENTS, CLEAN_BLOCKS_REQUIRED, SupplyCap
+    from stake_coverage import CoverageRefused, StakeCoverage
 except ImportError:  # imported as part of a package
     from .supply_cap import CAP_TIERS_CENTS, CLEAN_BLOCKS_REQUIRED, SupplyCap  # type: ignore
+    from .stake_coverage import CoverageRefused, StakeCoverage  # type: ignore
 
 MINT_FEE_BPS = 10
 REDEEM_FEE_BPS = 10
@@ -236,6 +238,10 @@ class TokenLedger:
         # Genesis is the deployment block in a real system; the
         # emulation defaults to 0 and says so in its state.
         self._cap = SupplyCap(genesis_block)
+        # The stake-coverage gate (stake_coverage.py): declared at
+        # genesis or not at all, and the state says which -- a ledger
+        # that never declares it is uncovered, never quietly covered.
+        self._coverage = StakeCoverage()
         self._satd = {a: 0 for a in sorted(RESERVED_ACCOUNTS)}
         self._bull2 = {}          # series (vault_id) -> {holder: units}
         self._vaults = {}         # vault_id -> record dict
@@ -264,13 +270,14 @@ class TokenLedger:
                   copy.deepcopy(self._vaults), self._breaker_active,
                   copy.deepcopy(self._force_exits), self._clock,
                   copy.deepcopy(self._rem), copy.deepcopy(self._events),
-                  copy.deepcopy(self._cap))
+                  copy.deepcopy(self._cap), copy.deepcopy(self._coverage))
         try:
             return fn()
         except Exception:
             (self._satd, self._bull2, self._vaults,
              self._breaker_active, self._force_exits, self._clock,
-             self._rem, self._events, self._cap) = backup
+             self._rem, self._events, self._cap,
+             self._coverage) = backup
             raise
 
     def _log(self, event_type, **fields):
@@ -538,13 +545,42 @@ class TokenLedger:
     def events(self):
         return copy.deepcopy(self._events)
 
+    def _commit_coverage(self, vault_id, mint_cents, buffer_cents,
+                         cycle_days, coverage):
+        """The second mint gate, or the honest absence of one.
+
+        Regime declared: no coverage record, no birth.  Regime never
+        declared: a coverage record is refused too, so no caller can
+        attach guarantee-shaped decoration to an uncovered ledger."""
+        if not self._coverage.required:
+            if coverage is not None:
+                raise TokenLedgerError(
+                    "coverage supplied to a ledger that never declared "
+                    "the stake-coverage regime; uncovered is stated, "
+                    "never dressed up")
+            return None
+        if coverage is None:
+            raise TokenLedgerError(
+                "stake coverage is required: a mint names its shard, "
+                "a dated price attestation and a liability end, or it "
+                "does not happen")
+        if isinstance(coverage, dict):
+            for field in ("shard_id", "attestation_id"):
+                if field in coverage:
+                    _check_id(coverage[field], field)
+        try:
+            return self._coverage.commit(vault_id, mint_cents, buffer_cents,
+                                         cycle_days, coverage)
+        except CoverageRefused as exc:
+            raise TokenLedgerError(str(exc)) from exc
+
     # -- vault activation (the only mint path) ------------------------------
 
     def activate_vault(self, vault_id, user, hp_of_record, mint_cents,
                        lock_proof_id, mint_fee_bps=MINT_FEE_BPS,
                        stability_bps_annual=STABILITY_FEE_BPS_ANNUAL,
                        stability_cycle_days=7,
-                       stability_buffer_cents=None):
+                       stability_buffer_cents=None, coverage=None):
         """Mint SATD + BULL2 against a caller-attested funded L1 lock.
 
         ``lock_proof_id`` is an opaque attestation id in this
@@ -571,10 +607,8 @@ class TokenLedger:
             # never passes the autonomous tier. Rolls, redemptions,
             # transfers and closes are never gated -- the cap stops
             # births, it never strands holders. This is the tier gate
-            # only; the stake-coverage gate lives in
-            # prototype/judges/security_profile.py and a production
-            # mint must pass both (supply_cap.py says why this engine
-            # cannot check the second).
+            # only; the stake-coverage gate below is the second, and
+            # a mint under the declared regime must pass both.
             if not self._cap.can_mint(self.satd_supply(), mint_cents):
                 raise TokenLedgerError(
                     f"supply cap: {self.satd_supply()} + {mint_cents} "
@@ -607,6 +641,9 @@ class TokenLedger:
                     f"{required} cents required at "
                     f"{stability_bps_annual} bps for "
                     f"{stability_cycle_days} days")
+            charged = self._commit_coverage(
+                vault_id, mint_cents, buffer, stability_cycle_days,
+                coverage)
             vault = self._new_vault_record(
                 vault_id, user, hp_of_record, mint_cents, mint_fee_bps,
                 fee_cents, lock_proof_id,
@@ -625,8 +662,10 @@ class TokenLedger:
                       mint_fee_bps=mint_fee_bps,
                       stability_bps_annual=stability_bps_annual,
                       stability_cycle_days=stability_cycle_days,
-                      stability_buffer_cents=stability_buffer_cents)
+                      stability_buffer_cents=stability_buffer_cents,
+                      coverage=copy.deepcopy(coverage))
             record = copy.deepcopy(vault)
+            record["stake_coverage"] = charged
             record["mint_fee_to_insurance_fund_cents"] = to_fund
             record["mint_fee_to_fee_sink_cents"] = to_sink
             return record
@@ -801,7 +840,8 @@ class TokenLedger:
 
     def roll_vault(self, old_vault_id, new_vault_id, lock_proof_id,
                    new_hp_of_record=None, stability_bps_annual=None,
-                   stability_cycle_days=None, stability_buffer_cents=None):
+                   stability_cycle_days=None, stability_buffer_cents=None,
+                   coverage=None):
         """Roll an ACTIVE vault into a successor with the same ``M``.
 
         SATD is untouched (supply unchanged, balances unchanged) and
@@ -838,6 +878,15 @@ class TokenLedger:
             bps = old["stability_bps_annual"] \
                 if stability_bps_annual is None else stability_bps_annual
             _check_bps(bps, "stability_bps_annual")
+            # The successor cycle was never validated here: a negative
+            # cycle rolled happily with a negative pre-funded buffer
+            # (reproduced 2026-12-17), and would have shortened a
+            # coverage liability to before the vault was born.
+            if not isinstance(cycle_days, int) or \
+                    isinstance(cycle_days, bool) or \
+                    not 1 <= cycle_days <= 36_500:
+                raise TokenLedgerError("stability_cycle_days must be a "
+                                       "positive integer")
             required = _ceil_div(old["mint_cents"] * bps
                                  * cycle_days, 10_000 * 365)
             buffer = required if stability_buffer_cents is None \
@@ -848,6 +897,13 @@ class TokenLedger:
                     f"successor stability buffer {buffer} underfunds "
                     f"the cycle: {required} required; a roll with no "
                     "pre-funded fee does not happen")
+            # A roll is a birth with the same M and a new price: after
+            # a fall the successor lock holds more satoshis, so it is
+            # charged beside its predecessor, whose charge stands
+            # until its liability has passed (stake_coverage.py).
+            charged = self._commit_coverage(
+                new_vault_id, old["mint_cents"], buffer, cycle_days,
+                coverage)
             new = self._new_vault_record(
                 new_vault_id, old["user"], hp, old["mint_cents"],
                 mint_fee_bps=0, mint_fee_cents=0,
@@ -867,9 +923,11 @@ class TokenLedger:
                       new_hp_of_record=new_hp_of_record,
                       stability_bps_annual=stability_bps_annual,
                       stability_cycle_days=stability_cycle_days,
-                      stability_buffer_cents=stability_buffer_cents)
+                      stability_buffer_cents=stability_buffer_cents,
+                      coverage=copy.deepcopy(coverage))
             return {
                 "old_vault_id": old_vault_id,
+                "stake_coverage": charged,
                 "new_vault_id": new_vault_id,
                 "mint_cents": old["mint_cents"],
                 "hp_of_record": hp,
@@ -1497,6 +1555,110 @@ class TokenLedger:
             return self.supply_cap_state()
         return self._atomic(op)
 
+    # -- the stake-coverage gate (item 6) -------------------------------------
+
+    def stake_coverage_state(self):
+        state = self._coverage.to_dict()
+        state["shards"] = {shard_id: self._coverage.shard_state(shard_id)
+                           for shard_id in sorted(self._coverage.shards)}
+        return state
+
+    def require_stake_coverage(self, attestation_id):
+        """Declare the regime at genesis, irreversibly.
+
+        Refused once any vault exists: a ledger that already minted
+        uncovered cannot switch the gate on and call the result
+        covered.  There is no off switch and no admin key; what a
+        caller who wants uncovered minting has is a different,
+        honestly labelled ledger."""
+        def op():
+            _check_id(attestation_id, "attestation_id")
+            if self._vaults:
+                raise TokenLedgerError(
+                    "stake coverage is declared at genesis or not at "
+                    "all: this ledger already has vaults no bond was "
+                    "ever charged for")
+            try:
+                self._coverage.require()
+            except CoverageRefused as exc:
+                raise TokenLedgerError(str(exc)) from exc
+            self._log("require_stake_coverage",
+                      attestation_id=attestation_id)
+            return self.stake_coverage_state()
+        return self._atomic(op)
+
+    def register_coverage_shard(self, shard_id, bonds_sats, threshold,
+                                attestation_id):
+        """Register one disjoint bonded shard from an attestation.
+
+        The bonds are attested numbers, not verified locks -- this
+        engine sees no Bitcoin and no tribunal chain (item 7)."""
+        def op():
+            _check_id(shard_id, "shard_id")
+            _check_id(attestation_id, "attestation_id")
+            if isinstance(bonds_sats, dict):
+                for judge in bonds_sats:
+                    _check_id(judge, "judge")
+            try:
+                state = self._coverage.register_shard(
+                    shard_id, bonds_sats, threshold)
+            except CoverageRefused as exc:
+                raise TokenLedgerError(str(exc)) from exc
+            self._log("register_coverage_shard", shard_id=shard_id,
+                      bonds_sats=copy.deepcopy(bonds_sats),
+                      threshold=threshold, attestation_id=attestation_id)
+            return state
+        return self._atomic(op)
+
+    def top_up_bond(self, shard_id, judge, sats, attestation_id):
+        def op():
+            _check_id(attestation_id, "attestation_id")
+            try:
+                state = self._coverage.top_up_bond(shard_id, judge, sats)
+            except CoverageRefused as exc:
+                raise TokenLedgerError(str(exc)) from exc
+            self._log("top_up_bond", shard_id=shard_id, judge=judge,
+                      sats=sats, attestation_id=attestation_id)
+            return state
+        return self._atomic(op)
+
+    def withdraw_bond(self, shard_id, judge, sats, attestation_id):
+        """No racing the gate: what stands never falls below the
+        committed sum, margin included."""
+        def op():
+            _check_id(attestation_id, "attestation_id")
+            try:
+                state = self._coverage.withdraw_bond(shard_id, judge, sats)
+            except CoverageRefused as exc:
+                raise TokenLedgerError(str(exc)) from exc
+            self._log("withdraw_bond", shard_id=shard_id, judge=judge,
+                      sats=sats, attestation_id=attestation_id)
+            return state
+        return self._atomic(op)
+
+    def release_coverage(self, vault_id, attested_now, attestation_id):
+        """Free one vault's charges: liability passed *and* the vault
+        no longer active or defaulted.  Stricter than the contract,
+        which cannot see a settlement; this engine can see its own
+        state, so time alone frees nothing here."""
+        def op():
+            _check_id(attestation_id, "attestation_id")
+            vault = self._vault(vault_id)
+            if vault["state"] in (VAULT_ACTIVE, VAULT_DEFAULTED):
+                raise TokenLedgerError(
+                    f"vault {vault_id!r} is {vault['state']}: its "
+                    "coverage stands while it lives, whatever the "
+                    "calendar says")
+            try:
+                record = self._coverage.release(vault_id, attested_now)
+            except CoverageRefused as exc:
+                raise TokenLedgerError(str(exc)) from exc
+            self._log("release_coverage", vault_id=vault_id,
+                      attested_now=attested_now,
+                      attestation_id=attestation_id)
+            return {"vault_id": vault_id, "released": record}
+        return self._atomic(op)
+
     # -- serialization and audit ----------------------------------------------
 
     def to_dict(self):
@@ -1512,6 +1674,7 @@ class TokenLedger:
             "clock": self._clock,
             "remediation": copy.deepcopy(self._rem),
             "supply_cap": self._cap.to_dict(),
+            "stake_coverage": self._coverage.to_dict(),
             "events": copy.deepcopy(self._events),
         }
 
@@ -1529,7 +1692,7 @@ class TokenLedger:
         if not isinstance(data, dict) or set(data) != {
                 "satd_balances", "bull2_balances", "vaults",
                 "breaker_active", "force_exits", "clock", "remediation",
-                "supply_cap", "events"}:
+                "supply_cap", "stake_coverage", "events"}:
             raise TokenLedgerError("serialized ledger has wrong shape")
         if not isinstance(data["breaker_active"], bool):
             raise TokenLedgerError("breaker_active must be a bool")
@@ -1557,6 +1720,11 @@ class TokenLedger:
         try:
             ledger._cap = SupplyCap.from_dict(data["supply_cap"])
         except ValueError as exc:
+            raise TokenLedgerError(str(exc)) from exc
+        try:
+            ledger._coverage = StakeCoverage.from_dict(
+                copy.deepcopy(data["stake_coverage"]))
+        except CoverageRefused as exc:
             raise TokenLedgerError(str(exc)) from exc
         ledger._events = copy.deepcopy(data["events"])
         ledger.audit()

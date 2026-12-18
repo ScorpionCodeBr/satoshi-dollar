@@ -29,9 +29,10 @@ machine:
   Nobody has to remember to report what the ledger already knows.
 * **This tier cap is not the coverage cap.** The security profile
   (``prototype/judges/security_profile.py``) caps supply by posted
-  stake, which can be far below a tier. This engine knows no shards,
-  bonds or price, so it enforces the tier only; a production mint
-  must pass both gates, and nothing here may be read as "covered".
+  stake, which can be far below a tier. That gate is
+  ``stake_coverage.py``, wired into mint and roll under a regime
+  declared at genesis; a mint under it must pass both, and nothing
+  in this file alone may be read as "covered".
 """
 
 CAP_TIERS_CENTS = (100_000_00, 1_000_000_00, 10_000_000_00)
