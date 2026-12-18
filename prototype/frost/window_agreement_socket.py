@@ -110,6 +110,7 @@ for _path in (_HERE, _HERE.parent / "keeper", _HERE.parent / "satd-oracle"):
     if str(_path) not in sys.path:
         sys.path.insert(0, str(_path))
 
+import slot_deadlines  # noqa: E402
 import socket_transport as st  # noqa: E402
 import threshold_policy as tp  # noqa: E402
 import window_agreement as wa  # noqa: E402
@@ -556,8 +557,13 @@ class WindowAgreementSocketDriver:
 
 
 def agreement_runner_from_config(config, work_dir, *, clock, fetch=None,
-                                 observation_seconds=20.0,
-                                 acceptance_seconds=15.0, io_timeout=None,
+                                 observation_seconds=(
+                                     slot_deadlines
+                                     .AGREEMENT_OBSERVATION_SECONDS),
+                                 acceptance_seconds=(
+                                     slot_deadlines
+                                     .AGREEMENT_ACCEPTANCE_SECONDS),
+                                 io_timeout=None,
                                  interval=0.1, quiet=2.0):
     """The ``ScheduledNode(agreement=...)`` callable, from the pin.
 

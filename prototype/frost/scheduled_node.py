@@ -99,6 +99,7 @@ import oracle  # noqa: E402
 import price_consensus as pc  # noqa: E402
 import round0_node as node  # noqa: E402
 import session_scheduler as sch  # noqa: E402
+import slot_deadlines  # noqa: E402
 import stress_twap  # noqa: E402
 import threshold_policy as tp  # noqa: E402
 
@@ -124,6 +125,22 @@ _JOB_FIELDS = {"format", "version", "tier", "vault_id",
 
 class JobRefusal(ValueError):
     """This slot gets no job: data, timing or an existing file said no."""
+
+
+def _default_fetch(slot, clock):
+    """The real fetcher, at the slot's derived per-venue timeout.
+
+    Parallel venues under one deadline, 11 s while a stress start
+    is reachable and the unhurried default after it
+    (``slot_deadlines.py``).  The clock is read when the fetch
+    starts, so the second fetch of a slot is judged at its own
+    instant, not the first one's.
+    """
+    def fetch(minutes):
+        return oracle.fetch_minute_medians(
+            minutes, timeout=slot_deadlines.fetch_timeout_for(
+                slot, clock()))
+    return fetch
 
 
 def _is_int(value):
@@ -211,7 +228,7 @@ def fetch_slot_closes(slot, *, clock, fetch=None):
     except (sch.ScheduleError, ValueError) as exc:
         raise JobRefusal(str(exc)) from exc
     closes, _kept = _checked_series(
-        slot, fetch or oracle.fetch_minute_medians, clock())
+        slot, fetch or _default_fetch(slot, clock), clock())
     return closes
 
 
@@ -238,7 +255,7 @@ def build_roll_check_job(slot, *, clock, fetch=None, agreed=None):
         raise JobRefusal(
             "the agreed decision does not name this slot with a "
             "published, tier-coherent window; refused, not reinterpreted")
-    fetch = fetch or oracle.fetch_minute_medians
+    fetch = fetch or _default_fetch(slot, clock)
     end = slot.twap_end
     try:
         # Before any network: the slot must be open and still able

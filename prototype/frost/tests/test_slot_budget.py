@@ -32,20 +32,25 @@ class Arithmetic(unittest.TestCase):
             (a["opens_after_end_s"], a["stress_latest_start_after_end_s"],
              a["stress_freshness_s"], a["before_start_stress_s"],
              a["session_reserve_s"]), (60, 120, 180, 60, 60))
-        # The verdict's load-bearing numbers, read from the code: two
-        # sequential fetches at their own timeouts alone outrun the
-        # before-start half, and one default phase deadline is the
-        # whole reserve.  If a future change fixes either, this test
-        # is where the new arithmetic gets stated.
+        # The verdict's load-bearing numbers, read from the code.
+        # They once read 90 seconds of sequential timeouts against
+        # a 60-second half and a phase deadline equal to the whole
+        # reserve; the fix this test now states is parallel venues
+        # at a derived timeout and phase deadlines derived from
+        # the reserve (slot_deadlines.py, test_slot_deadlines.py).
         self.assertEqual(
-            (a["fetch_venues_sequential"], a["fetch_min_sources"],
-             a["fetch_timeout_per_venue_s"],
-             a["fetch_worst_successful_s"]), (3, 3, 15, 45))
-        self.assertGreater(
-            a["fetches_per_slot_with_agreement"]
-            * a["fetch_worst_successful_s"], a["before_start_stress_s"])
-        self.assertEqual(a["socket_phase_deadline_default_s"],
-                         a["session_reserve_s"])
+            (a["fetch_venues_parallel"], a["fetch_min_sources"],
+             a["fetch_default_timeout_per_venue_s"],
+             a["stress_fetch_timeout_per_venue_s"],
+             a["fetch_worst_successful_s"]), (3, 3, 15, 11.0, 12.0))
+        self.assertEqual(
+            a["deadline_arithmetic"]["before_start_worst_case_s"],
+            a["before_start_stress_s"])
+        self.assertEqual(
+            a["deadline_arithmetic"]["reserve_worst_case_s"],
+            a["session_reserve_s"])
+        self.assertLess(a["socket_phase_deadline_default_s"],
+                        a["session_reserve_s"])
         # The normal slot is not the problem: worst fetches plus the
         # agreement's full deadlines fit its join window.
         self.assertLess(

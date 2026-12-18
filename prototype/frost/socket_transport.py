@@ -1454,9 +1454,28 @@ class SocketConnection:
                 "no frame retained for retransmission: nothing has "
                 "been sent on this connection yet"
             )
+        self._resend_last_frame_before(_deadline(self._timeout))
+
+    def resend_last_frame_before(self, deadline):
+        """``resend_last_frame`` against a caller's overall deadline.
+
+        A phase that retransmits while waiting must not buy a full
+        I/O timeout past its own deadline with the retransmission
+        (``slot_deadlines.py``): the write finishes by ``deadline``
+        (a ``time.monotonic`` instant) or the connection closes
+        with the transport error, exactly as a timed-out send does.
+        """
+        self._require_open()
+        if self._last_frame is None:
+            raise SocketTransportError(
+                "no frame retained for retransmission: nothing has "
+                "been sent on this connection yet"
+            )
+        self._resend_last_frame_before(deadline)
+
+    def _resend_last_frame_before(self, deadline):
         try:
-            write_framed(self._sock, self._last_frame,
-                         timeout=self._timeout)
+            _write_framed_before(self._sock, self._last_frame, deadline)
         except SocketTransportError:
             self.close()
             raise
@@ -1479,6 +1498,19 @@ class SocketConnection:
         return self._receive_frame_before(
             _deadline(self._timeout),
             _check_max_frame_bytes(max_frame_bytes))
+
+    def receive_frame_before(self, deadline, max_frame_bytes=None):
+        """``receive_frame`` against a caller's overall deadline.
+
+        A frame that becomes readable at the end of a phase must
+        not buy a further full I/O timeout past the phase deadline
+        (``slot_deadlines.py``): the whole frame arrives by
+        ``deadline`` (a ``time.monotonic`` instant) or the
+        connection closes with the transport error.
+        """
+        self._require_open()
+        return self._receive_frame_before(
+            deadline, _check_max_frame_bytes(max_frame_bytes))
 
     def _receive_frame_before(self, deadline,
                               max_frame_bytes=MAX_WIRE_FRAME_BYTES):

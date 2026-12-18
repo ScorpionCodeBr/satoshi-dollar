@@ -153,3 +153,38 @@ library, FROST signing time, fsync cost on operator disks — are
 external limits or named unmeasured work, not numbers this note
 invents. Late is silence in every half, as tested elsewhere; the
 risk this budget prices is liveness, never a wrong price.
+
+## Closed since: parallel fetch, derived deadlines (2026-12-18, later)
+
+The three named fixes above are built (`slot_deadlines.py` owns the
+arithmetic and the venue-absence decision; the parallel fetch is
+the fetcher's).  Venues fetch in parallel under one deadline with
+a bounded join, at 11 s a venue while a stress start is reachable
+— 2 × (11 + 1 parse allowance) + 35 agreement + 1 job build = the
+60-second half exactly, against 90 s of sequential timeouts
+before — and the unhurried 15 s once only the normal window
+remains.  Measured with fake venues at the fetcher's seam, shared
+contended machine: three venues delaying 1.0 s each fetch in
+1.015 s wall, a hung venue ends the fetch at its join deadline
+(1.303 s at a 0.3 s timeout), and 166,667 hostile rows are now
+refused by length in 0.053 ms of CPU instead of walked.  The
+socket defaults are derived from the reserve (phase 7 s, I/O
+1.75 s, retry 1.75 s: six phases -- two handshakes, because a
+coordinator serialises seven handshakes' crypto behind its lock
+and pricing a handshake as one I/O operation established three
+oracles of seven in the real-TCP suite -- plus four sends plus
+11 s unallocated = 60; the old defaults summed to 431 s), a
+handshake is one total
+deadline rather than five flight timeouts, and a phase deadline
+bounds the frame read and the retransmission themselves.  Venue
+absence was priced and kept at 3-of-3: two venues would attest
+one forged venue's price +1.01% wrong silently, while a fourth
+venue buys nearly all the availability and none of the wrong
+price.  Still outside every number: wide-area latency and venue
+behaviour, the agreement judgment's CPU overrun of its own slot
+end, gossip's pinned window and a second coordinator epoch (not
+in the 60), a 7-second accept phase's presumption that oracles
+start together, FROST signing CPU, fsyncs, independent machines
+and clocks.  The slot's bounded terms now close by construction;
+whether real venues and real networks answer inside them is an
+external limit this emulation does not produce.
