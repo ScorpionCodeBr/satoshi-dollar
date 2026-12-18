@@ -15,7 +15,9 @@ funded" therefore runs as a state machine with no shortcut states:
 
 1. **Frozen** — the unsigned joint transaction is built canonically
    (user inputs, then hedge-provider inputs, each sorted by outpoint;
-   vault at vout 0 paying exactly `2C`; change per side, omitted only
+   vault at vout 0 paying exactly `2C`, or `2C + buffer` in one UTXO
+   for a buffered vault — the issuer pre-funds the buffer with the
+   lock, so the user side owes `C + buffer`; change per side, omitted only
    when exactly zero and refused when dust; a 240-sat P2A anchor
    last). SegWit inputs only, so witnesses cannot move the txid.
    Sequences are final: no RBF, because a replacement would orphan
@@ -28,7 +30,10 @@ funded" therefore runs as a state machine with no shortcut states:
 2. **Bundle verified** — bound to that txid, vout 0 and the terms
    hash both parties signed; all 21 subsets x 603 outcomes through
    `prototype/coverage/combined_coverage.verify_bundle` (imported,
-   not reimplemented); 601 distinct CET txids and at least one
+   not reimplemented); unbuffered, 601 distinct CET txids; buffered,
+   the 603 CET transactions byte for byte through
+   `coverage/buffered_coverage.py`, 602 distinct, with the named
+   txids required to be exactly the verified set; at least one
    distinct refund; every guard signature through an injected
    cryptographic verifier. No verifier injected means refusal, not a
    weaker check.
@@ -52,7 +57,10 @@ Measured by running the code (canonical terms, `C = 11,111,111` sats
 per side, two inputs, both changes, 2,001-sat fee): 234 bytes of
 non-witness serialization, vault 22,222,222 sats at vout 0, anchor
 240 sats last. That is not a vsize — no witness is built here, so no
-weight is claimed.
+weight is claimed. Buffered, same
+terms plus the 6,393-sat canonical buffer: vault 22,228,615 sats at
+vout 0, user change alone shrunk by the buffer, 603 CETs verified
+602 distinct (shapes 2/4/5 outputs = 1/1/601) before funding.
 
 ## What is not closed
 
@@ -61,20 +69,25 @@ weight is claimed.
   item 2. Tests inject labelled hash-tag doubles; they prove the gate
   rejects missing, swapped and forged blobs, not that a Schnorr
   signature was checked.
-- **CET/refund contents are bound by txid, not re-derived here.**
-  Guards rebuild transactions from terms before signing; the residual
-  trust is exactly the item-2 verifier.
+- **Unbuffered CET and all refund contents are bound by txid, not
+  re-derived here.** Buffered CETs are re-derived whole; a refund is
+  a txid in both forms, its contents not in the bundle check. The
+  residual trust is exactly the item-2 verifier.
 - **The vault script is supplied, not derived.** It must be P2TR and
   is committed in the signed terms hash, but proving it is the NUMS
-  + guard leaf is Rust `guarded.rs`.
-- **Buffer refused** (`buffer_sats != 0` raises): buffered guarded
-  CETs now exist in Rust (`satd-vault/src/buffered.rs`, 602 distinct
-  transactions, five outputs, regtest-proved), but this builder and
-  its whole-bundle verifier still check only the unbuffered form
-  (601 distinct CETs — both numbers are true, per form). Funding
-  `2C + buffer` stays refused, naming item 1, until the verifier is
-  rebuilt against the buffered bundle; an unverified wiring would
-  be a claim, not a check.
+  + guard leaf is Rust `guarded.rs`. The same holds for the buffered
+  settlement scripts: pairwise-distinct P2TR, committed in the terms
+  hash with the declared CET fee, but escrow derivation is Rust's.
+- **Buffer wired, with an admissibility gate** (2026-12-17): the old
+  `buffer_sats != 0` refusal is gone because
+  `coverage/buffered_coverage.py` now checks the buffered bundle
+  whole against the Rust form (603 CETs, 602 distinct, outputs exact
+  to the satoshi, dust folded and reported). Terms that collapse
+  below 602 distinct transactions — a pre-signed CET fee that eats
+  the buffer, a vault whose steps or dust folds collide — are
+  refused with the count named, never funded on a smaller
+  expectation. One declared pre-signed CET fee for all 603; the
+  anchor and CPFP are the fee-market path.
 - Entry-price attestation (`verify_p0` / v3), UTXO existence,
   confirmation tracking, stuck-funding policy beyond the anchor, and
   a regtest rehearsal of this builder are not done.

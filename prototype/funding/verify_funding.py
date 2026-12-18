@@ -13,6 +13,14 @@ vout 0, a satoshi of vault value or change wrong, a swapped vault or
 change script, a missing or resized anchor, or a fee that is not
 exactly the declared one.
 
+A buffered declaration (``buffer_sats`` above zero) is restated here
+too, not imported: vout 0 pays ``2C + buffer`` in one UTXO, the user
+side owes the buffer on top of its collateral (the issuer pre-funds
+it with the lock), the hedge provider owes collateral alone, and
+``2C + buffer`` stays inside the money supply.  Checking the 603
+buffered CETs that spend that output is
+``coverage/buffered_coverage.py``, before funding, not this module.
+
 What it cannot check, stated: that the P2TR vault script really is
 the NUMS + guard leaf (Rust ``guarded.rs`` derives it), that declared
 input values match the chain, or any signature.  It proves the bytes
@@ -101,6 +109,11 @@ def verify_funding_tx(raw, declaration):
     collateral = int(d["mint_cents"]) * 100_000_000 // int(d["p0_cents"])
     if collateral < MIN_COLLATERAL_SATS:
         raise FundingTxError("collateral below the v2 minimum")
+    buffer = d.get("buffer_sats", 0)
+    if not isinstance(buffer, int) or isinstance(buffer, bool) or buffer < 0:
+        raise FundingTxError("buffer_sats must be a non-negative integer")
+    if 2 * collateral + buffer > 21_000_000 * 100_000_000:
+        raise FundingTxError("2C + buffer exceeds the 21M BTC money supply")
     fee = int(d["fee_sats"])
     if fee < 1:
         raise FundingTxError("fee must be positive")
@@ -131,20 +144,24 @@ def verify_funding_tx(raw, declaration):
             raise FundingTxError("declared input is not SegWit")
 
     # Money, recomputed: each side owes collateral plus its fixed
-    # share of fee+anchor (user the odd satoshi), change is the rest.
+    # share of fee+anchor (user the odd satoshi), the user side owes
+    # the pre-funded buffer as well, change is the rest.
     extra = fee + ANCHOR_SATS
     shares = {"user": extra - extra // 2, "hp": extra // 2}
-    expected = [(2 * collateral, bytes.fromhex(d["vault_script"]))]
+    expected = [(2 * collateral + buffer, bytes.fromhex(d["vault_script"]))]
     if len(expected[0][1]) != 34 or expected[0][1][:2] != b"\x51\x20":
         raise FundingTxError("vault script is not P2TR")
     for owner in ("user", "hp"):
         have = sum(i["value_sats"] for i in declared if i["owner"] == owner)
         if not any(i["owner"] == owner for i in declared):
             raise FundingTxError(f"{owner} contributes nothing")
-        change = have - collateral - shares[owner]
+        change = (have - collateral - shares[owner]
+                  - (buffer if owner == "user" else 0))
         if change < 0:
             raise FundingTxError(f"{owner} inputs do not cover collateral "
-                                 "plus fee/anchor share")
+                                 "plus fee/anchor share"
+                                 + (" plus buffer" if buffer and owner == "user"
+                                    else ""))
         if 0 < change <= DUST_SATS:
             raise FundingTxError(f"{owner} change is dust")
         if change:
@@ -163,6 +180,7 @@ def verify_funding_tx(raw, declaration):
                              f"terms declare {fee}")
     txid = hashlib.sha256(hashlib.sha256(bytes(raw)).digest()).digest()[::-1].hex()
     return {"txid": txid, "collateral_sats": collateral,
-            "vault_sats": 2 * collateral, "fee_sats": fee,
+            "buffer_sats": buffer,
+            "vault_sats": 2 * collateral + buffer, "fee_sats": fee,
             "inputs": len(declared), "outputs": len(tx["outputs"]),
             "raw_bytes": len(raw)}
