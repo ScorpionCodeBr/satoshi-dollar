@@ -380,7 +380,7 @@ on each of two ledgers pinning the same key, the second at an unsigned
 500 bps. A copy now refuses whole, a v1 certificate refuses, and a
 genesis cloned entire shares the identity by construction, stated.
 Coverage and the oracle set remain unbound, named.
-Tests: `tests/test_birth_proof.py` (12 tests).
+Tests: `tests/test_birth_proof.py`.
 
 ## The wired path, where the regime is mandatory
 

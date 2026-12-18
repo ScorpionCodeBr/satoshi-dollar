@@ -1411,7 +1411,7 @@ refused against the burned root and a complete set with no coherent
 quorum ends the session rather than letting a coordinator shop a
 subset; an incomplete window burns nothing and the coordinator path
 proceeds as version 1, missing ids logged. Proof:
-`tests/test_round0_gossip_socket.py` (12 tests) -- a path of real
+`tests/test_round0_gossip_socket.py` -- a path of real
 sockets converges and judging agrees on the independently
 recomputed root and median, the omitted proposal arrives, an
 equivocation is detected between nodes and excluded, unconfigured,

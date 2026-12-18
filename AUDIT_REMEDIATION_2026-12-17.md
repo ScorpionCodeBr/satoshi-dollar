@@ -519,6 +519,87 @@ author's open decisions are unchanged: rollup/L2 and wrapped-BTC
 direction, and who decides a roster successor plus any recovery rule
 below five signing keys. Nothing deployed, no real funds, no mainnet.
 
+**Update 2026-12-18 (tenth parallel round).** (1) A raw mempool snapshot
+on the bridge exits, required at the same one canonical choke point as
+the wall-clock gate (`prototype/bridge/EXIT_MEMPOOL_DECISION.md`): the
+operator's bounded raw transactions, parsed whole in the producer, any
+spend of a pooled escrow outpoint or of the escrow a record is about to
+book refusing fail-closed and consuming no sequence, nonce, nullifier
+or balance, so the gate delays and never forfeits. Measured before, tip
+age zero and a raw escrow spend unconfirmed: a burn destroyed 10,000
+cents for a 99,900-satoshi instruction the next block unbacked, booking
+pooled 1,000,000 phantom satoshis, a no-cancel lock locked 10,000 cents
+behind leaving coins, and a compelled redeem destroyed 50,000 cents and
+pooled 500,500 phantom satoshis; no exit method could even be handed a
+snapshot. Roster rotation is deliberately not mempool-gated, in writing:
+it rests on no coin, and a guard spend must not hold a cancellation
+hostage until its timelock runs out (6 new tests; bridge 128 by loader).
+Residues named: an omitted or never-seen spend is undetectable, inputs
+in this emulation are unsigned so the validated-node boundary does that
+work, any confirmed escrow spend still ends pool records because
+change-output re-booking is not designed, the un-wired Phase 1 door and
+censorship unchanged. (2) Gossip sockets and node wiring
+(`prototype/frost/round0_gossip_socket.py`, `round0_node.py` version 2):
+real loopback TCP among the configured pinned oracles only, the gossip
+listen address, peers and window numbers inside the operator's pinned
+digest, version 1 unchanged, and the liveness policy decided in the node
+-- only a complete set is judged and burned from gossip, before any
+coordinator is contacted, an incomplete window burns nothing and the
+coordinator path proceeds with the missing ids logged. A coordinator
+relaying proposals 1..6 to nodes that hold all seven gets no acceptance
+at all: the price 250 cents lower is unsignable by them and the epoch is
+lost instead. One defect measured and fixed on the way: flood counters
+reset on re-handshake (6 spent frames came back as 0), which would have
+made every budget infinite once reconnects existed; counters are per
+peer per session and an exhausted peer is banned for the session (12 new
+tests; frost 526 by loader). Labelled local emulation: loopback on one
+machine, no NAT, DNS, wide-area latency or independent machines, peers
+must configure each other, the store in-memory per session, acceptances
+still collected by the coordinator, window numbers policy -- and at
+integration one socket test failed once under shared-CPU load before the
+file passed 12/12 on rerun, which is what policy windows on a busy
+machine are, recorded rather than smoothed over. (3) The interior calm
+batch at real minutes, which corrects the ninth round: the six interior
+months whose 4h impossibility bound allowed an endpoint-over-5% hour,
+named by that rule before any of their minutes were fetched (24 allowed
+hours in 4,440 clock hours; same collector, engine and lines, no constant
+moved). Three material hours in 5,927 attested calm hours, 0 false
+positives of 5,892 no-material hours for every line: endpoint 5% fired 1
+and missed 2, lag over 2% and the combined line caught all 3, so calm
+firings do discriminate after all -- the floor and edge simply had no
+material hour to discriminate with. The batch's one refused hour was its
+most violent (ending 2023-08-17 22:00 UTC, -5.15% endpoint to endpoint on
+source A, a 10.03% range, six contested minutes leaving fewer than three
+agreeing sources): no line is scored on it, and it makes the owed fourth
+source concrete in a calm month, not only in crashes. Selected months are
+not a calm-quartile rate and must never be divided into one; 12 interior
+months (8,832 clock hours) remain unmeasured at minutes, their bounds
+still allowing lag-only material hours. The lag/combined recommendation
+is a record, not an adoption: no stress constant moved (backtest 121 by
+loader). (4) Birth certificate v2 binds the ledger and the fee: the genesis
+declaration pins deployment block, verifier keys, floored depth and an
+engine-generated nonce, `ledger_id` is re-derived from exactly that on
+every verify, the resolved mint fee is bound (zero on rolls), a v1
+certificate refuses whole, and the funding minter signs the identity read
+from the ledger's own regime state, never a caller string. Measured
+before: one signed certificate minted 1,000,000 cents on the ledger it was
+signed for and the identical dict another 1,000,000 on a second ledger
+pinning the same key, at an unsigned 500 bps fee; the test that pinned
+that seam now proves the refusal (engine 240, funding 114 by loader; the
+bridge imports no certificate format, checked at integration, and meets
+the new serialized regime only through the ledger's own round trip).
+Residues named: a genesis cloned entire shares the identity by
+construction, coverage and the oracle set remain unbound, the bridge
+caller still does not pin a key or sign, funding rolls and key custody
+open. Denominator unchanged: **0 of 8 closed without qualification**, 8
+partial with smaller named remainders; items 9-11 honest external limits,
+never a denominator. No new percentage is claimed; "100%" remains only
+the declared v1.0 scope (design plus prototypes), never a deployable
+stablecoin. The author's open decisions are unchanged: rollup/L2 and
+wrapped-BTC direction, and who decides a roster successor plus any
+recovery rule below five signing keys. Nothing deployed, no real funds,
+no mainnet.
+
 1. **Stability buffer and HP-leg escrow: transaction half built and
    regtest-proved (2026-12-17); wiring remains.** Rust
    `satd-vault/src/buffered.rs`: 2C + buffer in one joint UTXO, five
