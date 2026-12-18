@@ -118,6 +118,12 @@ guard threshold carry what they always carried.
   race an unconfirmed guard spend of the escrow inside the window.
   Custody was already the guard threshold's; a snapshot on exits is
   a real next slice, not assumed.
+  **Closed 2026-12-18, `EXIT_MEMPOOL_DECISION.md`:** the same choke
+  point takes the operator's raw snapshot, any spend of a pooled or
+  about-to-be-booked escrow refusing whole and consuming nothing,
+  rotation deliberately ungated because it rests on no coin. The
+  residues that remain are named there (omission and unseen spends,
+  custody and change, unsigned inputs).
 - **Clock and node wrong together.** An operator whose clock and
   node agree on a stale world is uncatchable in any evidence format,
   the birth boundary kept. Header times here are miner-claimed with

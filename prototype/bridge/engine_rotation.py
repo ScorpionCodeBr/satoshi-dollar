@@ -95,6 +95,11 @@ The rules, fail-closed
    tip could name an effective block the real chain had already
    passed, and the cancellation window would have evaporated
    before anyone saw it open.
+   The mempool snapshot the exits gained at the same choke point
+   (``EXIT_MEMPOOL_DECISION.md``) deliberately does not bind
+   rotation: it rests on no coin, and a guard spend of the escrow
+   must not be able to hold a cancellation hostage until its
+   timelock runs out.
 5. **Replay dies with the epoch.** The certificate binds genesis,
    outgoing set and epoch, so it authorises exactly one transition of
    exactly one system.  A cancelled certificate's digest is burned
@@ -609,7 +614,11 @@ class WiredRotationEngine(WiredExitsEngine):
     # -- the three records ------------------------------------------------------
 
     def _tip(self, l1_blocks):
-        blocks = self._canonical(l1_blocks)
+        # No mempool snapshot, deliberately (EXIT_MEMPOOL_DECISION.md):
+        # rotation rests on no coin, only on the live tip height, and
+        # gating it on the escrow's mempool would let a guard spend
+        # hold a cancellation hostage until its timelock ran out.
+        blocks = self._canonical(l1_blocks, None)
         return blocks[-1]["header"]["height"]
 
     def _require_rule(self):
