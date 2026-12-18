@@ -964,7 +964,7 @@ broadcast `C` output with no pre-signed CET or refund spending
 it. Each side's funding transaction is now built as a BIP 174
 PSBT before co-signing: output 0 exactly `C` to the vault script
 derived from the terms alone, explicit non-zero fee, final
-sequence (no RBF), change exact and above dust, duplicate/short/
+sequence (no opt-in RBF offered (full-RBF mempools may still replace; confirmation settles)), change exact and above dust, duplicate/short/
 vault-locked inputs refused. The counterparty verifies the
 handed-over PSBT secret-free by exact re-derivation (redirected
 change, 1-sat shave, extra output, RBF, inflated witness UTXO,
@@ -1502,7 +1502,7 @@ fee below 1 sat/vB for its signed size: CET grid and joint
 refund 212 sats total, each partial refund 111, each side's
 funding transaction its estimated signed size (P2WPKH/P2TR
 witness estimates; a many-small-UTXO funding at a one-input fee
-refuses instead of stranding the co-signed txid with no RBF).
+refuses instead of stranding the co-signed txid with no opt-in RBF offered (full-RBF mempools may still replace; confirmation settles)).
 The ledger floors are the propose defaults (212 / 106 per side),
 and a hand-edited below-floor record is flagged, never settled
 against. The floor is not a fee quote — a busier mempool can

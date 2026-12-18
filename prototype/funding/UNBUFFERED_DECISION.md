@@ -38,7 +38,7 @@ distinct transactions, the party set `party_signatures.py` already
 knows the shape of, the unbuffered initial refund, its own attacks.
 It would produce a byte-perfect vault that:
 
-1. **The guards will not sign.** The buffered guard policy
+1. **The guards will not sign.** (Correction, later 2026-12-18: this was false in the guard when written -- the buffered node inherited all six unbuffered acts and really signed one; the form is now retired fail-closed in the guard, see `prototype/guard/README.md`.) The buffered guard policy
    (`prototype/guard/buffered_guard.py`) requires the buffer to equal
    the published rate's satoshis for the collateral and cycle: "a
    pair cannot guard-sign a zero, shrunken or inflated buffer". The
@@ -101,8 +101,7 @@ the count named.
   rational in satoshis -- the two agree on the rate, not to the
   satoshi), the combined-coverage points both forms share,
   and the unbuffered shape in `party_signatures.py`. Nothing in
-  funding reaches them; retiring or re-scoping the unbuffered guard
-  policy is that front's slice, not claimed here.
+  funding reaches them; the unbuffered guard policy was retired later on 2026-12-18 (one form, fail-closed; legacy proofs labelled unreachable).
 - **The terms hash did not move.** The buffered trailer is byte for
   byte as wired, so refusing a form changed what funds, not what any
   buffered signature commits.

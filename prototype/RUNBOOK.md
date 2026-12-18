@@ -392,7 +392,7 @@ Once coins exist, in order:
    aggregate key (`prototype/satd-vault/src/tx.rs`). Construct both
    funding transactions from real Signet UTXOs with
    `side_funding_psbt` (output 0 exactly `C` to the vault script,
-   explicit fee, no RBF) and have the counterparty verify each
+   explicit fee, no opt-in RBF offered (full-RBF mempools may still replace; confirmation settles)) and have the counterparty verify each
    handed-over PSBT with `verify_side_funding_psbt` against inputs
    taken from the chain view, never copied from the PSBT, and gate
    the two PSBTs as a pair with `verify_funding_psbt_pair` — the

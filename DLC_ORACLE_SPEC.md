@@ -150,7 +150,7 @@ transaction. Both sides sign the terms before either locks funds.
    aggregate key; see §4.1). Funding first and co-signing after would
    strand the lock in the 2-of-2 if the counterparty then refuses.
    Each funding transaction is fixed before co-signing — output 0
-   exactly `C_sats` to the vault address, explicit fee, no RBF
+   exactly `C_sats` to the vault address, explicit fee, no opt-in RBF offered (full-RBF mempools may still replace; confirmation settles)
    signalling — the counterparty verifies the unsigned transaction
    against the agreed inputs/change/fee, and the finalized
    transaction is verified again before broadcast: any rebuild

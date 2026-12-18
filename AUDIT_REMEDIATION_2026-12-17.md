@@ -251,6 +251,42 @@ limits, never a denominator. Nothing deployed, no real funds, no
 mainnet.
 
 
+**Update 2026-12-18 (fourth parallel round).** (1) The unbuffered guard
+policy is retired, and it was worse than "still open": the buffered
+policy node inherited all six unbuffered acts and really signed the
+canonical unbuffered setup, BIP 340 verifying under the pinned guard
+key -- "the guards will not sign" was false in the guard until this
+round, and one existing test asserted that downgrade. One form now,
+fail-closed at one chokepoint, including over pre-retirement state;
+historical proofs labelled and statically unreachable from policy.
+Unbuffered Rust/verifier artifacts remain proof artifacts that sign
+and fund nothing. (2) Stress boundaries measured on the locked real
+series: the 20% line reads the clock-hour endpoint move (15 minutes
+is only the window that would be attested); exactly 1 of 217,978
+rolling 60-minute windows crossed it (2021-05-19, -21.85%), the clock
+missed it and the sample gate would have refused it anyway. The
+measured defect is the variable, not only the height: 53 attested
+hours had TWAP lag over 2% and a 5% endpoint line misses 40 of them.
+No constant moved; recommendation recorded for council (source
+redundancy first, lag variable if anything), calm-month false-positive
+rate and manipulation pricing still owed. (3) Combined bridge stress
+exercised in labelled emulation (breaker, half-price settlement,
+concurrent run, refusal barrage, failed set, rotation, FIFO compulsion,
+terminal halt bank run): books exact to the satoshi, no first-mover
+advantage, no defect found in two scenarios -- not a search. The
+900s/6-of-7 stress tier stays unwired for a now-named structural
+reason: the record carries no breaker-at-time evidence. Verified
+bonds remain open. (4) CPFP of a stuck funding transaction rehearsed
+in Bitcoin Core regtest 13/13: parent frozen at 300 sats/264 vB,
+stranger anchor pin replaced, package priced by Core at 50,300
+sats/415 vB, funding txid and vault exact and live. Measured
+corrections: anchor-only child is 61 bytes and refused tx-size-small;
+v3 over a v2 parent is a TRUC violation; and "no RBF" was false under
+full-RBF (abort possible, never theft). Funding witness remains a
+wallet act by design. Denominator unchanged: **0 of 8 closed without
+qualification**, 8 partial with smaller named remainders; items 9-11
+honest external limits. Nothing deployed, no real funds, no mainnet.
+
 1. **Stability buffer and HP-leg escrow: transaction half built and
    regtest-proved (2026-12-17); wiring remains.** Rust
    `satd-vault/src/buffered.rs`: 2C + buffer in one joint UTXO, five
@@ -378,8 +414,7 @@ mainnet.
    mid-session remain open. Partial, not closed.
 4. **v2 funding builder built for both forms (2026-12-17).** `prototype/funding/`, labelled emulation:
    freeze the canonical joint funding transaction (SegWit-only inputs
-   so the txid cannot move, final sequences so no RBF orphans the
-   bundle, P2A anchor as the surviving CPFP path), verify the whole
+   so the txid cannot move, final sequences so no opt-in RBF is offered (measured 2026-12-18: a full-RBF mempool still accepts a party double-spending its own input -- abort, never theft; confirmation settles), P2A anchor as the surviving CPFP path), verify the whole
    21 x 603 bundle through the coverage oracle imported, not
    reimplemented, publish digest-checked, then fund; independent
    byte-level re-verification, replay registry claimed before
