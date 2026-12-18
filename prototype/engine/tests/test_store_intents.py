@@ -1,6 +1,6 @@
 """Tests for signed-intent nonce persistence in engine_store.py.
 
-The store envelope (version 4) carries bridge state and
+The store envelope (version 5) carries bridge state and
 signed-intent nonce state in one payload under one checksum,
 written by one atomic rename. These tests pin that a submitted
 intent persists its ledger change and nonce increment together,
@@ -167,12 +167,12 @@ class SubmitPersistsAtomicallyTest(StoreIntentsTestCase):
         self.assertEqual(store.intents.next_nonce(USER_ACCOUNT), 1)
         self.assertEqual(
             store.bridge.ledger.satd_balance(THIRD_ACCOUNT), 5_000)
-        # One envelope, version 4, both payload parts together.
+        # One envelope, version 5, both payload parts together.
         envelope = self.envelope()
         self.assertEqual(set(envelope), {"format", "version",
                                          "generation", "payload",
                                          "sha256"})
-        self.assertEqual(envelope["version"], 4)
+        self.assertEqual(envelope["version"], 5)
         self.assertEqual(envelope["generation"], 2)
         self.assertEqual(set(envelope["payload"]),
                          {"bridge", "signed_intents"})

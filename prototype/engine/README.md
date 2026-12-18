@@ -281,10 +281,23 @@ total supply, system accounts included, past the tier, while rolls,
 redemptions and closes are never gated; block heights never regress;
 and a loss the ledger itself books (draw, haircut, socialised loss)
 dirties the clean clock until a heighted adverse record restarts it.
-Tier gate only: the stake-coverage gate in
-`prototype/judges/security_profile.py` can sit far below a tier and
-this engine, knowing no shards, bonds or price, does not check it.
-Store format is version 4 for the new ledger shape. All of this
+The second gate is `stake_coverage.py` (2026-12-17): under a regime
+declared at genesis or not at all, mint and roll are charged against
+disjoint bonded shards by the tribunal contract's summed rule
+(`ceil(coverage / threshold)` per judge, parity-pinned to the
+Solidity and to the security profile's 1.5 margin), exposure is the
+whole lock in satoshis -- 2C plus buffer -- at a dated price
+attestation refused when stale, future or backwards, liability must
+outlast the cycle plus a week, a roll is charged beside its
+predecessor, and bonds do not leave from under live coverage. A
+ledger that never declares the regime says so in its state: the
+Phase 1 bridge records carry no shard, bond or price yet, so making
+coverage the only regime is that integration, not claimed. Bonds and
+prices are attestations, an adjudicated theft does not halt issuance
+here, oracle rotation and pause conditions are not a state machine,
+and depeg is still an attested event. Tests:
+`tests/test_stake_coverage.py`. Store format is version 5 for the new
+ledger shape. All of this
 is emulation over attested proofs: the L1 half requires CET legs
 paying escrow addresses and an inclusion-proof queue, which this
 engine does not verify. Tests: `tests/test_audit_remediation.py`.
