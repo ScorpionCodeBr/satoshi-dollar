@@ -886,6 +886,10 @@ class Round0Oracle(auth._EndpointClaimedAdapter):
         return self._identity.participant_id
 
     @property
+    def session(self):
+        return self._session
+
+    @property
     def consensus(self):
         return self._consensus
 

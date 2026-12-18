@@ -25,6 +25,7 @@ for _p in (_HERE.parent, _HERE.parents[1], _HERE.parents[2] / "keeper",
            _HERE.parents[2] / "satd-oracle"):
     sys.path.insert(0, str(_p))
 
+import bip340  # noqa: E402
 import evidence_burn_store as burns  # noqa: E402
 import price_consensus as pc         # noqa: E402
 import round0_gossip as gossip       # noqa: E402
@@ -137,8 +138,7 @@ class ProposalStore(Fixture):
         node = self.seeded(oracle)
         driver = rgs.SocketGossipNode(
             node, ("127.0.0.1", 0), interval=0.05, quiet=0.2,
-            persist=lambda store: gossip.persist_node_store(oracle,
-                                                            store))
+            oracle=oracle)
         self.addCleanup(driver.close)
         driver._snapshot = tuple(node.inventory())
         node.add_proposal(self.signed(7))
@@ -148,13 +148,22 @@ class ProposalStore(Fixture):
             [1, 7])
 
         # A store that cannot be written ends the window loudly; the
-        # node never gossips on believing evidence is durable.
-        def broken(store):
-            raise OSError("disk gone")
+        # node never gossips on believing evidence is durable.  A
+        # real burn store broken after construction, not a callback
+        # that raises on cue -- and a window inside the inventory
+        # budget: 30 seconds at this interval refused at the budget
+        # check before any of this, which made the old check pass
+        # whatever the callback did.
+        gone = Path(self._tmp.name) / "gone"
+        three = rt.Round0Oracle(
+            self.session, self.identities[3], self.roster,
+            burns.EvidenceBurnStore(gone / "burn-3.json", 3,
+                                    anchor_path=gone / "anchor-3.json"))
         driver2 = rgs.SocketGossipNode(
             self.nodes[3], ("127.0.0.1", 0), interval=0.05, quiet=0.2,
-            persist=broken)
+            oracle=three)
         self.addCleanup(driver2.close)
+        self.break_store(gone / "burn-3.json")
         record = self.signed(7)
 
         def reader_shape():
@@ -163,7 +172,7 @@ class ProposalStore(Fixture):
                 driver2._note_change()
         threading.Timer(0.2, reader_shape).start()
         with self.assertRaises(rgs.GossipSocketError):
-            driver2.run({}, 30.0)
+            driver2.run({}, 10.0)
 
     def test_tampered_disk_refuses_even_with_the_checksum_fixed(self):
         oracle = self.oracle(1)
@@ -255,6 +264,137 @@ class ProposalStore(Fixture):
         self.assertLess(len(canonical(self.signed(7))),
                         pc.MAX_PROPOSAL_BYTES // 4)
 
+    def break_store(self, path):
+        # A real store failure that also bites as root, where an
+        # unwritable directory would not: the checksum no longer
+        # matches, so every save refuses at load.  Returns the
+        # bytes that heal it.
+        kept = path.read_bytes()
+        record = json.loads(kept)
+        record["sha256"] = "00" * 32
+        path.write_bytes(canonical(record))
+        return kept
+
+    def disk_proposals(self, oracle_id, directory=None):
+        # The independent oracle: the burn-store file itself, parsed
+        # here, signatures checked with bip340 under the pinned
+        # keys -- never the driver's or the oracle's word for what
+        # a restart would find.
+        path = (directory or Path(self._tmp.name)) \
+            / f"burn-{oracle_id}.json"
+        payload = json.loads(path.read_bytes())["payload"]
+        held = payload["round0_sessions"].get(
+            self.session.session_id, {}).get("peer_proposals", [])
+        for record in held:
+            unsigned = {k: v for k, v in record.items()
+                        if k != "signature"}
+            self.assertTrue(bip340.schnorr_verify(
+                self.identity_pubkeys[record["oracle_id"]],
+                hashlib.sha256(b"SATD-ROUND0-v3\x00"
+                               + canonical(unsigned)).digest(),
+                bytes.fromhex(record["signature"])), record)
+        return held
+
+    def test_a_driver_without_the_durable_oracle_is_refused(self):
+        # Measured before this (2026-12-18 probe): a driver built
+        # without the optional persist callback held three proposals
+        # and an equivocation proof, ran its window with no error,
+        # and restarted with one proposal and no proof; a no-op
+        # callback was accepted just as silently.  There is no
+        # callback and no volatile mode now.
+        oracle = self.oracle(1)
+        with self.assertRaises(TypeError):      # oracle is required
+            rgs.SocketGossipNode(self.nodes[1], ("127.0.0.1", 0),
+                                 interval=0.05, quiet=0.2)
+        for impostor in (None, lambda store: None, "durable, honest"):
+            with self.assertRaises(rgs.GossipSocketError) as caught:
+                rgs.SocketGossipNode(self.nodes[1], ("127.0.0.1", 0),
+                                     interval=0.05, quiet=0.2,
+                                     oracle=impostor)
+            self.assertIn("memory only", str(caught.exception))
+        # Another oracle's burn, and this oracle in another session,
+        # are where a restart would never look.
+        other = self.make_session(vault_id="ef" * 32)
+        foreign = rt.Round0Oracle(
+            other, self.identities[1], self.roster,
+            burns.EvidenceBurnStore(
+                Path(self._tmp.name) / "foreign" / "burn-1.json", 1))
+        for wrong in (self.oracle(2), foreign):
+            with self.assertRaises(rgs.GossipSocketError) as caught:
+                rgs.SocketGossipNode(self.nodes[1], ("127.0.0.1", 0),
+                                     interval=0.05, quiet=0.2,
+                                     oracle=wrong)
+            self.assertIn("same session", str(caught.exception))
+        self.assertEqual(self.disk_proposals(1), [])
+        self.assertIsNotNone(oracle)
+
+    def test_seeded_evidence_is_durable_before_any_socket(self):
+        # The probe replayed against the mandatory wiring: records
+        # a caller put in the node and never persisted itself are
+        # on disk at construction, before a window could announce
+        # them, and a restart re-serves the proof whole.
+        oracle = self.oracle(1)
+        oracle.sign_proposal(closes(PRICES[1]), SOURCES)
+        node = self.seeded(oracle)
+        node.add_proposal(self.signed(7))
+        node.add_proposal(self.signed(7, price=PRICES[7] + 5000))
+        self.assertEqual(self.disk_proposals(1), [])
+        driver = rgs.SocketGossipNode(node, ("127.0.0.1", 0),
+                                      interval=0.05, quiet=0.2,
+                                      oracle=oracle)
+        self.addCleanup(driver.close)
+        self.assertEqual(
+            sorted(r["oracle_id"] for r in self.disk_proposals(1)),
+            [1, 7, 7])
+        restarted = self.seeded(self.oracle(1))   # same files, anew
+        self.assertEqual(len(restarted.proposals), 3)
+        self.assertEqual([p.oracle_id
+                          for p in restarted.equivocation_proofs()], [7])
+
+    def test_broken_store_refuses_and_announces_nothing(self):
+        gone = Path(self._tmp.name) / "gone"
+        one = rt.Round0Oracle(
+            self.session, self.identities[1], self.roster,
+            burns.EvidenceBurnStore(gone / "burn-1.json", 1,
+                                    anchor_path=gone / "anchor-1.json"))
+        # Seeded evidence that cannot be made durable: no driver.
+        self.nodes[1].add_proposal(self.signed(7))
+        kept = self.break_store(gone / "burn-1.json")
+        with self.assertRaises(rgs.GossipSocketError) as caught:
+            rgs.SocketGossipNode(self.nodes[1], ("127.0.0.1", 0),
+                                 interval=0.05, quiet=0.2, oracle=one)
+        self.assertIn("no window opens", str(caught.exception))
+        self.assertEqual(self.disk_proposals(1, gone), [])
+        # Evidence arriving between construction and the window,
+        # with the store gone by then: the window refuses before
+        # dialling, so the configured peer never even connects,
+        # let alone hears an inventory this node could un-learn.
+        (gone / "burn-1.json").write_bytes(kept)
+        self.nodes[1] = gossip.GossipNode(self.session,
+                                          self.identities[1],
+                                          self.roster)
+        driver = rgs.SocketGossipNode(self.nodes[1], ("127.0.0.1", 0),
+                                      interval=0.05, quiet=0.2,
+                                      oracle=one)
+        self.addCleanup(driver.close)
+        peer = rgs.SocketGossipNode(self.nodes[2], ("127.0.0.1", 0),
+                                    interval=0.05, quiet=0.2,
+                                    oracle=self.oracle(2))
+        self.addCleanup(peer.close)
+        self.nodes[1].add_proposal(self.signed(7))
+        self.break_store(gone / "burn-1.json")
+        outcomes = {}
+        thread = threading.Thread(
+            target=lambda: outcomes.__setitem__(
+                2, peer.run({1: driver.address}, 1.0)), daemon=True)
+        thread.start()
+        with self.assertRaises(rgs.GossipSocketError):
+            driver.run({2: peer.address}, 5.0)
+        thread.join(10)
+        self.assertFalse(thread.is_alive())
+        self.assertEqual(outcomes[2].connected, ())
+        self.assertEqual(self.nodes[2].proposals, ())
+        self.assertEqual(self.disk_proposals(1, gone), [])
 
 if __name__ == "__main__":
     unittest.main()
