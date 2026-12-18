@@ -396,6 +396,7 @@ class WiredRotationEngine(WiredExitsEngine):
         self._next_seq = state["next_seq"]
         self._registry = state["registry"]
         self._exits = state.get("exits") or engine_exits._empty_exits()
+        self._check_bond_certificates()
         stored = state.get("rotation")
         if stored is None:
             # Versions 1 to 3: one genesis roster is what they had.

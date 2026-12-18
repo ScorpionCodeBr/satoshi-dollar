@@ -62,6 +62,7 @@ THIRD = roster(70, 81)
 class RotationWorld(LiveWorld):
     def __init__(self, path=None, rule=QUORUM_CONTINUITY):
         self.cfg = config()
+        self._pin_bonds()
         self.now = None
         self.l1 = L1Chain()
         self.l1.add_block(timestamp=BASE)

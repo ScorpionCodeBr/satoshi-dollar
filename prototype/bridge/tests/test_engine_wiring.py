@@ -26,7 +26,9 @@ sys.path.insert(0, os.path.join(os.path.dirname(__file__), ".."))
 import breaker_evidence  # noqa: E402
 import engine_wiring  # noqa: E402
 import price_consensus  # noqa: E402
+import signed_intents  # noqa: E402  (engine path set by engine_wiring)
 import threshold_policy  # noqa: E402
+import verified_bonds  # noqa: E402
 from bridge import VAULT_SCRIPT, lock_commitment, pubkey_from_secret  # noqa: E402
 from chains import L1Chain, encode_tx, item_id  # noqa: E402
 from engine_wiring import (WiredBridgeEngine, WiringRefused,  # noqa: E402
@@ -37,6 +39,10 @@ STEP = 300                    # emulated blocks, faster than Bitcoin's mean
 PRICE = 10_000_000            # cents per BTC, a test number, not a market
 MINT = 100_000                # cents
 SOURCES = sorted(threshold_policy.KNOWN_SOURCES)[:3]
+BOND_UNITS = 400_000_000      # per judge, under the coinbase cap; at
+                              # the test prices (bond = bitcoin) that
+                              # is 400,000,000 sats, ~266 charges
+CONTRACT = "tribunal-1"
 
 
 def secret(n):
@@ -75,15 +81,24 @@ def pubkey(n):
     return _PUBKEYS[n]
 
 
-def config(bonds=10 ** 10):
+def config():
+    # Keys and a threshold, no bond number: bonds exist only as
+    # signed locks on the world's tribunal chain, re-derived at
+    # every birth.  The bond price here is a placeholder operator
+    # attestation; a World replaces it with its own mutable one.
     def shard(names):
         return {"threshold": 2,
-                "bonds_sats": {j: bonds for j in names},
+                "judge_bond_keys": {
+                    j: signed_intents.account_for_secret(JUDGE_SECRETS[j])
+                    for j in names},
                 "judge_pubkeys": {j: pubkey(JUDGE_SECRETS[j][-1])
                                   for j in names}}
     return {"tier_pubkeys": {"normal": pubkey(41), "stress": pubkey(42)},
             "oracle_identity_pubkeys": {
                 i: pubkey(10 + i) for i in ORACLE_SECRETS},
+            "tribunal_contract_id": CONTRACT,
+            "bond_price_source": lambda now: {
+                "price_cents": PRICE, "attested_at": now},
             "shards": {"s1": shard(("j1", "j2", "j3")),
                        "s2": shard(("k1", "k2", "k3"))}}
 
@@ -118,14 +133,62 @@ def reference_evidence(set_id, vault, end, price, secrets=None,
 
 
 class World:
-    def __init__(self, path=None, bonds=10 ** 10):
-        self.cfg = config(bonds)
+    def __init__(self, path=None, bonds=BOND_UNITS):
+        self.cfg = config()
+        self._pin_bonds(bonds)
         self.now = None          # operator clock override, tests only
         self.l1 = L1Chain()
         self.l1.add_block(timestamp=BASE)
         self.system = WiredBridgeEngine(path=path,
                                         clock=self.operator_clock,
                                         **self.cfg)
+
+    def _pin_bonds(self, units=BOND_UNITS):
+        """The emulated tribunal: every judge's signed lock, buried,
+        plus the operator's mutable bond-price attestation."""
+        self.bond_units = units
+        self.bond_price_cents = PRICE
+        self.bond_price_age = 0
+        self.cfg["bond_price_source"] = lambda now: {
+            "price_cents": self.bond_price_cents,
+            "attested_at": now - self.bond_price_age}
+        self.tribunal = verified_bonds.TribunalChain()
+        self.bond_locks = {}
+        ts = BASE - 10_000
+        funded = {}
+        for judge in JUDGE_SECRETS:
+            coin = encode_tx("coinbase", [], [{
+                "sats": units, "script": "miner", "commitment": None}],
+                {"height": self.tribunal.tip_height + 1})
+            ts += STEP
+            self.tribunal.add_block([coin], timestamp=ts)
+            funded[judge] = (item_id(coin), 0)
+        txs = []
+        for judge, out in funded.items():
+            tx = self.tribunal.lock_bond(
+                JUDGE_SECRETS[judge], [out], units, {
+                    "contract_id": CONTRACT,
+                    "shard_id": "s1" if judge.startswith("j") else "s2",
+                    "judge": judge,
+                    "judge_key": signed_intents.account_for_secret(
+                        JUDGE_SECRETS[judge]),
+                    "liability_until": BASE + 365 * 86_400})
+            self.bond_locks[judge] = (item_id(tx), 0)
+            txs.append(tx)
+        ts += STEP
+        self.tribunal.add_block(txs, timestamp=ts)
+        for _ in range(verified_bonds.MIN_CONFIRMATIONS - 1):
+            ts += STEP
+            self.tribunal.add_block(timestamp=ts)
+
+    def tribunal_blocks(self, until=None):
+        """Extend the tribunal tip to the L1 tip (or a named time)
+        and present the whole chain, as an honest presenter would."""
+        until = until if until is not None else \
+            self.l1.blocks[-1]["header"]["timestamp"]
+        if self.tribunal.blocks[-1]["header"]["timestamp"] < until:
+            self.tribunal.add_block(timestamp=until)
+        return copy.deepcopy(self.tribunal.blocks)
 
     def operator_clock(self):
         # Honest operator: now is the tip's time unless a test moves
@@ -195,7 +258,7 @@ class World:
                 else (result.price_usd_cents if result else PRICE))
         buffer = buffer_for(mint)
         record = {
-            "version": 2, "kind": kind, "seq": seq, "vault_id": vault,
+            "version": 3, "kind": kind, "seq": seq, "vault_id": vault,
             "old_vault_id": old, "shard_id": shard,
             "oracle_set_id": set_id or self.system.oracle_set_id,
             "recipient": recipient, "hp": HP, "mint_cents": mint,
@@ -209,7 +272,8 @@ class World:
             "proposals": proposals, "acceptances": acceptances,
             "tier": tier, "breaker_reference": reference,
             "breaker_root": breaker_evidence.evidence_digest(reference),
-            "outpoint": "", "terms_hash": "", "consents": {}}
+            "outpoint": "", "terms_hash": "", "consents": {},
+            "tribunal_blocks": []}
         record["terms_hash"] = terms_hash_for(record)
         collateral = exposure_for(mint, buffer, price) + collateral_delta
         coin = encode_tx("coinbase", [], [{"sats": collateral,
@@ -229,6 +293,7 @@ class World:
         self.l1.add_block([tx], timestamp=lock_ts)
         for _ in range(confirm):
             self.l1.add_block(timestamp=self._next_ts())
+        record["tribunal_blocks"] = self.tribunal_blocks()
         record["outpoint"] = f"{item_id(tx)}:0"
         self.resign(record, consent_judges, skip_consent)
         return record, tx
@@ -400,7 +465,7 @@ class ShardAndSetTests(unittest.TestCase):
             w2.system.mint(record, w2.l1.blocks, w2.proof(tx))
 
     def test_uncovered_shard_stops_the_birth(self):
-        w = World(bonds=1_000)                # bonds far under the charge
+        w = World(bonds=1_000)                # locks far under the charge
         record, tx = w.prepare()
         with self.assertRaises(WiringRefused):
             w.system.mint(record, w.l1.blocks, w.proof(tx))
@@ -539,8 +604,12 @@ class PersistenceTests(unittest.TestCase):
             path = os.path.join(tmp, "wired.json")
             w = World(path=path)
             w.mint()
+            # A different pinned contract is a different genesis.
+            # (This once changed pinned bonds_sats; genesis holds no
+            # bond number to change any more.)
             with self.assertRaises(WiringRefused):
-                WiredBridgeEngine(path=path, **config(bonds=10 ** 9))
+                WiredBridgeEngine(path=path, **{
+                    **config(), "tribunal_contract_id": "tribunal-2"})
             with open(path) as fh:
                 envelope = json.load(fh)
             envelope["state"]["next_seq"] = 1

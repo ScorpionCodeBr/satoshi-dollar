@@ -586,6 +586,7 @@ class WiredExitsEngine(WiredBridgeEngine):
         self._registry = state["registry"]
         # Version 1 was births only; empty exit books are what it had.
         self._exits = state.get("exits") or _empty_exits()
+        self._check_bond_certificates()
         if not self._ledger.stake_coverage_state()["required"] or \
                 self._ledger.issuance_state()["oracle_set_id"] != \
                 self.oracle_set_id:
