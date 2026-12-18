@@ -89,10 +89,34 @@ no issuance-chain mint, so one lock is never two supplies. Bridge,
 engine, sequence and registry persist in one atomic version 1 file;
 the engine store (version 6) is untouched and needs no migration.
 
+Exits followed (2026-12-18, `engine_exits.py`, a subclass -- the
+births module, the bridge and the engine untouched). Escrow books
+only a settlement whose single input is the vault's verified lock,
+obligation equal to the engine's remaining notional, satoshis read
+from the outputs and turned into the engine's cent books at a
+re-derived Round 0 settlement price fresh when L1 settled, not when
+presented; the holder leg is capped at par and any shortfall enters
+the socialised loss pool. Burns are batches of holder-signed claims
+against real engine balances, sequential nonces, permanent
+(account, nonce) nullifiers, the engine's own fee, and a floored
+pro-rata sats pool paid on the net cents, so redeeming first is never
+an advantage and conservation is exact, the residual being the claim
+cents of those who have not left. Forced exit locks SATD in the
+engine and reserves its obligation against later burns, then pays
+the same pool share after an L1 anchor, a request committing to that
+lock, and 1,008 L1 blocks. One sequence for births and exits, one
+atomic store (version 2; a version 1 store loads with empty exit
+books), the exit log replayed on load, and no issuance state
+consulted: breaker, failed set and terminal theft halt stop births
+and are tested not trapping money. Funded escrow only -- a direct
+redeem or a compelled settlement of a live vault is not wired, the
+settlement split is bounded rather than re-derived from tag scripts,
+fee accounts' sats stay pooled, and a payout is still an instruction
+the guard threshold must move.
+
 What that does not close: the raw engine and the Phase 1 bridge keep
-their undeclared, attested regimes and are not covered paths; escrow,
-burns and forced exit against engine balances are not wired (mint and
-roll are); rotation to a new pinned roster is not built, so a failed
+their undeclared, attested regimes and are not covered paths;
+rotation to a new pinned roster is not built, so a failed
 set stops births here; the stress window and tier are not wired; shard
 bonds are pinned genesis numbers, not verified tribunal locks, and a
 judge consent proves liability was accepted, not that a bond is
