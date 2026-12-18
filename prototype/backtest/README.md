@@ -8,7 +8,13 @@ regimes, the fund, and every limit attached to the numbers — is
 
 - `historical_backtest.py` — provenance-gated loader plus the replay;
   run it for the full output. No network, no real funds.
-- `data/` — the committed snapshot and `PROVENANCE.json`, the manifest
-  the loader enforces (source, collection date, hash, declared gaps).
+- `intrabar_backtest.py` — the bars of that replay opened up: was the
+  0.5x floor touched inside a 4h bar? Engine unchanged, no network.
+- `collect_ohlc.py` — the one-shot, gated collection of the OHLC twin
+  (the only file that touches the network; it refuses to write unless
+  every close is identical to the pinned snapshot).
+- `data/` — the committed snapshots and their manifests
+  (`PROVENANCE.json`, `PROVENANCE_OHLC.json`), which the loaders
+  enforce (source, collection date, hash, declared gaps).
 - `tests/` — `python3 -m unittest discover -s prototype/backtest/tests`
   from the repository root.
