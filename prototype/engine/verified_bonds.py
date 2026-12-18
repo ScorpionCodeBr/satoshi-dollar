@@ -245,6 +245,11 @@ if _HERE not in sys.path:
 _spec = importlib.util.spec_from_file_location(
     "satd_bridge_chains", os.path.join(_HERE, "..", "bridge", "chains.py"))
 _chains = importlib.util.module_from_spec(_spec)
+# Registered before execution: chains.py defines dataclasses under
+# postponed annotations, and dataclasses looks its module up in
+# sys.modules -- unregistered, every fresh import of the wired
+# bridge died in that lookup (measured 2026-12-18 on 9e1214a).
+sys.modules[_spec.name] = _chains
 _spec.loader.exec_module(_chains)
 
 import signed_intents  # noqa: E402  (the engine's secp256k1 keys)
