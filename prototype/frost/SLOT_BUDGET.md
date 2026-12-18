@@ -188,3 +188,67 @@ start together, FROST signing CPU, fsyncs, independent machines
 and clocks.  The slot's bounded terms now close by construction;
 whether real venues and real networks answer inside them is an
 external limit this emulation does not produce.
+
+## Closed since: the judgment's CPU, and the second epoch priced (2026-12-18, later)
+
+The agreement judgment's overrun of its own slot end, named above,
+was measured first (shared contended machine, CPU time, pure-Python
+BIP340): deciding seven honest observations 1.06 CPU seconds, a
+seven-acceptance certificate 1.10, the store cap (14 + 14 records)
+2.20 + 2.15, a certificate re-judged on seven store changes 7.45,
+28 distinct forged signatures 4.20 — and the driver checked the
+clock only after that work, so a judgment begun at the slot end ran
+past the 60-second half by its whole length, with up to six slow
+pushes at a full I/O timeout each uncharged beside it. Two defects
+sat inside the cost: the certificate never deduped (28 exact
+retransmissions of one acceptance, 4.29 CPU seconds), and the
+observation judgment deduped by (oracle, signature), so a forged
+record carrying an honest oracle's copied signature, presented
+first, turned the honest record into a retransmission — exactly
+five honest observations refused as no quorum, order deciding it.
+
+The fix charges the term instead of naming it. Records are verified
+at ingest; the node now memoises the deterministic signature answer
+for exactly (key, record digest, signature), bounded, structure and
+arithmetic re-checked every judgment, an independent re-verification
+free to pass no memo. Measured after: decide and certificate under
+a millisecond of CPU each, zero BIP340 calls across five repeated
+judgments, same decision root and refusals as the unmemoised
+judgment (counted in `tests/test_agreement_cpu_budget.py`, tampered
+field/key/signature each verified in full), 28 retransmissions one
+verification (0.15 CPU seconds), the forged-copy case deciding the
+honest root in any order; the five-node real-TCP ring's attributed
+per-node CPU fell from 5.5–6.8 s to 2.4 s a node in the same suite
+(contended wall, not a slot time). What remains in a final judgment is one
+acceptance signature and its verification, about 0.24 CPU seconds,
+plus the durable burn; the budget now charges a 2-second judgment
+allowance for it, so the stress fetch timeout is 10 s a venue, not
+11 — 2 × (10 + 1) + 35 + 2 + 1 = 60. The driver's network half ends
+at the slot end (pushes bounded by it, `send_frame_before`), records
+that landed in the last interval are judged once with the network
+closed, and an outcome established after the allowance is refused
+as `judgment_overran_slot`, never spent.
+
+Still unbounded, named: one in-flight hostile frame can hold the
+driver lock for its own verifications (28 distinct forged
+signatures, about 4.2 CPU seconds), delaying the driver's return
+even though the late outcome is refused; a memo evicted by a flood
+of distinct valid signatures makes the judgment pay BIP340 again
+and likely miss the allowance, a named refusal; result-file fsync
+on operator disks, wide area, venue behaviour and independent
+machines stay external.
+
+A second coordinator epoch does not fit the stress reserve and now
+says so in code (`policy_fits_reserve(epochs=2)`,
+`phase_for_epochs`): one epoch's bounded waits are 49 s plus the
+11-second CPU allowance, zero slack, so any failed epoch followed
+by a worst-case epoch is over 60, and two worst-case epochs are
+109 s — a reserve only an early start (about 49 s before the latest
+start) or the normal window has. Fitting two by construction means
+a 3.5-second phase, against the one measurement that bears on it (a
+2-second handshake deadline established three oracles of seven, the
+coordinator serialising seven handshakes' crypto behind its lock).
+The stress slot therefore stays one epoch by construction;
+coordinator failure late in it is silence and the next slot. Gossip's
+pinned window remains outside the 60 on top of this, and FROST
+signing CPU is still a hope with a number on it.

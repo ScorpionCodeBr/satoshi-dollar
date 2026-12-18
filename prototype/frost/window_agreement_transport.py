@@ -278,6 +278,14 @@ class WindowAgreementNode:
         self._budgets = {}
         self._store = {"observations": {}, "acceptances": {}}
         self._decision = None
+        # One memo for the slot: records are verified at ingest, so
+        # the judgment that follows must not pay pure-Python BIP340
+        # for them again on every store change (the slot-end CPU
+        # overrun in SLOT_BUDGET.md).  Structure and arithmetic are
+        # still re-checked every judgment; only the deterministic
+        # signature answer for exactly (key, digest, signature) is
+        # remembered, bounded, and eviction only costs time.
+        self._verified = wa.VerifiedSignatures()
 
     @property
     def oracle_id(self):
@@ -353,10 +361,11 @@ class WindowAgreementNode:
         if kind == "observations":
             return wa.verify_observation(
                 record, agreement_id=self.agreement_id,
-                twap_end=self._twap_end, identity_pubkeys=self._pubkeys)
+                twap_end=self._twap_end, identity_pubkeys=self._pubkeys,
+                verified=self._verified)
         return wa.verify_window_acceptance(
             record, agreement_id=self.agreement_id,
-            identity_pubkeys=self._pubkeys)
+            identity_pubkeys=self._pubkeys, verified=self._verified)
 
     def records(self, kind):
         return [dict(r) for records in self._store[kind].values()
@@ -474,7 +483,8 @@ class WindowAgreementNode:
         decision = wa.decide_window(
             self.records("observations"),
             oracle_set_id=self._oracle_set_id, vault_id=self._vault_id,
-            twap_end=self._twap_end, identity_pubkeys=self._pubkeys)
+            twap_end=self._twap_end, identity_pubkeys=self._pubkeys,
+            verified=self._verified)
         if self._decision is not None:
             if decision.decision_root != self._decision.decision_root:
                 raise wa.AgreementRefusal(
@@ -505,7 +515,7 @@ class WindowAgreementNode:
                 "is nothing to certify")
         return wa.verify_window_certificate(
             self.records("acceptances"), decision=self._decision,
-            identity_pubkeys=self._pubkeys)
+            identity_pubkeys=self._pubkeys, verified=self._verified)
 
 
 @dataclass

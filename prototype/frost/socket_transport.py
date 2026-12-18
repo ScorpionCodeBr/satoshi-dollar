@@ -1404,6 +1404,20 @@ class SocketConnection:
         self._require_open()
         self._send_frame_before(frame, _deadline(self._timeout))
 
+    def send_frame_before(self, frame, deadline):
+        """``send_frame`` against a caller's overall deadline.
+
+        The sending twin of ``receive_frame_before``: a peer that
+        stops reading near the end of a slot must not buy a further
+        full I/O timeout past the slot end with the push that was
+        meant to help it (``slot_deadlines.py``).  The whole frame
+        is handed to the socket by ``deadline`` (a
+        ``time.monotonic`` instant) or the connection closes with
+        the transport error.
+        """
+        self._require_open()
+        self._send_frame_before(frame, deadline)
+
     def _send_frame_before(self, frame, deadline):
         """``send_frame`` against an existing overall deadline.
 

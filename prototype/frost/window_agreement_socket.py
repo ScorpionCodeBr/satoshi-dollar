@@ -96,6 +96,7 @@ funds, no token.
 from __future__ import annotations
 
 import json
+import math
 import os
 import select
 import sys
@@ -210,6 +211,7 @@ class WindowAgreementSocketDriver:
         self._frames_sent = 0
         self._cpu = 0.0
         self._pending_reason = None
+        self._network_end = None    # set by run; pushes end with it
 
     @property
     def address(self):
@@ -250,10 +252,21 @@ class WindowAgreementSocketDriver:
         if entry is None \
                 or self._sent_version.get(peer_id) == self._version:
             return
+        if self._network_end is not None \
+                and time.monotonic() >= self._network_end:
+            return    # the slot's network half is over; see run
         try:
             with self._timed():
                 frame = self.node.records_frame(peer_id)
-            entry[1].send_frame(frame)
+            if self._network_end is None:
+                entry[1].send_frame(frame)
+            else:
+                # One slow peer holds the lock for an I/O timeout at
+                # most, and never past the slot end: six pushes at a
+                # full timeout each, begun near the end, used to be
+                # an uncharged term after it.
+                entry[1].send_frame_before(frame, min(
+                    time.monotonic() + self._io, self._network_end))
         except Exception as exc:  # noqa: BLE001 - a lost peer, named
             self._drop(peer_id, f"send failed: {type(exc).__name__}: "
                                 f"{exc}")
@@ -407,16 +420,20 @@ class WindowAgreementSocketDriver:
     # --- the slot ------------------------------------------------------
 
     def run(self, peer_addresses, *, observation_seconds,
-            acceptance_seconds):
+            acceptance_seconds,
+            judgment_seconds=(slot_deadlines
+                              .AGREEMENT_JUDGMENT_ALLOWANCE_SECONDS)):
         if self._ran:
             raise AgreementSocketError(
                 "this driver already ran its slot; budgets and bans "
                 "are not reset by running again")
         self._ran = True
         for name, value in (("observation_seconds", observation_seconds),
-                            ("acceptance_seconds", acceptance_seconds)):
+                            ("acceptance_seconds", acceptance_seconds),
+                            ("judgment_seconds", judgment_seconds)):
             if isinstance(value, bool) \
-                    or not isinstance(value, (int, float)) or value <= 0:
+                    or not isinstance(value, (int, float)) \
+                    or not math.isfinite(value) or value <= 0:
                 raise AgreementSocketError(
                     f"{name} must be positive seconds")
         peers = dict(peer_addresses)
@@ -430,59 +447,87 @@ class WindowAgreementSocketDriver:
         started = time.monotonic()
         decide_at = started + observation_seconds
         slot_end = decide_at + acceptance_seconds
+        # The network half ends at slot_end and the judgment has the
+        # allowance the budget charges for it (slot_deadlines.py):
+        # before, the loop checked the clock after deciding and
+        # certifying, so a judgment -- or six slow pushes -- begun
+        # at the end ran past the half by its whole length.
+        judgment_end = slot_end + judgment_seconds
+        self._network_end = slot_end
         self._last_change = started
         threading.Thread(target=self._accept_loop, daemon=True).start()
         for peer, address in sorted(peers.items()):
             if peer > self.node.oracle_id:
                 threading.Thread(target=self._dial, args=(peer, address),
                                  daemon=True).start()
-        decision = certificate = reason = None
-        tried_version = cert_version = -1
+        state = {"decision": None, "certificate": None, "reason": None,
+                 "tried": -1, "certified": -1}
+
+        def judge(now, *, final=False):
+            """One decide/certificate pass; lock held by the caller."""
+            quiet = now - self._last_change >= self._quiet
+            observed = {r["oracle_id"] for r in
+                        self.node.records("observations")}
+            if state["decision"] is None and state["reason"] is None \
+                    and (final or now >= decide_at
+                         or observed == set(_ORACLES) and quiet) \
+                    and self._version != state["tried"]:
+                state["tried"] = self._version
+                try:
+                    with self._timed():
+                        state["decision"] = self.node.decide_and_accept()
+                    self._changed()   # the acceptance travels
+                except wa.AgreementRefusal as exc:
+                    if exc.reason != "no_observation_quorum" or final:
+                        state["reason"] = exc.reason
+                    else:
+                        # Retried on change until the slot ends; kept
+                        # as the reason if it does.
+                        self._pending_reason = exc.reason
+            if state["decision"] is not None \
+                    and not state["certificate"] \
+                    and self._version != state["certified"]:
+                state["certified"] = self._version
+                try:
+                    with self._timed():
+                        state["certificate"] = self.node.certificate()
+                except wa.AgreementRefusal as exc:
+                    self._pending_reason = exc.reason
+
+        settled = False
         try:
-            while True:
+            while time.monotonic() < slot_end:
                 now = time.monotonic()
                 with self._lock:
                     for peer in sorted(self._conns):
                         self._push(peer)
-                    quiet = now - self._last_change >= self._quiet
-                    observed = {r["oracle_id"] for r in
-                                self.node.records("observations")}
-                    if decision is None and reason is None and (
-                            now >= decide_at
-                            or observed == set(_ORACLES) and quiet) \
-                            and self._version != tried_version:
-                        tried_version = self._version
-                        try:
-                            with self._timed():
-                                decision = self.node.decide_and_accept()
-                            self._changed()   # the acceptance travels
-                            quiet = False
-                        except wa.AgreementRefusal as exc:
-                            if exc.reason != "no_observation_quorum" \
-                                    or now >= slot_end:
-                                reason = exc.reason
-                            else:
-                                # Retried on change until the slot
-                                # ends; kept as the reason if it does.
-                                reason = None
-                                self._pending_reason = exc.reason
-                    if decision is not None and not certificate \
-                            and self._version != cert_version:
-                        cert_version = self._version
-                        try:
-                            with self._timed():
-                                certificate = self.node.certificate()
-                        except wa.AgreementRefusal as exc:
-                            self._pending_reason = exc.reason
-                    settled = bool(certificate) and \
+                    judge(now)
+                    settled = bool(state["certificate"]) and \
                         time.monotonic() - self._last_change >= self._quiet
-                if settled or time.monotonic() >= slot_end:
+                if settled:
                     break
                 self._stop.wait(min(self._interval, max(
                     0.0, slot_end - time.monotonic())))
         finally:
             self.close()
-        if decision is not None and certificate:
+        if not settled:
+            # Records that landed in the last interval are judged
+            # once, with the network already closed, inside the
+            # allowance -- not relayed, not waited on again.
+            with self._lock:
+                judge(time.monotonic(), final=True)
+        decision = state["decision"]
+        certificate, reason = state["certificate"], state["reason"]
+        if decision is not None and certificate \
+                and time.monotonic() > judgment_end:
+            # Fail-closed: an outcome established after the charged
+            # allowance (an evicted memo, a hostile frame that held
+            # the lock, a stalled disk) is silence by name, never a
+            # window bought with the next term's seconds.  The
+            # acceptance, if burned, stays burned.
+            status, reason, certificate = (
+                "refused", "judgment_overran_slot", ())
+        elif decision is not None and certificate:
             status, reason = "agreed", None
         else:
             status = "refused"

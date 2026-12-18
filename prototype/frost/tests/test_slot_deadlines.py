@@ -84,7 +84,7 @@ class Arithmetic(unittest.TestCase):
         self.assertEqual(
             (a["before_start_stress_s"],
              a["stress_fetch_network_timeout_s"],
-             a["before_start_worst_case_s"]), (60, 11.0, 60.0))
+             a["before_start_worst_case_s"]), (60, 10.0, 60.0))
         self.assertEqual(
             (a["session_reserve_s"], a["derived_phase_deadline_s"],
              a["derived_io_timeout_s"], a["derived_retry_wait_s"],
@@ -102,8 +102,8 @@ class Arithmetic(unittest.TestCase):
     def test_timeout_is_stress_aware_and_the_clock_is_checked(self):
         slot = sch.next_session("ab" * 32, 1_796_000_000)
         latest = slot.latest_start(tp.STRESS_WINDOW_SECONDS)
-        self.assertEqual(sd.fetch_timeout_for(slot, slot.opens_at), 11.0)
-        self.assertEqual(sd.fetch_timeout_for(slot, latest), 11.0)
+        self.assertEqual(sd.fetch_timeout_for(slot, slot.opens_at), 10.0)
+        self.assertEqual(sd.fetch_timeout_for(slot, latest), 10.0)
         # Stress gone, normal remains: no tightness charged.
         self.assertEqual(sd.fetch_timeout_for(slot, latest + 1), 15.0)
         for bad in (float("nan"), float("inf"), True, "now"):
