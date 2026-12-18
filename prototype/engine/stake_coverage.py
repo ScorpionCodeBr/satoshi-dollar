@@ -74,10 +74,10 @@ numbers, not verified tribunal locks.  The verified door now exists
 beside this one (``verified_bonds.py``, 2026-12-18): a gate that
 refuses pinned registration outright and re-derives every bond from a
 fresh, judge-signed, maturity-bound tribunal chain in labelled
-emulation at each birth.  Until the wired bridge records carry that
-evidence, the covered path itself still registers pinned numbers --
-that wiring, a real contract state proof and a bond-asset price
-source are what remains, stated in that module.
+emulation at each birth.  Since 2026-12-18 the wired bridge records
+carry that evidence (version 3 mint/roll records, no bond number
+pinned at genesis); a real contract state proof and a bond-asset
+price source are what remains, stated in that module.
 """
 
 SATS_PER_BTC = 100_000_000

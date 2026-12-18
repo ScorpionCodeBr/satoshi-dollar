@@ -393,6 +393,68 @@ author's open decisions are unchanged: rollup/L2 and wrapped-BTC
 direction, and who decides a roster successor plus any recovery rule
 below five signing keys. Nothing deployed, no real funds, no mainnet.
 
+**Update 2026-12-18 (eighth parallel round).** (1) Verified bonds
+wired literally at the bridge birth: version 3 mint/roll records
+carry the whole emulated tribunal chain (`tribunal_blocks`), genesis
+pins no bond number, the engine verifier re-derives the shard locks
+at the operator birth instant, ancestry-checked against the last
+accepted tip, converted floored at the re-derived bitcoin price and
+the operator's `bond_price_source` attestation, and the certificate
+is persisted. Measured before: 10,000,000,000 sats per judge typed
+at genesis, 100,000 cents minted against a 1,500,435-sat charge per
+judge with no lock anywhere, a bond drained after genesis not even
+expressible. Seized, absent, stale, forked or price-shrunk bonds now
+refuse fail-closed (6 new tests; bridge 113 by loader). Labelled
+emulation: no real contract state proof, no L2 chosen, the bond
+price attested, drift seen only at the next birth. (2) The opaque
+engine door got a genesis birth-proof regime
+(`prototype/engine/birth_proof.py`): pinned secp256k1 verifier keys,
+a confirmation floor of six the declaration cannot lower, no off
+switch, a signed certificate over exactly the resolved birth,
+re-derived and signature-checked by the engine and replayed by
+`audit()`, and an unconditional lock nullifier in both regimes --
+one proof, one birth. Measured before: an invented string minted
+1,000,000 cents, the identical string minted a second vault to
+2,000,000, and a roll birthed a successor on another invented
+string (engine 237 by loader). Residue named plainly: the regime is
+opt-in at genesis, so an undeclared ledger still states the opaque
+string; making it mandatory needs the bridge and funding callers to
+pin keys at construction and sign after their own live checks, which
+is not wired yet. (3) Pinned deployment configuration and a local
+node supervisor for Round 0 (`prototype/frost/round0_node.py`): one
+operator-pinned digest covers roster, succession, tier parameters,
+endpoints, paths and policy, validated fail-closed before any
+socket; a high-water file refuses old or forked generations, any
+identity or store-path change, and a store lost after starting; the
+supervisor owns one child process per session job, SIGKILL
+mid-epoch plus a revised candle re-offers the identical proposal
+and finishes, and a kill after the durable FROST mint never re-mints
+a nonce (5 new tests; frost 502 by loader). Measured before: an
+oracle constructed over a roster pinning an attacker's key under
+coordinator 0, and a typo'd burn-store path on restart signed a
+second different proposal, both verifying. Loopback emulation only:
+no discovery, gossip or live network, and joint rollback of state,
+store and anchor remains a named limit. (4) The calmest month at
+real minutes: December 2022, rank 1 of 83 in the pinned 4h calm
+ranking, 44,701 minutes from sources A/B/D with none missing or
+contested, 744/744 hours attested; the published 20% line, the
+10/7.5/5/3% endpoint lines, lag over 2% and the combined line all
+fired 0 times with 0 false positives of 741 no-material hours,
+while lag over 1% gave 3 grey firings and stays attacker-choosable
+in 740 of 741 silent hours; no constant moved (backtest 112 by
+loader). "No calm minutes are locked" is no longer true at the
+floor; the quartile edge (January 2026) and the interior are still
+owed, and a floor month cannot discriminate endpoint 5% from lag
+over 2%. The 900s tier stays unwired by the numbers already
+registered. Denominator unchanged: **0 of 8 closed without
+qualification**, 8 partial with smaller named remainders; items 9-11
+honest external limits, never a denominator. No new percentage is
+claimed; "100%" remains only the declared v1.0 scope (design plus
+prototypes), never a deployable stablecoin. The author's open
+decisions are unchanged: rollup/L2 and wrapped-BTC direction, and
+who decides a roster successor plus any recovery rule below five
+signing keys. Nothing deployed, no real funds, no mainnet.
+
 1. **Stability buffer and HP-leg escrow: transaction half built and
    regtest-proved (2026-12-17); wiring remains.** Rust
    `satd-vault/src/buffered.rs`: 2C + buffer in one joint UTXO, five

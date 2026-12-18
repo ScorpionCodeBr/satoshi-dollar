@@ -65,10 +65,11 @@ signatures; a bond-asset price source with that property does not
 exist in this repository yet, so the bond price remains an
 attestation and is labelled one wherever it enters.
 
-What remains open after this module: the wired bridge path still
-registers pinned ``bonds_sats`` at genesis -- its records must carry
-this evidence (or a proof against a pinned tribunal tip) before the
-covered path itself is verified; the real contract's state proof
+Update 2026-12-18: the wired bridge path now carries this evidence
+-- version 3 mint/roll records hold the whole emulated tribunal
+chain, genesis pins no bond number, and this verifier re-derives the
+shard locks at every birth (``prototype/bridge/engine_wiring.py``).
+What remains open: the real contract's state proof
 (storage proof under a finality rule the author has not chosen, no
 L2 decided here) replacing this emulation; seizure only on a theft
 proof; price drift between births; custody, seeding and every

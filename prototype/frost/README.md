@@ -1328,7 +1328,7 @@ store/anchor paths across generations, and a store lost after the
 node started. The supervisor owns one child process per session job
 (the job carries no pins), refuses a second live copy (the child
 also holds a non-blocking lock beside the store), and can stop,
-kill and restart it. Proof: `tests/test_round0_node.py` (5 tests) --
+kill and restart it. Proof: `tests/test_round0_node.py` --
 divergent, forged, malformed and wrong-key configurations never
 produce a process; a node SIGKILLed mid-epoch and restarted with a
 revised candle re-offers the identical signed proposal and finishes
