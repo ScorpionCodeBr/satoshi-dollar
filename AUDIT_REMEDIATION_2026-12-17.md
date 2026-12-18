@@ -1140,6 +1140,88 @@ The author's open decisions are unchanged: rollup/L2 and wrapped-BTC
 direction, and who decides a roster successor plus any recovery rule
 below five signing keys. Nothing deployed, no real funds, no mainnet.
 
+**Update 2026-12-18 (seventeenth parallel round).** Cadence, replay
+cost and a policy hole; no queue item closes here. (1) FROST
+scheduler wired to the supervisor (`prototype/frost/scheduled_node.py`):
+the "job builder remains the caller's" residue is closed -- a slot
+becomes a job by derivation only, two exact hours of closed 1-minute
+median closes from the existing venue fetcher, gaps, contests,
+duplicates and thin minutes refused in the reference hour as much as
+the attested one, window and breaker from the published selection
+rule alone, tier following the breaker (a shortened window is not
+the stress tier), and the clock re-read after the fetch so a slot
+whose data selects the 900-second window too late is a declared
+failure, never a silent fall back to 3600 seconds. One slot, one
+durable job, published without overwriting and reused verbatim on a
+retry after whole re-validation: rebuilding after a death could
+select a different window or tier from revised candles, a second
+session for one slot against a possibly burned proposal, so a
+malformed or forged existing job refuses the slot unrepaired.
+Measured on shared CPU: job build about 0.64 ms with an injected
+series, a 1,040,000-row fetcher answer refused by length in about
+0.007 ms, and the node's strict JSON reader, which read a 32 MiB
+file whole before refusing it (about 22 ms), now stats first (about
+0.010 ms) (frost 590 by loader). Honest residue: nodes fetch
+independently, so near a 20% boundary honest nodes can select
+different windows or tiers and find no quorum in either session --
+agreeing the window before proposing is named, not solved, and the
+failure direction is silence, never a wrong price; no live venue
+fetch is exercised by the tests; one vault per scheduler, unkeyed
+local files and the scheduler's own death are inherited. (2) Signed
+L1 state checkpoint (`prototype/bridge/state_checkpoint.py`,
+`STATE_CHECKPOINT_DECISION.md`): the emulated chain's UTXO set plus
+every seen txid at one tip, state-hashed and BIP 340 signed; an
+independent verifier pins the key, refuses rollback and signed
+forks against a kept floor (descent proved by headers alone), and
+replays only the suffix through the whole chain's own
+`validate_header`/`validate_block`/`apply_block`, extracted in
+`chains.py` so no rule has a second copy; equivalence tested
+against replay from the pinned genesis. The qualification is the
+point: this is NOT a contract state proof and it is NOT wired to
+any live path -- a signature is trust in the key holder, a test
+demonstrates exactly that limit, whole-chain replay remains the
+authority, and the tribunal chain still arrives whole at every
+birth. Measured on shared CPU: 50,011 confirmation-heavy blocks
+0.956 s whole against 0.143 s checkpoint plus suffix; small chains
+lose to the signature floor (501 blocks: 0.018 s whole against
+0.141 s), stated rather than hidden (bridge 169 by loader). (3)
+Funding mint policy tightens only (`prototype/funding/mint_wiring.py`):
+measured before, `MintPolicy` was caller-built and checked only
+`>= 1`, so the published floors were one constructor argument from
+gone -- a seven-day tip age signed a genuine birth certificate over
+a tip 255,000 seconds old (1,000,000 cents ACTIVE), and one
+confirmation beside a seven-day window booked the same supply.
+Every bound now refuses past its published figure at construction
+(tip skew 7,200 seconds each way, depth 6 to 10^9 mirroring the
+engine, six-hour funding window); stricter stays legal and is
+tested end to end; refusals name the bounds, never caller integers,
+so a 200,000-digit policy refuses in about 3 microseconds by name,
+not by formatting cost (funding 143 by loader). Scope correction,
+stated plainly: the bridge caller still pins no key and signs no
+birth certificate, and theft registration is still not mandatory at
+birth -- both live in the bridge and both stay open; an undeclared
+ledger still takes an opaque string directly, key custody is this
+process. Verification at integration, stated rather than assumed:
+the bridge front's `test_engine_wiring` was killed after over six
+minutes under shared load and was owed, because the `chains.py`
+refactor touches every path -- at integration it ran whole on the
+merged tree, 23 tests in 940.5 s under load, OK, with the new
+state-checkpoint file 9, the scheduled-node file 13 and the funding
+birth-certificate file 24 also green here; front evidence reused
+and declared (frost 30 plus 19, bridge 42, funding 45) and
+`check_docs` run; the full bridge, frost, engine and funding
+suites, cargo and regtest were not rerun on the integrated tree
+under shared-CPU load -- counts above are by loader, confirmed at
+integration. Denominator unchanged: **0 of 8 closed without
+qualification**, 8 partial with smaller named remainders; items
+9-11 honest external limits, never a denominator. No new
+percentage is claimed, and "100%" remains only the declared v1.0
+scope (design plus prototypes), never a deployable stablecoin. The
+author's open decisions are unchanged: rollup/L2 and wrapped-BTC
+direction, and who decides a roster successor plus any recovery
+rule below five signing keys. Nothing deployed, no real funds, no
+mainnet.
+
 1. **Stability buffer and HP-leg escrow: transaction half built and
    regtest-proved (2026-12-17); wiring remains.** Rust
    `satd-vault/src/buffered.rs`: 2C + buffer in one joint UTXO, five
