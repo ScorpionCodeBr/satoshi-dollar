@@ -213,10 +213,19 @@ One list, so nobody has to reconstruct it from four fronts:
    refusing missing subsets or tails, duplicates, off-grid
    outcomes and reused points. Still open, named in DECISION.md:
    porting the v3 message into Rust and the FROST outcome path,
-   the bundle builder with cryptographic verification of every
-   guard signature (and Rust signing time measured then, not
-   extrapolated), and a regtest rehearsal settling from a
-   non-designated subset and a tail. This item is not closed.
+   and a regtest rehearsal settling from a non-designated subset
+   and a tail. Cryptographic verification of every guard signature
+   was built the same day (`coverage/guard_crypto.py`): musig2
+   single-key adaptor equation over the real BIP-342 CET sighash,
+   announced points pinned per (subset, outcome) -- the equation
+   alone cannot see a whole entry swapped between subsets -- Rust
+   vectors as the independent oracle, a whole honest buffered
+   bundle (12,663 entries, 63,315 signatures) verified and
+   measured, and the real funding hook. Still open: announcement
+   provenance (FROST v3 wiring), the Rust producer and its signing
+   time, the unbuffered envelope carrying txids only, party
+   (U+HP) signatures absent from the bundle format, refund/roll
+   outside. This item is not closed.
 3. **v3 transport over real loopback TCP; not a live network.** Round 0
    proposals on the proposer's own authenticated channel, the
    relayed set judged by each oracle (silent exclusion refused),
@@ -236,11 +245,18 @@ One list, so nobody has to reconstruct it from four fronts:
    open, named: loopback threads are not a live oracle network (no
    discovery, NAT or WAN latency; roles are threads, not processes),
    deadline numbers are policy not measurements, retry does not
-   recover a tampered coordinator-to-oracle frame, coordinator
-   replacement is not built (one pinned identity; oracle adapters
-   cannot yet re-handshake or re-frame identical signed records), and
+   recover a tampered coordinator-to-oracle frame except through
+   the next epoch, and
    the 10 bps coherence band remains policy, not measured venue
-   behaviour. Partial, not closed.
+   behaviour. Coordinator replacement was built the same day:
+   pinned ordered succession (epoch = position of the authenticated
+   identity, never a wire claim), monotone epochs, no state transfer
+   between coordinators, identical signed records re-framed, one
+   FROST participant per session, split brain fail-closed -- proved
+   on real loopback TCP against dead, silent, malicious and returning
+   coordinators. Deployment configuration (who runs standbys, key
+   custody, identical order), gossip and oracle-process restart
+   mid-session remain open. Partial, not closed.
 4. **v2 funding builder built for both forms (2026-12-17).** `prototype/funding/`, labelled emulation:
    freeze the canonical joint funding transaction (SegWit-only inputs
    so the txid cannot move, final sequences so no RBF orphans the
@@ -258,8 +274,8 @@ One list, so nobody has to reconstruct it from four fronts:
    output pays 2C + buffer with the issuer pre-funding the buffer.
    Also open: refund contents (txid only, both forms), escrow script
    derivation in Rust, real
-   guard cryptography (item 2), vault-script derivation (supplied, not
-   proved to be the guarded leaf), and a regtest rehearsal of this
+   announcement provenance for the guard cryptography now verified
+   (item 2), and a regtest rehearsal of this
    builder. Partial, not closed.
 5. **Live guard policy executable in emulation; still not a running
    service.** `prototype/guard/` (2026-12-17) is a guard node with its
