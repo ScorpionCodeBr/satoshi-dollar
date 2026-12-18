@@ -813,6 +813,89 @@ decisions are unchanged: rollup/L2 and wrapped-BTC direction, and who
 decides a roster successor plus any recovery rule below five signing
 keys. Nothing deployed, no real funds, no mainnet.
 
+**Update 2026-12-18 (fourteenth parallel round).** (1) Signed fee
+consent (`prototype/bridge/EXTERNAL_FEE_INPUT_DECISION.md`): version 4,
+the fee coin carries the payer BIP 340 x-only key read from the chain,
+never a key presented beside the record, and the signature binds the
+genesis fingerprint, the coin outpoint and satoshis, the change
+destination, the parents, the executed instructions, the escrow change
+and an authorized fee ceiling (the lesser of the signed ceiling and the
+pinned cap governs); no txid and no sequence number on purpose, so a
+replacement inside the ceiling needs no second signature. The producer
+verifies only after chain and books said what the payout is, refuses
+whole, and the replay re-proves the signature from the log alone, pinned
+to genesis on every load. Version 3 is refused outright, record and log
+entry, on this repository's own precedent that keeping an unsigned form
+acceptable keeps the omission loophole; measured cost, v3 lived hours in
+labelled emulation with no store or fixture carrying it. Measured
+before: a third party's earmarked 10,000-satoshi coin, a presenter with
+no key signing nothing, booked the full 1,000-satoshi pinned fee whole
+(bridge 148 by loader). Residues named: the signature governs the books,
+not the emulated chain, whose inputs stay unsigned; fee bumping and
+package relay remain the bookkeeping half only; the 1,000 cap and 546
+dust are pinned policy a deployment re-derives from weight; consent has
+no expiry (revocation is spending the coin), change returns to the same
+key, a lost key before signing means the payout does not book, guard
+custody and censorship unchanged. (2) Automatic supervision
+(`prototype/frost/`): a restart policy over the existing manual node
+supervisor, no protocol change. Classification is by the child atomic
+result file, never exit code -- no result is a crash, a result in hand
+is the declared end even if a signal fell after the write. Only a crash
+restarts, under finite capped exponential backoff; a crash loop stops
+and declares, declared failure never restarts, an operator stop is
+recorded intent before the signal and ends even mid-backoff. Every
+restart is a full start: pins, high-water and burn store revalidated
+before any socket, a store corrupted between crash and restart refuses
+declared with the corrupted bytes intact, never a clean slate, and the
+single-copy lock declares a rival instead of contesting it. Proved with
+a real process SIGKILLed mid-gossip: the restarted node learned, only
+by re-gossip, a record that entered the peer during its downtime, its
+durable store held exactly the expected records with its own proposal
+unique and identical, and the peer confirmed byte-for-byte re-service
+(frost 549 by loader). Measured before: a killed node was still dead
+three seconds later, same pid, nothing restarted it. Residues named: no
+next-session scheduler, no watchdog for a live but stuck node, the
+supervisor does not survive its own death, a transient declared failure
+ends the job for the operator to resubmit, joint store-and-anchor
+rollback still unlearns, loopback on one machine, the numbers are
+policy. (3) Pool claims (`prototype/engine/`), in the verified regime,
+in the contract's own shape: beneficiaries and basis-point shares
+(1-256 keys, positive, summing exactly to 10,000) inside the terms
+every shard judge signs, compensation pro-rata floored on the sentence
+total rather than the remainder, so claim order dilutes nobody and a
+shortfall stays a shortfall, floor dust to mutual reserve on the last
+claim, the bounty pulled per sentence by the presenter key, the reserve
+with no claimant. A claim carries no amount field -- it signs the
+contract, kind, vault, theft txid and claimant, and the gate re-derives
+the entitlement, so an inflated, partial or repeated amount is
+inexpressible, not merely refused; claims stay open under the terminal
+halt by recorded design, since the seizure itself halts issuance and
+blocking claims would abandon exactly the victims; state serializes and
+the audit replay re-derives every payment. Measured before: a
+166,714,675-unit compensation pool, a 3,334,293 bounty owed to a bare
+name and 163,380,392 in reserve, with no claim door at all (engine 275
+by loader). Limits exact: a paid balance is engine accounting over
+tribunal units it does not move on the tribunal chain -- custody is not
+claimed and no bridge joins the two; beneficiaries are static, the
+contract's own named simplification; nothing bars a slashed judge from a
+signed set or a thief presenting the theft for the one percent, as the
+contract does not; pre-claims state is unclaimable rather than inventing
+a victim; the seizure prices stay caller attestations and the bridge
+caller still does not register vaults, present proofs or carry claims.
+Verification at integration, stated rather than assumed: the new and
+directly affected files green on the integrated tree between merges
+(bridge fee input 9, frost supervision 8, engine pool claims plus bond
+seizure 16) and `check_docs` run; the full bridge, frost and engine
+suites, cargo and regtest were not rerun on the integrated tree under
+shared-CPU load -- counts above are by loader. Denominator unchanged:
+**0 of 8 closed without qualification**, 8 partial with smaller named
+remainders; items 9-11 honest external limits, never a denominator. No
+new percentage is claimed; "100%" remains only the declared v1.0 scope
+(design plus prototypes), never a deployable stablecoin. The author's
+open decisions are unchanged: rollup/L2 and wrapped-BTC direction, and
+who decides a roster successor plus any recovery rule below five signing
+keys. Nothing deployed, no real funds, no mainnet.
+
 1. **Stability buffer and HP-leg escrow: transaction half built and
    regtest-proved (2026-12-17); wiring remains.** Rust
    `satd-vault/src/buffered.rs`: 2C + buffer in one joint UTXO, five
