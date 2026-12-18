@@ -162,7 +162,7 @@ What a record must prove, all of it, fail-closed
    bond derivation, for the engine to re-derive and verify
    independently in the booking.  Before this, measured, a genuine
    mint booked ``birth_proof`` None on a ledger that had declared
-   nothing.  The record (version 4) also carries the theft
+   nothing.  The record (version 4, now 5) also carries the theft
    registration every shard judge signed over the exact terms this
    birth derives -- predictable before the charge exists, because
    coverage is the gate's published function of the verified lock
@@ -170,8 +170,12 @@ What a record must prove, all of it, fail-closed
    an ancestor of the canonical chain.  There is no instant in this
    path at which supply stands against an unregistered lock, and a
    restart refuses a store whose births skip either rule.  What it
-   is not: the authorized set is still judge-signed, not presigned
-   here, key custody is this process, and a raw ledger nobody
+   is not: the authorized set is the presigned CETs this module
+   re-derives from the terms since record version 5
+   (``PRESIGNED_SET_DECISION.md``) -- committed and judge-signed,
+   with no adaptor signature, no grid-completeness check and the
+   continuous settlement path unchanged -- key custody is this
+   process, and a raw ledger nobody
    declared anything on stays opaque, labelled there.
 
 Then, and only then, the engine's own gates run unchanged: supply
@@ -267,6 +271,7 @@ for _path in (_HERE, os.path.join(_HERE, "..", "engine"),
         sys.path.insert(0, _path)
 
 import birth_proof  # noqa: E402
+import cet_terms  # noqa: E402
 import breaker_evidence  # noqa: E402
 import signed_intents  # noqa: E402
 import verified_bonds  # noqa: E402
@@ -275,7 +280,8 @@ import threshold_policy  # noqa: E402
 from attestation_v3 import tier_oracle_set_id_v3  # noqa: E402
 from bridge import Bridge, BridgeError  # noqa: E402
 from chains import (ChainError, MAX_CHAIN_BLOCKS, L1Chain,  # noqa: E402
-                    canonical, decode_tx, load_store_json, store_bytes)
+                    canonical, decode_tx, item_id, load_store_json,
+                    store_bytes)
 from stake_coverage import (MAX_PRICE_AGE_SECONDS,  # noqa: E402
                             CoverageRefused, exposure_sats)
 from stake_coverage import coverage_sats as _coverage_for  # noqa: E402
@@ -324,6 +330,15 @@ _RECORD_FIELDS = frozenset(_BODY_FIELDS) | {
 # gate's own 256.
 BIRTH_MIN_CONFIRMATIONS = 6
 MAX_AUTHORIZED_TXIDS = 10_000
+# The presigned set's own ceilings (PRESIGNED_SET_DECISION.md).  A
+# re-derived CET here is about 500 canonical-JSON bytes -- one input,
+# at most three outputs -- so 4,096 keeps headroom without letting a
+# presented transaction be a payload; the outcome price ceiling is
+# policy, not a market claim (10**12 cents is ten billion dollars a
+# bitcoin), and exists so a caller integer with 200,000 digits is
+# refused by bound before any waterfall arithmetic touches it.
+MAX_PRESIGNED_TX_BYTES = 4_096
+MAX_OUTCOME_PRICE_CENTS = 10 ** 12
 MAX_THEFT_BENEFICIARIES = 256
 _THEFT_TERMS_FIELDS = frozenset({
     "contract_id", "shard_id", "vault_id", "outpoint",
@@ -919,6 +934,19 @@ class WiredBridgeEngine:
                     f"vault {vault!r} was born without a birth "
                     "certificate or a theft registration; refusing "
                     "a store whose births skip the mandatory regime")
+            prices = entry.get("presigned_prices") \
+                if isinstance(entry, dict) else None
+            if not isinstance(prices, list) or not prices or \
+                    not all(_is_int(v)
+                            and 1 <= v <= MAX_OUTCOME_PRICE_CENTS
+                            for v in prices) or \
+                    prices != sorted(set(prices)) or len(prices) != len(
+                        registrations[vault].get("authorized_txids")
+                        or ()):
+                raise WiringRefused(
+                    f"vault {vault!r} carries no presigned outcome "
+                    "prices matching its signed set; a store born on "
+                    "bare txids does not resume here")
             cert = entry.get("verified_bonds") \
                 if isinstance(entry, dict) else None
             if not isinstance(cert, dict) or \
@@ -938,9 +966,11 @@ class WiredBridgeEngine:
                 "an issuance record has exactly the wired fields; "
                 "a birth with no shard, price or oracle set is not "
                 "a shorter record, it is no record")
-        if record["version"] != 4 or record["kind"] != kind:
+        if record["version"] != 5 or record["kind"] != kind:
             raise WiringRefused(
-                f"record is not a version 4 {kind}; version 3 carried "
+                f"record is not a version 5 {kind}; version 4 signed "
+                "an authorized set of bare txids nobody had to show "
+                "were transactions at all, version 3 carried "
                 "no theft registration, so a vault could be born "
                 "with only an attested halt between its lock and a "
                 "stealing coalition, version 2 no tribunal chain "
@@ -1046,11 +1076,12 @@ class WiredBridgeEngine:
         whole-chain validation first."""
         bundle = record["theft_registration"]
         if not isinstance(bundle, dict) or set(bundle) != {
-                "terms", "signatures"}:
+                "terms", "signatures", "presigned"}:
             raise WiringRefused(
-                "theft_registration is the judge-signed terms and "
-                "their signatures; a birth without them has only an "
-                "attested halt, and births nothing here")
+                "theft_registration is the judge-signed terms, their "
+                "signatures and the presigned set those terms commit "
+                "to; a birth without them has only an attested halt "
+                "or a set of bare txids, and births nothing here")
         terms, signatures = bundle["terms"], bundle["signatures"]
         if not isinstance(terms, dict) or \
                 set(terms) != _THEFT_TERMS_FIELDS:
@@ -1108,6 +1139,127 @@ class WiredBridgeEngine:
                 "theft terms pin a bounded tip and coverage; the "
                 "gate re-derives both, this only keeps integers no "
                 "gate could book out of the chain work")
+        self._check_presigned_set(record, bundle)
+
+    def _presigned_tx(self, record, price):
+        """One outcome's CET, re-derived from the record alone."""
+        try:
+            total = exposure_sats(record["mint_cents"],
+                                  record["stability_buffer_cents"],
+                                  record["price_cents_per_btc"])
+            return cet_terms.cet_tx(
+                record["vault_id"], record["mint_cents"],
+                record["price_cents_per_btc"], total, price,
+                record["outpoint"])
+        except (CoverageRefused, cet_terms.CetRefused) as exc:
+            raise WiringRefused(
+                f"no presigned CET exists for these terms: {exc}"
+            ) from exc
+
+    def birth_presigned_set(self, record, outcome_prices):
+        """The presigned set a presenter shows the judges, read-only.
+
+        One CET per declared outcome price, built by the same
+        re-derivation the birth verifies with, so an honest
+        presenter and the verifier cannot disagree about a satoshi.
+        Which prices a production grid must cover is not decided
+        here (``PRESIGNED_SET_DECISION.md``): this builds the set
+        asked for, and the birth proves the set presented is
+        exactly CETs of this vault -- never that it is enough
+        CETs."""
+        prices = sorted(outcome_prices)
+        return [{"price_cents_per_btc": price,
+                 "tx": self._presigned_tx(record, price).hex()}
+                for price in prices]
+
+    def _check_presigned_set(self, record, bundle):
+        """The signed set is CETs of this vault, or no birth.
+
+        Before this (2026-12-18), measured in the test world: every
+        judge signed ``["aa" * 32]`` and the vault was born -- the
+        authorized set was bare txids, and nothing anywhere showed
+        one of them was a transaction, spent this lock, or paid
+        anybody the terms promise.  Now each entry names an outcome
+        price and carries the transaction, and this re-derives that
+        transaction from the record's own terms -- exposure the lock
+        must hold to the satoshi, the shared waterfall of
+        ``cet_terms.py``, this vault's commitments, this outpoint as
+        the only input -- and demands the bytes match whole.  The
+        judges' signatures over the terms then commit to txids this
+        module has itself rebuilt: a redirected leg, one moved
+        satoshi, another vault's or another lock's CET, a spend with
+        a second input and a txid with no transaction behind it are
+        each a different byte string, refused by name before any
+        chain is hashed.  Ceilings first, by length and bound:
+        count against the authorized set it must equal, transaction
+        bytes, outcome price -- a hostile set costs a length check,
+        not a waterfall per invented outcome past the ceiling.
+
+        What it is not, exact: no adaptor signature exists in this
+        emulation (inputs are unsigned), so "presigned" here is the
+        committed, judge-signed, independently re-derived set, not
+        a spendable signature; grid completeness is not checked,
+        because which outcome prices must be covered is the grid
+        front's decision and a minimum count invented here would be
+        a policy wearing a verification's name; and the compelled
+        settlement path still books the continuous waterfall at its
+        attested price, so a settlement between grid points is a
+        booked legitimate spend at proof time, not a member of this
+        set.  Two outcome prices in one tail can derive the same
+        CET; that set names one transaction twice and is refused --
+        an honest grid carries the tail once."""
+        presigned = bundle["presigned"]
+        authorized = bundle["terms"]["authorized_txids"]
+        if not isinstance(presigned, list) or \
+                len(presigned) != len(authorized):
+            raise WiringRefused(
+                "presigned carries exactly one transaction per "
+                "authorized txid; a txid with no transaction behind "
+                "it is a claim, and a transaction the judges never "
+                "signed is not authorized")
+        prices = []
+        for entry in presigned:
+            if not isinstance(entry, dict) or set(entry) != {
+                    "price_cents_per_btc", "tx"} or \
+                    not _is_int(entry["price_cents_per_btc"]) or \
+                    not 1 <= entry["price_cents_per_btc"] \
+                    <= MAX_OUTCOME_PRICE_CENTS or \
+                    not isinstance(entry["tx"], str) or \
+                    not 2 <= len(entry["tx"]) \
+                    <= 2 * MAX_PRESIGNED_TX_BYTES or \
+                    len(entry["tx"]) % 2:
+                raise WiringRefused(
+                    "each presigned entry is a bounded outcome price "
+                    "and one bounded transaction in hex, refused by "
+                    "bound and length before any re-derivation")
+            prices.append(entry["price_cents_per_btc"])
+        if prices != sorted(set(prices)):
+            raise WiringRefused(
+                "outcome prices are sorted and unique: one set, one "
+                "encoding, or two ceremonies mean two sets")
+        txids = []
+        for entry in presigned:
+            expected = self._presigned_tx(
+                record, entry["price_cents_per_btc"])
+            # String equality against the re-derived bytes: caller
+            # hex is never scanned or decoded, so a ceiling-sized
+            # garbage set costs the re-derivations and one compare
+            # each, measured in the decision note.
+            if entry["tx"] != expected.hex():
+                raise WiringRefused(
+                    "a presigned transaction is not the CET these "
+                    "terms re-derive at its declared outcome price: "
+                    "a moved satoshi, a redirected leg, another "
+                    "vault's or another lock's settlement, or a "
+                    "spend these terms never promised books nothing")
+            txids.append(item_id(expected))
+        if sorted(txids) != authorized:
+            raise WiringRefused(
+                "the judge-signed authorized set is not exactly the "
+                "presigned CETs presented -- a tail carried twice, "
+                "a txid swapped after the ceremony, or a spend the "
+                "judges signed that nobody rebuilt; no partial "
+                "registration, no birth")
 
     def _check_price(self, record, verified):
         start, end = record["twap_start"], record["twap_end"]
@@ -1604,6 +1756,13 @@ class WiredBridgeEngine:
                 "l1_height": verified["l1_height"],
                 "live_at_birth": live, "verified_bonds": bonds,
                 "birth_proof": certificate,
+                # Prices, not transactions: the CETs re-derive from
+                # these and the terms, so a restart can rebuild the
+                # exact set the judges signed without the store
+                # carrying a second copy of every byte.
+                "presigned_prices": [e["price_cents_per_btc"] for e in
+                                     record["theft_registration"]
+                                     ["presigned"]],
                 "theft_registration": registration}
             self._next_seq += 1
             self._save()

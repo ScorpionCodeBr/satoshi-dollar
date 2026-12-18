@@ -348,6 +348,7 @@ if _HERE not in sys.path:
     sys.path.insert(0, _HERE)
 
 import breaker_evidence  # noqa: E402
+import cet_terms  # noqa: E402
 import engine_wiring  # noqa: E402  (also puts engine/frost/keeper on path)
 import price_consensus  # noqa: E402
 import threshold_policy  # noqa: E402
@@ -358,8 +359,7 @@ from chains import (ChainError, L1Chain, canonical, decode_tx,  # noqa: E402
                     item_id, load_store_json, store_bytes)
 from engine_wiring import WiredBridgeEngine, WiringRefused  # noqa: E402
 from stake_coverage import exposure_sats  # noqa: E402
-from token_ledger import (FUND_SHARE_STABILITY_BPS, TokenLedger,  # noqa: E402
-                          TokenLedgerError)
+from token_ledger import TokenLedger, TokenLedgerError  # noqa: E402
 
 _spec = importlib.util.spec_from_file_location(
     "satd_bip340", os.path.join(_HERE, "..", "satd-oracle", "bip340.py"))
@@ -367,17 +367,18 @@ _bip340 = importlib.util.module_from_spec(_spec)
 _spec.loader.exec_module(_bip340)
 
 VERSION = 3
-HP_LEG_SCRIPT = "satd-hp-leg-v2"
-FUND_LEG_SCRIPT = "satd-fund-leg-v2"
-# The pre-signed CET fee of the design (212 vB at 1 sat/vB, the
-# simulate.py / ledger default).  Fixed, not presented: a fee the
-# presenter could raise is satoshis taken from the hedge provider in
-# the core and from the holder in the low tail.  Fee bumping and
-# child-pays-for-parent are not wired; named in the limits.
-CET_FEE_SATS = 212
+# The CET scripts, fee and waterfall live in cet_terms.py, shared
+# with the birth path (PRESIGNED_SET_DECISION.md); re-exported here
+# so this module's surface is the one its callers already read.
+HP_LEG_SCRIPT = cet_terms.HP_LEG_SCRIPT
+FUND_LEG_SCRIPT = cet_terms.FUND_LEG_SCRIPT
+CET_FEE_SATS = cet_terms.CET_FEE_SATS
+cet_outputs = cet_terms.cet_outputs
+hp_leg_commitment = cet_terms.hp_leg_commitment
+fund_leg_commitment = cet_terms.fund_leg_commitment
 MAX_SETTLEMENTS_PER_REDEEM = 64
 EXIT_LOCK_ACCOUNT = "wired:exit-lock"
-SATS_PER_BTC = 100_000_000
+SATS_PER_BTC = cet_terms.SATS_PER_BTC
 MAX_CLAIMS_PER_BATCH = 256
 # Escrow custody execution (CHANGE_REBOOKING_DECISION.md, multi-coin
 # in MULTICOIN_PAYOUT_DECISION.md).  A payout output is its own tag
@@ -448,89 +449,17 @@ def _check_destination(value):
     return value
 
 
-def hp_leg_commitment(vault_id):
-    return hashlib.sha256(
-        b"satd-wired-hp-leg-v1\x00" + canonical(
-            {"vault_id": vault_id})).hexdigest()
-
-
-def fund_leg_commitment(vault_id):
-    return hashlib.sha256(
-        b"satd-wired-fund-leg-v1\x00" + canonical(
-            {"vault_id": vault_id})).hexdigest()
-
-
 def cet_split_sats(mint_cents, p0_cents, total_sats, p1_cents):
-    """The settlement split, re-derived from terms and price alone.
+    """``cet_terms.cet_split_sats``, refusals in this module's type.
 
-    The normative integer waterfall of ``simulate.py::cet_payout_sats``
-    (holder first at ``floor(M/P1)``, the pre-funded buffer
-    subordinated to the holder, 20% of the paid buffer to the fund,
-    the rest of the buffer and the residual to the hedge provider),
-    with one council decision recorded here because the wired lock
-    and the simulation round differently: the lock actually funded
-    is ``ceil((2M + buffer_cents) / P0)`` (``exposure_sats``, checked
-    to the satoshi at birth), while the simulation writes
-    ``2*floor(M/P0) + buffer_sats``.  The locked total is the
-    authority -- it is the coins that exist -- so the buffer in
-    satoshis is the residual ``total - 2*floor(M/P0)``, which is the
-    funded buffer plus at most the two ceiling satoshis, never less
-    than the buffer the terms promised.  Nothing here is read from
-    the presenter: mint, entry price and total come from the books,
-    the settlement price from re-derived Round 0 evidence, and the
-    network fee is the fixed pre-signed :data:`CET_FEE_SATS`.
-    Conservation is exact: holder + hedge provider + fund + fee is
-    the locked total, at every positive price, tails included.
-    This is the continuous waterfall at the attested price, not the
-    603-outcome pre-signed grid of the regtest vault; grid
-    quantisation stays with that front, named in the limits."""
-    if not all(_is_int(v) and v > 0 for v in
-               (mint_cents, p0_cents, total_sats, p1_cents)):
-        raise WiringRefused("CET terms and prices are positive integers")
-    per_side = mint_cents * SATS_PER_BTC // p0_cents
-    buffer_sats = total_sats - 2 * per_side
-    if buffer_sats < 0 or total_sats <= CET_FEE_SATS:
-        raise WiringRefused(
-            "locked total does not cover 2C and the pre-signed CET "
-            "fee; no split exists to re-derive")
-    net = total_sats - CET_FEE_SATS
-    owed = mint_cents * SATS_PER_BTC // p1_cents
-    holder = min(owed, net)
-    buffer_paid = min(buffer_sats, net - holder)
-    fund = buffer_paid * FUND_SHARE_STABILITY_BPS // 10_000
-    return {"collateral_sats_per_side": per_side,
-            "buffer_sats": buffer_sats, "total_sats": total_sats,
-            "holder_escrow_sats": holder,
-            "hp_leg_sats": net - holder - buffer_paid,
-            "hp_fee_sats": buffer_paid - fund, "fund_fee_sats": fund,
-            "network_fee_sats": CET_FEE_SATS,
-            "shortfall_sats": owed - holder,
-            "tail": ("low" if p1_cents * 2 < p0_cents else
-                     "high" if p1_cents > 2 * p0_cents else None)}
-
-
-def cet_outputs(vault_id, mint_cents, split):
-    """The only L1 outputs a compelled settlement may have.
-
-    Tag scripts and commitments in a fixed order, zero legs omitted
-    (the emulated chain refuses zero-satoshi outputs, as dust rules
-    would): holder escrow first, then the hedge provider's leg and
-    buffer fee as one output to one commitment, then the fund's
-    share.  A presenter who moves one satoshi, swaps a tag, adds a
-    fourth output or redirects a commitment presents a different
-    list, and a different list is refused whole."""
-    outputs = [{"sats": split["holder_escrow_sats"],
-                "script": ESCROW_SCRIPT,
-                "commitment": escrow_commitment(vault_id, mint_cents)}]
-    hp = split["hp_leg_sats"] + split["hp_fee_sats"]
-    if hp:
-        outputs.append({"sats": hp, "script": HP_LEG_SCRIPT,
-                        "commitment": hp_leg_commitment(vault_id)})
-    if split["fund_fee_sats"]:
-        outputs.append({"sats": split["fund_fee_sats"],
-                        "script": FUND_LEG_SCRIPT,
-                        "commitment": fund_leg_commitment(vault_id)})
-    return outputs
+    The waterfall itself lives in ``cet_terms.py`` since 2026-12-18,
+    shared with the birth path that re-derives the presigned set;
+    this wrapper keeps every existing caller's refusal type."""
+    try:
+        return cet_terms.cet_split_sats(mint_cents, p0_cents,
+                                        total_sats, p1_cents)
+    except cet_terms.CetRefused as exc:
+        raise WiringRefused(str(exc)) from exc
 
 
 def payout_commitment(nullifier, destination):
