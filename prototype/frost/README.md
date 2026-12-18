@@ -1660,3 +1660,59 @@ token from the child's environment can forge checkpoints -- liveness
 on one operator's machine, not a security boundary; watchdog
 numbers are policy, not measurements. Signet/test design only: no
 mainnet, no real funds.
+
+## Next-session scheduler (2026-12-18)
+
+The "no next-session scheduler" residue above is closed for the one
+published recurring cadence, in labelled local emulation
+(`session_scheduler.py`). Measured before: supervision restarted a
+crashed or stuck job but the operator was the cadence, and the only
+window derivation anchored to the minute the caller woke up -- oracles
+waking at `T+59` and `T+61` derived windows 60 seconds apart, two
+sessions by construction, so an honest set that woke across a minute
+boundary could not meet. The grid is reused, not reinvented: roll
+checks every 600 seconds, offset per vault by a whole minute from the
+vault id (`stress_twap`, DECISIONS.md section 5), a slot identified by
+its `twap_end`, window length (3600/900) still selected by the
+within-hour move and both windows ending at the slot. Derived numbers:
+a slot opens 60 seconds after `twap_end` (one candle period, absorbing
+a clock up to 60 seconds fast); the latest start is freshness minus a
+60-second reserve, one default socket phase deadline -- `twap_end+540`
+normal (600-second freshness), `twap_end+120` stress (180) -- a
+480-second normal join window, 60 seconds for stress (on-time-only is
+arithmetic, not a softened choice), and a normal slot abandoned before
+the next window ends, so slots never queue. The reserve is a policy
+floor, not a completion guarantee; the verifier's freshness check
+still refuses a late attestation. A late node joins the current slot
+if joinable, missed slots are counted and skipped, never backfilled; a
+clock wrong beyond the join window derives a different session id the
+transport cannot mix, and no trusted time is claimed.
+`validate_job_window` refuses an off-grid, unpublished-span, early or
+late roll check before any socket -- every extra session is an extra
+proposal an oracle can be made to sign -- and refuses settlement,
+maturity, entry and default by name, because those are event times
+nobody put on a grid. The driver owns cadence only: injected clock,
+sleep sliced at 60 seconds so a suspend or clock step is noticed and
+a stale slot skipped rather than run late, and a `run_slot` callback
+that in deployment builds the job and hands it to
+`NodeSupervisor.run_supervised`, so watchdog and restart policy apply
+inside every slot unchanged. A slot is recorded resolved only after
+the callback returns, in an atomic size-capped state file; a scheduler
+dying mid-session retries the identical slot while joinable (the burn
+store makes the same proposal travel), a declared failure is not
+retried in-slot, and corrupted, foreign-vault, oversized or future
+state refuses startup instead of resetting. Speed, measured on shared
+CPU: `next_session` about 15-33 microseconds per call and the same
+order across a decade-long sleep (O(1), missed slots are arithmetic),
+`validate_job_window` about 21 microseconds, 10,000 fake-clock slots
+in 432 ms, and a 10 MB state file refused in 0.21 ms by size before a
+byte is read (57.8 ms when it was read first -- fixed). Proof:
+`tests/test_session_scheduler.py`, 17 tests judged against the
+published constants imported from their homes. Honest residue: one
+vault's stream per scheduler (the node has no configured vault list;
+multiplexing colliding slots is named, not solved); no price data is
+fetched, so the job builder remains the caller's; the scheduler does
+not survive its own death beyond the state file; the checksum is
+unkeyed, the burn store's recorded limit; session duration on a real
+network is unmeasured, so the reserve is policy. Signet/test design
+only: no mainnet, no real funds.
