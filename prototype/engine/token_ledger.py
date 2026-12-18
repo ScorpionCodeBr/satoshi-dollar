@@ -189,6 +189,7 @@ RESERVED_ACCOUNTS = frozenset({INSURANCE_FUND_ACCOUNT, FEE_SINK_ACCOUNT,
                                FORCED_REDEEM_ESCROW_ACCOUNT})
 FORCE_EXIT_WINDOW_BLOCKS = 1008  # 7 days of Bitcoin blocks (AUD-06)
 PENDING_FUND_SWEEP_BPS = 25      # sweep due above 0.25% of supply
+MAX_FUND_COINS_PER_SWEEP = 64    # one consolidation, bounded as batches are
 
 MAX_ID_LENGTH = 128
 MAX_AMOUNT_CENTS = 10 ** 18
@@ -1993,6 +1994,134 @@ class TokenLedger:
             self._log("sweep_fund_to_btc", amount_cents=amount_cents,
                       btc_price_cents=btc_price_cents, proof_id=proof_id)
             return {"swept_cents": amount_cents, "reserve_btc_sats_added": sats,
+                    **self.fund_status()}
+        return self._atomic(op)
+
+    def record_fund_coin_sweep(self, coins, reserve_sats, fee_sats,
+                               proof_id):
+        """Book presigned fund coins swept into the BTC reserve.
+
+        FUND_SWEEP_DECISION.md (bridge).  A compelled CET pays the
+        fund's fifth of the paid buffer as its own L1 output, and
+        ``record_l1_settlement_without_roll`` books that as a
+        sats-paid claim -- ``stability_fund_claim_cents``, the
+        coin's valuation at the attested price, never pending SATD,
+        so ``sweep_fund_to_btc`` above can never touch it: measured
+        before this method, the canonical vault's 116-satoshi fund
+        coin and 11-cent claim sat beside a reserve of zero and a
+        pending balance of zero, with no operation in the system
+        that could move either.  This is that operation's books.
+        The wired bridge verifies the consolidation on the chain
+        (the exact fund-leg coins its log derived, one reserve
+        output committed to that set, a capped fee); this engine
+        still verifies no chain, so what it refuses is everything
+        its own books can judge: a coin is one vault's presigned
+        fund leg at exactly the satoshis its buffer record paid,
+        its claim still open whole, never swept before, one coin
+        per vault and per outpoint, in outpoint order, bounded --
+        and the satoshis conserve, coins are the reserve output
+        plus the network fee to the satoshi, the reserve positive.
+        A recovery vault has no presigned fund coin and its frozen
+        unresolved accrual is not a coin: presenting either here
+        refuses by name, because a sweep releases nothing a
+        tribunal has not named.  A legacy settlement, a tail that
+        paid the fund nothing, and a claim the books cannot explain
+        refuse the same way.  The claim cents close whole whatever
+        the fee ate -- cents were a valuation of the coin, the
+        satoshis are the authority, and the fee is named in
+        satoshis in the event -- so a coin whose valuation floored
+        to zero cents still sweeps its real satoshis.  No SATD
+        moves; the reserve gains exactly the output that exists.
+        """
+        def op():
+            _check_id(proof_id, "proof_id")
+            if not isinstance(coins, list) or \
+                    not 1 <= len(coins) <= MAX_FUND_COINS_PER_SWEEP or \
+                    any(not isinstance(c, dict) or
+                        set(c) != {"vault_id", "outpoint", "sats"}
+                        for c in coins):
+                raise TokenLedgerError(
+                    "a fund sweep is one to "
+                    f"{MAX_FUND_COINS_PER_SWEEP} coins, each exactly "
+                    "a vault, an outpoint and its satoshis")
+            for c in coins:
+                _check_id(c["vault_id"], "vault_id")
+                _check_id(c["outpoint"], "outpoint")
+                if not isinstance(c["sats"], int) or \
+                        isinstance(c["sats"], bool) or \
+                        not 1 <= c["sats"] <= 2_100_000_000_000_000:
+                    raise TokenLedgerError(
+                        "fund coin satoshis are positive and bounded "
+                        "by the coins that can exist; a hostile "
+                        "integer is refused by bound")
+            if [c["outpoint"] for c in coins] != \
+                    sorted({c["outpoint"] for c in coins}) or \
+                    len({c["vault_id"] for c in coins}) != len(coins):
+                raise TokenLedgerError(
+                    "fund coins are distinct outpoints in outpoint "
+                    "order, one coin per vault: a repeated coin "
+                    "swept twice in one record is a double sweep "
+                    "wearing one name")
+            if any(not isinstance(x, int) or isinstance(x, bool)
+                   for x in (reserve_sats, fee_sats)) or \
+                    not 1 <= reserve_sats <= 2_100_000_000_000_000 or \
+                    not 0 <= fee_sats <= 2_100_000_000_000_000 or \
+                    sum(c["sats"] for c in coins) != \
+                    reserve_sats + fee_sats:
+                raise TokenLedgerError(
+                    "a fund sweep conserves to the satoshi: the "
+                    "coins are a positive reserve output plus the "
+                    "network fee, bounded, or nothing is booked -- "
+                    "a reserve larger than the coins invents "
+                    "satoshis and a fee that eats them whole sweeps "
+                    "the fund to miners")
+            closed = []
+            for c in coins:
+                vault = self._vault(c["vault_id"])
+                record = vault.get("stability_buffer_settlement")
+                if record is None:
+                    raise TokenLedgerError(
+                        f"vault {c['vault_id']!r} has no presigned "
+                        "fund coin: a recovery spent its lock "
+                        "unsegregated and froze any accrued claim "
+                        "unresolved, a legacy settlement inferred "
+                        "cents, and neither is a coin a sweep may "
+                        "release")
+                if "stability_fund_sweep" in vault:
+                    raise TokenLedgerError(
+                        f"vault {c['vault_id']!r} fund coin already "
+                        "swept (nullifier); a replayed or "
+                        "re-presented consolidation books nothing")
+                if c["sats"] != record["fund_fee_sats"] or \
+                        not record["fund_fee_sats"] or \
+                        vault["stability_fund_claim_cents"] != \
+                        record["fund_fee_cents"]:
+                    raise TokenLedgerError(
+                        f"vault {c['vault_id']!r} coin is not its "
+                        "presigned fund leg at the satoshis the CET "
+                        "paid, with its claim open whole: one "
+                        "satoshi invented, a tail that paid the "
+                        "fund nothing, or books this record cannot "
+                        "explain refuse whole")
+                closed.append((vault, c))
+            for vault, c in closed:
+                vault["stability_fund_sweep"] = {
+                    "outpoint": c["outpoint"], "sats": c["sats"],
+                    "claim_cents_closed":
+                        vault["stability_fund_claim_cents"],
+                    "proof_id": proof_id}
+                vault["stability_fund_claim_cents"] = 0
+            self._rem["reserve_btc_sats"] += reserve_sats
+            self._log("record_fund_coin_sweep", coins=coins,
+                      reserve_sats=reserve_sats, fee_sats=fee_sats,
+                      proof_id=proof_id)
+            return {"coins_swept": len(coins),
+                    "sats_swept": sum(c["sats"] for c in coins),
+                    "fee_sats": fee_sats,
+                    "reserve_btc_sats_added": reserve_sats,
+                    "claim_cents_closed": sum(
+                        v["stability_fund_sweep"]["claim_cents_closed"]
+                        for v, _ in closed),
                     **self.fund_status()}
         return self._atomic(op)
 

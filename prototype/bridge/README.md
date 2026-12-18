@@ -374,6 +374,25 @@ relay not emulated (a child may spend the payer's fee change without
 bricking the books, and no more is claimed), and a policy fee cap
 and dust floor a real deployment must re-derive from weight.
 
+The fund's own coins then got their path, the same day
+(`FUND_SWEEP_DECISION.md`, `tests/test_fund_sweep.py`): measured
+before, a compelled CET's 116-satoshi fund output and its 11-cent
+sats-paid claim sat beside a BTC reserve of zero and no operation
+that could move either, the only sweep burning pending SATD this
+coin never was. Fund coins are derived from the exit log alone --
+a presigned settlement's positive fund leg, never a recovery, a
+legacy inference or a tail -- and one record consolidates one to
+64 of them, read off the canonical chain under the fund script and
+each vault's commitment, into one reserve output committed to the
+exact set, fee under the payout's pinned cap, conservation and the
+nullifier re-proved on every replay, the holders' pool untouched.
+A recovery's frozen unresolved accrual is pinned not released: it
+is cents with no named coins, and who may sign a verdict naming
+coins, shares and a price is an authority decision no sweep may
+invent. Named residues: that verdict mechanism, the SATD fee
+accounts in the pool, spending the reserve, an external fee coin
+for dust sweeps, custody still the guards.
+
 ## Run
 
 ```

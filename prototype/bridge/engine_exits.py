@@ -361,7 +361,8 @@ from chains import (ChainError, L1Chain, canonical, decode_tx,  # noqa: E402
                     item_id, load_store_json, store_bytes)
 from engine_wiring import WiredBridgeEngine, WiringRefused  # noqa: E402
 from stake_coverage import exposure_sats  # noqa: E402
-from token_ledger import TokenLedger, TokenLedgerError  # noqa: E402
+from token_ledger import (MAX_FUND_COINS_PER_SWEEP, TokenLedger,  # noqa: E402
+                          TokenLedgerError)
 
 _spec = importlib.util.spec_from_file_location(
     "satd_bip340", os.path.join(_HERE, "..", "satd-oracle", "bip340.py"))
@@ -420,6 +421,19 @@ MAX_ESCROW_COINS_PER_PAYOUT = 64
 # so a real deployment re-derives cap and dust alike from script and
 # weight, never copies either number.
 FEE_COIN_SCRIPT = "satd-fee-coin-v2"
+# The fund sweep (FUND_SWEEP_DECISION.md).  A compelled CET pays the
+# fund's fifth of the paid buffer as its own output; those coins had
+# books (a sats-paid claim per vault) and no path anywhere.  A sweep
+# consolidates named unswept fund coins into one reserve output
+# committed to the exact set it came from, under its own script so a
+# reserve coin is never an escrow coin, a fund leg or a fee coin in
+# costume.  The fee cap is the escrow payout's pinned cap, for the
+# same reason and with the same warning: emulation policy, not a fee
+# market, re-derived from weight in a real deployment -- and the
+# canonical fund coin is 116 satoshis, under one pre-signed CET fee,
+# so batching is the point and a lone dust coin honestly waits.
+FUND_RESERVE_SCRIPT = "satd-fund-reserve-v1"
+MAX_FUND_SWEEP_FEE_SATS = MAX_ESCROW_PAYOUT_FEE_SATS
 FEE_CHANGE_DUST_SATS = 546
 _HEX = frozenset("0123456789abcdef")
 _ESCROW_FIELDS = {"version", "kind", "seq", "vault_id",
@@ -499,6 +513,44 @@ def escrow_multicoin_change_commitment(parent_outpoints):
     return hashlib.sha256(
         b"satd-wired-escrow-change-v2\x00" + canonical(
             {"parent_outpoints": sorted(parent_outpoints)})).hexdigest()
+
+
+def fund_reserve_commitment(coin_outpoints):
+    """One reserve output, bound to the exact fund coins it swept.
+
+    Sorted order, its own domain: a reserve output committed to a
+    subset, a superset or some other vaults' coins is a different
+    commitment and never books as this sweep, and the guards can
+    build it before anyone presents the record -- no counter, no
+    operator word, exactly as escrow change."""
+    return hashlib.sha256(
+        b"satd-wired-fund-reserve-v1\x00" + canonical(
+            {"coin_outpoints": sorted(coin_outpoints)})).hexdigest()
+
+
+def _fund_coin_outpoint(settlement):
+    """The fund-leg outpoint a booked presigned settlement made.
+
+    Derived, never presented: the escrow is output zero of the
+    verified CET, the hedge provider's combined leg follows when it
+    is positive, and the fund's share is last (``cet_terms``
+    ``cet_outputs``, zero legs omitted).  ``None`` when the CET paid
+    the fund nothing or no buffer record proves a presigned split --
+    a recovery, a legacy inference and a frozen unresolved accrual
+    make no fund coin, however their cents read."""
+    split, buffer = settlement.get("split"), settlement.get("buffer")
+    if buffer is None or not isinstance(split, dict) or \
+            not split.get("fund_fee_sats"):
+        return None
+    outpoint = settlement.get("outpoint")
+    txid, sep, vout = str(outpoint).rpartition(":")
+    if not sep or vout != "0" or not _is_hex(txid, 64):
+        raise WiringRefused(
+            "a presigned settlement that paid the fund does not "
+            "name its escrow as output zero of a transaction; its "
+            "fund coin cannot be derived, and a presenter does not "
+            "get to name it instead")
+    return f"{txid}:{1 + bool(split['hp_leg_sats'] + split['hp_fee_sats'])}"
 
 
 def fee_consent_digest(genesis_fingerprint, fee_outpoint, fee_coin_sats,
@@ -673,6 +725,30 @@ def _chain_output(blocks, outpoint):
     return None
 
 
+def _chain_outputs(blocks, outpoints):
+    """``_chain_output`` for a set, in one pass over the chain.
+
+    A sweep may name 64 coins and the chain 100,000 blocks; scanning
+    and hashing every item once per coin would make the record's cost
+    the product of two bounds a presenter chooses.  One pass, the
+    wanted transactions only kept."""
+    wanted = {}
+    for outpoint in outpoints:
+        txid, _, vout = outpoint.rpartition(":")
+        wanted.setdefault(txid, []).append((outpoint, int(vout)))
+    found = {}
+    for block in blocks:
+        for raw_hex in block["items"]:
+            raw = bytes.fromhex(raw_hex)
+            hits = wanted.get(item_id(raw))
+            if hits:
+                outputs = decode_tx(raw)["outputs"]
+                for outpoint, vout in hits:
+                    if vout < len(outputs):
+                        found[outpoint] = outputs[vout]
+    return found
+
+
 def _empty_exits():
     return {"pool_sats": 0, "pool_claim_cents": 0, "reserved_cents": 0,
             "escrow_outpoints": [], "settled_vaults": [],
@@ -716,6 +792,11 @@ def _replay_exit_log(log, locks, genesis_fingerprint=None):
     # change is a new outpoint that may pay for a later one, and no
     # outpoint is ever both the pool's and a payer's.
     fee_spent, fee_changes = set(), {}
+    # Unswept presigned fund coins, derived from the settlements
+    # that made them, and every outpoint a sweep has consumed or
+    # made: one fund coin sweeps once, a reserve coin is nobody's
+    # escrow, fee coin or second fund coin (FUND_SWEEP_DECISION.md).
+    fund_coins, fund_used = {}, set()
 
     def book(entry):
         nonlocal pool_sats, pool_claims
@@ -861,6 +942,18 @@ def _replay_exit_log(log, locks, genesis_fingerprint=None):
                             "re-derive; the log does not get to move "
                             "a buffer satoshi")
                 book(settlement)
+                coin = _fund_coin_outpoint(settlement)
+                if coin is not None:
+                    if coin in fund_coins or coin in fund_used or \
+                            coin in seen or \
+                            coin in fee_spent | fee_changes.keys():
+                        raise WiringRefused(
+                            "exit log makes one fund coin twice, or "
+                            "a coin another book already holds")
+                    fund_coins[coin] = {
+                        "vault_id": settlement["vault_id"],
+                        "outpoint": coin,
+                        "sats": split["fund_fee_sats"]}
             pay(entry["payouts"], True)
         elif kind in ("burn", "forced_exit"):
             pay(entry["payouts"], kind == "burn")
@@ -1024,6 +1117,46 @@ def _replay_exit_log(log, locks, genesis_fingerprint=None):
             # The payouts left the pool when instructed; only the
             # network fee is new money out of the holders' coins.
             pool_sats -= entry["fee_sats"]
+        elif kind == "fund_sweep":
+            swept = entry.get("coins")
+            if not isinstance(swept, list) or \
+                    not 1 <= len(swept) <= MAX_FUND_COINS_PER_SWEEP or \
+                    any(not isinstance(c, dict) or
+                        set(c) != {"vault_id", "outpoint", "sats"} or
+                        not isinstance(c["outpoint"], str)
+                        for c in swept) or \
+                    [c["outpoint"] for c in swept] != \
+                    sorted({c["outpoint"] for c in swept}) or \
+                    any(fund_coins.get(c["outpoint"]) != c
+                        for c in swept):
+                raise WiringRefused(
+                    "exit log sweeps a coin no presigned settlement "
+                    "made, one already swept, or one at other "
+                    "satoshis or for another vault: a recovery's "
+                    "frozen accrual, a holder's escrow and a "
+                    "hand-typed coin are all the same refusal")
+            if not isinstance(entry.get("reserve_outpoint"), str) or \
+                    entry["reserve_outpoint"] in seen or \
+                    entry["reserve_outpoint"] in fund_coins or \
+                    entry["reserve_outpoint"] in fund_used or \
+                    entry["reserve_outpoint"] in \
+                    fee_spent | fee_changes.keys() or \
+                    not _is_int(entry.get("reserve_sats")) or \
+                    not _is_int(entry.get("fee_sats")) or \
+                    entry["reserve_sats"] < 1 or \
+                    not 0 <= entry["fee_sats"] <= \
+                    MAX_FUND_SWEEP_FEE_SATS or \
+                    sum(c["sats"] for c in swept) != \
+                    entry["reserve_sats"] + entry["fee_sats"]:
+                raise WiringRefused(
+                    "exit log fund sweep does not conserve its "
+                    "coins: a positive reserve output nobody has "
+                    "used plus a fee under the pinned cap is the "
+                    "coins exactly, or the entry is refused")
+            for c in swept:
+                del fund_coins[c["outpoint"]]
+                fund_used.add(c["outpoint"])
+            fund_used.add(entry["reserve_outpoint"])
         elif kind == "exit_lock":
             if nonces.get(entry["account"], 0) != entry["nonce"]:
                 raise WiringRefused("exit log nonces skip or repeat")
@@ -1044,7 +1177,7 @@ def _replay_exit_log(log, locks, genesis_fingerprint=None):
              "escrow_outpoints": sorted(coins),
              "settled_vaults": sorted(settled),
              "paid_nullifiers": sorted(paid), "nonces": nonces},
-            coins, outstanding, fee_spent)
+            coins, outstanding, fee_spent, fund_coins)
 
 
 class WiredExitsEngine(WiredBridgeEngine):
@@ -2248,7 +2381,8 @@ class WiredExitsEngine(WiredBridgeEngine):
         l1_blocks = self._canonical(l1_blocks, mempool)
 
         def apply():
-            books, coins, outstanding, fee_spent = _replay_exit_log(
+            books, coins, outstanding, fee_spent, _fund = \
+                _replay_exit_log(
                 self._exits["log"], self._exits["locks"],
                 self._fingerprint)
             if any(o not in coins for o in parents):
@@ -2502,4 +2636,151 @@ class WiredExitsEngine(WiredBridgeEngine):
                                  "governs these books, not the chain -- "
                                  "and moving escrow coins still takes "
                                  "the guard threshold"}
+        return self._atomic(apply)
+
+    # -- the fund's own coins: the sweep -----------------------------------
+
+    def unswept_fund_coins(self):
+        """Presigned fund coins the log made and no sweep consumed.
+
+        Derived from the exit log alone, in outpoint order: each
+        compelled settlement whose buffer record proves a presigned
+        split and whose CET paid the fund a positive leg, at the
+        satoshis that leg held.  Recovery vaults, legacy entries
+        and frozen unresolved accrual appear nowhere here, because
+        none of them is a coin."""
+        _, _, _, _, fund = _replay_exit_log(
+            self._exits["log"], self._exits["locks"], self._fingerprint)
+        return [fund[o] for o in sorted(fund)]
+
+    def sweep_fund_coins(self, record, l1_blocks, proof, mempool=()):
+        """Book the guards' confirmed fund consolidation, whole.
+
+        FUND_SWEEP_DECISION.md carries the measurement.  The record
+        names only outpoints -- one to
+        :data:`MAX_FUND_COINS_PER_SWEEP` unswept fund coins in
+        outpoint order -- and everything else is read from the log
+        and the canonical chain: each coin must be the fund leg a
+        booked presigned settlement derived, still carrying the
+        fund script, that vault's commitment and its exact satoshis
+        on the chain that made it, and the confirmed transaction
+        must spend exactly those coins, whole and alone, into one
+        reserve output committed to that exact set, unspent at the
+        tip and clear of the operator's mempool.  The difference is
+        the network fee, under the escrow payout's pinned cap; the
+        coins are the reserve plus that fee to the satoshi, and the
+        engine credits its BTC reserve the output that exists,
+        closes each vault's sats-paid claim whole and nullifies the
+        coin, here and on every replay.  A holder's escrow, a hedge
+        provider's leg, a recovery's frozen accrual dressed as an
+        outpoint, a coin already swept, a foreign input or output,
+        one satoshi redirected or a fee over the cap books nothing
+        and consumes no sequence.  No escrow coin is required
+        unspent: the fund's coins are not the holders', and a stolen
+        pool must not freeze the reserve that insures it -- only the
+        live-tip and mempool choke point binds, as every record.
+        Which coins batch together is the guards' choice, named as
+        censorship always is here; that each is exact, once, is not.
+        Custody stays the guard threshold: tag scripts, unsigned
+        inputs, and a fund coin spent to anywhere else simply never
+        books, its claim open and its coin unswept in these books
+        until a tribunal path exists.
+        """
+        self._check_seq(record, "fund_sweep",
+                        {"version", "kind", "seq", "coin_outpoints"})
+        outpoints = record["coin_outpoints"]
+        if not isinstance(outpoints, list) or \
+                not 1 <= len(outpoints) <= MAX_FUND_COINS_PER_SWEEP or \
+                any(not isinstance(o, str) or len(o) > 70 or
+                    not _is_hex(o.rpartition(":")[0], 64) or
+                    not o.rpartition(":")[2] or
+                    any(c not in "0123456789"
+                        for c in o.rpartition(":")[2])
+                    for o in outpoints) or \
+                outpoints != sorted(set(outpoints)):
+            raise WiringRefused(
+                "coin_outpoints are one to "
+                f"{MAX_FUND_COINS_PER_SWEEP} distinct fund coins in "
+                "outpoint order, each a transaction and an output: "
+                "a set nobody can order, a coin named twice or an "
+                "unbounded list is refused, never sorted or trimmed "
+                "for the presenter")
+        l1_blocks = self._canonical(l1_blocks, mempool)
+
+        def apply():
+            _, _, _, _, fund = _replay_exit_log(
+                self._exits["log"], self._exits["locks"],
+                self._fingerprint)
+            if any(o not in fund for o in outpoints):
+                raise WiringRefused(
+                    "a coin is not an unswept presigned fund leg: "
+                    "never made by a booked settlement, already "
+                    "swept (nullifier), a holder's escrow, a hedge "
+                    "provider's leg, or a recovery's frozen accrual "
+                    "dressed as an outpoint -- a sweep releases "
+                    "only coins the chain already paid the fund")
+            coins = [fund[o] for o in outpoints]
+            on_chain = _chain_outputs(l1_blocks, outpoints)
+            if any(on_chain.get(c["outpoint"]) != {
+                    "sats": c["sats"], "script": FUND_LEG_SCRIPT,
+                    "commitment": fund_leg_commitment(c["vault_id"])}
+                   for c in coins):
+                raise WiringRefused(
+                    "a fund coin on the canonical chain is not that "
+                    "vault's fund leg at its booked satoshis, under "
+                    "the fund script and commitment; the log and "
+                    "the chain do not get to tell two stories")
+            raw, height, _ = self._bridge.l1.verify_inclusion(
+                l1_blocks, proof, L1_CONFIRMATIONS)
+            tx, txid = decode_tx(raw), item_id(raw)
+            if tx["kind"] != "spend" or \
+                    [f"{t}:{v}" for t, v in tx["inputs"]] != outpoints:
+                raise WiringRefused(
+                    "a fund sweep spends exactly the named fund "
+                    "coins, whole, in outpoint order and alone: a "
+                    "foreign input inflating the reserve, a coin "
+                    "hiding inside unnamed, or one named and absent "
+                    "is not a consolidation anyone can account")
+            outputs = tx["outputs"]
+            if len(outputs) != 1 or \
+                    outputs[0]["script"] != FUND_RESERVE_SCRIPT or \
+                    outputs[0]["commitment"] != \
+                    fund_reserve_commitment(outpoints):
+                raise WiringRefused(
+                    "a fund sweep makes exactly one reserve output, "
+                    "under the reserve script, committed to the "
+                    "exact coin set it swept: a second output, a "
+                    "foreign script or a subset's commitment is "
+                    "satoshis leaving the fund by another name")
+            reserve_sats = outputs[0]["sats"]
+            fee = sum(c["sats"] for c in coins) - reserve_sats
+            if not 0 <= fee <= MAX_FUND_SWEEP_FEE_SATS:
+                raise WiringRefused(
+                    f"sweep fee {fee} satoshis is outside the pinned "
+                    f"0..{MAX_FUND_SWEEP_FEE_SATS} policy: the "
+                    "difference is the fund's money, an uncapped "
+                    "fee is theft to miners in instalments, and a "
+                    "negative one invents satoshis no coin held")
+            reserve_outpoint = f"{txid}:0"
+            if (txid, 0) not in L1Chain.utxo_set(l1_blocks):
+                raise WiringRefused(
+                    "reserve outpoint already spent on L1; booking "
+                    "a reserve that is not there is refused")
+            self._check_mempool_clear(reserve_outpoint, "fund reserve")
+            engine = self._ledger.record_fund_coin_sweep(
+                coins, reserve_sats, fee, reserve_outpoint)
+            entry = {"seq": record["seq"], "kind": "fund_sweep",
+                     "coins": coins,
+                     "reserve_outpoint": reserve_outpoint,
+                     "reserve_sats": reserve_sats, "fee_sats": fee,
+                     "l1_height": height,
+                     "live_tip": self._live_tip_facts}
+            self._exits["log"].append(entry)
+            return {**entry, "engine": engine,
+                    "emulation": "confirmed fund consolidation "
+                                 "verified in labelled emulation; "
+                                 "tag scripts are not Bitcoin Script, "
+                                 "chain inputs are unsigned, and "
+                                 "moving fund coins still takes the "
+                                 "guard threshold"}
         return self._atomic(apply)
