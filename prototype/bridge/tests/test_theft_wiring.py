@@ -46,15 +46,6 @@ def key(n):
     return signed_intents.account_for_secret(secret(n))
 
 
-def register(w, record, authorized=("aa" * 32,)):
-    terms = w.system.theft_registration_terms(
-        record["vault_id"], sorted(authorized),
-        {key(n): bps for n, bps in BENEFICIARIES.items()}, w.l1.blocks)
-    signatures = {j: verified_bonds.sign_theft_registration(
-        JUDGE_SECRETS[j], terms) for j in ("j1", "j2", "j3")}
-    return terms, signatures
-
-
 def spend_lock(w, record, sats=EXPOSURE):
     txid, vout = record["outpoint"].rsplit(":", 1)
     tx = encode_tx("spend", [(txid, int(vout))],
@@ -94,14 +85,20 @@ class TheftWiringTests(unittest.TestCase):
                              {j: BOND_UNITS for j in ("j1", "j2", "j3")})
             self.assertIn("verified",
                           w.system.state()["stake_coverage"])
-            terms, signatures = register(w, record)
+            # Born registered (2026-12-18): the terms every judge
+            # signed ride the birth record, and a second registration
+            # -- forged or honest -- is refused, never renegotiated
+            # around a theft.
+            terms = out["theft_registration"]
             self.assertEqual(terms["outpoint"], record["outpoint"])
             self.assertEqual(terms["coverage_sats"], COVERAGE)
+            signatures = record["theft_registration"]["signatures"]
             forged = dict(signatures, j3=verified_bonds.
                           sign_theft_registration(secret(99), terms))
             with self.assertRaises(WiringRefused):
                 w.system.register_theft_vault(terms, forged, w.l1.blocks)
-            w.system.register_theft_vault(terms, signatures, w.l1.blocks)
+            with self.assertRaises(WiringRefused):
+                w.system.register_theft_vault(terms, signatures, w.l1.blocks)
             stale = copy.deepcopy(w.l1.blocks)
             theft = spend_lock(w, record)
             # Adversarial, every one refused whole before the honest
@@ -189,9 +186,7 @@ class TheftWiringTests(unittest.TestCase):
 
     def test_a_booked_roll_is_never_seized_as_a_theft(self):
         w = World()
-        _, record, _ = w.mint()
-        terms, signatures = register(w, record)
-        w.system.register_theft_vault(terms, signatures, w.l1.blocks)
+        _, record, _ = w.mint()   # born registered, successor too
         successor, tx = w.prepare(kind="roll", vault=2, old=1, seq=2,
                                   spend=record["outpoint"])
         w.system.roll(successor, w.l1.blocks, w.proof(tx))

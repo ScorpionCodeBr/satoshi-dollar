@@ -153,6 +153,27 @@ What a record must prove, all of it, fail-closed
    exists to migrate, and silently adopting pinned bonds would
    keep the defect.
 
+9. **Signed and registered at birth, or not born.**  Since
+   2026-12-18 (``BIRTH_CERTIFICATE_DECISION.md``) construction pins
+   a birth verifier key -- no key, no system; a judge's, oracle's or
+   tier key refused -- genesis declares the engine's birth-proof
+   regime, and a birth signs the v4 certificate only after every
+   check above passed whole, over the ledger's own coverage and
+   bond derivation, for the engine to re-derive and verify
+   independently in the booking.  Before this, measured, a genuine
+   mint booked ``birth_proof`` None on a ledger that had declared
+   nothing.  The record (version 4) also carries the theft
+   registration every shard judge signed over the exact terms this
+   birth derives -- predictable before the charge exists, because
+   coverage is the gate's published function of the verified lock
+   -- and the gate books it in the same atomic step, the signed tip
+   an ancestor of the canonical chain.  There is no instant in this
+   path at which supply stands against an unregistered lock, and a
+   restart refuses a store whose births skip either rule.  What it
+   is not: the authorized set is still judge-signed, not presigned
+   here, key custody is this process, and a raw ledger nobody
+   declared anything on stays opaque, labelled there.
+
 Then, and only then, the engine's own gates run unchanged: supply
 cap, buffer, stake coverage (disjoint shards, summed charges, 1.5
 margin), and the issuance machine (breaker stops mint only, a
@@ -214,9 +235,10 @@ Limits, kept declared
   the asymmetry ``issuance_state.py`` states: they can stop births,
   never move money.  A registered vault's theft proof is the other
   door -- re-derived, seizing bonds and carrying claims -- with the
-  exact limits ``THEFT_WIRING_DECISION.md`` states: registration
-  not mandatory at birth, the authorized set judge-signed rather
-  than enumerated here, seizure prices caller attestations, no
+  exact limits ``THEFT_WIRING_DECISION.md`` states, registration
+  mandatory at birth since 2026-12-18 (item 9): the authorized set
+  judge-signed rather than enumerated here, seizure prices caller
+  attestations, no
   custody of tribunal units.  Accounts are x-only keys named in the record;
   no user or hedge-provider signature is checked here (signed
   intents are a separate layer).  In-process Python privacy is not
@@ -244,6 +266,7 @@ for _path in (_HERE, os.path.join(_HERE, "..", "engine"),
     if _path not in sys.path:
         sys.path.insert(0, _path)
 
+import birth_proof  # noqa: E402
 import breaker_evidence  # noqa: E402
 import signed_intents  # noqa: E402
 import verified_bonds  # noqa: E402
@@ -251,10 +274,11 @@ import price_consensus  # noqa: E402
 import threshold_policy  # noqa: E402
 from attestation_v3 import tier_oracle_set_id_v3  # noqa: E402
 from bridge import Bridge, BridgeError  # noqa: E402
-from chains import (ChainError, MAX_CHAIN_BLOCKS, canonical,  # noqa: E402
-                    decode_tx, load_store_json, store_bytes)
+from chains import (ChainError, MAX_CHAIN_BLOCKS, L1Chain,  # noqa: E402
+                    canonical, decode_tx, load_store_json, store_bytes)
 from stake_coverage import (MAX_PRICE_AGE_SECONDS,  # noqa: E402
                             CoverageRefused, exposure_sats)
+from stake_coverage import coverage_sats as _coverage_for  # noqa: E402
 from token_ledger import TokenLedger, TokenLedgerError  # noqa: E402
 
 _spec = importlib.util.spec_from_file_location(
@@ -289,7 +313,23 @@ _BODY_FIELDS = ("version", "kind", "seq", "outpoint", "terms_hash",
                 "twap_start", "twap_end") + _TERMS_FIELDS
 _RECORD_FIELDS = frozenset(_BODY_FIELDS) | {
     "proposals", "acceptances", "consents", "breaker_reference",
-    "tribunal_blocks"}
+    "tribunal_blocks", "theft_registration"}
+# Birth-proof depth, the bridge's own six (engine/birth_proof.py
+# floors it there too), and the theft bundle's declared ceilings:
+# an input with no declared ceiling is unbounded, not fast.  The
+# authorized set is the presigned spends and refunds a real vault
+# commits to; 10,000 txids is an emulation ceiling, refused by
+# length before any chain is hashed, not a proof about how many
+# CETs a production vault needs.  Beneficiaries mirror the engine
+# gate's own 256.
+BIRTH_MIN_CONFIRMATIONS = 6
+MAX_AUTHORIZED_TXIDS = 10_000
+MAX_THEFT_BENEFICIARIES = 256
+_THEFT_TERMS_FIELDS = frozenset({
+    "contract_id", "shard_id", "vault_id", "outpoint",
+    "authorized_txids", "l1_tip_height", "l1_tip_hash",
+    "liability_end", "coverage_sats", "threshold",
+    "beneficiaries_bps"})
 MAX_TRIBUNAL_BLOCKS = MAX_CHAIN_BLOCKS   # one ceiling, chains.py
 _HEX = frozenset("0123456789abcdef")
 
@@ -359,6 +399,7 @@ class WiredBridgeEngine:
 
     def __init__(self, *, tier_pubkeys, oracle_identity_pubkeys, shards,
                  tribunal_contract_id, bond_price_source,
+                 birth_verifier_secret=None,
                  genesis_block=0, path=None, clock=None):
         self._path = path
         # The operator's clock, pinned at construction and never a
@@ -383,6 +424,30 @@ class WiredBridgeEngine:
                 "a bond price the presenter types, or none, births "
                 "nothing")
         self._bond_price_source = bond_price_source
+        # The birth verifier, pinned at construction or no system at
+        # all (BIRTH_CERTIFICATE_DECISION.md): until 2026-12-18 this
+        # caller pinned no key, the ledger it built declared no
+        # birth-proof regime, and every birth booked an opaque
+        # outpoint string -- measured, birth_proof None on a genuine
+        # mint.  There is no per-birth key argument and no rotation
+        # method, so who signs is decided once, here.  Key custody is
+        # the labelled prototype seam the funding minter states: the
+        # secret lives in this process, test keys only, no HSM or
+        # signing service exists, and whoever holds it can sign a
+        # lock this module never verified -- the certificate proves
+        # the pinned key signed these exact terms, never that the
+        # chain work happened anywhere but in this call.
+        if birth_verifier_secret is None:
+            raise WiringRefused(
+                "birth_verifier_secret is pinned at construction; a "
+                "bridge caller with no verifier key books opaque "
+                "strings, which is the defect this path removed")
+        try:
+            self.birth_verifier = birth_proof.verifier_for_secret(
+                birth_verifier_secret)
+        except birth_proof.BirthProofRefused as exc:
+            raise WiringRefused(str(exc)) from exc
+        self._birth_verifier_secret = bytes(birth_verifier_secret)
         self._tier = dict(tier_pubkeys)
         try:
             self.oracle_set_id = tier_oracle_set_id_v3(self._tier).hex()
@@ -446,8 +511,22 @@ class WiredBridgeEngine:
                         f"{judge!r}: disjoint names over one person "
                         "rejoin the blast radius")
                 seen_keys[key] = judge
+        _xonly = self.birth_verifier[5:]
+        if _xonly in {k.hex() for k in seen_keys} | \
+                {k.hex() for k in self._oracles.values()} | \
+                {k.hex() for k in self._tier.values()
+                 if isinstance(k, bytes)}:
+            raise WiringRefused(
+                "the birth verifier key is also a judge, oracle or "
+                "tier key: one key verifying its own consents or "
+                "prices rejoins what the pins separate")
+        # v4: the verifier is in the pin, so a store born under
+        # another key -- or under v3, with no key at all -- is
+        # refused, never upgraded by loading it.
         self._fingerprint = hashlib.sha256(
-            b"satd-wired-genesis-v3\x00" + canonical({
+            b"satd-wired-genesis-v4\x00" + canonical({
+                "birth_verifier": self.birth_verifier,
+                "birth_min_confirmations": BIRTH_MIN_CONFIRMATIONS,
                 "tribunal_contract_id": self._contract_id,
                 "oracle_set_id": self.oracle_set_id,
                 "oracles": {str(i): k.hex()
@@ -479,6 +558,15 @@ class WiredBridgeEngine:
             self._ledger.require_verified_stake_coverage(
                 self._contract_id, pin)
             self._ledger.declare_oracle_set(self.oracle_set_id, pin, 1)
+            # The birth-proof regime, same genesis, no off switch:
+            # from here the engine itself refuses an opaque
+            # lock_proof_id in this ledger, whoever calls it -- the
+            # direct ledger door included, for this ledger.  A raw
+            # ledger nobody declared anything on stays opaque and
+            # labelled there; this path never builds one.
+            self._ledger.declare_birth_proof_regime(
+                [self.birth_verifier], pin,
+                min_confirmations=BIRTH_MIN_CONFIRMATIONS)
             # No shard is registered here: the ledger first sees a
             # shard at its first birth, at the bond sizes that
             # birth re-derived from the tribunal chain.
@@ -497,6 +585,7 @@ class WiredBridgeEngine:
                 "next_seq": self._next_seq,
                 "registry": copy.deepcopy(self._registry),
                 "satd_supply_cents": self._ledger.satd_supply(),
+                "birth_proof": self._ledger.birth_proof_state(),
                 "issuance": self._ledger.issuance_state(),
                 "stake_coverage": self._ledger.stake_coverage_state(),
                 "bridge_balances": self._bridge.balances(),
@@ -608,6 +697,65 @@ class WiredBridgeEngine:
                 raise WiringRefused(str(exc)) from exc
             raise
         return booked
+
+    def birth_theft_terms(self, record, l1_blocks, authorized_txids,
+                          beneficiaries_bps):
+        """The registration terms this record's birth will derive.
+
+        Read-only presenter helper, and the reason registration can
+        be mandatory at birth at all: every field the engine gate
+        re-derives from the charge is already fixed before the
+        charge exists -- contract and threshold are genesis pins,
+        coverage is the gate's own published function of the
+        exposure the lock must hold to the satoshi, liability and
+        outpoint are the consented record's, and the tip is the
+        chain the judges are shown.  So every shard judge can sign
+        the exact terms before the birth, and the birth books the
+        charge and the registration in one atomic step or neither
+        (BIRTH_CERTIFICATE_DECISION.md).  A prediction is never a
+        promise: the gate re-derives the terms from the booked
+        charge and the canonical chain and refuses any divergence,
+        so a presenter who predicts wrong births nothing.  The
+        signed tip need not be the birth tip -- it must be an
+        ancestor of it, the lock buried and unspent there (the
+        gate's check) and still live at the birth tip (this
+        module's), or a block arriving during the signing ceremony
+        would brick every honest birth.  What this does not make
+        true: the authorized set.  This emulation presigns nothing,
+        so the set stays the judge-signed supplied part
+        THEFT_WIRING_DECISION.md states, filtered by every judge's
+        signature and by the books' own legitimate spends at proof
+        time -- mandatory registration closes the unregistered
+        window, it does not enumerate future settlements."""
+        shard = self._shards.get(record.get("shard_id")) \
+            if isinstance(record, dict) else None
+        if shard is None or not isinstance(l1_blocks, list) \
+                or not l1_blocks:
+            raise WiringRefused(
+                "birth theft terms need a pinned shard's record and "
+                "the L1 chain the judges are shown")
+        try:
+            exposure = exposure_sats(
+                record["mint_cents"],
+                record["stability_buffer_cents"],
+                record["price_cents_per_btc"])
+            tip = l1_blocks[-1]["header"]
+            return {"contract_id": self._contract_id,
+                    "shard_id": record["shard_id"],
+                    "vault_id": record["vault_id"],
+                    "outpoint": record["outpoint"],
+                    "authorized_txids": sorted(authorized_txids),
+                    "l1_tip_height": tip["height"],
+                    "l1_tip_hash": L1Chain.header_hash(tip),
+                    "liability_end": record["liability_end"],
+                    "coverage_sats": _coverage_for(exposure),
+                    "threshold": shard["threshold"],
+                    "beneficiaries_bps": dict(sorted(
+                        beneficiaries_bps.items()))}
+        except (KeyError, TypeError, AttributeError,
+                CoverageRefused) as exc:
+            raise WiringRefused(
+                f"record does not fix its theft terms: {exc}") from exc
 
     def present_theft_proof(self, vault_id, theft_txid, signatures,
                             l1_blocks, tribunal_blocks, presenter,
@@ -743,8 +891,34 @@ class WiredBridgeEngine:
 
     def _check_bond_certificates(self):
         """Every stored birth carries its verified-bonds certificate;
-        a registry without one is a pinned-bond story, refused."""
+        a registry without one is a pinned-bond story, refused.  The
+        same choke point every loader passes also holds the two
+        2026-12-18 birth rules on restart: the ledger is under this
+        genesis's pinned verifier, and every vault in the registry
+        was born with a certificate and a theft registration --
+        a store edited down to opaque or unregistered births is
+        refused, not resumed."""
+        regime = self._ledger.birth_proof_state()
+        if not regime.get("required") or \
+                regime.get("verifiers") != [self.birth_verifier] or \
+                regime.get("min_confirmations") != \
+                BIRTH_MIN_CONFIRMATIONS:
+            raise WiringRefused(
+                "stored ledger is not under this genesis's pinned "
+                "birth verifier; births signed by another key, or "
+                "by none, do not resume here")
+        registrations = (self._ledger.stake_coverage_state()
+                         .get("verified", {})
+                         .get("theft_registrations", {}))
         for vault, entry in self._registry.items():
+            if vault not in registrations or \
+                    vault not in self._ledger.vault_ids() or not (
+                    self._ledger.vault_record(vault)
+                    .get("birth_proof")):
+                raise WiringRefused(
+                    f"vault {vault!r} was born without a birth "
+                    "certificate or a theft registration; refusing "
+                    "a store whose births skip the mandatory regime")
             cert = entry.get("verified_bonds") \
                 if isinstance(entry, dict) else None
             if not isinstance(cert, dict) or \
@@ -764,13 +938,16 @@ class WiredBridgeEngine:
                 "an issuance record has exactly the wired fields; "
                 "a birth with no shard, price or oracle set is not "
                 "a shorter record, it is no record")
-        if record["version"] != 3 or record["kind"] != kind:
+        if record["version"] != 4 or record["kind"] != kind:
             raise WiringRefused(
-                f"record is not a version 3 {kind}; version 2 carried "
-                "no tribunal chain and charged pinned genesis bonds, "
-                "and version 1 no tier or breaker-at-time evidence -- "
-                "keeping either acceptable would keep the omission "
-                "loophole, a record simply not mentioning the bond")
+                f"record is not a version 4 {kind}; version 3 carried "
+                "no theft registration, so a vault could be born "
+                "with only an attested halt between its lock and a "
+                "stealing coalition, version 2 no tribunal chain "
+                "and version 1 no tier or breaker-at-time evidence "
+                "-- keeping any acceptable would keep the omission "
+                "loophole, a record simply not mentioning the bond "
+                "or the liability")
         if not isinstance(record["tribunal_blocks"], list) or \
                 not 1 <= len(record["tribunal_blocks"]) \
                 <= MAX_TRIBUNAL_BLOCKS:
@@ -853,6 +1030,84 @@ class WiredBridgeEngine:
         if not isinstance(record["outpoint"], str) or \
                 ":" not in record["outpoint"]:
             raise WiringRefused("outpoint must be txid:vout")
+        self._check_theft_bundle(record)
+
+    def _check_theft_bundle(self, record):
+        """The mandatory registration's shape, bounded before chains.
+
+        Shape and ceilings only, by length and type, never by
+        formatting a caller integer into the refusal: whether the
+        terms are the ones this birth derives and whether every
+        judge signed them is the engine gate's re-derivation in the
+        booking step, not a second copy here.  What this refuses
+        early is the hostile shape -- an authorized set with no
+        ceiling, a beneficiary map past the gate's own, integers
+        no gate could book -- so it costs a length check, not a
+        whole-chain validation first."""
+        bundle = record["theft_registration"]
+        if not isinstance(bundle, dict) or set(bundle) != {
+                "terms", "signatures"}:
+            raise WiringRefused(
+                "theft_registration is the judge-signed terms and "
+                "their signatures; a birth without them has only an "
+                "attested halt, and births nothing here")
+        terms, signatures = bundle["terms"], bundle["signatures"]
+        if not isinstance(terms, dict) or \
+                set(terms) != _THEFT_TERMS_FIELDS:
+            raise WiringRefused(
+                "theft terms carry exactly the gate's fields; a "
+                "shorter liability is no liability")
+        judges = self._shards[record["shard_id"]]["judge_pubkeys"]
+        if not isinstance(signatures, dict) or \
+                set(signatures) != set(judges) or not all(
+                    _is_hex(sig, 128) for sig in signatures.values()):
+            raise WiringRefused(
+                "every judge of the shard signs the theft terms, "
+                "and nobody else: a missing judge is not a smaller "
+                "liability, it is no registration")
+        authorized = terms["authorized_txids"]
+        if not isinstance(authorized, list) or \
+                not 1 <= len(authorized) <= MAX_AUTHORIZED_TXIDS:
+            raise WiringRefused(
+                f"authorized_txids names 1 to {MAX_AUTHORIZED_TXIDS} "
+                "committed legitimate spends; empty makes an honest "
+                "settlement look like a theft, unbounded is a "
+                "denial-of-service shape, refused by length")
+        if not all(_is_hex(t, 64) for t in authorized) or \
+                authorized != sorted(set(authorized)):
+            raise WiringRefused(
+                "authorized_txids are sorted unique txids: one set, "
+                "one encoding, or two signatures mean two sets")
+        shares = terms["beneficiaries_bps"]
+        if not isinstance(shares, dict) or \
+                not 1 <= len(shares) <= MAX_THEFT_BENEFICIARIES or \
+                not all(isinstance(k, str) and len(k) <= 80
+                        and _is_int(v) and 1 <= v <= 10_000
+                        for k, v in shares.items()):
+            raise WiringRefused(
+                "beneficiaries_bps pins bounded keys and positive "
+                "shares before any theft; the gate re-derives the "
+                "keys and the 100% in the booking")
+        if terms["contract_id"] != self._contract_id or \
+                terms["shard_id"] != record["shard_id"] or \
+                terms["vault_id"] != record["vault_id"] or \
+                terms["outpoint"] != record["outpoint"] or \
+                terms["liability_end"] != record["liability_end"] or \
+                terms["threshold"] != \
+                self._shards[record["shard_id"]]["threshold"]:
+            raise WiringRefused(
+                "theft terms name another contract, shard, vault, "
+                "outpoint, liability or threshold than this record; "
+                "liability for somebody else's UTXO covers nothing")
+        if not _is_hex(terms["l1_tip_hash"], 64) or \
+                not _is_int(terms["l1_tip_height"]) or \
+                not 0 <= terms["l1_tip_height"] < MAX_CHAIN_BLOCKS or \
+                not _is_int(terms["coverage_sats"]) or \
+                not 1 <= terms["coverage_sats"] <= 10 ** 18:
+            raise WiringRefused(
+                "theft terms pin a bounded tip and coverage; the "
+                "gate re-derives both, this only keeps integers no "
+                "gate could book out of the chain work")
 
     def _check_price(self, record, verified):
         start, end = record["twap_start"], record["twap_end"]
@@ -1128,6 +1383,86 @@ class WiredBridgeEngine:
                          "emulation; operator clock and node, no "
                          "mainnet, no real funds"}
 
+    def _theft_chain(self, record, l1_blocks, exposure):
+        """The canonical chain up to the judges' signed tip, or no birth.
+
+        The signed tip must sit in the chain this birth verified --
+        same height, same header hash -- so a fork's registration
+        cannot ride a canonical lock, and the signed coverage must
+        be the gate's function of the lock actually verified.  The
+        gate then re-derives the terms whole from the booked charge
+        and this prefix: the lock buried and unspent at the signed
+        tip, every judge's signature against their pinned key.
+        Unspent at the birth tip is already this module's live
+        check, so the prefix cannot resurrect a spent lock."""
+        terms = record["theft_registration"]["terms"]
+        if terms["coverage_sats"] != _coverage_for(exposure):
+            raise WiringRefused(
+                "theft terms sign a coverage the verified lock does "
+                "not derive; liability sized by the presenter "
+                "births nothing")
+        height = terms["l1_tip_height"]
+        if height >= len(l1_blocks) or L1Chain.header_hash(
+                l1_blocks[height]["header"]) != terms["l1_tip_hash"]:
+            raise WiringRefused(
+                "the theft terms' signed tip is not in the canonical "
+                "chain this birth verified; a fork's liability does "
+                "not cover a canonical lock")
+        return l1_blocks[:height + 1]
+
+    def _sign_and_book(self, record, verified, live, kind, coverage,
+                       bond_evidence, book):
+        """Sign the birth certificate, book with it, leak neither.
+
+        Called only after this module's own checks have passed
+        whole -- lock, live, price, consents, bonds, predecessor,
+        theft terms -- so no live, no signature.  The commitments
+        are the ledger's own derivation from the evidence (never a
+        caller satoshi), re-derived again by the engine in the
+        booking, which is the independent verifier: pinned key,
+        ledger identity, every bound field, depth.  A booking
+        refusal hands out no certificate, traceback included, for
+        the funding minter's stated reason: type and message only
+        cross back, and a retry re-verifies and re-signs."""
+        commitments = self._ledger.birth_commitments(
+            record["vault_id"], record["mint_cents"],
+            record["stability_buffer_cents"],
+            record["stability_cycle_days"], coverage, bond_evidence)
+        issuance = self._ledger.issuance_state()
+        try:
+            certificate = birth_proof.sign_birth_proof(
+                self._birth_verifier_secret,
+                birth_proof.build_birth_proof(
+                    ledger_id=self._ledger.birth_proof_state()
+                    ["ledger_id"],
+                    kind=kind, vault_id=record["vault_id"],
+                    old_vault_id=record["old_vault_id"],
+                    user=self.account_for(record["recipient"]),
+                    hp_of_record=self.account_for(record["hp"]),
+                    mint_cents=record["mint_cents"],
+                    mint_fee_bps=record["mint_fee_bps"],
+                    outpoint=verified["outpoint"],
+                    collateral_sats=verified["collateral_sats"],
+                    terms_hash=record["terms_hash"],
+                    stability_bps_annual=record[
+                        "stability_bps_annual"],
+                    stability_cycle_days=record[
+                        "stability_cycle_days"],
+                    stability_buffer_cents=record[
+                        "stability_buffer_cents"],
+                    confirmations=verified["confirmations"],
+                    verified_at=live["observed_at"],
+                    oracle_set_id=issuance["oracle_set_id"],
+                    oracle_epoch=issuance["oracle_epoch"],
+                    coverage=commitments["coverage"],
+                    verified_bonds=commitments["verified_bonds"]))
+        except birth_proof.BirthProofRefused as exc:
+            raise WiringRefused(str(exc)) from exc
+        try:
+            return book(certificate), None
+        except Exception as exc:
+            return None, (type(exc), exc.args)
+
     def _birth(self, record, l1_blocks, proof, vout, kind, mempool=()):
         self._check_shape(record, kind)
         try:
@@ -1174,20 +1509,25 @@ class WiredBridgeEngine:
                 "liability_end": record["liability_end"],
                 "attestation_id": f"round0:{record['evidence_root']}",
             }
+            theft_chain = self._theft_chain(record, l1_blocks, exposure)
             if kind == "mint":
-                booked = self._ledger.activate_vault(
-                    record["vault_id"],
-                    self.account_for(record["recipient"]),
-                    self.account_for(record["hp"]),
-                    record["mint_cents"], verified["outpoint"],
-                    mint_fee_bps=record["mint_fee_bps"],
-                    stability_bps_annual=record["stability_bps_annual"],
-                    stability_cycle_days=record["stability_cycle_days"],
-                    stability_buffer_cents=record[
-                        "stability_buffer_cents"],
-                    coverage=coverage,
-                    oracle_set_id=self.oracle_set_id,
-                    bond_evidence=bond_evidence)
+                def book(certificate):
+                    return self._ledger.activate_vault(
+                        record["vault_id"],
+                        self.account_for(record["recipient"]),
+                        self.account_for(record["hp"]),
+                        record["mint_cents"], verified["outpoint"],
+                        mint_fee_bps=record["mint_fee_bps"],
+                        stability_bps_annual=record[
+                            "stability_bps_annual"],
+                        stability_cycle_days=record[
+                            "stability_cycle_days"],
+                        stability_buffer_cents=record[
+                            "stability_buffer_cents"],
+                        coverage=coverage,
+                        oracle_set_id=self.oracle_set_id,
+                        lock_proof=certificate,
+                        bond_evidence=bond_evidence)
             else:
                 old_id = record["old_vault_id"]
                 predecessor = self._registry.get(old_id)
@@ -1206,16 +1546,36 @@ class WiredBridgeEngine:
                     raise WiringRefused(
                         "a roll keeps the notional and the user; "
                         "anything else is a new mint in costume")
-                booked = self._ledger.roll_vault(
-                    old_id, record["vault_id"], verified["outpoint"],
-                    new_hp_of_record=self.account_for(record["hp"]),
-                    stability_bps_annual=record["stability_bps_annual"],
-                    stability_cycle_days=record["stability_cycle_days"],
-                    stability_buffer_cents=record[
-                        "stability_buffer_cents"],
-                    coverage=coverage,
-                    oracle_set_id=self.oracle_set_id,
-                    bond_evidence=bond_evidence)
+                def book(certificate):
+                    return self._ledger.roll_vault(
+                        old_id, record["vault_id"], verified["outpoint"],
+                        new_hp_of_record=self.account_for(record["hp"]),
+                        stability_bps_annual=record[
+                            "stability_bps_annual"],
+                        stability_cycle_days=record[
+                            "stability_cycle_days"],
+                        stability_buffer_cents=record[
+                            "stability_buffer_cents"],
+                        coverage=coverage,
+                        oracle_set_id=self.oracle_set_id,
+                        lock_proof=certificate,
+                        bond_evidence=bond_evidence)
+            booked, refusal = self._sign_and_book(
+                record, verified, live, kind, coverage, bond_evidence,
+                book)
+            if refusal is not None:
+                raise refusal[0](*refusal[1])
+            # The registration, same atomic step: the gate re-derives
+            # the terms from the charge just booked and the canonical
+            # prefix the judges signed, every signature against its
+            # pinned key.  Any refusal rolls the whole birth back --
+            # there is no instant, in this path, at which supply
+            # stands against an unregistered lock.
+            registration = self._ledger.register_theft_tribunal_vault(
+                record["theft_registration"]["terms"],
+                record["theft_registration"]["signatures"], theft_chain)
+            certificate = (booked if kind == "mint"
+                           else booked["new_vault"])["birth_proof"]
             derived = booked["stake_coverage"].get("verified_bonds")
             if not derived or any(
                     derived[k] != bonds[k] for k in (
@@ -1242,7 +1602,9 @@ class WiredBridgeEngine:
                 "breaker_reference_price_cents_per_btc":
                     breaker["reference_price_cents_per_btc"],
                 "l1_height": verified["l1_height"],
-                "live_at_birth": live, "verified_bonds": bonds}
+                "live_at_birth": live, "verified_bonds": bonds,
+                "birth_proof": certificate,
+                "theft_registration": registration}
             self._next_seq += 1
             self._save()
         except Exception as exc:
@@ -1261,6 +1623,8 @@ class WiredBridgeEngine:
                 "oracle_ids": list(price.oracle_ids),
                 "tier": record["tier"], "breaker": breaker,
                 "live_at_birth": live, "verified_bonds": bonds,
+                "birth_proof": certificate,
+                "theft_registration": registration,
                 "engine": booked,
                 "emulation": "verified in labelled emulation; no "
                              "rollup, no Bitcoin, no token"}
