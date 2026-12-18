@@ -19,7 +19,7 @@ second fetch with the window fixed, and the job build::
 
     60 = 2 x (fetch network timeout + parse allowance)
          + agreement (20 observation + 15 acceptance)
-         + job-build allowance
+         + judgment allowance + job-build allowance
 
 The agreement's 20 + 15 are its existing policy numbers, moved
 here unchanged.  The parse allowance is the fetcher's measured
@@ -28,25 +28,47 @@ byte cap about 220 ms a venue under one GIL).  The job-build
 allowance is 1 s of policy against a measured build under a
 millisecond -- room for a slow disk and a contended interpreter,
 stated as policy, not dressed as a measurement.  What remains
-for the network is therefore (60 - 35 - 2 - 1) / 2 = **11 seconds
-a venue**, all venues in parallel under one deadline.  Before:
+for the network is therefore (60 - 35 - 2 - 2 - 1) / 2 = **10
+seconds a venue**, all venues in parallel under one deadline.
+The judgment allowance is the term the first version of this sum
+named and did not charge: the driver checked the clock after
+deciding and certifying, so a judgment begun at the slot end --
+about 4.4 CPU seconds at the store cap, every record verified at
+ingest and again in the judgment, on every store change -- ran
+past the half it was supposed to fit.  The records' signature
+answers are now memoised by the node that verified them at ingest
+(``window_agreement.VerifiedSignatures``; structure and arithmetic
+still re-checked), which measured the judgment itself under a
+millisecond of CPU, leaving one acceptance signature and its
+verification (about 0.24 CPU seconds together) plus the durable
+burn inside it; 2 s is policy headroom over that (the result
+file is published after the check, its fsync the job build's
+clock gate still judges), the driver
+starts no network work at or after the slot end, and an outcome
+established after the allowance is refused by name rather than
+spent.  Before:
 three venues sequentially at 15 s, twice, permitted 90 s of
-timeouts against this half.  After: 2 x 12 + 35 + 1 = 60, the
+timeouts against this half.  After: 2 x 11 + 35 + 2 + 1 = 60, the
 half exactly, at the code's own worst cases for the terms the
 code bounds.  The liveness price, named: a venue answering in
-11-15 s, which the old timeout admitted, is now a missing source
+10-15 s, which the old timeout admitted, is now a missing source
 while a stress start is still reachable -- silence for that slot,
 where the old arithmetic admitted the answer and then missed the
 stress start anyway whenever more than one term ran long.  Once
 the stress start has passed, only the normal window remains, its
 join window is 480 s, and the fetcher's unhurried 15 s returns:
 the tight timeout is never charged to a slot that no longer needs
-it.  Two terms the code does not bound stay named, not absorbed:
-the agreement driver's decide/certificate CPU can overrun its own
-slot end by the length of one judgment (it checks the clock after
-the work), and a node that wakes after the slot opens has less
-than the half.  The job build's post-fetch clock check remains
-the gate -- late is a declared failure, never a long window.
+it.  Terms the code does not bound stay named, not absorbed: one
+in-flight hostile frame can hold the driver lock for its own
+verifications (a frame at the wire cap is 28 records; distinct
+forged signatures measured about 4.2 CPU seconds, exact repeats
+now one verification), so the driver's *return* can be delayed
+past the allowance even though the late outcome is refused; a
+memo evicted by a flood of distinct valid signatures makes the
+judgment pay BIP340 again and likely miss the allowance, again a
+named refusal, never a wrong window; and a node that wakes after
+the slot opens has less than the half.  The job build's
+post-fetch clock check remains the gate -- late is a declared failure, never a long window.
 
 The reserve (60 s if the start was at the deadline).  One oracle
 in one coordinator epoch waits in four named phases -- the
@@ -78,7 +100,8 @@ phase deadline bounds the frame read itself, a handshake is one
 deadline, and the six phases plus their sends sum to 49 of the 60.
 What this does **not** close, stated plainly: gossip's pinned
 window runs before the coordinator path and is not in the 60;
-a second coordinator epoch is not in the 60; a coordinator's
+a second coordinator epoch is not in the 60 (priced below); a
+coordinator's
 accept phase at 8 s presumes oracles that start together, which
 unsynchronised clocks and wakes do not promise; and FROST signing
 CPU sits inside the unallocated 11 s only as a hope with a number
@@ -86,6 +109,27 @@ on it.  An explicit pinned policy can still choose other numbers
 -- deployment owns that choice -- but ``policy_fits_reserve``
 says, with the same arithmetic, whether the choice fits, instead
 of the config copying a default nobody summed.
+
+A second coordinator epoch, priced instead of hoped for
+(``policy_fits_reserve(..., epochs=2)``, ``phase_for_epochs``).
+One epoch's bounded waits are 49 s and the CPU allowance 11, so
+the reserve has exactly zero slack: a failed epoch that spent any
+time at all, followed by an epoch that waits out its phases, is
+over 60 by that time, and two worst-case epochs are 109 s -- a
+reserve a stress slot only has if it started about 49 s before
+its latest start.  Fitting two worst-case epochs into 60 by
+construction means halving the phase to 3.5 s (I/O 0.875 s), and
+the one measurement that bears on that is against it: a
+two-second handshake deadline established three oracles of seven
+in the real-TCP suite, because the coordinator serialises seven
+handshakes' pure-Python crypto behind its lock, and nothing
+measured since says 3.5 s holds on an operator's machine.  So the
+stress slot stays one epoch by construction and the second epoch
+is what an early start or the normal window buys, never a promise
+the deadlines make: coordinator failure late in a stress slot is
+silence and the next slot, which is the failure direction every
+other term here already chose.  Gossip's pinned window is still
+outside the 60 on top of this, unnamed by no one.
 
 Venue absence: decided, unchanged, with numbers.  Three candle
 venues, ``MIN_SOURCES`` three, so one absent venue is silence.
@@ -133,6 +177,7 @@ import threshold_policy as tp  # noqa: E402
 __all__ = [
     "AGREEMENT_OBSERVATION_SECONDS", "AGREEMENT_ACCEPTANCE_SECONDS",
     "JOB_BUILD_ALLOWANCE_SECONDS", "FETCHES_PER_SLOT",
+    "AGREEMENT_JUDGMENT_ALLOWANCE_SECONDS", "phase_for_epochs",
     "STRESS_FETCH_TIMEOUT_SECONDS", "before_start_seconds",
     "fetch_timeout_for", "ORACLE_PHASES_PER_EPOCH",
     "ORACLE_IO_OPERATIONS_PER_EPOCH", "RESERVE_CPU_ALLOWANCE_SECONDS",
@@ -148,6 +193,12 @@ AGREEMENT_OBSERVATION_SECONDS = 20.0
 AGREEMENT_ACCEPTANCE_SECONDS = 15.0
 #: Policy, against a measured job build under a millisecond.
 JOB_BUILD_ALLOWANCE_SECONDS = 1.0
+#: Policy headroom over the measured final judgment (memoised
+#: decide and certificate under a millisecond of CPU, one
+#: acceptance signature plus its verification about 0.24 CPU
+#: seconds, the durable burn's fsync unmeasured on operator
+#: disks).  The driver refuses an outcome established after it.
+AGREEMENT_JUDGMENT_ALLOWANCE_SECONDS = 2.0
 #: Observe, agree, fetch again with the window fixed.
 FETCHES_PER_SLOT = 2
 
@@ -163,6 +214,7 @@ def _stress_fetch_timeout():
     remaining = (before_start_seconds()
                  - AGREEMENT_OBSERVATION_SECONDS
                  - AGREEMENT_ACCEPTANCE_SECONDS
+                 - AGREEMENT_JUDGMENT_ALLOWANCE_SECONDS
                  - JOB_BUILD_ALLOWANCE_SECONDS)
     per_fetch = remaining / FETCHES_PER_SLOT
     timeout = per_fetch - oracle.FETCH_PARSE_ALLOWANCE_SECONDS
@@ -173,7 +225,7 @@ def _stress_fetch_timeout():
     return timeout
 
 
-#: 11 s at the published numbers; see the header for the sum.
+#: 10 s at the published numbers; see the header for the sum.
 STRESS_FETCH_TIMEOUT_SECONDS = _stress_fetch_timeout()
 
 
@@ -231,22 +283,52 @@ DERIVED_IO_TIMEOUT_SECONDS = DERIVED_PHASE_DEADLINE_SECONDS * _IO_PER_PHASE
 DERIVED_RETRY_WAIT_SECONDS = DERIVED_PHASE_DEADLINE_SECONDS * _IO_PER_PHASE
 
 
-def policy_fits_reserve(policy, *, reserve=None):
+def _checked_epochs(epochs):
+    if isinstance(epochs, bool) or not isinstance(epochs, int) \
+            or not 1 <= epochs <= 16:
+        raise ValueError(
+            f"epochs {epochs!r} is not a count of coordinator "
+            "epochs (1..16); a budget for a fractional or negative "
+            "epoch is refused, not rounded")
+    return epochs
+
+
+def phase_for_epochs(epochs, *, reserve=None):
+    """The phase deadline ``epochs`` worst-case epochs would need.
+
+    Arithmetic, not a recommendation: two epochs in the 60-second
+    reserve is a 3.5-second phase, and the header states the
+    measurement that is against running one.
+    """
+    epochs = _checked_epochs(epochs)
+    reserve = sch.SESSION_RESERVE_SECONDS if reserve is None else reserve
+    budget = reserve - RESERVE_CPU_ALLOWANCE_SECONDS
+    units = epochs * (ORACLE_PHASES_PER_EPOCH
+                      + ORACLE_IO_OPERATIONS_PER_EPOCH * _IO_PER_PHASE)
+    if budget <= 0:
+        raise ValueError("the reserve leaves no phase deadline at all")
+    return budget / units
+
+
+def policy_fits_reserve(policy, *, reserve=None, epochs=1):
     """(fits, seconds the policy's own worst case spends).
 
-    One oracle, one epoch, the header's count: every phase waited
-    out, every I/O operation at its timeout, plus the unallocated
-    CPU allowance.  Gossip, further epochs and a coordinator's
-    accept window are outside the sum, so fitting is necessary,
-    never sufficient -- which the caller is told by the name of
-    the second number, not left to guess.
+    One oracle, ``epochs`` epochs, the header's count: every phase
+    waited out, every I/O operation at its timeout, plus the
+    unallocated CPU allowance once (local crypto is mostly the
+    epoch that succeeds; a failed epoch's crypto is inside the
+    same stated allowance, not measured apart).  Gossip and a
+    coordinator's accept window are outside the sum, so fitting is
+    necessary, never sufficient -- which the caller is told by the
+    name of the second number, not left to guess.
     """
+    epochs = _checked_epochs(epochs)
     reserve = sch.SESSION_RESERVE_SECONDS if reserve is None else reserve
     handshake = max(policy.phase_deadline, policy.io_timeout)
-    spent = (2 * handshake
-             + (ORACLE_PHASES_PER_EPOCH - 2) * policy.phase_deadline
-             + ORACLE_IO_OPERATIONS_PER_EPOCH * policy.io_timeout
-             + RESERVE_CPU_ALLOWANCE_SECONDS)
+    per_epoch = (2 * handshake
+                 + (ORACLE_PHASES_PER_EPOCH - 2) * policy.phase_deadline
+                 + ORACLE_IO_OPERATIONS_PER_EPOCH * policy.io_timeout)
+    spent = epochs * per_epoch + RESERVE_CPU_ALLOWANCE_SECONDS
     return spent <= reserve, spent
 
 
@@ -262,10 +344,13 @@ def deadline_arithmetic():
         "agreement_observation_s": AGREEMENT_OBSERVATION_SECONDS,
         "agreement_acceptance_s": AGREEMENT_ACCEPTANCE_SECONDS,
         "job_build_allowance_s": JOB_BUILD_ALLOWANCE_SECONDS,
+        "agreement_judgment_allowance_s":
+            AGREEMENT_JUDGMENT_ALLOWANCE_SECONDS,
         "before_start_worst_case_s": (
             FETCHES_PER_SLOT * fetch
             + AGREEMENT_OBSERVATION_SECONDS
             + AGREEMENT_ACCEPTANCE_SECONDS
+            + AGREEMENT_JUDGMENT_ALLOWANCE_SECONDS
             + JOB_BUILD_ALLOWANCE_SECONDS),
         "session_reserve_s": sch.SESSION_RESERVE_SECONDS,
         "oracle_phases_per_epoch": ORACLE_PHASES_PER_EPOCH,
@@ -280,4 +365,13 @@ def deadline_arithmetic():
             + ORACLE_IO_OPERATIONS_PER_EPOCH
             * DERIVED_IO_TIMEOUT_SECONDS
             + RESERVE_CPU_ALLOWANCE_SECONDS),
+        # The second epoch, in the same arithmetic (header): not
+        # in the 60, and what fitting it would cost the phase.
+        "two_epochs_worst_case_s": (
+            2 * (ORACLE_PHASES_PER_EPOCH
+                 * DERIVED_PHASE_DEADLINE_SECONDS
+                 + ORACLE_IO_OPERATIONS_PER_EPOCH
+                 * DERIVED_IO_TIMEOUT_SECONDS)
+            + RESERVE_CPU_ALLOWANCE_SECONDS),
+        "phase_for_two_epochs_s": phase_for_epochs(2),
     }

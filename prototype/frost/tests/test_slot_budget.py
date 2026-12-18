@@ -42,7 +42,7 @@ class Arithmetic(unittest.TestCase):
             (a["fetch_venues_parallel"], a["fetch_min_sources"],
              a["fetch_default_timeout_per_venue_s"],
              a["stress_fetch_timeout_per_venue_s"],
-             a["fetch_worst_successful_s"]), (3, 3, 15, 11.0, 12.0))
+             a["fetch_worst_successful_s"]), (3, 3, 15, 10.0, 11.0))
         self.assertEqual(
             a["deadline_arithmetic"]["before_start_worst_case_s"],
             a["before_start_stress_s"])

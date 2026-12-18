@@ -98,6 +98,8 @@ from __future__ import annotations
 import hashlib
 import json
 import sys
+import threading
+from collections import OrderedDict
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -116,7 +118,7 @@ __all__ = [
     "make_observation", "verify_observation", "decide_window",
     "make_window_acceptance", "verify_window_acceptance",
     "verify_window_certificate", "MIN_OBSERVATIONS", "MAX_RECORDS",
-    "BOUNDARY_BAND_DENOMINATOR",
+    "BOUNDARY_BAND_DENOMINATOR", "VerifiedSignatures",
 ]
 
 _HOUR = tp.NORMAL_WINDOW_SECONDS
@@ -185,12 +187,75 @@ def _sign(unsigned, identity_secret):
             "signature": bip340.schnorr_sign(identity_secret, digest).hex()}
 
 
-def _signature_ok(record, pubkey):
+class VerifiedSignatures:
+    """Bounded memo of one pure function, never of a judgment.
+
+    ``bip340.schnorr_verify(pubkey, digest, signature)`` is
+    deterministic, so remembering its answer for exactly those
+    three inputs changes no output and no refusal -- the structural
+    bounds in :func:`verify_observation` and
+    :func:`verify_window_acceptance` still run on every record, and
+    the digest commits to the whole unsigned record, so a tampered
+    field, another key or another signature is another key and is
+    verified in full.  It exists because the agreement store
+    verifies every record at ingest and the judgment then verified
+    them all again, on every store change: measured 2026-12-18,
+    one decide plus one certificate at the store cap (14 + 14
+    records) cost about 4.4 CPU seconds of pure-Python BIP340,
+    started as late as the slot end and charged to nobody's budget
+    (``SLOT_BUDGET.md``).  With the node's own memo the judgment
+    re-checks structure and arithmetic only.
+
+    Bounded and least-recently-used: a flood of distinct signatures
+    evicts, it does not grow, and eviction costs time, never
+    correctness -- a forgotten signature is simply verified again.
+    Refusals are remembered too, so exact retransmissions of a
+    forged record are one verification; a caller that wants no
+    memo at all (an independent re-verification) passes none to the
+    single-record functions, and the set judgments then use a memo
+    that lives only for that call.
+    """
+
+    def __init__(self, capacity=256):
+        if not _is_int(capacity) or not 1 <= capacity <= 4096:
+            raise AgreementRefusal(
+                "memo_capacity", "capacity must be 1..4096 entries; "
+                "an unbounded memo of third-party signatures is a "
+                "memory budget the sender chooses")
+        self._capacity = capacity
+        self._answers = OrderedDict()
+        self._lock = threading.Lock()
+
+    def __len__(self):
+        with self._lock:
+            return len(self._answers)
+
+    def verify(self, pubkey, digest, signature):
+        key = (bytes(pubkey), bytes(digest), bytes(signature))
+        with self._lock:
+            if key in self._answers:
+                self._answers.move_to_end(key)
+                return self._answers[key]
+        # Outside the lock: verification is the slow step and two
+        # threads verifying the same new signature is wasted work,
+        # not a wrong answer.
+        answer = bool(bip340.schnorr_verify(*key))
+        with self._lock:
+            self._answers[key] = answer
+            self._answers.move_to_end(key)
+            while len(self._answers) > self._capacity:
+                self._answers.popitem(last=False)
+        return answer
+
+
+def _signature_ok(record, pubkey, verified=None):
     unsigned = {k: v for k, v in record.items() if k != "signature"}
     digest = hashlib.sha256(
         b"SATD-WINDOW-AGREEMENT-v1\x00" + _canonical(unsigned)).digest()
-    return bip340.schnorr_verify(
-        pubkey, digest, bytes.fromhex(record["signature"]))
+    signature = bytes.fromhex(record["signature"])
+    if verified is None:
+        return bip340.schnorr_verify(pubkey, digest, signature)
+    return verified.verify(pubkey, digest, signature)
 
 
 def _checked_roster(identity_pubkeys):
@@ -263,7 +328,8 @@ def make_observation(*, identity_secret, oracle_id, agreement_id,
         identity_secret)
 
 
-def verify_observation(record, *, agreement_id, twap_end, identity_pubkeys):
+def verify_observation(record, *, agreement_id, twap_end, identity_pubkeys,
+                       verified=None):
     """True iff well-formed, bounded, this slot, pinned-signed.
 
     Every bound is checked before any canonicalisation, so a hostile
@@ -283,7 +349,8 @@ def verify_observation(record, *, agreement_id, twap_end, identity_pubkeys):
                        and 0 < record[name] <= _MAX_CENTS
                        for name in _INPUTS):
         return False
-    return _signature_ok(record, identity_pubkeys[record["oracle_id"]])
+    return _signature_ok(record, identity_pubkeys[record["oracle_id"]],
+                         verified)
 
 
 def _usable(records, verify):
@@ -292,19 +359,16 @@ def _usable(records, verify):
         raise AgreementRefusal(
             "too_many_records", f"at most {MAX_RECORDS} records per "
             "phase; refused by length, not walked or verified")
-    by_oracle, equivocations, seen_signatures = {}, [], set()
+    by_oracle, equivocations = {}, []
     for record in records:
-        # Exact retransmissions are not re-verified: pure-Python
-        # BIP340 is the expensive step here (measured in the doc).
-        if isinstance(record, dict):
-            key = (repr(record.get("oracle_id")),
-                   record.get("signature") if isinstance(
-                       record.get("signature"), str)
-                   and len(record["signature"]) == 128 else None)
-            if key[1] is not None:
-                if key in seen_signatures:
-                    continue
-                seen_signatures.add(key)
+        # No dedup by (oracle, signature) here: that is what this
+        # loop used to do, and a forged record carrying an honest
+        # oracle's copied signature, presented first, made the
+        # honest record a "retransmission" -- five honest
+        # observations refused as no quorum, order deciding safety
+        # (regressed in the tests).  Exact retransmissions are
+        # still one BIP340 verification, through the memo, whose
+        # key commits to the whole record.
         if not verify(record):
             continue
         oracle_id = record["oracle_id"]
@@ -321,16 +385,18 @@ def _usable(records, verify):
 
 
 def decide_window(observations, *, oracle_set_id, vault_id, twap_end,
-                  identity_pubkeys):
+                  identity_pubkeys, verified=None):
     """The deterministic decision for one observation set, or refusal."""
     _checked_roster(identity_pubkeys)
     agreement_id = agreement_id_for(oracle_set_id=oracle_set_id,
                                     vault_id=vault_id, twap_end=twap_end)
+    verified = VerifiedSignatures() if verified is None else verified
     usable, equivocations = _usable(
         observations,
         lambda r: verify_observation(r, agreement_id=agreement_id,
                                      twap_end=twap_end,
-                                     identity_pubkeys=identity_pubkeys))
+                                     identity_pubkeys=identity_pubkeys,
+                                     verified=verified))
     if len(usable) < MIN_OBSERVATIONS:
         raise AgreementRefusal(
             "no_observation_quorum",
@@ -411,7 +477,8 @@ def make_window_acceptance(*, identity_secret, oracle_id, decision,
         "tier": decision.tier}, identity_secret)
 
 
-def verify_window_acceptance(record, *, agreement_id, identity_pubkeys):
+def verify_window_acceptance(record, *, agreement_id, identity_pubkeys,
+                             verified=None):
     if not isinstance(record, dict) or set(record) != _ACCEPTANCE_FIELDS \
             or record["version"] != 1 \
             or record["kind"] != "window_acceptance" \
@@ -426,10 +493,12 @@ def verify_window_acceptance(record, *, agreement_id, identity_pubkeys):
             or record["tier"] != ("stress" if record["breaker_active"]
                                   else "normal"):
         return False
-    return _signature_ok(record, identity_pubkeys[record["oracle_id"]])
+    return _signature_ok(record, identity_pubkeys[record["oracle_id"]],
+                         verified)
 
 
-def verify_window_certificate(acceptances, *, decision, identity_pubkeys):
+def verify_window_certificate(acceptances, *, decision, identity_pubkeys,
+                              verified=None):
     """Accepting ids for exactly this decision, at the tier threshold."""
     _checked_roster(identity_pubkeys)
     if not isinstance(acceptances, (list, tuple)) \
@@ -437,12 +506,18 @@ def verify_window_certificate(acceptances, *, decision, identity_pubkeys):
         raise AgreementRefusal(
             "too_many_records", f"at most {MAX_RECORDS} records per "
             "phase; refused by length, not walked or verified")
+    # A call-local memo when none is supplied: 28 exact
+    # retransmissions of one acceptance were 28 verifications
+    # (about 4.3 CPU seconds measured), where the observation
+    # judgment had deduped for months.  Same outputs, same
+    # refusals; the memo key is the whole record's digest.
+    verified = VerifiedSignatures() if verified is None else verified
     threshold = tp.TIER_THRESHOLDS[decision.tier]
     accepted, roots = {}, {}
     for record in acceptances:
         if not verify_window_acceptance(
                 record, agreement_id=decision.agreement_id,
-                identity_pubkeys=identity_pubkeys):
+                identity_pubkeys=identity_pubkeys, verified=verified):
             continue
         roots.setdefault(record["oracle_id"], set()).add(
             record["decision_root"])
