@@ -9,9 +9,10 @@ on purpose, and the fix is finished by updating the test and the
 table in the same round -- never by deleting the evidence.  Round
 2026-12-18w did exactly that for D1/D2/D3/D4/D5/D7/D8/D11 and the
 crash refusals; round 2026-12-18x closed what w left named (the
-frozen-form residues, D6/D9/D10, the offset witness splice).  What
-stays asserted as residue: btc_proof's signed version (D7), the
-bridge-to-wire decision (D11), the rehearsal splices.
+frozen-form residues, D6/D9/D10, the offset witness splice).  Round
+2026-12-18y closed D7's signed version (the unsigned readers were
+the wart), the rehearsal splices and the tracker's discarded
+witness.  What stays: the bridge-to-wire decision (D11).
 """
 import sys
 import unittest
@@ -228,20 +229,113 @@ class Divergences(unittest.TestCase):
             self.assertIn("witness marker", why)
         self.assertEqual(o.verdict(REF, crafted)[0], "refused")
 
-    def test_d7_signed_version_residue_over_supply_value_refused(self):
-        # Value half settled 2026-12-18w at the chain parsers and
-        # 2026-12-18x at the frozen ones: nobody reports the all-ones
-        # value as -1 or 2^64-1 any more, it is outside the money
-        # supply everywhere.  Version stays signed in btc_proof (-1)
-        # against unsigned elsewhere: caller policy, the one named
-        # wart this item keeps.
-        self.assertEqual(BP(MUTATIONS["version_all_ones"])["version"], -1)
-        self.assertEqual(CT(MUTATIONS["version_all_ones"])["version"],
-                         2 ** 32 - 1)
+    def test_d7_version_is_signed_int32_everywhere(self):
+        # Closed 2026-12-18y, and btc_proof was not the wart: the
+        # version is a signed int32 in Bitcoin's own serialization
+        # (nVersion; the CLI already read it signed), so the
+        # unsigned readers moved, never the consensus truth.  The
+        # consequence is not cosmetic -- all-ones unsigned is
+        # 2^32-1, which passes a >= 2 BIP 68 gate that -1 fails.
+        # Boundaries, every importable parser, one number.
+        base = VECTORS["cet"][0]
+        for want in (-1, -(2 ** 31), 2 ** 31 - 1, 0, 1, 2, 3):
+            raw = want.to_bytes(4, "little", signed=True) + base[4:]
+            for name, parser in o.PARSERS.items():
+                self.assertEqual(parser(raw)["version"], want,
+                                 f"{want} via {name}")
+            # Re-serialization is the identity, txid unmoved: the
+            # tracker strip used to be the place a signed parse
+            # would have crashed on an unsigned to_bytes.
+            self.assertEqual(o.ct.strip_witness(raw), raw)
+            self.assertEqual(o.ct.txid_of(raw),
+                             o.parse_reference(raw)["txid"])
+            self.assertEqual(o.bp.stripped_tx(o.bp.parse_tx(raw)), raw)
+        self.assertLess(
+            CT(MUTATIONS["version_all_ones"])["version"], 2)
+        # Caller policy unchanged: the CLI gate still refuses -1 by
+        # name, the frozen child still refuses anything but 2 --
+        # now naming -1, not 4294967295.
+        with self.assertRaisesRegex(Exception, "version -1"):
+            o.cli._raw_tx_txid(MUTATIONS["version_all_ones"].hex())
+        bent = b"\xff\xff\xff\xff" + VECTORS["cpfp_child"][0][4:]
+        with self.assertRaisesRegex(o.fv.FundingError, "version -1"):
+            o.fc.assemble_child_witness(bent, [(b"\x11" * 64,)])
+        # Value half, unchanged: outside the money supply everywhere.
         for parser in (BP, CT, VF, GC, BC):
             self.assertEqual(o.verdict(parser,
                                        MUTATIONS["value_all_ones"])[0],
                              "refused")
+
+    def test_tracker_keeps_the_witness_it_parsed(self):
+        # Closed 2026-12-18y: the tracker walked the stacks for
+        # shape and threw them away, so its parse could not tell two
+        # witness variants of one txid apart.  Now one stack per
+        # input, identical to the reference and to btc_proof.
+        for name in WITNESSED + ("funding", "cet"):
+            raw = VECTORS[name][0]
+            want = o.parse_reference(raw)["witness"]
+            self.assertEqual(o.ct.parse_tx_any(raw)["witness"], want, name)
+            self.assertEqual(o.bp.parse_tx(raw)["witness"], want, name)
+        # Variants: same txid, different stacks, visible in the parse.
+        raw = VECTORS["cet_witnessed"][0]
+        other = raw[:-5] + bytes([raw[-5] ^ 1]) + raw[-4:]
+        self.assertEqual(o.ct.txid_of(raw), o.ct.txid_of(other))
+        self.assertNotEqual(o.ct.parse_tx_any(raw)["witness"],
+                            o.ct.parse_tx_any(other)["witness"])
+        # Kept is not verified, pinned as the honest limit: garbage
+        # in a stack still parses (no verdict reads the stacks; a
+        # mined txid was judged by consensus, and the txid merkle
+        # tree does not commit to the witness presented), while
+        # shape refusals stay: superfluous, trailing, truncated.
+        self.assertTrue(o.ct.parse_tx_any(other)["witness"][0])
+        for bad in (MUTATIONS["superfluous_witness"], raw + b"\x00",
+                    raw[:-1], MUTATIONS["giant_witness_count"]):
+            with self.assertRaises(o.ct.TrackingError):
+                o.ct.parse_tx_any(bad)
+
+    def test_rehearsal_splices_parse_before_they_splice(self):
+        # Closed 2026-12-18y: both regtest rehearsals spliced by
+        # offset, so a two-input transaction got one stack, trailing
+        # or already-witnessed bytes were witnessed as honest, and a
+        # witness item past 65,535 bytes crashed a two-byte varint.
+        import importlib
+        sys.path.insert(0, str(HERE.parent.parent / "regtest"))
+        sig = b"\x11" * 64
+        for mod_name in ("rehearse_funding_builder",
+                         "rehearse_subset_tail"):
+            m = importlib.import_module(mod_name)
+            raw = VECTORS["cet"][0]
+            signed = m.witness_tx(raw, {1: sig, 2: sig}, sig, sig)
+            # Honest bytes byte-identical to the old offset splice,
+            # recomputed here independently; txid unmoved.
+            stack = [sig, sig] + [b""] * 5 + [sig, sig] \
+                + [m.LEAF, m.CONTROL]
+            varint = lambda n: (bytes([n]) if n < 0xFD  # noqa: E731
+                                else b"\xfd" + n.to_bytes(2, "little"))
+            wit = varint(len(stack)) + b"".join(
+                varint(len(x)) + x for x in stack)
+            self.assertEqual(signed, raw[:4] + b"\x00\x01"
+                             + raw[4:-4] + wit + raw[-4:], mod_name)
+            t = o.parse_reference(signed)
+            self.assertEqual(t["witness"], [stack], mod_name)
+            self.assertEqual(t["txid"], o.parse_reference(raw)["txid"])
+            scripted = (raw[:41] + b"\x01\x51" + raw[42:]
+                        if raw[41] == 0 else None)
+            for bad in (VECTORS["funding"][0],        # two inputs
+                        raw + b"\x00",                # trailing
+                        VECTORS["cet_witnessed"][0],  # second marker
+                        b"\xff\xff\xff\xff" + raw[4:],   # version -1
+                        b"\x02\x00\x00\x00\x01garbage",
+                        MUTATIONS["non_canonical_varint"],
+                        *([scripted] if scripted else [])):
+                with self.assertRaises(ValueError, msg=mod_name):
+                    m.witness_tx(bad, {1: sig}, sig, sig)
+            with self.assertRaises(ValueError):
+                m.witness_tx(raw, {1: sig}, 64, sig)   # item not bytes
+            # Past the old two-byte varint: encodes, reads back exact.
+            big = m.witness_tx(raw, {}, b"\x22" * 70_000, sig)
+            self.assertEqual(o.parse_reference(big)["witness"][0][1],
+                             b"\x22" * 70_000, mod_name)
 
 
     def test_d8_consensus_shape_at_every_parser(self):

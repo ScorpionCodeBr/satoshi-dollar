@@ -147,6 +147,24 @@ contract BitcoinSPVTest is Assertions {
         return BitcoinSPV.parseTx(raw).txid;
     }
 
+    function testVersionIsSignedInt32() public {
+        // TX_FORMAT.md D7: nVersion is a signed int32. All-ones read
+        // unsigned is 2^32-1, which passes a >= 2 BIP 68 gate that
+        // -1 must fail; boundaries pinned, honest shapes unmoved.
+        bytes memory raw = BtcBuilder.legacyTx(bytes32(uint256(1)), 0, 50);
+        bytes memory rest = BitcoinSPV.slice(raw, 4, raw.length - 4);
+        assertTrue(BitcoinSPV.parseTx(abi.encodePacked(hex"ffffffff", rest)).version == -1, "all-ones");
+        assertTrue(
+            BitcoinSPV.parseTx(abi.encodePacked(hex"00000080", rest)).version == type(int32).min, "int32 min"
+        );
+        assertTrue(
+            BitcoinSPV.parseTx(abi.encodePacked(hex"ffffff7f", rest)).version == type(int32).max, "int32 max"
+        );
+        assertTrue(BitcoinSPV.parseTx(abi.encodePacked(hex"00000000", rest)).version == 0, "zero");
+        assertTrue(BitcoinSPV.parseTx(CORE_TX).version == 2, "Core tx version");
+        assertTrue(BitcoinSPV.parseHeader(CORE_HEADER).version == 0x20000000, "Core header version");
+    }
+
     function testParseWitnessAndTxidInvariance() public {
         bytes[] memory stack = new bytes[](3);
         stack[0] = BtcBuilder.filler(64, 1);

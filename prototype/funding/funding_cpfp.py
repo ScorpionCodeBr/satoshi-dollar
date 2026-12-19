@@ -321,7 +321,8 @@ def verify_anchor_cpfp(plan, raw, bumper_inputs, change_script,
                 f"{size}-byte form; no node relays that serialization")
         return value
 
-    version = int.from_bytes(take(4), "little")
+    # Signed int32 (TX_FORMAT.md D7): all-ones refuses as -1.
+    version = int.from_bytes(take(4), "little", signed=True)
     if version != 2:
         raise fv.FundingError(
             f"child version {version}: the frozen parent is v2, and a "

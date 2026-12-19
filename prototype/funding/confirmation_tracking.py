@@ -202,7 +202,12 @@ def parse_tx_any(raw):
             f"{MAX_RAW_TX_BYTES}-byte block weight limit; it can "
             "never be mined, so it is refused unparsed")
     r = _Reader(raw)
-    version = r.uint(4)
+    # TX_FORMAT.md D7 closed 2026-12-18y: the version is a signed
+    # int32 in Bitcoin's own serialization (nVersion), so all-ones
+    # is -1 here as in btc_proof and the CLI, never 2^32-1 -- an
+    # unsigned reading would also make -1 look >= 2, the BIP 68
+    # gate.  Which versions are acceptable stays caller policy.
+    version = int.from_bytes(r.take(4), "little", signed=True)
     segwit = False
     count = r.varint()
     if count == 0:                      # marker; a real tx has inputs
@@ -241,14 +246,22 @@ def parse_tx_any(raw):
         outputs.append((value, r.take(r.varint())))
     if not outputs:
         raise TrackingError("transaction with no outputs")
+    # The witness is kept, one stack per input (empty stacks for the
+    # legacy form), as btc_proof and the reference keep it.  It used
+    # to be walked for shape and thrown away, so a caller holding
+    # only the parse could not tell two witness variants of one txid
+    # apart, name the wtxid's contents, or attribute a signature --
+    # it had to re-parse the raw bytes with another parser.  Kept is
+    # not verified, stated: no tracker verdict reads the stacks
+    # (a mined txid was judged by consensus, and the block's txid
+    # merkle tree does not commit to the witness presented here), so
+    # a garbage-witness variant of a mined transaction still
+    # classifies by its stripped bytes, exactly as before.
+    witness = [[] for _ in inputs]
     if segwit:
-        stacks = []
-        for _ in inputs:
-            n = r.varint()
-            stacks.append(n)
-            for _ in range(n):
-                r.take(r.varint())
-        if not any(stacks):
+        witness = [[r.take(r.varint()) for _ in range(r.varint())]
+                   for _ in inputs]
+        if not any(witness):
             raise TrackingError("superfluous witness record (BIP "
                                 "144): segwit serialization with "
                                 "every stack empty")
@@ -256,13 +269,13 @@ def parse_tx_any(raw):
     if r.at != len(r.raw):
         raise TrackingError("trailing bytes after locktime")
     return {"version": version, "inputs": inputs, "outputs": outputs,
-            "locktime": locktime, "segwit": segwit}
+            "locktime": locktime, "segwit": segwit, "witness": witness}
 
 
 def strip_witness(raw):
     """The non-witness serialization: the bytes the txid commits to."""
     tx = parse_tx_any(raw)
-    b = bytearray(tx["version"].to_bytes(4, "little"))
+    b = bytearray(tx["version"].to_bytes(4, "little", signed=True))  # int32, D7
     b += _varint(len(tx["inputs"]))
     for i in tx["inputs"]:
         b += bytes.fromhex(i["txid"])[::-1]

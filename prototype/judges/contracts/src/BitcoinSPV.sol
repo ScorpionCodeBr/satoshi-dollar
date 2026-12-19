@@ -60,7 +60,7 @@ library BitcoinSPV {
     // ------------------------------------------------------------ headers
 
     struct Header {
-        uint32 version;
+        int32 version; // nVersion is a signed int32 in Bitcoin's serialization
         bytes32 prevHash; // internal order, as serialized
         bytes32 merkleRoot; // internal order, as serialized
         uint32 timestamp;
@@ -71,7 +71,7 @@ library BitcoinSPV {
 
     function parseHeader(bytes memory raw) internal pure returns (Header memory h) {
         require(raw.length == 80, "header is not 80 bytes");
-        h.version = readU32LE(raw, 0);
+        h.version = readI32LE(raw, 0);
         h.prevHash = readBytes32(raw, 4);
         h.merkleRoot = readBytes32(raw, 36);
         h.timestamp = readU32LE(raw, 68);
@@ -284,7 +284,7 @@ library BitcoinSPV {
     }
 
     struct ParsedTx {
-        uint32 version;
+        int32 version; // signed, as serialized: all-ones is -1, never 2^32-1 (which would pass a >= 2 BIP 68 gate)
         bool segwit;
         TxInput[] inputs;
         TxOutput[] outputs;
@@ -302,7 +302,7 @@ library BitcoinSPV {
     function parseTx(bytes memory raw) internal pure returns (ParsedTx memory tx_) {
         require(raw.length >= 10, "tx too short");
         uint256 pos = 0;
-        tx_.version = readU32LE(raw, pos);
+        tx_.version = readI32LE(raw, pos);
         pos += 4;
         if (raw[pos] == 0x00) {
             require(raw[pos + 1] == 0x01, "bad segwit flag");
@@ -412,6 +412,15 @@ library BitcoinSPV {
         require(pos + 4 <= b.length, "read past end");
         return uint32(uint8(b[pos])) | (uint32(uint8(b[pos + 1])) << 8) | (uint32(uint8(b[pos + 2])) << 16)
             | (uint32(uint8(b[pos + 3])) << 24);
+    }
+
+    /// Signed little-endian int32: the version fields, exactly as
+    /// Bitcoin serializes them. Two's complement spelled out, so no
+    /// conversion rule is left to guess at the boundaries.
+    function readI32LE(bytes memory b, uint256 pos) internal pure returns (int32) {
+        uint32 u = readU32LE(b, pos);
+        if (u < 0x80000000) return int32(u);
+        return -int32(~u) - 1;
     }
 
     function readU64LE(bytes memory b, uint256 pos) internal pure returns (uint64) {
