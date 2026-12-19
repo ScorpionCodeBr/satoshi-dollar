@@ -64,6 +64,7 @@ only.
 
 from __future__ import annotations
 
+import hashlib
 import inspect
 import json
 import multiprocessing
@@ -78,6 +79,7 @@ for _path in (_HERE, _HERE.parent / "keeper", _HERE.parent / "satd-oracle"):
         sys.path.insert(0, str(_path))
 
 import bip340  # noqa: E402
+import evidence_burn_store as burns  # noqa: E402
 import oracle  # noqa: E402
 import price_consensus as pc  # noqa: E402
 import round0_socket as rs  # noqa: E402
@@ -88,7 +90,7 @@ import threshold_policy as tp  # noqa: E402
 import window_agreement_socket as was  # noqa: E402
 
 __all__ = ["budget_arithmetic", "measure_fetch", "measure_round0",
-           "measure_hostile", "main"]
+           "measure_hostile", "measure_memo_and_burn_store", "main"]
 
 _VAULT = "ab" * 32
 _SET_ID = "cd" * 32
@@ -391,6 +393,131 @@ def measure_hostile():
                            "cpu_ms": (time.process_time() - t) * 1000}
     out["deep_wire_frame"] = _refusal_ms(
         lambda: rt.decode_round0_message(b"[" * 30_000 + b"]" * 30_000))
+    return out
+
+
+def measure_memo_and_burn_store(directory, history_sessions=(0, 1000, 8760),
+                                shared=None):
+    """The memoised offer, and one epoch's durable writes, measured.
+
+    The offer's consensus half exactly as ``signing_offer`` runs it
+    -- consensus, the certificate, the certificate again inside the
+    unsigned fields (the fields' own construction beyond that
+    judgment is not re-measured here and is not claimed) -- first
+    with no memo, then after the ingest verifications a coordinator
+    already paid.  CPU time, so contention is not latency.
+
+    The disk half is wall time, because fsync is waiting: the seven
+    durable writes one selected oracle makes in one coordinator
+    epoch (epoch, proposal, acceptance burn, judged set, unsigned
+    fields, nonce burn, participant minted; peer-evidence saves
+    ride gossip, which is outside the reserve), each a whole-store
+    rewrite -- load, canonicalise, file fsync, rename, directory
+    fsync, and the anchor the same again -- on a fresh store and on
+    stores seeded with a stated history of finished sessions.
+    Seeding writes the payload in one ``_write`` (the history's own
+    cost is not the measurement); every epoch write after it is the
+    real public call.  Nothing prunes this store, so the history
+    rows are the honest shape of the term, not a hostile input:
+    8,760 is a year of hourly sessions.  The caller owns
+    ``directory`` and must put it on the disk it wants measured --
+    a tmpfs number is not an fsync number.
+    """
+    shared = shared or _round0_records()
+    proposals = list(shared["proposals"].values())
+    acceptances = list(shared["acceptances"])
+
+    def offer_consensus(verified=None):
+        result = pc.select_consensus(
+            proposals, session_id=shared["session"],
+            twap_start=shared["start"], twap_end=shared["end"],
+            identity_pubkeys=shared["pubkeys"],
+            threshold=shared["threshold"], verified=verified)
+        for _ in range(2):       # the offer's, then the unsigned fields'
+            acceptors = pc.verify_quorum_certificate(
+                acceptances, result=result,
+                identity_pubkeys=shared["pubkeys"],
+                threshold=shared["threshold"], verified=verified)
+        return result.evidence_root, acceptors
+
+    (root, acceptors), cold_cpu, _ = _timed(offer_consensus)
+    memo = pc.VerifiedSignatures()
+
+    def ingest():
+        return ([pc.verify_proposal(
+                    r, session_id=shared["session"],
+                    twap_start=shared["start"], twap_end=shared["end"],
+                    identity_pubkeys=shared["pubkeys"], verified=memo)
+                 for r in proposals]
+                + [pc.verify_acceptance(
+                    r, session_id=shared["session"],
+                    identity_pubkeys=shared["pubkeys"], verified=memo)
+                   for r in acceptances])
+
+    ingested, ingest_cpu, _ = _timed(ingest)
+    (memo_root, memo_acceptors), memo_cpu, _ = _timed(
+        lambda: offer_consensus(memo))
+    out = {"offer_consensus_unmemoised_cpu_s": cold_cpu,
+           "ingest_cpu_s": ingest_cpu, "ingest_all_verified": all(ingested),
+           "offer_consensus_memoised_cpu_s": memo_cpu,
+           "same_root_and_acceptors": (root, acceptors)
+           == (memo_root, memo_acceptors),
+           "memo_entries": len(memo), "burn_store": {}}
+
+    own = shared["proposals"][1]
+    acceptance = acceptances[0]
+    unsigned = {"version": 3, "session_id": shared["session"],
+                "evidence_root": root,
+                "price_usd_cents": acceptance["price_usd_cents"]}
+    finished = {"epoch": 0, "proposal": own,
+                "judged_proposals": proposals, "acceptance": acceptance,
+                "unsigned": unsigned, "selected": list(acceptors),
+                "participant_minted": True}
+    directory = Path(directory)
+    for history in history_sessions:
+        home = directory / f"history-{history}"
+        home.mkdir(parents=True, exist_ok=True)
+        store = burns.EvidenceBurnStore(
+            home / "burns.json", 1, anchor_path=home / "anchor.json")
+        if history:
+            payload = {name: {} for name in burns._NAMESPACES}
+            for k in range(history):
+                key = hashlib.sha256(f"past-{k}".encode()).hexdigest()
+                payload["round0_sessions"][key] = finished
+                payload["acceptances"][key] = {
+                    "evidence_root": root,
+                    "price_usd_cents": acceptance["price_usd_cents"]}
+                payload["nonce_commitments"][hashlib.sha256(
+                    f"nonce-{k}".encode()).hexdigest()] = True
+            store._write(1, payload)
+        session = shared["session"]
+        writes = [
+            ("epoch", lambda: store.save_round0_session(
+                session, {"epoch": 0})),
+            ("proposal", lambda: store.save_round0_session(
+                session, {"proposal": own})),
+            ("acceptance_burn", lambda: store.burn_acceptance(
+                session, root, acceptance["price_usd_cents"])),
+            ("judged_set", lambda: store.save_round0_session(
+                session, {"judged_proposals": proposals,
+                          "acceptance": acceptance})),
+            ("unsigned", lambda: store.save_round0_session(
+                session, {"unsigned": unsigned,
+                          "selected": list(acceptors)})),
+            ("nonce_burn", lambda: store.burn_nonce_commitment(
+                bytes(66))),
+            ("minted", lambda: store.save_round0_session(
+                session, {"participant_minted": True})),
+        ]
+        rows = {}
+        for name, write in writes:
+            _, cpu, wall = _timed(write)
+            rows[name] = {"wall_s": wall, "cpu_s": cpu}
+        out["burn_store"][history] = {
+            "store_bytes": (home / "burns.json").stat().st_size,
+            "writes": rows,
+            "epoch_wall_s": sum(r["wall_s"] for r in rows.values()),
+            "epoch_cpu_s": sum(r["cpu_s"] for r in rows.values())}
     return out
 
 

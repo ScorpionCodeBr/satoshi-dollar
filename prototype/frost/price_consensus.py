@@ -108,6 +108,7 @@ for _path in (_HERE, _HERE.parent / "satd-oracle"):
         sys.path.insert(0, str(_path))
 
 import bip340  # noqa: E402
+from signature_memo import VerifiedSignatures  # noqa: E402,F401
 
 __all__ = [
     "ConsensusError",
@@ -131,6 +132,7 @@ __all__ = [
     "verify_acceptance",
     "verify_quorum_certificate",
     "lower_median",
+    "VerifiedSignatures",
 ]
 
 #: Default coherence band: selected proposals must span at most this
@@ -397,7 +399,15 @@ def _sign(unsigned, identity_secret):
             "signature": bip340.schnorr_sign(identity_secret, digest).hex()}
 
 
-def _signature_ok(record, pubkey):
+def _signature_ok(record, pubkey, verified=None):
+    # ``verified`` is the actor's own bounded memo of the pure
+    # BIP340 answer for exactly (pubkey, digest, signature)
+    # (``signature_memo.py``); the digest commits to the whole
+    # unsigned record, so a tampered field, another key or another
+    # signature is another key and is verified in full, and every
+    # structural bound in the callers still runs on every record.
+    # None -- the default -- is no memo at all: an independent
+    # re-verification never inherits an answer by accident.
     unsigned = {k: v for k, v in record.items() if k != "signature"}
     digest = hashlib.sha256(
         b"SATD-ROUND0-v3\x00" + _canonical(unsigned)).digest()
@@ -405,7 +415,9 @@ def _signature_ok(record, pubkey):
         sig = bytes.fromhex(record["signature"])
     except (ValueError, TypeError):
         return False
-    return bip340.schnorr_verify(pubkey, digest, sig)
+    if verified is None:
+        return bip340.schnorr_verify(pubkey, digest, sig)
+    return verified.verify(pubkey, digest, sig)
 
 
 def make_proposal(*, identity_secret, oracle_id, session_id, closes_cents,
@@ -437,7 +449,7 @@ def make_proposal(*, identity_secret, oracle_id, session_id, closes_cents,
 
 
 def verify_proposal(proposal, *, session_id, twap_start, twap_end,
-                    identity_pubkeys):
+                    identity_pubkeys, verified=None):
     """True iff well-formed, for this session/window, pinned-signed."""
     if not isinstance(proposal, dict) or set(proposal) != _PROPOSAL_FIELDS:
         return False
@@ -466,11 +478,11 @@ def verify_proposal(proposal, *, session_id, twap_start, twap_end,
         return False
     if len(_canonical(proposal)) > MAX_PROPOSAL_BYTES:
         return False          # storage wearing a signature
-    return _signature_ok(proposal, identity_pubkeys[oracle_id])
+    return _signature_ok(proposal, identity_pubkeys[oracle_id], verified)
 
 
 def verify_equivocation_proof(proof, *, twap_start, twap_end,
-                              identity_pubkeys):
+                              identity_pubkeys, verified=None):
     """Anyone with the pinned roster can check the proof offline."""
     a, b = proof.first, proof.second
     if a == b or a.get("oracle_id") != proof.oracle_id \
@@ -483,7 +495,8 @@ def verify_equivocation_proof(proof, *, twap_start, twap_end,
         return False
     return all(verify_proposal(
         p, session_id=proof.session_id, twap_start=twap_start,
-        twap_end=twap_end, identity_pubkeys=identity_pubkeys)
+        twap_end=twap_end, identity_pubkeys=identity_pubkeys,
+        verified=verified)
         for p in (a, b))
 
 
@@ -503,7 +516,7 @@ def evidence_root_for(session_id, proposals):
 
 def select_consensus(proposals, *, session_id, twap_start, twap_end,
                      identity_pubkeys, threshold,
-                     band_bps=COHERENCE_BAND_BPS):
+                     band_bps=COHERENCE_BAND_BPS, verified=None):
     """The deterministic coherent quorum, or ``ConsensusRefusal``.
 
     Invalid/unpinned proposals are dropped (they are not evidence of
@@ -520,7 +533,8 @@ def select_consensus(proposals, *, session_id, twap_start, twap_end,
             _bounded_records(proposals, identity_pubkeys, "proposals")):
         if not verify_proposal(proposal, session_id=session_id,
                                twap_start=twap_start, twap_end=twap_end,
-                               identity_pubkeys=identity_pubkeys):
+                               identity_pubkeys=identity_pubkeys,
+                               verified=verified):
             continue
         oracle_id = proposal["oracle_id"]
         seen = by_oracle.get(oracle_id)
@@ -601,7 +615,8 @@ def make_acceptance(*, identity_secret, oracle_id, result, burn_store=None):
     }, identity_secret)
 
 
-def verify_acceptance(record, *, session_id, identity_pubkeys):
+def verify_acceptance(record, *, session_id, identity_pubkeys,
+                      verified=None):
     """True iff well-formed, for this session, pinned-signed.
 
     Says nothing about which root was accepted; that judgment is
@@ -621,11 +636,12 @@ def verify_acceptance(record, *, session_id, identity_pubkeys):
             or not _is_int(record["price_usd_cents"]) \
             or not 0 < record["price_usd_cents"] <= _MAX_CENTS:
         return False
-    return _signature_ok(record, identity_pubkeys[record["oracle_id"]])
+    return _signature_ok(record, identity_pubkeys[record["oracle_id"]],
+                         verified)
 
 
 def verify_quorum_certificate(acceptances, *, result, identity_pubkeys,
-                              threshold):
+                              threshold, verified=None):
     """Distinct pinned acceptances of exactly this root and price.
 
     Returns the tuple of accepting oracle ids, or raises
@@ -640,7 +656,8 @@ def verify_quorum_certificate(acceptances, *, result, identity_pubkeys,
             _bounded_records(acceptances, identity_pubkeys,
                              "acceptances")):
         if not verify_acceptance(record, session_id=result.session_id,
-                                 identity_pubkeys=identity_pubkeys):
+                                 identity_pubkeys=identity_pubkeys,
+                                 verified=verified):
             continue
         oracle_id = record["oracle_id"]
         roots_by_oracle.setdefault(oracle_id, set()).add(

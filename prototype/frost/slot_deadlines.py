@@ -125,7 +125,10 @@ serial sends, so the four I/O terms above are the broadcast worst
 case, not a quarter of it.  The 11 is now tight in the conservative
 sum (oracle 5.489 + offer and result with headroom about 5.307 =
 10.796, though much oracle CPU sits inside phases this sum also
-waits out in full); fsyncs have no proven room in it, stated.
+waits out in full).  Since measured: the consensus memo frees the
+oracle's second certificate and a fresh burn store's fsyncs fit the
+remainder, while the unpruned store's growth disproves the general
+claim (``SLOT_BUDGET.md``, last section).
 
 Before: phase 60 s, I/O 15 s -- one silent coordinator spent the
 whole reserve in the first phase, a handshake alone could spend
@@ -311,8 +314,13 @@ ORACLE_IO_OPERATIONS_PER_EPOCH = 4
 #: measured terms inside it are Round 0 (3.32 CPU seconds worst),
 #: the offer's second certificate verification (1.12) and FROST
 #: signing (1.049 at seven selected) -- 5.489, in
-#: ``signing_budget.py``, whose remainder fsyncs and loading must
-#: still fit unmeasured.  Gossip and a second epoch are not here.
+#: ``signing_budget.py``.  The second certificate is memo hits
+#: since 2026-12-18 and a fresh burn store's seven epoch writes
+#: (0.821 s wall) fit the remainder on the measured disk -- but
+#: the unpruned whole-file store does not stay fresh (8,760
+#: sessions: 14.018 CPU seconds of rewrites), so fsync room is
+#: not a general claim (``SLOT_BUDGET.md``).  Gossip and a second
+#: epoch are not here.
 RESERVE_CPU_ALLOWANCE_SECONDS = 11.0
 _IO_PER_PHASE = 0.25     # one I/O operation, as a fraction of a phase
 
@@ -390,9 +398,11 @@ START_SKEW_ALLOWANCE_SECONDS = 2.0
 #: round-2 frames are milliseconds for all seven.  These terms ride
 #: inside the 11-second CPU allowance below, now named there, and
 #: the waits they sit in charge them with the usual headroom.  The
-#: named cut not taken here: memoising the consensus records'
-#: signature answers as the window agreement does would shrink the
-#: offer build; until then it is charged, not hoped away.
+#: named cut has since been taken (2026-12-18, ``SLOT_BUDGET.md``):
+#: the consensus half is 0.001 CPU seconds after ingest, counted at
+#: zero BIP340 calls.  This constant deliberately does not move --
+#: it is the cold-or-evicted ceiling the oracle's wait must survive,
+#: and shrinking a wait buys no reserve while the 11 is fixed.
 OFFER_BUILD_CPU_SECONDS = 3.392
 RESULT_VERIFY_CPU_SECONDS = 0.146
 
