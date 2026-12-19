@@ -104,6 +104,21 @@ The verdicts, in :func:`reserve_cpu_accounting` and
    frames now do.  The same shape applies to any collect phase
    whose handler verifies signatures; only signing is priced here.
 
+Closed since (2026-12-18, later): both named fixes were priced.
+Verification outside the lock buys nothing in this code -- pure
+Python under one GIL, seven partial verifications in seven threads
+the same CPU as serial (0.62 against 0.61) -- so the duplicate and
+misplaced CPU was cut (the session derivation paid at the
+commitments, z_i*G memoised as the public point it is; partials
+2.564 -> 1.415 CPU seconds at seven, no verification dropped) and
+the collect grace derived from each handler's priced CPU with half
+again as headroom, for proposals and acceptances too
+(``slot_deadlines.collect_grace_seconds``).  A common arrival at
+the deadline now fits at the measured numbers; the residues are
+named there (grace outside the reserve sum, oracle waits not
+synchronised to a coordinator driver that does not exist yet, the
+handshake accept phase's own tail).
+
 Hostile signing traffic is bounded by construction and counted in
 ``tests/test_signing_cpu_budget.py``: one frame per peer per phase
 under the junk budget, an invalid partial verified once and then
@@ -146,6 +161,7 @@ import slot_deadlines as sd  # noqa: E402
 __all__ = [
     "ROUND0_CPU_MAX_SECONDS", "CERTIFICATE_CPU_MAX_SECONDS",
     "ORACLE_SIGNING_CPU", "COORDINATOR_SIGNING_CPU",
+    "COORDINATOR_PILEUP_CPU",
     "reserve_cpu_accounting", "coordinator_phase_accounting",
     "measure_signing",
 ]
@@ -169,6 +185,28 @@ COORDINATOR_SIGNING_CPU = {
         "last_partial_max": 0.850},
     7: {"median": 2.409, "max": 2.569, "partials_max": 2.564,
         "last_partial_max": 1.000},
+}
+
+#: The same pile-up after the deadline-tail fix (2026-12-18, later;
+#: five fresh sessions a size, shared contended machine, load up to
+#: 14.2, CPU time).  The session derivation (0.51-0.58 CPU seconds)
+#: is paid when the commitments complete, and aggregation's
+#: re-verification no longer re-pays z_i*G (about 0.6): commitments
+#: 0.003 -> 0.603 at seven, partials 2.564 -> 1.415, the last with
+#: aggregation 1.000 -> 0.355.  No verification was dropped -- every
+#: partial is still checked on receipt and again in aggregation,
+#: the comparison made in full; only a deterministic public point
+#: is memoised.  Verifying outside the collect lock was priced and
+#: refused: pure Python under one GIL, seven verifications in seven
+#: threads measured the same CPU as serial.  The collect grace is
+#: therefore derived from this CPU (``slot_deadlines.
+#: collect_grace_seconds``), for every collect handler, not signing
+#: alone.
+COORDINATOR_PILEUP_CPU = {
+    6: {"commitments_max": 0.559, "partials_max": 1.250,
+        "last_partial_max": 0.416},
+    7: {"commitments_max": 0.603, "partials_max": 1.415,
+        "last_partial_max": 0.355},
 }
 
 
@@ -212,20 +250,26 @@ def reserve_cpu_accounting(selected=7):
 def coordinator_phase_accounting(selected=7):
     """Coordinator signing CPU against the phases it sits inside.
 
-    The collect join grace is one I/O timeout past the phase
-    deadline (``round0_socket._Server.collect``); handlers serialise
-    under its lock, so the honest bounds are the three below, not
-    one comfortable average.
+    The collect join grace is derived from the handler's priced
+    CPU past the phase deadline (``slot_deadlines.
+    collect_grace_seconds``); handlers serialise under the collect
+    lock, so the honest bounds are the three below, not one
+    comfortable average.  CPU is the post-fix pile-up
+    (``COORDINATOR_PILEUP_CPU``); the pre-fix sample stays above.
     """
     selected = _measured_selected(selected)
-    cpu = COORDINATOR_SIGNING_CPU[selected]
+    cpu = COORDINATOR_PILEUP_CPU[selected]
     phase = sd.DERIVED_PHASE_DEADLINE_SECONDS
-    grace = sd.DERIVED_IO_TIMEOUT_SECONDS
+    grace = sd.collect_grace_seconds("partials",
+                                     sd.DERIVED_IO_TIMEOUT_SECONDS)
     return {
         "selected_signers": selected,
         "phase_deadline_s": phase,
         "collect_join_grace_s": grace,
         "partials_all_cpu_max_s": cpu["partials_max"],
+        "commitments_all_cpu_max_s": cpu["commitments_max"],
+        "commitments_collect_grace_s": sd.collect_grace_seconds(
+            "commitments", sd.DERIVED_IO_TIMEOUT_SECONDS),
         "last_partial_with_aggregate_cpu_max_s":
             cpu["last_partial_max"],
         "oracle_round2_cpu_max_s":
@@ -286,6 +330,10 @@ def _one_session(setup, rep, selected):
     for i in selected:
         round2 = coord.receive_commitment(i, wires[i]) or round2
     partials = {}
+    # The coordinator now derives the session when the commitments
+    # complete; a real oracle is its own process and inherits none
+    # of that memo, so cold again before timing its round 2.
+    _cold()
     partials[1], out["oracle_round2_sign"] = _timed(
         lambda: mine.receive_round2(round2))
     for i, p in peers.items():

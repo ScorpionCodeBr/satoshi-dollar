@@ -100,6 +100,7 @@ Signet/test design only: no mainnet, no real funds, no token.
 
 from __future__ import annotations
 
+import math
 import select
 import sys
 import threading
@@ -342,16 +343,28 @@ class _Server:
         self.handshake_errors = tuple(errors)
         return tuple(sorted(self.connections))
 
-    def collect(self, peer_ids, handler, deadline=None):
+    def collect(self, peer_ids, handler, deadline=None, grace=None):
         """One frame per peer, judged by ``handler(conn, frame)``.
 
         Junk frames are rejected inside the budget and the wait
         continues; protocol violations, socket failures and the
         deadline drop the peer with the reason.  Threads are joined
-        against the deadline plus one I/O timeout, so a phase always
-        returns -- a thread still stuck in a framed read is bounded
-        by ``io_timeout`` and its connection is closed here.
+        against the deadline plus ``grace`` -- derived from the
+        handler's priced CPU by the named phases
+        (``slot_deadlines.collect_grace_seconds``), one I/O timeout
+        when no grace is named -- so a phase always returns, and a
+        pile-up of frames landing at the wire deadline is judged
+        instead of losing its tail to a grace sized for a socket.
+        Admission does not move: a frame must still land by the wire
+        deadline, and a silent peer ends its thread there, so the
+        grace delays nothing but a handler actually running.
         """
+        if grace is None:
+            grace = self._policy.io_timeout
+        if isinstance(grace, bool) or not isinstance(grace, (int, float)) \
+                or not math.isfinite(grace) or grace <= 0:
+            raise Round0SocketError(
+                f"collect grace {grace!r} is not positive seconds")
         deadline = time.monotonic() + (self._policy.phase_deadline
                                        if deadline is None else deadline)
         delivered, dropped = {}, {}
@@ -383,10 +396,10 @@ class _Server:
                                      daemon=True) for i in peer_ids]
         for thread in threads:
             thread.start()
-        # One absolute join deadline: the handler's local crypto may
-        # outrun the wire deadline by an I/O timeout, once -- joined
-        # per thread, each stuck peer used to buy that timeout again.
-        join_deadline = deadline + self._policy.io_timeout
+        # One absolute join deadline: the handlers' serial local
+        # crypto may outrun the wire deadline by the grace, once --
+        # joined per thread, each stuck peer used to buy it again.
+        join_deadline = deadline + grace
         for thread in threads:
             thread.join(max(0.0, join_deadline - time.monotonic()))
         for peer_id in peer_ids:
@@ -394,6 +407,10 @@ class _Server:
                 dropped[peer_id] = "silent: phase deadline"
                 self.connections[peer_id].close()
         return PhaseOutcome(delivered, dropped)
+
+    def grace_for(self, phase):
+        return slot_deadlines.collect_grace_seconds(
+            phase, self._policy.io_timeout)
 
     def send(self, peer_id, frame):
         self.connections[peer_id].conn.send_frame(frame)
@@ -495,7 +512,8 @@ class SocketRound0Coordinator:
         return self._server.collect(
             peer_ids,
             lambda c, f: self.coordinator.receive_proposal_frame(
-                c.channel, f), deadline)
+                c.channel, f), deadline,
+            grace=self._server.grace_for("proposals"))
 
     def send_proposal_sets(self, peer_ids):
         for peer_id in peer_ids:
@@ -506,7 +524,8 @@ class SocketRound0Coordinator:
         return self._server.collect(
             tuple(peer_ids),
             lambda c, f: self.coordinator.receive_acceptance_frame(
-                c.channel, f), deadline)
+                c.channel, f), deadline,
+            grace=self._server.grace_for("acceptances"))
 
     def send_offer(self, offer, peer_ids):
         for peer_id in peer_ids:
@@ -614,7 +633,8 @@ class SocketSigningCoordinator:
     def _round(self, peer_ids, what):
         outcome = self._server.collect(
             tuple(peer_ids),
-            lambda c, f: self.coordinator.receive_frame(c.channel, f))
+            lambda c, f: self.coordinator.receive_frame(c.channel, f),
+            grace=self._server.grace_for(what))
         if outcome.dropped:
             raise Round0SocketError(
                 f"signing {what} incomplete, dropped "

@@ -64,6 +64,7 @@ __all__ = [
     "dealer_setup",
     "verify_share",
     "verify_partial",
+    "derive_session",
     "aggregate",
     "threshold_sign",
     "generate_tier_setups",
@@ -652,7 +653,35 @@ def verify_partial(
         verification,
     )
     expected = bip340._point_add(nonce_point, share_term)
-    return bip340._point_mul(partial.value) == expected
+    # The partial value is public wire data, so its multiplication
+    # may share the public memo: aggregation re-verifies every
+    # partial (identifiable abort) and used to pay z_i*G again for
+    # each -- about 0.6 CPU seconds of the coordinator's deadline
+    # tail at seven signers, measured 2026-12-18.  Same deterministic
+    # point, never a remembered verdict: the comparison above is
+    # still made in full on every call, and a different value is a
+    # different memo key.
+    return _public_mul(partial.value, bip340._G) == expected
+
+
+def derive_session(public: GroupPublic, msg: bytes, commitments) -> None:
+    """Derive (and memoise) a session's public context, or refuse it.
+
+    Binding factors, the group nonce, the challenge and the Lagrange
+    coefficients depend only on the commitment list, so a coordinator
+    can pay that CPU when the commitments complete -- a phase with
+    slack -- instead of inside the first partial's handler, where it
+    measured 0.51-0.58 CPU seconds of the partials' deadline tail at
+    seven signers (2026-12-18).  A degenerate list (group nonce at
+    infinity, zero challenge) raises ``FrostError`` here, before any
+    round-2 request exists, rather than naming whichever signer
+    happened to send the first partial.  Returns nothing: this is
+    placement of work, not a verdict anyone may cite -- every later
+    verification re-validates the list and reads the same memoised
+    public derivation.
+    """
+    msg = _check_message(msg)
+    _session_context(public, msg, _canonical_commitments(public, commitments))
 
 
 def aggregate(

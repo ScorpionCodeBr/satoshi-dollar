@@ -361,3 +361,46 @@ epochs re-spend the offer's certificates, never the signing; the
 stress reserve is one epoch anyway. Still unmeasured and named:
 fsyncs, wide area, independent machines and clocks, the other
 collect handlers' deadline tails.
+
+## Closed since: the collect grace, and the other handlers (2026-12-18, later)
+
+The coordinator's deadline tail, named above, with both named fixes
+priced first (shared contended machine, CPU time). Verifying
+partials outside the collect lock buys nothing in this code: the
+crypto is pure Python under one GIL, and seven partial
+verifications in seven threads measured the same CPU as serial
+(0.62 against 0.61, 0.66 against 0.63) — the lock was never the
+cost, and only a process pool, a new trust and deployment surface,
+could parallelise it. Decomposing the tail found the CPU itself
+duplicated and misplaced: the session derivation (0.51–0.58 CPU
+seconds) sat inside the first partial's handler although it
+depends only on the commitments, and aggregation's re-verification
+re-paid z_i*G for every partial (about 0.6).
+
+Both are fixed at the origin, no verification dropped: the
+derivation is paid when the commitments complete (a degenerate
+list now refuses before any round-2 request, naming no signer),
+and z_i*G is memoised as the deterministic public point it is, the
+comparison still made in full on every call. Seven partials with
+aggregation: 2.564 → 1.415 CPU seconds at the sample maximum, the
+last alone 1.000 → 0.355; commitments 0.003 → 0.603, the phase
+with the slack paying. The collect grace is then derived from each
+handler's priced CPU with half again as headroom
+(`slot_deadlines.collect_grace_seconds`), the other handlers priced
+with it: seven proposals 1.222, seven acceptances 1.138, so at the
+derived defaults the graces are proposals 1.833 s, partials
+2.123 s, acceptances and commitments the 1.75 s I/O timeout, which
+already covered them. Admission does not move — a frame must land
+by the wire deadline, a silent peer ends its thread there — and an
+invalid partial still aborts on its one verification, so the
+hostile pile-up is cheaper than the honest one. A common arrival
+at the deadline fits at the measured numbers, and a machine half
+again as slow still lands its tail.
+
+Still named, not absorbed: `policy_fits_reserve` never counted any
+collect grace, old or new (the excess over the old grace is 0.456 s
+a worst epoch); an oracle's wait for the next message is not
+synchronised to the coordinator's phase start, and no coordinator
+driver exists yet to align them; the handshake accept phase joins
+only to its deadline, its serialised crypto tail unpriced;
+fsyncs, wide area, independent machines and clocks stay external.
