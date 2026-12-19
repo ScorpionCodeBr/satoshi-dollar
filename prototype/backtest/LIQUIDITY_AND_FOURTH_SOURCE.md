@@ -54,7 +54,12 @@ readings, each with its qualifier:
 
 What a crash minute costs remains unmeasured: no public endpoint
 this collection used serves historical books, and none was invented
-from closes or volume.
+from closes or volume. What real volume does bound --
+execution time at stated participation, and the drift while size
+takes it -- is measured in
+[CRASH_EXECUTION_LAG.md](CRASH_EXECUTION_LAG.md), with a constructive
+proof that the book itself is not identifiable from closes and
+volume.
 
 ## The fourth chair, filled by a candidate
 
@@ -89,8 +94,11 @@ a probability, and no other month is claimed.
 
 ## Real traded volume, March 2020 (source E)
 
-The only real crash-liquidity observable obtained. Per traded
-minute (44,411 in March): median $14,063, p05 $253, p95 $354,872,
+The only real crash-liquidity observable obtained. Dollar figures
+here are close times real traded BTC volume -- close-marked, since
+the snapshot holds no traded average, not dollars that traded
+(corrected 2026-12-18; the BTC volume is the real observable). Per
+traded minute (44,411 in March): median $14,063, p05 $253, p95 $354,872,
 max $14,279,185. In the hours the three-source price refused (1,738
 minutes) the median minute traded $186,799 — the market was trading
 hardest exactly where the price went blind, which is an availability
