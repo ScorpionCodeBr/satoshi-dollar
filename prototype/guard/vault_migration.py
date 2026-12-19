@@ -122,15 +122,23 @@ from __future__ import annotations
 
 import copy
 import hashlib
+import sys
+from pathlib import Path
 
 import guard_policy as gp   # puts satd-oracle on the path
 import bip340
 import guard_set_rotation as gsr
 import taproot_scripts
 
+_FUNDING = Path(__file__).resolve().parent.parent / "funding"
+if str(_FUNDING) not in sys.path:
+    sys.path.insert(0, str(_FUNDING))
+import verify_funding as _vf  # noqa: E402  (the strict tx parser)
+
 __all__ = ["MigrationLedger", "coin_script", "event_digest",
            "inventory_digest", "MAX_COINS_PER_INVENTORY",
-           "COIN_KINDS"]
+           "COIN_KINDS", "MAX_MIGRATION_TX_BYTES",
+           "MAX_MIGRATION_TOPUPS", "MIGRATION_SEQUENCE"]
 
 #: Coins one epoch inventory may carry.  Each coin's script is
 #: re-derived (pure-Python Taproot, measured in SPEED.md), so the
@@ -140,6 +148,16 @@ __all__ = ["MigrationLedger", "coin_script", "event_digest",
 #: emulation has measured; a bigger fleet inventories in epochs,
 #: not in an unbounded file.
 MAX_COINS_PER_INVENTORY = 4_096
+
+#: Exact-bytes acts (``roll_vault_buffered``, ``migrate_escrow_tx``)
+#: carry one non-witness transaction.  The largest honest shape is
+#: 17 inputs and 5 P2TR outputs, well under a kilobyte; 4,096 bytes
+#: is a declared ceiling refused before parsing, never a size the
+#: submitter prices.  Top-ups match the buffered guard's roll cap,
+#: and the sequence is the Rust ``spend_tx`` one the CETs also use.
+MAX_MIGRATION_TX_BYTES = 4_096
+MAX_MIGRATION_TOPUPS = 16
+MIGRATION_SEQUENCE = 0xFFFF_FFFE
 
 COIN_KINDS = ("vault", "holder_escrow", "hp_leg_escrow")
 _COIN_FIELDS = {"kind", "epoch", "vault_id", "txid", "vout", "sats",
@@ -161,6 +179,23 @@ _EVENT_FIELDS = {
     "claim_fallback": {"kind", "chain_head", "at", "coin",
                        "paid_sats", "fee_sats"},
     "retire_epoch": {"kind", "chain_head", "at", "epoch"},
+    # The buffered roll whose successor bundle the current set
+    # verified whole before anyone signed (``buffered_migration.py``):
+    # the body carries the exact transaction, every share by name
+    # (HP fee and fund are exits, never relabelled change), the
+    # attested price and the bundle digests the verification bound.
+    "roll_vault_buffered": {
+        "kind", "chain_head", "at", "coin", "successor",
+        "hp_leg_escrow", "topups", "topup_sats", "hp_fee_sats",
+        "fund_sats", "change_sats", "dust_to_change_sats", "fee_sats",
+        "attested_price_cents", "bundle_digest", "cet_set_digest",
+        "outcome_messages_digest", "distinct_cet_transactions",
+        "fund_script", "tx_hex"},
+    # An escrow sweep as exact bytes: the coin, one declared fee
+    # top-up, one current-set output preserving the satoshis.
+    "migrate_escrow_tx": {
+        "kind", "chain_head", "at", "coin", "successor", "topup",
+        "topup_sats", "fee_sats", "tx_hex"},
 }
 _REFUND_ERA_AFTER_MATURITY = 7 * 86_400
 
@@ -514,6 +549,86 @@ class MigrationLedger:
                                      made["hp_pubkey"], fallback)
         return self._valid_coin(made)
 
+    # -- exact transaction bytes -------------------------------------
+    #
+    # A body that names amounts and a transaction that pays other
+    # amounts is two acts wearing one signature.  These checks make
+    # them one: the bytes are parsed by the funding verifier's
+    # strict parser (canonical varints, no trailing bytes, no
+    # duplicate outpoint, money supply -- an independent owner, not
+    # a second parser here), capped before parsing, and must equal
+    # the inputs and outputs this ledger re-derived, in order.
+    # Non-witness only: sighashes and witnesses are the named
+    # residue, and a witness marker is refused by the parser.
+
+    def _topup(self, spec, seen):
+        if not isinstance(spec, dict) \
+                or set(spec) != {"txid", "vout", "sats", "script"} \
+                or not gp._is_hex64(spec.get("txid")) \
+                or not gp._is_int(spec.get("vout")) \
+                or not 0 <= spec["vout"] <= 0xFFFF_FFFF \
+                or not gp._is_int(spec.get("sats")) \
+                or not gp.P2TR_DUST_SATS < spec["sats"] \
+                <= 21_000_000 * gp.SATS_PER_BTC \
+                or not isinstance(spec.get("script"), str) \
+                or len(spec["script"]) != 68 \
+                or not spec["script"].startswith("5120") \
+                or any(c not in "0123456789abcdef"
+                       for c in spec["script"]) \
+                or bip340._lift_x(int(spec["script"][4:], 16)) is None:
+            _err("malformed top-up input; top-ups are declared P2TR "
+                 "outpoints above dust, refused whole otherwise")
+        if (spec["txid"], spec["vout"]) in seen:
+            _err("a top-up repeats an outpoint, or spends the coin "
+                 "being migrated as its own top-up; nothing funds "
+                 "a migration twice")
+        seen.add((spec["txid"], spec["vout"]))
+        return spec
+
+    def _check_tx(self, body, coin, topups, outputs):
+        """The claimed bytes are exactly this act, or a refusal.
+
+        ``outputs`` is ``(sats, script_hex)`` in order, re-derived
+        here; the return is the txid the bytes hash to, which the
+        created coins must name.  Top-up prevouts stay claimed, not
+        chain-verified, exactly as in the buffered guard: a real
+        sighash commits to them, this emulation has no chain.
+        """
+        tx_hex = body["tx_hex"]
+        if not isinstance(tx_hex, str) \
+                or len(tx_hex) > 2 * MAX_MIGRATION_TX_BYTES:
+            _err(f"a migration transaction is at most "
+                 f"{MAX_MIGRATION_TX_BYTES} bytes; refusing this one "
+                 "by its size, before parsing")
+        if len(tx_hex) % 2 or any(c not in "0123456789abcdef"
+                                  for c in tx_hex):
+            _err("migration transaction is not lowercase hex bytes")
+        raw = bytes.fromhex(tx_hex)
+        try:
+            tx = _vf.parse_tx(raw)
+        except _vf.FundingTxError as exc:
+            _err(f"migration transaction bytes refused: {exc}")
+        if tx["version"] != 2 or tx["locktime"] != 0:
+            _err("a migration transaction is version 2, locktime 0; "
+                 "another shape is another act")
+        want_inputs = [(coin["txid"], coin["vout"])] + [
+            (t["txid"], t["vout"]) for t in topups]
+        if [(i["txid"], i["vout"]) for i in tx["inputs"]] != want_inputs \
+                or any(i["script_sig"] or i["sequence"] != MIGRATION_SEQUENCE
+                       for i in tx["inputs"]):
+            _err("migration transaction inputs are not the coin and "
+                 "its declared top-ups, in order, empty scriptSig at "
+                 "the spend sequence; a spliced or reordered input "
+                 "is a different transaction")
+        if tx["outputs"] != [(sats, bytes.fromhex(script))
+                              for sats, script in outputs]:
+            _err("migration transaction outputs are not the "
+                 "re-derived coins and shares, in order, to the "
+                 "satoshi; one satoshi or one script moved anywhere "
+                 "is a different transaction than the one signed")
+        return hashlib.sha256(hashlib.sha256(raw).digest()
+                              ).digest()[::-1].hex()
+
     def _validate(self, body):
         """(coin or None, created coins, exited sats) or a refusal.
 
@@ -544,7 +659,8 @@ class MigrationLedger:
                      f"live, {sum(c['sats'] for c in live)} sats; "
                      "old keys retire at zero, never at nearly")
             return None, [], 0
-        if kind in ("roll_vault", "settle_vault"):
+        if kind in ("roll_vault", "roll_vault_buffered",
+                    "settle_vault"):
             coin = self._live_old_coin(body, ("vault",))
         else:
             coin = self._live_old_coin(
@@ -616,6 +732,115 @@ class MigrationLedger:
                 created.append(self._created(
                     coin, "hp_leg_escrow", coin["epoch"], escrow))
             exited, total_in = body["exit_sats"], coin["sats"]
+        elif kind == "roll_vault_buffered":
+            if not coin["maturity"] <= at < (
+                    coin["maturity"] + _REFUND_ERA_AFTER_MATURITY):
+                _err("a migration roll stands at maturity and "
+                     "before the refund era; the buffered form "
+                     "changes the shares, never the clock")
+            self._amounts(body, "topup_sats", "hp_fee_sats",
+                          "fund_sats", "change_sats",
+                          "dust_to_change_sats")
+            if not gp._is_int(body["attested_price_cents"]) \
+                    or body["attested_price_cents"] <= 0 \
+                    or not all(gp._is_hex64(body[f]) for f in (
+                        "bundle_digest", "cet_set_digest",
+                        "outcome_messages_digest")) \
+                    or body["distinct_cet_transactions"] != 602:
+                _err("a buffered migration roll names its attested "
+                     "price, the bundle and CET digests the current "
+                     "set verified, and 602 distinct CET "
+                     "transactions; less is an unverified successor "
+                     "wearing a digest")
+            if not isinstance(body["fund_script"], str) \
+                    or len(body["fund_script"]) != 68 \
+                    or not body["fund_script"].startswith("5120") \
+                    or any(c not in "0123456789abcdef"
+                           for c in body["fund_script"]) \
+                    or bip340._lift_x(int(body["fund_script"][4:],
+                                          16)) is None:
+                _err("the fund script is not a P2TR scriptPubKey")
+            for field in ("hp_fee_sats", "fund_sats", "change_sats"):
+                if 0 < body[field] <= gp.P2TR_DUST_SATS:
+                    _err(f"{field} at or below dust is not an "
+                         "output; dust shares stay in the change, "
+                         "reported, never relayed as a coin")
+            if body["dust_to_change_sats"] > 3 * gp.P2TR_DUST_SATS:
+                _err("more dust than three shares can hold; a share "
+                     "was folded somewhere it was not reported")
+            if not isinstance(body["topups"], list) \
+                    or not 1 <= len(body["topups"]) <= MAX_MIGRATION_TOPUPS:
+                _err(f"1..{MAX_MIGRATION_TOPUPS} top-up inputs; the "
+                     "successor side, buffer and fee are new money, "
+                     "counted before any byte is parsed")
+            seen = {(coin["txid"], coin["vout"])}
+            topups = [self._topup(t, seen) for t in body["topups"]]
+            if sum(t["sats"] for t in topups) != body["topup_sats"]:
+                _err("declared top-up satoshis are not the top-up "
+                     "inputs' satoshis")
+            spec = self._output(body["successor"],
+                                ("vault_id", "txid", "vout", "sats"),
+                                "successor vault")
+            if not gp._is_hex64(spec["vault_id"]) \
+                    or spec["vault_id"] == coin["vault_id"] \
+                    or spec["vout"] != 0:
+                _err("the successor is a new vault at output 0, the "
+                     "outpoint its verified CETs spend")
+            created.append(self._created(
+                coin, "vault", self.current_epoch, spec,
+                vault_id=spec["vault_id"],
+                maturity=at + gp.MATURITY_SECONDS))
+            outputs = [(created[0]["sats"], created[0]["script"])]
+            if body["hp_leg_escrow"] is not None:
+                escrow = self._output(body["hp_leg_escrow"],
+                                      ("txid", "vout", "sats"),
+                                      "HP-leg escrow")
+                if escrow["vout"] != 1:
+                    _err("the old HP leg is output 1, where the "
+                         "re-derived transaction puts it")
+                created.append(self._created(
+                    coin, "hp_leg_escrow", self.current_epoch, escrow))
+                outputs.append((created[1]["sats"],
+                                created[1]["script"]))
+            hp_script = taproot_scripts.hp_payout_script(
+                bytes.fromhex(coin["hp_pubkey"])).hex()
+            if body["hp_fee_sats"]:
+                outputs.append((body["hp_fee_sats"], hp_script))
+            if body["fund_sats"]:
+                outputs.append((body["fund_sats"], body["fund_script"]))
+            if body["change_sats"]:
+                outputs.append((body["change_sats"], hp_script))
+            if self._check_tx(body, coin, topups, outputs) != spec["txid"]:
+                _err("the created coins name another transaction "
+                     "than the bytes hash to; a bundle verified for "
+                     "one funding never rides another")
+            exited = (body["hp_fee_sats"] + body["fund_sats"]
+                      + body["change_sats"])
+            total_in = coin["sats"] + body["topup_sats"]
+        elif kind == "migrate_escrow_tx":
+            self._before_margin(coin, at, "migration")
+            self._amounts(body, "topup_sats")
+            if body["topup_sats"] != body["fee_sats"]:
+                _err("an escrow migration's fee is its top-up, "
+                     "exactly; holders' satoshis are preserved to "
+                     "the satoshi, never shaved for the miner")
+            topup = self._topup(body["topup"],
+                                {(coin["txid"], coin["vout"])})
+            if topup["sats"] != body["topup_sats"]:
+                _err("the fee top-up input does not carry the fee")
+            spec = self._output(body["successor"], ("txid", "vout"),
+                                "successor escrow")
+            if spec["vout"] != 0:
+                _err("a swept escrow is the one output, at 0")
+            created.append(self._created(
+                coin, coin["kind"], self.current_epoch, spec,
+                sats=coin["sats"]))
+            if self._check_tx(body, coin, [topup],
+                              [(coin["sats"], created[0]["script"])]) \
+                    != spec["txid"]:
+                _err("the successor escrow names another "
+                     "transaction than the bytes hash to")
+            total_in = coin["sats"] + body["topup_sats"]
         elif kind == "migrate_escrow":
             self._before_margin(coin, at, "migration")
             self._amounts(body, "topup_sats")
@@ -692,6 +917,7 @@ class MigrationLedger:
         digest = event_digest(body)
         kind = body["kind"]
         expected = {"roll_vault": {"guards", "user", "hp"},
+                    "roll_vault_buffered": {"guards", "user", "hp"},
                     "settle_vault": {"observer"},
                     "claim_fallback": {"party"}}.get(kind, {"guards"})
         if set(signatures) != expected:
@@ -713,7 +939,7 @@ class MigrationLedger:
         else:
             self._guard_quorum(signatures["guards"], coin["epoch"],
                                digest, kind)
-            if kind == "roll_vault":
+            if kind in ("roll_vault", "roll_vault_buffered"):
                 self._one_signature(signatures["user"],
                                     coin["user_pubkey"][2:], digest,
                                     "the user")

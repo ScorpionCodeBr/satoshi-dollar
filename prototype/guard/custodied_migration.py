@@ -118,7 +118,8 @@ MAX_MIGRATION_ACTS = 65_536
 _SLOT = "satd-migration-slot:v1:"
 _CONTENT = "satd-migration-content:v1:"
 _EVENT_KINDS = ("roll_vault", "settle_vault", "migrate_escrow",
-                "distribute_escrow", "claim_fallback", "retire_epoch")
+                "distribute_escrow", "claim_fallback", "retire_epoch",
+                "roll_vault_buffered", "migrate_escrow_tx")
 _KINDS = ("inventory",) + _EVENT_KINDS
 _ENTRY_FIELDS = {"act", "kind", "sequence", "chain_head", "prev",
                  "content_digest", "receipt_digest", "at", "payload"}
