@@ -71,17 +71,20 @@ class ReserveAccounting(unittest.TestCase):
                                11.0 - 5.352)
 
     def test_coordinator_bounds_by_hand(self):
-        # Derived phase 7 s, grace one I/O timeout 1.75 s; seven
-        # partials 2.564 CPU s, the last with aggregation 1.000.
+        # Derived phase 7 s; seven partials 1.415 CPU s after the
+        # deadline-tail fix (2.564 before), grace derived from that
+        # CPU with half again as headroom: 2.1225 s, not one I/O
+        # timeout.  The pre-fix bound by hand: 2.564 - 1.75 = 0.814 s
+        # a common arrival had to precede the deadline by.
+        self.assertAlmostEqual(2.564 - 1.75, 0.814)
         got = sb.coordinator_phase_accounting(7)
         self.assertEqual(got["phase_deadline_s"], 7.0)
-        self.assertEqual(got["collect_join_grace_s"], 1.75)
+        self.assertAlmostEqual(got["collect_join_grace_s"], 1.415 * 1.5)
         self.assertTrue(got["partials_fit_phase_from_its_start"])
         self.assertTrue(got["last_partial_alone_fits_grace"])
-        # The term that does not close by construction, said so:
-        self.assertFalse(got["all_partials_at_deadline_fit_grace"])
-        self.assertAlmostEqual(
-            got["common_arrival_must_precede_deadline_s"], 0.814)
+        self.assertTrue(got["all_partials_at_deadline_fit_grace"])
+        self.assertEqual(
+            got["common_arrival_must_precede_deadline_s"], 0.0)
         # An honest oracle's round 2 is an order inside its phase.
         self.assertLess(got["oracle_round2_cpu_max_s"], 7.0 / 10)
 

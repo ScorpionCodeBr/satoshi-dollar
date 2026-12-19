@@ -826,6 +826,17 @@ class SigningCoordinator:
         if len(self._commitments) < len(self._selected):
             return None
         ordered = [self._commitments[s] for s in self._selected]
+        try:
+            # Pay the session derivation in the commitments phase,
+            # which has the slack, not in the first partial's
+            # handler at the partials deadline (frost.derive_session).
+            frost.derive_session(self._public, self._message_hash, ordered)
+        except FrostError as exc:
+            # No signer is identifiable from a degenerate list, so
+            # none is named; no round-2 request is released.
+            self._state = STATE_ABORTED
+            self._failure_reason = f"degenerate signing session: {exc}"
+            raise CoordinatorError(self._failure_reason) from exc
         self._commitment_digest = commitment_list_digest(
             self._session_id,
             self._tier,

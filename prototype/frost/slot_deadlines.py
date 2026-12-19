@@ -104,8 +104,10 @@ coordinator's
 accept phase at 8 s presumes oracles that start together, which
 unsynchronised clocks and wakes do not promise; and the
 coordinator's signing handlers, priced in ``signing_budget.py``,
-fit their phase but not the collect grace if every partial lands
-at the deadline.  An explicit pinned policy can still choose other numbers
+once did not fit the collect grace if every partial landed at the
+deadline; the grace is now derived from each handler's priced CPU
+(``collect_grace_seconds``) and stays outside this sum, as it
+always was.  An explicit pinned policy can still choose other numbers
 -- deployment owns that choice -- but ``policy_fits_reserve``
 says, with the same arithmetic, whether the choice fits, instead
 of the config copying a default nobody summed.
@@ -185,6 +187,8 @@ __all__ = [
     "DERIVED_PHASE_DEADLINE_SECONDS", "DERIVED_IO_TIMEOUT_SECONDS",
     "DERIVED_RETRY_WAIT_SECONDS", "policy_fits_reserve",
     "deadline_arithmetic", "phase_for_gossip",
+    "COLLECT_HANDLER_CPU_MAX_SECONDS", "COLLECT_GRACE_HEADROOM",
+    "collect_grace_seconds",
     "gossip_seconds_that_fit",
 ]
 
@@ -286,6 +290,76 @@ def _derived_phase():
 DERIVED_PHASE_DEADLINE_SECONDS = _derived_phase()
 DERIVED_IO_TIMEOUT_SECONDS = DERIVED_PHASE_DEADLINE_SECONDS * _IO_PER_PHASE
 DERIVED_RETRY_WAIT_SECONDS = DERIVED_PHASE_DEADLINE_SECONDS * _IO_PER_PHASE
+
+#: Every collect handler's priced CPU for a whole phase's pile-up --
+#: all seven frames landing at the wire deadline, handlers serial
+#: under the collect lock (``round0_socket._Server.collect``).
+#: Measured 2026-12-18, shared contended machine, CPU time, real
+#: code: seven proposal verifications 1.064-1.222, seven
+#: acceptances 1.058-1.138, seven commitments including the session
+#: derivation they now pay (``frost.derive_session``) at most 0.603
+#: over five fresh sessions, seven partials with aggregation at
+#: most 1.415 -- down from 2.564, because the derivation moved to
+#: the commitments phase and aggregation's re-verification no longer
+#: re-pays z_i*G (``signing_budget.py``).  Authenticated-frame
+#: decryption and the junk budget's rejected frames ride in the
+#: headroom below; an invalid partial aborts the session, so the
+#: hostile pile-up is cheaper than the honest one, never dearer.
+COLLECT_HANDLER_CPU_MAX_SECONDS = {
+    "proposals": 1.222,
+    "acceptances": 1.138,
+    "commitments": 0.603,
+    "partials": 1.415,
+}
+#: Policy.  A sample maximum is not a bound (a later smoke read
+#: about 10% over one signing maximum), and the grace is wall time
+#: against CPU measured: half again the priced CPU is the stated
+#: allowance, so a machine half again as slow still lands its tail.
+#: Beyond that the tail is dropped as silent, as before -- liveness,
+#: never a wrong record.
+COLLECT_GRACE_HEADROOM = 1.5
+
+
+def collect_grace_seconds(phase, io_timeout):
+    """The join grace past a collect phase's wire deadline.
+
+    One I/O timeout was the old grace for every phase, which the
+    partials' priced CPU did not fit: seven partials at the deadline
+    needed 2.564 CPU seconds against 1.75, so a common arrival had
+    to precede the deadline by 0.814 s or lose its tail.  Verifying
+    outside the lock was priced and refused for this code: the
+    crypto is pure Python under one GIL, and seven partial
+    verifications in seven threads measured the same CPU as serial
+    (0.62 against 0.61, 0.66 against 0.63) -- the lock was never the
+    cost, the CPU was, and only a process pool (a new trust and
+    deployment surface) could parallelise it.  So the duplicate and
+    misplaced CPU was cut first, and the grace is now derived from
+    what remains: at the derived defaults proposals 1.833 s,
+    partials 2.123 s, acceptances and commitments the 1.75 s I/O
+    timeout, which already covers them with headroom.  Admission is
+    unchanged -- a frame must still land by the wire deadline -- and
+    a silent peer still ends its thread at that deadline, so the
+    longer grace delays nothing but a handler actually running.
+    What it does not do, named: ``policy_fits_reserve`` counts an
+    oracle's phases and never counted any collect grace, old or new
+    (the excess over the old grace is 0.456 s a worst epoch), and an
+    oracle's wait for the next message is not synchronised to the
+    coordinator's phase start -- no coordinator driver exists yet to
+    align them, and that alignment, not this grace, is the residue.
+    """
+    if not isinstance(phase, str) \
+            or phase not in COLLECT_HANDLER_CPU_MAX_SECONDS:
+        raise ValueError(
+            f"collect phase {phase!r} has no priced handler; the "
+            f"priced phases are {sorted(COLLECT_HANDLER_CPU_MAX_SECONDS)}"
+            " and this budget invents no grace for another")
+    if isinstance(io_timeout, bool) \
+            or not isinstance(io_timeout, (int, float)) \
+            or not math.isfinite(io_timeout) or io_timeout <= 0:
+        raise ValueError(f"I/O timeout {io_timeout!r} is not positive seconds")
+    return max(float(io_timeout),
+               COLLECT_HANDLER_CPU_MAX_SECONDS[phase]
+               * COLLECT_GRACE_HEADROOM)
 
 
 def _checked_epochs(epochs):
@@ -450,4 +524,10 @@ def deadline_arithmetic():
                * DERIVED_IO_TIMEOUT_SECONDS
                + RESERVE_CPU_ALLOWANCE_SECONDS)),
         "phase_with_14s_gossip_s": phase_for_gossip(14.0),
+        # The collect graces, derived from each handler's priced
+        # CPU (collect_grace_seconds); outside the reserve sum
+        # above, as the one-I/O-timeout grace always was.
+        "collect_grace_s": {
+            phase: collect_grace_seconds(phase, DERIVED_IO_TIMEOUT_SECONDS)
+            for phase in COLLECT_HANDLER_CPU_MAX_SECONDS},
     }
