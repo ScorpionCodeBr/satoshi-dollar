@@ -73,7 +73,7 @@ snapshot no trustless commitment exists for yet; a false price signed
 once, silence, miner censorship and a reorg deeper than the
 confirmation rule are not provable by any of this.
 """
-import argparse, json, os, shutil, subprocess, sys
+import argparse, json, os, shutil, subprocess, sys, tempfile
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, HERE)
@@ -320,13 +320,23 @@ def run_bitcoin_half(port=29621, theft_guards=(0, 2, 3, 5, 6),
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--port", type=int, default=29621)
-    ap.add_argument("--out", default="/tmp/tribunal-btc-proofs.json")
+    ap.add_argument("--out", default=None)
     args = ap.parse_args()
     checks = Checks()
     bundle = run_bitcoin_half(port=args.port, checks=checks)
-    with open(args.out, "w") as f: json.dump(bundle, f, indent=2)
+    if args.out is None:
+        with tempfile.NamedTemporaryFile(
+            mode="w", prefix="tribunal-btc-proofs-", suffix=".json",
+            delete=False, encoding="utf-8"
+        ) as f:
+            json.dump(bundle, f, indent=2)
+            out_path = f.name
+    else:
+        out_path = args.out
+        with open(out_path, "w", encoding="utf-8") as f:
+            json.dump(bundle, f, indent=2)
     passed = sum(ok for _, ok in checks.results)
-    print(f"\n{passed}/{len(checks.results)} PASS   proofs: {args.out}")
+    print(f"\n{passed}/{len(checks.results)} PASS   proofs: {out_path}")
     return 1 if checks.failed else 0
 
 if __name__ == "__main__":

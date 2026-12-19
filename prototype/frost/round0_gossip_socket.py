@@ -183,9 +183,11 @@ class SocketGossipNode:
     configured peer addresses and the window, once.
     """
 
-    def __init__(self, node, listen_address, policy=rs.SocketPolicy(),
+    def __init__(self, node, listen_address, policy=None,
                  *, oracle, interval=0.25, quiet=2.0, judge=None,
                  acceptance_target=None, progress=None):
+        if policy is None:
+            policy = rs.SocketPolicy()
         # Required, keyword-only, and the real thing: an optional
         # callback measured as a silent hole (no callback, or a
         # no-op one, and verified evidence died with the process),
