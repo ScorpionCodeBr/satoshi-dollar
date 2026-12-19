@@ -1,0 +1,50 @@
+{
+ "collect_code": "../collect_liquidity_evidence.py",
+ "collected_utc": "2026-12-19",
+ "collection_rule": "one public aggregated order-book snapshot per design venue (sources A-D), fetched sequentially in label order, each fetch instant recorded in the snapshot; price and quantity stored as the exact text returned; order-count and level-timestamp fields dropped; request level caps recorded per venue, so a walk that exhausts a capped side is inconclusive past the cap",
+ "endpoint_constants": {
+  "A": "SOURCE_A_BOOK_ENDPOINT in ../collect_liquidity_evidence.py",
+  "B": "SOURCE_B_BOOK_ENDPOINT in ../collect_liquidity_evidence.py",
+  "C": "SOURCE_C_BOOK_ENDPOINT in ../collect_liquidity_evidence.py",
+  "D": "SOURCE_D_BOOK_ENDPOINT in ../collect_liquidity_evidence.py"
+ },
+ "file": "order_books_snapshot.json",
+ "levels": {
+  "A": {
+   "asks": 1000,
+   "bids": 1000
+  },
+  "B": {
+   "asks": 26727,
+   "bids": 11206
+  },
+  "C": {
+   "asks": 500,
+   "bids": 500
+  },
+  "D": {
+   "asks": 4882,
+   "bids": 1362
+  }
+ },
+ "notes": "an instant at collection time, never a crash book and never simultaneous across venues; source A quotes USDT, the rest USD; no fees, no account, no trading",
+ "quotes": {
+  "A": "USDT",
+  "B": "USD",
+  "C": "USD",
+  "D": "USD"
+ },
+ "request_cap_levels": {
+  "A": 1000,
+  "B": null,
+  "C": 500,
+  "D": null
+ },
+ "sha256": "5181086a88eedc206aa7a87d5afd714cacd092ec5a51e8572844ae1306f382a0",
+ "source_labels": [
+  "A",
+  "B",
+  "C",
+  "D"
+ ]
+}
