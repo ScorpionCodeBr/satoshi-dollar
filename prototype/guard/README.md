@@ -507,8 +507,9 @@ alternatives that lost:
 - **Buffered successor bundle and exact migration bytes**
   (`buffered_migration.py`, 2026-12-18, labelled emulation).  The
   bundle, amounts and bytes residue the custodied slice named,
-  closed; sighashes and regtest are not (no Bitcoin node in this
-  environment, checked).  A current-set buffered guard verifies the
+  closed; sighashes and witnesses followed below, regtest has not
+  (a node is present, `~/.local/bin/bitcoind`; an earlier check
+  looked only on `PATH`).  A current-set buffered guard verifies the
   successor whole through its own acts -- setup under the current
   guards, then last the 21 x 603 bundle and 603 CET bytes spending
   output 0 of the exact roll -- at the attested price to the cent.
@@ -528,8 +529,8 @@ alternatives that lost:
   memory, a restart re-proves quorum, clocks, conservation and
   bytes; the bundle entries are not stored (digests are, as in the
   guard store), so restart does not re-verify 12,663 entries it
-  does not hold, and says so.  Still residues, by name: tapscript
-  sighashes, witnesses and the regtest rehearsal, cryptographic
+  does not hold, and says so.  Still residues, by name: the regtest
+  rehearsal, cryptographic
   adaptor verification, trigger rolls and a different hedge
   provider, settlement bytes past the observer seam, carrying a
   half-drained overlap across a second rotation, and coordinating
@@ -537,6 +538,32 @@ alternatives that lost:
   not that coins moved).  Below quorum and who chooses a successor
   stay the author's open decisions.  Evidence:
   `tests/test_buffered_migration.py`, 2 tests; numbers in `SPEED.md`.
+- **Migration sighashes and witnesses** (`migration_sighash.py`,
+  2026-12-18, labelled emulation).  The exact bytes hid an unsigned
+  input: a migration is the old coin plus declared P2TR top-ups, so
+  five old guards and both parties never made a spendable
+  transaction, and the default sighash commits to every prevout, so
+  a top-up mis-stated by one satoshi would have killed the guards'
+  signatures on chain while every policy check passed.  Now one
+  BIP-342 tapscript sighash for the coin (the Rust-vector-locked
+  `coverage/guard_crypto` one, imported) and one BIP-341 key-path
+  sighash per top-up (new code, pinned to the BIP-341 wallet test
+  vectors' nine-input `SIGHASH_DEFAULT` case, published sighash and
+  witness both; control blocks pinned to the same vectors).  Leaf
+  and control block re-derived per epoch and judged by the BIP-341
+  rules against the inventoried script; a witness is assembled or
+  accepted only when every input verifies -- guards in their seats,
+  absent empty, both parties for a vault, the top-up owner over the
+  declared amount -- and the tracker's parser reads the bytes back.
+  The 307-byte roll witnesses to 1,179 bytes, 525 vbytes, so its
+  1,000-sat fee is 1.9 sat/vbyte: a number now, where the ledger's
+  basis-point cap never judged size.  Still residues, by name: no
+  guard act produces these signatures yet (custodied memory burns
+  policy statements; sighash signing under decision memory is the
+  coordination round), script-path top-ups, chain-verified
+  prevouts, script execution, sigop budget and relay -- the regtest
+  round, on a node that is present.  Evidence:
+  `tests/test_migration_sighash.py`, 8 tests; numbers in `SPEED.md`.
 - **Breaker and clock are inputs.** Deriving the breaker from the
   hour-over-hour TWAP is keeper work this emulation does not run.
 - Pure-Python crypto, not constant-time, not audited. No keeper or

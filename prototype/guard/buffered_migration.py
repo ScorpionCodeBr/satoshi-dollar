@@ -3,9 +3,12 @@
 ``custodied_migration.py`` named this residue exactly: "the successor
 bundle's buffered verification and roll amounts re-derived from an
 attested price, transaction bytes/sighashes/regtest".  This module
-closes the bundle, the amounts and the bytes.  Sighashes and the
-regtest rehearsal stay named residues: no Bitcoin node is available
-in this environment (checked, not assumed), the signatures over a
+closes the bundle, the amounts and the bytes.  Sighashes and
+witnesses followed in ``migration_sighash.py``; the regtest
+rehearsal stays a named residue (a node is present in this
+environment -- ``~/.local/bin/bitcoind``; an earlier check here
+looked only on ``PATH`` and said otherwise, corrected 2026-12-18),
+the signatures over a
 migration act remain domain-separated policy statements, and nothing
 here claims a node relayed, accepted or mined anything.  What the
 bytes prove is that one exact non-witness transaction -- version 2,
