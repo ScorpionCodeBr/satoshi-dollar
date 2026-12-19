@@ -611,17 +611,61 @@ def encode_tx(kind, inputs, outputs, data=None) -> bytes:
                       "outputs": outputs, "data": data or {}})
 
 
+def _refuse_json_constant(name):
+    # json.loads accepts NaN / Infinity / -Infinity, which are not
+    # JSON, and canonical() writes them back -- so a data object
+    # carrying one passed the canonical check byte for byte
+    # (measured 2026-12-18z).  A value no other reader can name is
+    # not a transaction field.
+    raise ChainError(f"transaction carries {name}, which is not JSON")
+
+
 def decode_tx(raw: bytes) -> dict:
+    # Bounded before it is read, like every other door here.  Until
+    # 2026-12-18z this reader alone capped nothing: a 200,174-byte
+    # item past the declared ceiling decoded (callers that came
+    # through a block were saved by check_block_items, direct
+    # callers were not), 20,000 nested lists escaped as
+    # RecursionError, 5,000 decoded whole, and "v":true passed
+    # because True == 1.  The ceilings are the ones already
+    # declared: MAX_ITEM_BYTES for the item, MAX_STORE_JSON_DEPTH
+    # for the nesting.  Output sums are deliberately not capped
+    # here -- the tribunal chain counts bond units in this shape,
+    # and conservation is the chain's rule; the L1 bridge-to-wire
+    # adapter refuses a sum past the money supply by name.
+    if not isinstance(raw, (bytes, bytearray)):
+        raise ChainError("transaction is not bytes")
+    if len(raw) > MAX_ITEM_BYTES:
+        raise ChainError(
+            f"transaction of {len(raw)} bytes, past the declared "
+            f"{MAX_ITEM_BYTES}-byte ceiling; refused before parsing")
+    raw = bytes(raw)
     try:
-        tx = json.loads(raw)
-    except (ValueError, UnicodeDecodeError):
+        tx = json.loads(raw, parse_constant=_refuse_json_constant)
+    except ChainError:
+        raise
+    except (ValueError, UnicodeDecodeError, RecursionError):
         raise ChainError("transaction is not canonical JSON") from None
+    stack = [(tx, 1)]
+    while stack:
+        node, depth = stack.pop()
+        if depth > MAX_STORE_JSON_DEPTH:
+            raise ChainError(
+                f"transaction JSON nested past the declared "
+                f"{MAX_STORE_JSON_DEPTH} levels; refusing")
+        if isinstance(node, dict):
+            stack.extend((v, depth + 1) for v in node.values()
+                         if isinstance(v, (dict, list)))
+        elif isinstance(node, list):
+            stack.extend((v, depth + 1) for v in node
+                         if isinstance(v, (dict, list)))
     if canonical(tx) != raw:
         raise ChainError("transaction encoding is not canonical")
     if not isinstance(tx, dict) or set(tx) != {"v", "kind", "inputs",
                                                "outputs", "data"}:
         raise ChainError("malformed transaction")
-    if tx["v"] != 1 or tx["kind"] not in ("coinbase", "lock", "escrow",
+    if type(tx["v"]) is not int or tx["v"] != 1 \
+            or tx["kind"] not in ("coinbase", "lock", "escrow",
                                           "exit_request", "anchor", "spend"):
         raise ChainError("unknown transaction kind")
     if not isinstance(tx["inputs"], list) or not isinstance(tx["outputs"], list):
