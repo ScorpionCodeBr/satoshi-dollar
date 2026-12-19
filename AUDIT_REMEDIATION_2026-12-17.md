@@ -2176,6 +2176,139 @@ wrapped-BTC direction, and who decides a roster or guard successor
 plus any recovery rule below quorum. Nothing deployed, no real funds,
 no mainnet.
 
+**Update 2026-12-18 (twenty-sixth parallel round).** The frozen-form
+parsers are strict with caps declared by layer, the FROST collect
+grace is derived from each handler's priced CPU, migration acts are
+burned into custodied decision memory, and the frozen accrual is
+quantified with a rule-agnostic mechanism -- its rule not chosen
+here, because that decision is the author's.
+(1) Frozen transaction parsers (cross-cutting, partial;
+`prototype/txformat/TX_FORMAT.md` D6/D9/D10 and the frozen D5/D8
+residues): `verify_funding`, `guard_crypto` and `buffered_coverage`
+refuse the segwit marker by name instead of misreading it, empty
+and outputless bytes, duplicate outpoints and values outside the
+money supply per output and summed; the buffered reader's long-form
+varint is canonical now; the witness commitment is 38 bytes or more
+with exactly bytes 6..38 everywhere, Python and contract alike;
+`assemble_child_witness` parses before it splices instead of
+trusting offsets. D10 closed by layer, not one number: frozen form,
+CPFP verifier and assembler output 100,000 bytes (the broadcast
+gate's cap, lossless, since witness serialization is never shorter),
+chain evidence (`btc_proof`, tracker) 4,000,000 (block weight; a
+theft transaction owes the design no shape), the reference oracle
+uncapped on purpose as the yardstick, Solidity bounded by gas and
+stated so. Refusal by name before parse or hash work, exactly at
+each cap still parsing; all six compact-size encoders write the
+8-byte form. Measured, shared machine: a 150,064-byte hostile
+script refuses unparsed in 0.0010-0.0013 ms, a 4.1 MB blob 12.3 ms
+of parsing and hashing before against 0.0013 ms of length check
+after. Residues named: `btc_proof`'s signed version, rehearsal
+splices, the tracker discarding the witness, bridge-to-wire
+unification not decided, an uncontended re-measurement owed.
+(2) Collect grace derived (item 3, partial; `frost/SLOT_BUDGET.md`):
+verification outside the collect lock was priced and refused --
+pure Python under one GIL, seven threads the same CPU as serial --
+and the duplicate and misplaced CPU cut instead, no verification
+dropped: session derivation paid at the commitments (a degenerate
+list refusing before any round-2 request, naming no signer),
+z_i*G memoized as the deterministic public point it is, the
+comparison still made in full. Seven partials with aggregation
+2.564 to 1.415 CPU seconds at the sample maximum; every handler
+priced, the grace derived as the larger of the I/O timeout and
+half again the handler's CPU -- partials 2.123 s, proposals
+1.833 s, acceptances and commitments the 1.75 s I/O timeout that
+already covered them. Admission does not move, an invalid partial
+still aborts on its one verification, and the 0.814-second
+pre-deadline bound of the last round is 0.0 at the measured
+numbers: a common arrival at the deadline fits, liveness only,
+never a wrong signature. Still named: `policy_fits_reserve` never
+counted any collect grace (0.456 s excess a worst epoch), an
+oracle's wait unsynchronized to the coordinator's phase with no
+coordinator driver yet, the handshake accept tail unpriced, fsyncs
+and wide area external.
+(3) Migration in custodied memory (item 5, partial;
+`guard/custodied_migration.py`, labeled emulation): each
+quorum-signed migration act burned as one immutable decision slot
+plus a content marker in the successor guard's store, released
+only once the head witness accepts it -- the node signs the head,
+never the act; a retired key records nothing; restart re-verifies
+every quorum and re-proves every receipt from the pin-audited
+store, no cached ledger trusted; below quorum refused by name
+with no flag; a declared 65,536-act ceiling. Measured CPU,
+contended machine, pure-Python BIP 340: a migration roll about
+1,354 ms, rebuilding a four-act drain at restart about 4,558 ms,
+linear in acts, per-act cost not growing with acts already burned;
+a 4,097-coin hostile inventory refused by count before any
+derivation, about 303 ms end to end, nearly all of it burning the
+refusal itself through the witnessed path. Residues named: the
+buffered successor bundle and re-derived values, transaction
+bytes, sighashes and regtest, a second rotation mid-drain,
+custodian coordination, birth without proof; who chooses a
+successor and below-quorum recovery remain the author's.
+(4) Frozen accrual quantified, not decided (items 1/7, partial;
+`bridge/FROZEN_ACCRUAL_VERDICT.md`, `accrual_verdict.py`): the
+technical questions answered with numbers -- a cents-par claim
+pays a recovery claimant better in a crash than presigned ever
+pays (480 satoshis wanted against 368 of room at half price, 960
+against 0 at quarter), a release price is a free timing option
+(480 against 120 on one claim), entry-price satoshis never move
+(240, as 200/40); five candidate sources priced, the reserve at
+2.07 vaults' fund coins a recovery. Who bears an unsegregated
+spend is the author's economic decision, presented with a
+recommendation (deterministic, entry price capped by the
+waterfall, holder-senior, the HP coin where it exists, the residue
+written off) and not adopted. The mechanism every candidate needs
+is built default-free: a policy missing one field refuses, payouts
+re-derive from the frozen record, coins conserve to the satoshi,
+a claim closes once, restart re-verifies; not wired to sequence,
+store, engine or custody, because the source is the unchosen half.
+Urgency is bounded: the wired bridge never accrues, so the
+decision is needed before accrual is wired, not before anything
+else. The same front fixed a pre-existing defect on the base:
+`engine/verified_bonds.py` loaded `bridge/chains.py` without
+registering it in `sys.modules`, so every fresh import of the
+wired bridge died in the dataclasses lookup -- five lines,
+declared, and the one funding test that errored on the base
+passes on the merged tree (below).
+Next named residues: `policy_fits_reserve` counting the grace and
+a coordinator driver aligning phases; the buffered successor
+bundle, migration bytes and regtest; `btc_proof`'s signed version,
+rehearsal splices and the tracker's discarded witness; liquidity
+with a book and a fourth source; uncontended re-measurement, the
+full suites and regtest. The frozen accrual's wiring waits on the
+author's rule, below.
+Integration verification on the merged tree (2026-12-18, shared
+contended CPU, four disjoint branches merged sequentially with no
+conflict, targeted tests between merges): txformat parity 24/24;
+the funding test that errored on the base in the dataclasses lookup
+(`test_verified_bonds_rederived_at_the_roll`, reproduced on the base
+first) 1/1 after the `sys.modules` fix; accrual verdict 10/10;
+collect grace 10/10; custodied migration 6/6 (223 s wall, 49 s
+CPU); and the real-TCP round-0 socket suite the FROST front had not
+run, 7/7 (379 s wall contended), so the changed collect signature
+is proved over real sockets too; a whole check_docs run green
+(220 links, every README count against the loader in both
+languages, 0 failures) after it caught and this integration fixed
+one pre-existing omission, the txformat suite missing from
+CONTRIBUTING. The full bridge, frost, engine,
+guard, funding, CLI and backtest suites, cargo, regtest, the
+bridge recovery-buffer and fund-sweep neighbors, guard-set
+rotation and head custody were NOT rerun to completion here under
+contention -- the fronts' own evidence stands as theirs, and the
+sample above is not those suites.
+Denominator unchanged: **0 of 8 closed without qualification**, 8
+partial with smaller named remainders; items 9-11 honest external
+limits, never a denominator. No new percentage is claimed, and
+"100%" remains only the declared v1.0 scope (design plus
+prototypes), never a deployable stablecoin. The author's open
+decisions: rollup/L2 and wrapped-BTC direction; who decides a
+roster or guard successor plus any recovery rule below quorum;
+and, new this round, the frozen accrual's rule and source --
+material ready with numbers and a recommendation in
+`bridge/FROZEN_ACCRUAL_VERDICT.md`, needed before accrual is
+wired, nothing else stopped on it. Nothing deployed, no real
+funds, no mainnet.
+
 1. **Stability buffer and HP-leg escrow: transaction half built and
    regtest-proved (2026-12-17); wiring remains.** Rust
    `satd-vault/src/buffered.rs`: 2C + buffer in one joint UTXO, five

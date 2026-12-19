@@ -6,6 +6,55 @@ contract exists, and no real funds have ever been involved. Dates
 are commit dates; details live in the linked documents and in git
 history.
 
+## 2026-12-18 — Frozen parsers strict, collect grace derived, migration in custodied memory, frozen accrual quantified
+
+- **Frozen transaction parsers strict, caps by layer** (txformat
+  D6/D9/D10 plus the frozen D5/D8 residues, partial): marker refused
+  by name, consensus shape at every parser, witness commitment 38
+  bytes or more everywhere, the witness assembler parsing before it
+  splices; 100,000 bytes frozen/CPFP/assembler, 4,000,000 chain
+  evidence, the oracle uncapped on purpose, Solidity bounded by
+  gas; all six encoders writing the 8-byte form. A 150,064-byte
+  hostile script refuses in 0.0010-0.0013 ms, a 4.1 MB blob 12.3 ms
+  before against 0.0013 ms after. Signed version, rehearsal splices,
+  the tracker's discarded witness and bridge-to-wire stay named.
+- **Collect grace derived from priced CPU** (gap 3, partial):
+  verification outside the lock refused with a measurement (one GIL,
+  seven threads the same CPU), duplicate CPU cut instead, no
+  verification dropped; seven partials 2.564 to 1.415 CPU seconds,
+  grace the larger of the I/O timeout and half again the handler's
+  CPU (partials 2.123 s), the 0.814-second pre-deadline bound now
+  0.0 at the measured numbers. `policy_fits_reserve` counting no
+  grace (0.456 s a worst epoch), no coordinator driver and the
+  accept tail stay named.
+- **Migration acts in custodied decision memory** (gap 5, partial,
+  labeled emulation): the node signs the head, never the act; a
+  retired key records nothing; restart re-proves every quorum and
+  receipt, linear in acts; below quorum refused with no flag;
+  65,536-act ceiling. Roll about 1,354 ms CPU, four-act restart
+  about 4,558 ms, a 4,097-coin hostile inventory refused by count.
+  Buffered successor bundle, bytes, sighashes and regtest named;
+  successor and below-quorum recovery still the author's decisions.
+- **Frozen accrual quantified, not decided** (gaps 1/7, partial):
+  cents-par in a crash wants 480 satoshis against 368 of presigned
+  room at half price, a release price is a timing option, entry
+  price 240 always, five sources priced (reserve 2.07 vaults'
+  fund coins a recovery); a recommendation recorded and not
+  adopted, the mechanism built default-free and unwired. The rule
+  and source are the author's decision, needed before accrual is
+  wired; the wired bridge never accrues. Also fixed, declared:
+  `verified_bonds.py` registering `chains.py` in `sys.modules`, the
+  fresh-import defect that errored one funding test on the base.
+- Merged-tree verification, contended CPU: txformat parity 24/24,
+  the base-erroring funding test 1/1 after the fix, accrual verdict
+  10/10, collect grace 10/10, custodied migration 6/6, real-TCP
+  round-0 socket 7/7, whole check_docs green after fixing the
+  txformat suite's omission from CONTRIBUTING; full suites, cargo
+  and regtest not rerun here,
+  claimed as nothing more. Code-only queue items 1-8: 0 of 8 closed
+  without qualification, 8 partial; limits 9-11 unchanged. Nothing
+  deployed, no real funds, no mainnet.
+
 ## 2026-12-18 — Canonical transaction parsers, guarded bridge ids, signing CPU priced, vault migration
 
 - **Canonical varints and consensus shape at the owners**
