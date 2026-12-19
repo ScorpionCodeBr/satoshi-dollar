@@ -451,3 +451,30 @@ a derivation, a quorum or the store lock.  Below quorum, a tampered
 inventory, the wrong epoch, a forked chain head, a future clock, a
 stale process's taken slot, a sequence gap and a disk edit are each
 refused by name in the tests.
+
+## Buffered successor bundle and migration bytes (2026-12-18)
+
+`buffered_migration.py` verifies a migrating vault's successor whole
+and puts exact transaction bytes inside the signed, custodied act.
+Measured on this shared, contended VM, process CPU the honest unit
+(wall ran roughly 5x CPU): verifying the buffered migration roll
+whole -- old terms bound to the inventoried coin, attested price,
+successor setup under the current set, exact 307-byte roll
+re-derived, then the 12,663-entry bundle (63,315 guard signatures,
+structural plus distinctness) and 603 CET transactions byte for
+byte, 602 distinct -- ~691 ms CPU, the bundle last so a diverting
+roll is refused before it.  The ledger judging the body alone
+(scripts re-derived, bytes re-parsed strict, conservation) ~7 ms;
+an escrow sweep body, 135 bytes, ~77 ms, most of it one pure-Python
+Taproot tweak.  Restart re-proves quorum, clocks, conservation and
+bytes per act, never the bundle entries the store does not hold.
+
+Hostile, counts and sizes before derivation or cryptography: a
+253,260-entry bundle and a 1 MB transaction each refused in ~0.1 ms
+CPU by the declared ceilings (12,663 entries, 603 CETs, 16 top-ups,
+4,096 transaction bytes -- the largest honest shape is 17 inputs
+and 5 P2TR outputs, well under a kilobyte, so the ceiling refuses
+nothing honest and prices nothing by the submitter).  Tampered
+bytes meet the strict parser and the re-derived outputs in ~8 ms.
+No size here is unbounded: what is not capped is the number of acts,
+which custodied memory already caps at 65,536 a chain.

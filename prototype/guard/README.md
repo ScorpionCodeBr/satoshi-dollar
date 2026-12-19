@@ -502,14 +502,41 @@ alternatives that lost:
   into the bounded ledger without burning a slot, and a restart
   re-proves every act from the pin-audited store -- gap, reordering,
   disk edit and replay each refused whole.  Unsigned births are
-  deliberately not burned.  Still residues, by name: the successor
-  bundle's buffered verification and roll amounts re-derived from an
-  attested price, transaction bytes/sighashes/regtest, carrying a
+  deliberately not burned.  Evidence:
+  `tests/test_custodied_migration.py`, 6 tests; numbers in `SPEED.md`.
+- **Buffered successor bundle and exact migration bytes**
+  (`buffered_migration.py`, 2026-12-18, labelled emulation).  The
+  bundle, amounts and bytes residue the custodied slice named,
+  closed; sighashes and regtest are not (no Bitcoin node in this
+  environment, checked).  A current-set buffered guard verifies the
+  successor whole through its own acts -- setup under the current
+  guards, then last the 21 x 603 bundle and 603 CET bytes spending
+  output 0 of the exact roll -- at the attested price to the cent.
+  The old terms are bound to the inventoried coin, not trusted and
+  not requiring a local record: the vault id re-derives from
+  parties, P0, mint and creation, and id, parties, maturity, old
+  script and `2C + policy buffer` are what five old guards signed,
+  so an unbuffered coin cannot migrate as buffered.  The old HP leg
+  is born under the current set on the old fallback clock, HP fee
+  and fund are named exits never relabelled change, and the ledger's
+  two exact-bytes acts (`roll_vault_buffered`, `migrate_escrow_tx`)
+  re-derive every script and share and re-parse the non-witness
+  transaction with the funding verifier's strict parser -- capped
+  at 4,096 bytes before parsing, canonical varints, no trailing
+  bytes, inputs and outputs in order to the satoshi, created coins
+  naming the txid the bytes hash to.  Burned through custodied
+  memory, a restart re-proves quorum, clocks, conservation and
+  bytes; the bundle entries are not stored (digests are, as in the
+  guard store), so restart does not re-verify 12,663 entries it
+  does not hold, and says so.  Still residues, by name: tapscript
+  sighashes, witnesses and the regtest rehearsal, cryptographic
+  adaptor verification, trigger rolls and a different hedge
+  provider, settlement bytes past the observer seam, carrying a
   half-drained overlap across a second rotation, and coordinating
   seven custodians (one guard's memory is evidence it saw a quorum,
   not that coins moved).  Below quorum and who chooses a successor
   stay the author's open decisions.  Evidence:
-  `tests/test_custodied_migration.py`, 6 tests; numbers in `SPEED.md`.
+  `tests/test_buffered_migration.py`, 2 tests; numbers in `SPEED.md`.
 - **Breaker and clock are inputs.** Deriving the breaker from the
   hour-over-hour TWAP is keeper work this emulation does not run.
 - Pure-Python crypto, not constant-time, not audited. No keeper or
