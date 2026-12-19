@@ -100,9 +100,10 @@ node relays anything (the regtest rehearsal is the wiring
 round's).  Roll amounts are conserved and capped here, but
 re-deriving them from an attested price is ``buffered_guard.py``'s
 act, and wiring the two -- old guards signing a roll whose
-successor bundle the current set verified, inside custodied
-decision memory, where a retiring key's service boundary has
-already passed -- is the named residue: migration signatures here
+successor bundle the current set verified -- is still the named
+residue (the custodied decision-memory half, where a retiring
+key's service boundary has already passed, is
+``custodied_migration.py``): migration signatures here
 are domain-separated from service heads, and code cannot constrain
 what whoever holds a retained old key signs elsewhere.  Trigger
 rolls before maturity are not claimed (the attested-price trigger
