@@ -477,12 +477,39 @@ alternatives that lost:
   drain order of a small fleet enumerated against the receipts
   alone.  Named seams: policy statements, not tapscript sighashes
   or transaction bytes; roll amounts conserved and capped here,
-  re-derived from an attested price by the buffered guard, and
-  wiring the two inside custodied decision memory is the residue;
+  re-derived from an attested price by the buffered guard, whose
+  bundle verification is still unwired (the decision-memory half is
+  the next bullet);
   trigger rolls before maturity not claimed; settlement is the
   pinned observer's attestation; births and top-ups recorded, not
   proved funded; a coin nobody broadcasts or claims keeps its
   epoch unretired, honestly.
+- **Migration inside custodied decision memory**
+  (`custodied_migration.py`, 2026-12-18, labelled emulation).  The
+  successor guard burns each quorum-signed act -- attested inventory,
+  roll, settlement, escrow sweep, distribution, fallback claim,
+  retirement at zero -- as one immutable decision slot on the
+  witnessed chain head, released only once the off-store witness
+  accepts the store head, and signs none of the act itself: its
+  service key signs the head, the old keys sign migration statements
+  in their own domain elsewhere, so the retiring key's service
+  boundary is never bent around migration and a rotated-out process
+  records nothing, not even a refusal.  The chain is the witness's,
+  never the caller's; uncustodied, unenrolled and unrotated nodes
+  are refused by name.  Validation and cryptography run off the
+  store lock, the slot and content marker are re-checked under it, a
+  stale process meets its slot taken and halts, refusals are burned
+  into the bounded ledger without burning a slot, and a restart
+  re-proves every act from the pin-audited store -- gap, reordering,
+  disk edit and replay each refused whole.  Unsigned births are
+  deliberately not burned.  Still residues, by name: the successor
+  bundle's buffered verification and roll amounts re-derived from an
+  attested price, transaction bytes/sighashes/regtest, carrying a
+  half-drained overlap across a second rotation, and coordinating
+  seven custodians (one guard's memory is evidence it saw a quorum,
+  not that coins moved).  Below quorum and who chooses a successor
+  stay the author's open decisions.  Evidence:
+  `tests/test_custodied_migration.py`, 6 tests; numbers in `SPEED.md`.
 - **Breaker and clock are inputs.** Deriving the breaker from the
   hour-over-hour TWAP is keeper work this emulation does not run.
 - Pure-Python crypto, not constant-time, not audited. No keeper or

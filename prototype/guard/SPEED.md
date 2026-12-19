@@ -412,3 +412,42 @@ curve work, linear in coins and paid once per epoch -- a real
 implementation pays microseconds a tweak.  No cache is trusted
 across processes for a script, for the same reason no chain is:
 a cached script is a script whoever edited the file chose.
+"
+## Migration inside custodied decision memory (2026-12-18)
+
+`custodied_migration.py` burns each quorum-signed migration act as
+one immutable decision slot plus a content marker in the successor
+guard's store, released only once the head witness accepts it.
+Measured on this shared, contended VM (process CPU the honest unit;
+wall ran roughly 5-8x CPU under neighbouring fronts, pure-Python
+BIP 340 the unit throughout): opening the custodied memory empty,
+witnessed chain verified, ~899 ms; recording a two-coin inventory
+(five verifications, both scripts re-derived, one witnessed commit)
+~1,087 ms; a migration roll, seven verifications, ~1,354 ms; an
+escrow sweep ~1,030 ms; retirement at zero ~1,070 ms -- each act
+its quorum plus the same three-crypto-operation witnessed commit
+any custodied act pays, two decision files an act (8 files, 10,005
+bytes for the four-act drain), no scan of earlier acts: the slot
+and content marker are two key lookups under the lock, and
+validation and cryptography run off it.  Restart is the honest
+price, stated: rebuilding the four-act drain from a fresh node
+~4,558 ms CPU, because every quorum is re-verified and every
+receipt re-proved from the pin-audited store, linear in acts -- a
+cached ledger is a ledger whoever edited the file chose, the same
+bargain custody makes for its set chain.  A drain near the declared
+65,536-act ceiling is therefore slow to reopen in this emulation
+and fast in a real implementation, where a verification is
+microseconds; per-act cost does not grow with acts already burned.
+
+Hostile: a 4,097-coin inventory refused by its count before any
+script derivation or copy, ~303 ms CPU end to end -- and nearly all
+of that is not the list but burning the refusal itself through the
+witnessed path (head signed, verified, receipt signed), the same
+price every refused custodied act pays in this tree; the count
+check alone was sub-millisecond when the ledger was measured.  A
+flood of hostile acts is therefore priced at one witnessed refusal
+each, bounded in memory by the refusal ledger's ceilings, never at
+a derivation, a quorum or the store lock.  Below quorum, a tampered
+inventory, the wrong epoch, a forked chain head, a future clock, a
+stale process's taken slot, a sequence gap and a disk edit are each
+refused by name in the tests.
