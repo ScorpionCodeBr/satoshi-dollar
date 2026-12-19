@@ -2359,7 +2359,11 @@ re-proves quorum, clocks, conservation and bytes, and says it does
 not re-verify bundle entries the store does not hold. About 691 ms
 CPU whole, hostile bundle or 1 MB transaction refused in about
 0.1 ms by declared ceilings. Still named: tapscript sighashes,
-witnesses and regtest (no Bitcoin node here, checked), adaptor
+witnesses and regtest (recorded then as "no Bitcoin node here,
+checked" -- false, corrected 2026-12-18 later round: Bitcoin
+Core v32.1.0 is present at `~/.local/bin/bitcoind`, outside the
+`PATH` the earlier check searched, so regtest is a viable named
+round, never unavailable), adaptor
 verification, trigger rolls, settlement bytes past the observer
 seam, a second rotation mid-drain, custodian coordination.
 (4) A book, and a fourth present source (item 8, partial;
@@ -2402,6 +2406,130 @@ direction; who decides a roster or guard successor plus any
 recovery rule below quorum; and whether source E is adopted,
 replaces C, or stays a measurement. Nothing deployed, no real
 funds, no mainnet.
+
+**Update 2026-12-18 (twenty-eighth parallel round).** Skew,
+broadcasts and the handshake tail are priced and the offer build is
+charged, migration sighashes and witnesses exist with the top-up
+signed too, the bridge-to-wire decision is finally taken as a
+verified correspondence, and crash execution has a volume bound --
+with the crash book itself proved unidentifiable from this data.
+(1) Skew once, broadcasts in parallel, tail priced, offer charged
+(item 3, partial; `frost/SLOT_BUDGET.md`): a 2-second start-skew
+allowance, policy not measurement, counted once in the reserve, a
+refused connect retried inside it (the hello was never transmitted,
+so nothing replays). Broadcasts build frames serially and send in
+parallel against one absolute I/O deadline, failures per peer --
+before, a send that raised meant the peers after it were never sent
+anything, so one dead oracle could cost the honest rest the result,
+and a peer that stopped reading blocked the rest an I/O timeout
+each. Admission ends at the accept wire deadline and a priced grace
+(2.772 CPU seconds of serialised handshake crypto for seven, times
+1.5, 4.158 s, both accepts counted) joins the tail; junk frees its
+slot, admissions are capped, and nothing mutates the connection
+table after the phase returns -- the ghost mutation is gone.
+Measuring this exposed a larger uncounted term: building the signing
+offer is 3.392 CPU seconds against the one I/O timeout its wait
+charged for build plus broadcast, a liveness defect at any
+contention, now charged with headroom; the result is verified once
+per exact inputs. Phase about 4.555 s, I/O about 1.139 s, reserve
+exactly 60 again; the 11-second allowance is tight in the
+conservative sum, so fsyncs have no proven room in it, declared
+rather than absorbed. Still named: skew past 2 s, an unauthenticated
+flood exhausting the admission cap before an honest oracle dials
+(bounded cost, silence, never a wrong record), the consensus
+signature memoisation cut not taken, operator hardware, fsyncs, wide
+area, independent machines and clocks.
+(2) Migration sighashes and witnesses (item 5, partial;
+`guard/migration_sighash.py`, labeled emulation): the exact bytes hid
+an unsigned input -- a migration is the old coin plus declared P2TR
+top-ups, so five guards and both parties never made a spendable
+transaction, and the default sighash commits to every prevout, so a
+top-up mis-stated by one satoshi would have killed the guards'
+signatures on chain while every policy check passed. One BIP-342
+tapscript sighash for the coin and one BIP-341 key-path sighash per
+top-up, the new code pinned to the official BIP-341 wallet test
+vectors (published sighash, witness and control blocks -- an
+independent oracle, not this repository agreeing with itself); a
+witness is assembled or accepted only when every input verifies,
+top-up owner included, and the tracker's parser reads the bytes
+back. The roll witnesses to 525 vbytes, its 1,000-sat fee 1.904
+sat/vbyte, a size judgment the ledger's basis-point cap never made.
+Correction, dated: the previous round recorded "no Bitcoin node
+here, checked" -- false. Bitcoin Core v32.1.0 is present at
+`~/.local/bin/bitcoind`, outside the `PATH` that check searched; the
+record above is corrected in place, and regtest migration execution
+is a viable named next round, not unavailable. Still named: no guard
+act produces these signatures yet (sighash signing under decision
+memory is the coordination round), script-path top-ups,
+chain-verified prevouts, script execution, sigop budget and relay,
+a second rotation mid-drain.
+(3) Bridge to wire: checked correspondence, never synthesis
+(cross-cutting, partial; DECISIONS 6,
+`txformat/BRIDGE_WIRE_DECISION.md`): the decision three rounds
+repeated is taken by the council rule with numbers, no author
+decision inside it. Synthesizing wire from the emulation JSON would
+invent 10 fields and drop 10 on the funding vector -- a txid naming
+a transaction nobody built -- and is refused outright, the adapter
+containing no wire encoder, pinned by test. `bridge_wire.py` verifies
+a book against strict wire, or derives the book from the wire so its
+satoshis cannot be presented at all; parents already verified or
+explicitly seeded are the teeth, registration only after every field
+agreed. Proved on the real producers and cross-checked against a
+different parser, but with tests, not a production caller yet -- not
+wired, said so. The economic shapes already diverge and no encoding
+fixes that: today's 3-output bridge CET against the 5-output wire
+settlement refuses by name, pinned as evidence. Defects fixed at the
+owner in `bridge/chains.py` `decode_tx`, the one reader that capped
+nothing: declared size ceiling, `"v": true`, NaN and other non-JSON
+constants, and recursion depth, all refused by name before they cost.
+Still named: economic-shape alignment, a production caller, the
+commitment's wire home.
+(4) Crash execution bounded, the book unidentifiable (item 8,
+partial; `backtest/CRASH_EXECUTION_LAG.md`): the lag an order makes
+for itself, on real March 2020 minute volume from source E, committed
+snapshots only -- a hindsight lower bound at a stated participation
+cap, drift measured, spread, impact and fees unmeasured on top, drift
+never called slippage. One vault started an hour late, worst 0.8061,
+hurt more than a hundred vaults starting at once (worst 0.9548); a
+thousand correlated vaults is where size bites, worst 0.9013, 54
+below 0.95. The crash book is not identifiable from closes and
+volume, proved constructively: two books consistent with the same
+minute cost 0 and 4,999.5 bps to sell the same coins, and no
+arithmetic on this snapshot can prefer either. A document defect
+travels fixed: the liquidity record's dollar volumes are close-marked,
+not dollars that traded. Source E is not adopted, no constant moved.
+Still named: crash depth, spread and impact from book or trade-level
+data, other venues' volume, a measured operational delay.
+Next named residues: regtest migration execution, now viable on the
+node that is present; guard sighash signing under decision memory;
+bridge economic-shape alignment and a production caller for the
+correspondence; the consensus signature memoisation cut; proven
+fsync room; uncontended re-measurement and the full suites.
+Integration verification on the merged tree (2026-12-18, shared
+contended CPU, four disjoint branches merged sequentially with no
+conflict, targeted tests between merges): skew, broadcast and tail
+11/11, and the two heavy coordinator-replacement tests the front had
+given an explicit accept deadline without rerunning were rerun here
+and passed, 2/2 in 224 s; migration sighash 8/8; the whole txformat
+suite 39/39; crash execution lag 13/13. README counts by the
+unittest loader in fresh interpreters (frost 688, guard 148,
+txformat 39, backtest 188, bridge unchanged at 250), and the whole
+`scripts/check_docs.py` finished this round -- 203 s contended, 0
+failures, 0 warnings, every count in both languages confirmed,
+which also closes the previous round's unfinished check. The full frost, guard and backtest suites, cargo,
+regtest and contract tests were NOT rerun here -- the fronts' own
+evidence stands as theirs, and the sample above is not those suites.
+Denominator unchanged: **0 of 8 closed without qualification**, 8
+partial with smaller named remainders; items 9-11 honest external
+limits, never a denominator. No new percentage is claimed, and
+"100%" remains only the declared v1.0 scope (design plus
+prototypes), never a deployable stablecoin. The author's open
+decisions, unchanged and none blocking other work: the frozen
+accrual's rule and source (needed before accrual is wired);
+rollup/L2 and wrapped-BTC direction; who decides a roster or guard
+successor plus any recovery rule below quorum; and whether source E
+is adopted, replaces C, or stays a measurement. Nothing deployed, no
+real funds, no mainnet.
 
 1. **Stability buffer and HP-leg escrow: transaction half built and
    regtest-proved (2026-12-17); wiring remains.** Rust

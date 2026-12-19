@@ -7,6 +7,42 @@ are commit dates; details live in the linked documents and in git
 history.
 
 
+## 2026-12-18 — Skew and tail priced, top-ups signed, correspondence not synthesis, crash lag bounded
+
+- **Skew, broadcasts, handshake tail, offer build** (gap 3, partial):
+  2 s skew counted once, broadcasts parallel against one I/O deadline
+  (a dead peer no longer starves the honest), accept tail a priced
+  4.158 s grace with no ghost mutation, and the uncounted 3.392 CPU s
+  offer build charged -- a liveness defect. Phase about 4.555 s, I/O
+  about 1.139 s, reserve exactly 60; fsyncs have no proven room.
+- **Migration sighashes and witnesses** (gap 5, partial, labeled
+  emulation): tapscript and key-path sighashes pinned to the official
+  BIP-341 vectors, every input verified including the top-up owner the
+  exact bytes had hidden unsigned (one satoshi mis-stated would have
+  killed the guards' signatures), roll 525 vbytes at 1.904 sat/vbyte.
+  Correction: a Bitcoin Core v32.1.0 node is present here, outside
+  `PATH` -- regtest is a viable named round, not unavailable.
+- **Bridge to wire decided** (DECISIONS 6, partial): a verified
+  correspondence, never a synthesized transaction; adapter proved on
+  the real producers, no production caller yet, the bridge reader
+  bounded (size cap, boolean version, NaN, recursion), and the
+  3-output bridge CET against the 5-output wire settlement refused by
+  name.
+- **Crash execution lag** (gap 8, partial): endogenous lag bounded by
+  real March 2020 volume -- one vault an hour late, worst 0.8061, hurt
+  more than a hundred at once; a thousand worst 0.9013 -- and the crash
+  book proved constructively not identifiable from closes and volume.
+  Source E not adopted.
+- Merged-tree verification, contended CPU: skew/broadcast/tail 11/11,
+  the two heavy replacement tests rerun and passed 2/2 (224 s),
+  migration sighash 8/8, whole txformat suite 39/39, crash lag 13/13;
+  counts by loader, and the whole check_docs finished, 0 failures
+  (203 s contended). Full frost, guard and backtest suites, cargo,
+  regtest and contracts not rerun here, claimed as nothing more.
+  Code-only queue items 1-8: 0 of 8 closed without qualification, 8
+  partial; limits 9-11 unchanged. Nothing deployed, no real funds, no
+  mainnet.
+
 ## 2026-12-18 — Grace counted in the reserve, version signed, successor bundle verified, liquidity with a book
 
 - **Collect grace in the sum, coordinator driver** (gap 3, partial):
