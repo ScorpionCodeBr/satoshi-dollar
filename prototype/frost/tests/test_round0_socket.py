@@ -337,7 +337,9 @@ class TestSocketPolicy(SocketFixture):
             self.assertEqual(got[i][0], offer["unsigned"])
 
     def test_silent_coordinator_ends_session_without_resigning(self):
-        policy = rs.SocketPolicy(io_timeout=30.0, phase_deadline=3.0,
+        # The wait spans accept, collect, grace and broadcast, so
+        # the I/O timeout is in the silence it measures: 26 s here.
+        policy = rs.SocketPolicy(io_timeout=10.0, phase_deadline=3.0,
                                  retry_wait=0.3, max_retransmissions=2,
                                  max_rejected_frames=8)
         server = self.socket_coordinator(policy)

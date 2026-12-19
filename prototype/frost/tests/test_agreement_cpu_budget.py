@@ -253,7 +253,12 @@ class SecondEpoch(unittest.TestCase):
             (a["agreement_judgment_allowance_s"],
              a["before_start_worst_case_s"],
              a["two_epochs_worst_case_s"],
-             a["phase_for_two_epochs_s"]), (2.0, 60.0, 109.0, 3.5))
+             a["phase_for_two_epochs_s"]),
+            (2.0, 60.0, 109.0, a["phase_for_two_epochs_s"]))
+        # Graces do not halve with the phase: by hand, every grace
+        # at its floor, (24.5 - 6.567) / 7.
+        self.assertAlmostEqual(a["phase_for_two_epochs_s"],
+                               (24.5 - 6.567) / 7)
         policy = rs.SocketPolicy()
         self.assertEqual(sd.policy_fits_reserve(policy), (True, 60.0))
         # Zero slack: any failed epoch plus a worst-case epoch is
@@ -263,7 +268,8 @@ class SecondEpoch(unittest.TestCase):
         self.assertEqual(
             sd.policy_fits_reserve(policy, reserve=109.0, epochs=2),
             (True, 109.0))
-        self.assertEqual(sd.phase_for_epochs(1), 7.0)
+        self.assertAlmostEqual(sd.phase_for_epochs(1),
+                               sd.DERIVED_PHASE_DEADLINE_SECONDS)
         for bad in (0, -1, 17, True, 1.5, "2"):
             with self.assertRaises(ValueError):
                 sd.phase_for_epochs(bad)

@@ -236,7 +236,8 @@ class GossipPriced(unittest.TestCase):
         policy = rs.SocketPolicy()
         a = sd.deadline_arithmetic()
         self.assertEqual(a["gossip_slack_at_derived_defaults_s"], 0.0)
-        self.assertEqual(a["phase_with_14s_gossip_s"], 5.0)
+        self.assertAlmostEqual(a["phase_with_14s_gossip_s"],
+                               sd.phase_for_gossip(14.0))
         self.assertEqual(sd.gossip_seconds_that_fit(policy), 0.0)
         self.assertEqual(sd.policy_fits_reserve(policy), (True, 60.0))
         self.assertEqual(
@@ -245,9 +246,22 @@ class GossipPriced(unittest.TestCase):
         self.assertEqual(
             sd.policy_fits_reserve(policy, reserve=70.0,
                                    gossip_seconds=10.0), (True, 70.0))
-        self.assertEqual([sd.phase_for_gossip(g)
-                          for g in (0.0, 7.0, 14.0, 28.0)],
-                         [7.0, 6.0, 5.0, 3.0])
+        # By hand: graces counted, commitments' at the I/O timeout
+        # until the phase is short enough to floor it too.
+        floors = 1.833 + 1.138 * 1.5 + 2.1225
+        for gossip, phase in (
+                (0.0, (49.0 - floors) / 7.25),
+                (7.0, (42.0 - floors) / 7.25),
+                (14.0, (35.0 - floors) / 7.25),
+                (28.0, (21.0 - 6.567) / 7)):
+            self.assertAlmostEqual(sd.phase_for_gossip(gossip), phase)
+            # Independent check: that phase, run, spends the 60.
+            fits, spent = sd.policy_fits_reserve(
+                rs.SocketPolicy(io_timeout=phase / 4,
+                                phase_deadline=phase,
+                                retry_wait=phase / 4),
+                gossip_seconds=gossip)
+            self.assertAlmostEqual(spent, 60.0)
         for bad in (49.0, 60.0, -1.0, float("nan"), float("inf"),
                     True, "10"):
             with self.assertRaises(ValueError):

@@ -85,17 +85,31 @@ class Arithmetic(unittest.TestCase):
             (a["before_start_stress_s"],
              a["stress_fetch_network_timeout_s"],
              a["before_start_worst_case_s"]), (60, 10.0, 60.0))
-        self.assertEqual(
-            (a["session_reserve_s"], a["derived_phase_deadline_s"],
-             a["derived_io_timeout_s"], a["derived_retry_wait_s"],
-             a["reserve_worst_case_s"]), (60, 7.0, 1.75, 1.75, 60.0))
+        # Graces counted: the phase they left, by hand --
+        # (49 - 1.833 - 1.707 - 2.1225) / 7.25, commitments'
+        # grace being the I/O timeout at this phase.
+        phase = (49.0 - 1.833 - 1.138 * 1.5 - 2.1225) / 7.25
+        self.assertEqual(a["session_reserve_s"], 60)
+        self.assertAlmostEqual(a["derived_phase_deadline_s"], phase)
+        self.assertAlmostEqual(a["derived_io_timeout_s"], phase / 4)
+        self.assertAlmostEqual(a["derived_retry_wait_s"], phase / 4)
+        self.assertAlmostEqual(a["reserve_worst_case_s"], 60.0)
+        self.assertAlmostEqual(
+            a["collect_grace_total_s"],
+            1.833 + 1.138 * 1.5 + phase / 4 + 2.1225)
         # The old permitted worst cases, for the record: 90 s of
-        # sequential fetch timeouts, and a policy whose own sum is
-        # 431 s against a 60 s reserve.
+        # sequential fetch timeouts, and a policy whose own sum,
+        # graces counted, is 491 s against a 60 s reserve.  The
+        # old derived defaults themselves were 67.456 s, not 60:
+        # no grace was in the sum that claimed them.
+        fits, spent = sd.policy_fits_reserve(rs.SocketPolicy(
+            io_timeout=1.75, phase_deadline=7.0, retry_wait=1.75))
+        self.assertFalse(fits)
+        self.assertAlmostEqual(spent, 67.4555)
         self.assertEqual(2 * 3 * 15, 90)
         fits, spent = sd.policy_fits_reserve(rs.SocketPolicy(
             io_timeout=15.0, phase_deadline=60.0, retry_wait=5.0))
-        self.assertEqual((fits, spent), (False, 431.0))
+        self.assertEqual((fits, spent), (False, 491.0))
         self.assertEqual(sd.policy_fits_reserve(rs.SocketPolicy()),
                          (True, 60.0))
 
@@ -289,9 +303,14 @@ class PhaseDeadlines(unittest.TestCase):
 
     def test_defaults_are_the_derived_numbers(self):
         policy = rs.SocketPolicy()
-        self.assertEqual(
-            (policy.phase_deadline, policy.io_timeout,
-             policy.retry_wait), (7.0, 1.75, 1.75))
+        phase = (49.0 - 1.833 - 1.138 * 1.5 - 2.1225) / 7.25
+        self.assertAlmostEqual(policy.phase_deadline, phase)
+        self.assertAlmostEqual(policy.io_timeout, phase / 4)
+        self.assertAlmostEqual(policy.retry_wait, phase / 4)
+        # An infinite deadline is no deadline, and is refused.
+        for field in ("io_timeout", "phase_deadline", "retry_wait"):
+            with self.assertRaises(rs.Round0SocketError):
+                rs.SocketPolicy(**{field: float("inf")})
         # The retransmissions can all happen inside one phase.
         self.assertLessEqual(
             (policy.max_retransmissions + 1) * policy.retry_wait,

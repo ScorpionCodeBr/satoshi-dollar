@@ -338,7 +338,10 @@ class TestReplacementAdversarial(ReplacementFixture):
         self.assertIn("different root", clients[4].failures[1][1])
 
     def test_silent_primary_and_impostor_standby(self):
-        silent = rs.SocketPolicy(io_timeout=600.0, phase_deadline=30.0,
+        # I/O small too: a wait spans phases, grace and broadcast
+        # (slot_deadlines.oracle_wait_seconds), so a 600-second I/O
+        # timeout would price silence at twenty minutes, honestly.
+        silent = rs.SocketPolicy(io_timeout=5.0, phase_deadline=15.0,
                                  retry_wait=3.0, max_retransmissions=2,
                                  max_rejected_frames=8)
         impostor = auth.generate_identity(

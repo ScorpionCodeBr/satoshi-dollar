@@ -168,8 +168,11 @@ class SocketPolicy:
         for name in ("io_timeout", "phase_deadline", "retry_wait"):
             value = getattr(self, name)
             if isinstance(value, bool) \
-                    or not isinstance(value, (int, float)) or value <= 0:
-                raise Round0SocketError(f"{name} must be positive seconds")
+                    or not isinstance(value, (int, float)) \
+                    or not math.isfinite(value) or value <= 0:
+                raise Round0SocketError(
+                    f"{name} must be positive, finite seconds; an "
+                    "infinite deadline is no deadline")
         for name in ("max_retransmissions", "max_rejected_frames"):
             value = getattr(self, name)
             if isinstance(value, bool) or not isinstance(value, int) \
@@ -453,15 +456,27 @@ class _Client:
     def send(self, frame):
         self._conn.conn.send_frame(frame)
 
-    def receive(self, *, retry=True):
-        """Next coordinator frame, inside one phase deadline.
+    def wait_seconds(self, wait):
+        return slot_deadlines.oracle_wait_seconds(
+            wait, self._policy.phase_deadline, self._policy.io_timeout)
 
-        While the socket stays unreadable the identical last frame
-        is resent, at most ``max_retransmissions`` times; after
-        that the wait simply continues to the deadline -- a slow
-        honest coordinator under load is not a dead one.
+    def receive(self, wait=None, *, retry=True):
+        """Next coordinator frame, inside the wait it actually spans.
+
+        ``wait`` names the frame (``slot_deadlines.ORACLE_WAITS``):
+        the coordinator timeline that frame ends, graces included,
+        not one phase -- one phase abandoned exactly the collect
+        pile-up the grace judges, and never held an unselected
+        oracle's signing at all.  Unnamed, one phase, for a caller
+        whose frame no timeline here prices.  While the socket
+        stays unreadable the identical last frame is resent, at
+        most ``max_retransmissions`` times; after that the wait
+        simply continues to the deadline -- a slow honest
+        coordinator under load is not a dead one.
         """
-        deadline = time.monotonic() + self._policy.phase_deadline
+        seconds = (self._policy.phase_deadline if wait is None
+                   else self.wait_seconds(wait))
+        deadline = time.monotonic() + seconds
         attempts = 0
         while True:
             self.beat("waiting-for-coordinator")
@@ -576,28 +591,31 @@ class SocketRound0Oracle:
     def judge_set_and_accept(self):
         """Wait for the set (retrying the identical proposal frame),
         judge it locally, burn first, then send the acceptance."""
-        frame = self._client.receive()
+        frame = self._client.receive("proposal_set")
         self._client.send(self.oracle.receive_proposal_set_frame(frame))
 
     def receive_offer(self, *, breaker_active, now):
         return self.oracle.receive_signing_offer_frame(
-            self._client.receive(), breaker_active=breaker_active, now=now)
+            self._client.receive("offer"),
+            breaker_active=breaker_active, now=now)
 
-    def receive_result(self, *, breaker_active, now):
+    def receive_result(self, *, breaker_active, now, selected=False):
         # No retry here: the last frame sent was the acceptance, and
         # the coordinator reads nothing more on this connection.
-        frame = self._receive_result_frame()
+        # Unselected is the default because it is the longer,
+        # honest span: the whole signing happens inside this wait.
+        frame = self._receive_result_frame(selected=selected)
         return self.oracle.receive_attestation_result_frame(
             frame, breaker_active=breaker_active, now=now)
 
-    def _receive_result_frame(self):
+    def _receive_result_frame(self, *, selected=False):
         conn = self._client.connection
-        # The same phase deadline, waited in retry_wait slices so
+        # The result wait's own span, waited in retry_wait slices so
         # progress is reported while legitimately waiting: one
         # unbroken select would look exactly like a hung process
         # to any watchdog, and the deadline itself is unchanged.
-        deadline = time.monotonic() \
-            + self._client._policy.phase_deadline
+        deadline = time.monotonic() + self._client.wait_seconds(
+            "result_selected" if selected else "result_unselected")
         while True:
             self._client.beat("waiting-for-result")
             remaining = deadline - time.monotonic()
@@ -684,7 +702,7 @@ class SocketSigningParticipant:
         self._client.send(self.participant.commitment_frame())
 
     def answer_round2(self):
-        frame = self._client.receive()
+        frame = self._client.receive("round2")
         self._client.send(self.participant.receive_round2_frame(frame))
 
     def close(self):
@@ -819,10 +837,12 @@ class ReplacingRound0Oracle:
             client.judge_set_and_accept()
             _, selected = client.receive_offer(
                 breaker_active=breaker_active, now=now)
-            if self.oracle.oracle_id in selected:
+            signing = self.oracle.oracle_id in selected
+            if signing:
                 self._sign(epoch, addresses, policy, public, signer)
             return client.receive_result(
-                breaker_active=breaker_active, now=now)
+                breaker_active=breaker_active, now=now,
+                selected=signing)
         finally:
             client.close()
 

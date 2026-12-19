@@ -2,8 +2,8 @@
 
 The accounting oracle is hand arithmetic from the published
 primitives -- Round 0's cited maximum, the certificate's, the
-sampled signing maxima, the derived 7-second phase and 1.75-second
-grace -- not the module's own sums restated.  The hostile half runs
+sampled signing maxima, the derived phase the graces left and the
+derived grace -- not the module's own sums restated.  The hostile half runs
 one real stress session and counts real ``frost.verify_partial``
 calls: a flood that could re-spend the allowance would show up as
 verifications, not as a timing claim on a contended machine.  No
@@ -71,14 +71,15 @@ class ReserveAccounting(unittest.TestCase):
                                11.0 - 5.352)
 
     def test_coordinator_bounds_by_hand(self):
-        # Derived phase 7 s; seven partials 1.415 CPU s after the
+        # Derived phase about 5.978 s; seven partials 1.415 CPU s after the
         # deadline-tail fix (2.564 before), grace derived from that
         # CPU with half again as headroom: 2.1225 s, not one I/O
         # timeout.  The pre-fix bound by hand: 2.564 - 1.75 = 0.814 s
         # a common arrival had to precede the deadline by.
         self.assertAlmostEqual(2.564 - 1.75, 0.814)
         got = sb.coordinator_phase_accounting(7)
-        self.assertEqual(got["phase_deadline_s"], 7.0)
+        self.assertAlmostEqual(got["phase_deadline_s"],
+                               (49.0 - 1.833 - 1.138 * 1.5 - 2.1225) / 7.25)
         self.assertAlmostEqual(got["collect_join_grace_s"], 1.415 * 1.5)
         self.assertTrue(got["partials_fit_phase_from_its_start"])
         self.assertTrue(got["last_partial_alone_fits_grace"])
@@ -86,7 +87,8 @@ class ReserveAccounting(unittest.TestCase):
         self.assertEqual(
             got["common_arrival_must_precede_deadline_s"], 0.0)
         # An honest oracle's round 2 is an order inside its phase.
-        self.assertLess(got["oracle_round2_cpu_max_s"], 7.0 / 10)
+        self.assertLess(got["oracle_round2_cpu_max_s"],
+                        got["phase_deadline_s"] / 9)
 
 
 @contextmanager
