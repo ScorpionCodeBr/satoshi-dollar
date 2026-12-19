@@ -109,6 +109,17 @@ __all__ = [
 
 _P, _N, _G = bip340._P, bip340._N, bip340._G
 
+# TX_FORMAT.md D10, declared: the pre-broadcast CLI gate refuses a
+# raw transaction past 100,000 bytes, and witness serialization is
+# never shorter than the frozen form, so the same cap here refuses
+# nothing that could ever broadcast.  The largest fixed-shape honest
+# transaction in the design is 236 bytes (five-output CET/refund);
+# funding scales at 41 bytes per input, so 100,000 still admits
+# about 2,400 inputs -- a 423x margin on the fixed shapes, not a
+# guess.  Uncapped was not fast, it was unbounded.
+MAX_RAW_TX_BYTES = 100_000
+MAX_MONEY_SATS = 21_000_000 * 100_000_000
+
 
 class GuardCryptoError(ValueError):
     """A guard signature, point or sighash input does not verify."""
@@ -191,6 +202,12 @@ class _FixedBase:
 
 def _parse_tx(raw):
     raw = bytes(raw) if isinstance(raw, (bytes, bytearray)) else b""
+    if len(raw) > MAX_RAW_TX_BYTES:
+        raise GuardCryptoError(
+            f"raw transaction is {len(raw)} bytes, past the "
+            f"{MAX_RAW_TX_BYTES}-byte Phase 1 cap; refused unparsed, "
+            "so no sighash is ever computed over a blob the "
+            "broadcast gate would refuse")
     at = 0
 
     def take(n):
@@ -216,16 +233,34 @@ def _parse_tx(raw):
     if count == 0:
         raise GuardCryptoError("no inputs (or a witness marker): CET "
                                "bytes here are non-witness")
-    inputs = []
+    # TX_FORMAT.md D5/D8 residue at this owner: duplicate outpoints,
+    # no outputs and over-supply values refuse here, so a guard is
+    # never asked to sighash a transaction no block can contain.
+    # Coinbase shape and version stay caller policy.
+    inputs, seen = [], set()
     for _ in range(count):
         outpoint = take(36)
+        if outpoint in seen:
+            raise GuardCryptoError("duplicate input outpoint; the "
+                                   "same coin cannot be spent twice "
+                                   "in one transaction")
+        seen.add(outpoint)
         script_sig = take(varint())
         inputs.append((outpoint, script_sig, take(4)))
-    outputs = []
+    outputs, total = [], 0
     for _ in range(varint()):
         value = take(8)
+        sats = int.from_bytes(value, "little")
+        if sats > MAX_MONEY_SATS:
+            raise GuardCryptoError(f"output value {sats} sats is "
+                                   "outside the money supply")
+        total += sats
+        if total > MAX_MONEY_SATS:
+            raise GuardCryptoError("outputs exceed the money supply")
         script = take(varint())
         outputs.append((value, script))
+    if not outputs:
+        raise GuardCryptoError("transaction with no outputs")
     locktime = take(4)
     if at != len(raw):
         raise GuardCryptoError("trailing bytes after the transaction")
@@ -237,7 +272,9 @@ def _compact(n):
         return bytes([n])
     if n <= 0xFFFF:
         return b"\xfd" + n.to_bytes(2, "little")
-    return b"\xfe" + n.to_bytes(4, "little")
+    if n <= 0xFFFFFFFF:
+        return b"\xfe" + n.to_bytes(4, "little")
+    return b"\xff" + n.to_bytes(8, "little")   # D10: the 8-byte form
 
 
 def tapscript_sighash(raw, prevouts, input_index, leaf):

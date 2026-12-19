@@ -57,12 +57,19 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import funding_v2 as fv  # noqa: E402
+import verify_funding as vf  # noqa: E402  (strict frozen-form reader)
 
 __all__ = ["BumperInput", "CpfpChild", "build_anchor_cpfp",
            "verify_anchor_cpfp", "assemble_child_witness",
            "required_child_fee_sats", "CHILD_SEQUENCE"]
 
 CHILD_SEQUENCE = 0xFFFFFFFD   # BIP-125: the child may be re-bumped
+# TX_FORMAT.md D10: the CLI broadcast gate's Phase 1 cap, restated.
+# The honest child is 123 bytes frozen, 232 witnessed with one
+# bumper coin, and scales at 41 frozen bytes per bumper input, so
+# 100,000 refuses nothing that could broadcast and bounds both the
+# verifier's inline reader and the assembler's output.
+MAX_RAW_TX_BYTES = 100_000
 # Padded on purpose: a bare anchor-only child is 61 bytes and Core
 # refuses it as tx-size-small (measured, regtest rehearsal); this
 # script makes the smallest honest child 66.
@@ -220,26 +227,74 @@ def required_child_fee_sats(*, parent_fee_sats, parent_vsize, child_vsize,
 
 def assemble_child_witness(raw, bumper_stacks):
     """SegWit serialization: empty stack for the anchor, then one
-    supplied stack per bumper input, in the child's input order."""
+    supplied stack per bumper input, in the child's input order.
+
+    The bytes are parsed first, with the strict frozen-form reader
+    (canonical varints, no marker, no duplicate outpoint, outputs
+    inside the money supply, the Phase 1 cap, no trailing bytes).
+    The offset splice this replaces trusted ``raw[4]``: anchor-only
+    garbage came back unchanged and unparsed, a child with 253 or
+    more inputs refused on a count byte it could not read, and any
+    truncated or bent serialization was witnessed as if honest.
+    What stays caller policy, stated: that input 0 really is the
+    anchor and what the sequences say -- ``verify_anchor_cpfp``
+    against a plan decides that; this decides only that the bytes
+    are one version-2, empty-scriptSig child shape and that every
+    bumper stack carries material (an all-empty witness record is
+    superfluous under BIP 144 and no node relays it)."""
+    if not isinstance(raw, (bytes, bytearray)):
+        raise fv.FundingError("child bytes must be bytes")
     raw = bytes(raw)
-    n = raw[4]
-    if n >= 0xFD or len(bumper_stacks) != n - 1:
+    try:
+        tx = vf.parse_tx(raw)
+    except vf.FundingTxError as exc:
+        raise fv.FundingError(f"child bytes do not parse: {exc}") from exc
+    if tx["version"] != 2:
+        raise fv.FundingError(
+            f"child version {tx['version']}: the frozen parent is "
+            "v2, and a v3 (TRUC) child may not have a v2 parent")
+    if any(i["script_sig"] for i in tx["inputs"]):
+        raise fv.FundingError("child scriptSig must be empty: SegWit "
+                              "inputs sign in the witness")
+    n = len(tx["inputs"])
+    stacks = [tuple(s) for s in bumper_stacks]
+    if len(stacks) != n - 1:
         raise fv.FundingError(
             f"the child has {n - 1} bumper inputs, "
-            f"{len(bumper_stacks)} witness stacks were supplied")
+            f"{len(stacks)} witness stacks were supplied")
+    for stack in stacks:
+        if not stack:
+            raise fv.FundingError(
+                "a bumper witness stack is empty: only the anchor "
+                "signs with nothing, and an unsigned bumper coin "
+                "is a draft, not a bump")
+        if any(not isinstance(x, (bytes, bytearray)) for x in stack):
+            raise fv.FundingError("witness items must be bytes")
     if n == 1:
         return raw   # anchor only: no witness at all, never an empty one
-    stacks = [()] + [tuple(s) for s in bumper_stacks]
     witness = b"".join(fv._varint(len(s)) + b"".join(
-        fv._varint(len(x)) + bytes(x) for x in s) for s in stacks)
-    return raw[:4] + b"\x00\x01" + raw[4:-4] + witness + raw[-4:]
+        fv._varint(len(x)) + bytes(x) for x in s)
+        for s in [()] + stacks)
+    assembled = raw[:4] + b"\x00\x01" + raw[4:-4] + witness + raw[-4:]
+    if len(assembled) > MAX_RAW_TX_BYTES:
+        raise fv.FundingError(
+            f"assembled child is {len(assembled)} bytes, past the "
+            f"{MAX_RAW_TX_BYTES}-byte Phase 1 cap the broadcast "
+            "gate enforces; refused here, not at the gate")
+    return assembled
 
 
 def verify_anchor_cpfp(plan, raw, bumper_inputs, change_script,
                        child_fee_sats):
     """Re-read the child bytes and refuse anything but the one honest
     child of this plan -- a replacement parent first of all."""
+    if not isinstance(raw, (bytes, bytearray)):
+        raise fv.FundingError("child bytes must be bytes")
     raw = bytes(raw)
+    if len(raw) > MAX_RAW_TX_BYTES:
+        raise fv.FundingError(
+            f"child bytes are {len(raw)} bytes, past the "
+            f"{MAX_RAW_TX_BYTES}-byte Phase 1 cap; refused unparsed")
     anchor_vout, inputs, outputs = _expected(
         plan, tuple(bumper_inputs), change_script, child_fee_sats)
     pos = 0

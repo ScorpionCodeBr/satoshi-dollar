@@ -388,6 +388,12 @@ def mutations():
         "no_outputs": raw[:5 + 82] + b"\x00" + bytes(4),
         "value_all_ones": one_in(2 ** 64 - 1),
         "value_over_supply": one_in(21_000_000 * 100_000_000 + 1),
+        # Each output inside the supply, the sum outside it.
+        "outputs_sum_over_supply":
+            (2).to_bytes(4, "little") + b"\x01" + _h("txformat x")
+            + bytes(4) + b"\x00" + b"\xff" * 4 + b"\x02"
+            + (21_000_000 * 100_000_000).to_bytes(8, "little") + b"\x00"
+            + (1).to_bytes(8, "little") + b"\x00" + bytes(4),
         "version_all_ones": (2 ** 32 - 1).to_bytes(4, "little") + raw[4:],
         "version_zero": bytes(4) + raw[4:],
         "coinbase": (1).to_bytes(4, "little") + b"\x01" + bytes(32)

@@ -80,6 +80,18 @@ def display(internal): return internal[::-1].hex()
 # enforced, stripped_tx re-encoding is the identity on parsed bytes,
 # so the txid is the serialized transaction's, never a reassigned one.
 MAX_MONEY_SATS = 21_000_000 * 100_000_000
+# D10, declared and coherent with the tracker: a block weighs at
+# most 4,000,000 weight units and weight (three times the stripped
+# size plus the total) is never below the raw byte count, so neither
+# a mined transaction nor a whole block can pass 4,000,000 raw
+# bytes.  Chain evidence past that is forged, not big, and refuses
+# before any parse or hash work -- measured 12.3 ms of parsing and
+# hashing a 4.1 MB blob before this cap, a length check after.  The
+# frozen-form parsers carry the CLI's 100,000-byte Phase 1 cap
+# instead: a theft transaction on chain owes the design no shape,
+# so the tribunal's reader keeps the consensus bound, not the
+# design's.
+MAX_BLOCK_BYTES = 4_000_000
 
 def _need(data, off, n, what):
     if n < 0 or off < 0 or off + n > len(data):
@@ -122,6 +134,11 @@ def parse_tx_at(data, off=0):
 
     Txids inside inputs stay in internal order, as serialized."""
     data = bytes(data)
+    if len(data) > MAX_BLOCK_BYTES:
+        raise ValueError(f"{len(data)} bytes is past the "
+                         f"{MAX_BLOCK_BYTES}-byte block weight limit; "
+                         "no mined transaction or block is this "
+                         "large, so it is refused unparsed")
     start = off
     _need(data, off, 4, "the version")
     version = struct.unpack_from("<i", data, off)[0]; off += 4
@@ -212,6 +229,10 @@ def parse_header(raw, height=None):
             "nonce": nonce}
 
 def parse_block(raw):
+    if len(raw) > MAX_BLOCK_BYTES:
+        raise ValueError(f"block is {len(raw)} bytes, past the "
+                         f"{MAX_BLOCK_BYTES}-byte block weight limit; "
+                         "refused unparsed")
     header = parse_header(raw[:80])
     n, off = _count(raw, 80, 60, "block transaction")
     txs = []
@@ -232,12 +253,20 @@ def header_pow_ok(header):
 
 def witness_commitment(coinbase_tx):
     """BIP-141 commitment: OP_RETURN 0x24 aa21a9ed <32 bytes>; if
-    several outputs match, the highest index is the one that counts."""
+    several outputs match, the highest index is the one that counts.
+
+    TX_FORMAT.md D9: 38 bytes *or more*, as Bitcoin and the Solidity
+    reader have it -- trailing bytes past the commitment do not
+    unmake it, and the commitment is exactly bytes 6..38.  Requiring
+    exactly 38 made a 39-byte commitment a commitment on chain and
+    in the contract, and invisible here, so this extractor would
+    have reported no witness proof for a block the tribunal could
+    in fact judge."""
     found = None
     for o in coinbase_tx["outputs"]:
         s = o["script_pubkey"]
-        if len(s) == 38 and s[:6] == bytes.fromhex("6a24aa21a9ed"):
-            found = s[6:]
+        if len(s) >= 38 and s[:6] == bytes.fromhex("6a24aa21a9ed"):
+            found = s[6:38]
     return found
 
 # ------------------------------------------------------ Merkle proofs

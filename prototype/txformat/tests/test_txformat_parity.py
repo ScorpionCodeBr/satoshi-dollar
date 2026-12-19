@@ -8,8 +8,10 @@ name from TX_FORMAT.md (D1..D11): fixing a defect breaks its test
 on purpose, and the fix is finished by updating the test and the
 table in the same round -- never by deleting the evidence.  Round
 2026-12-18w did exactly that for D1/D2/D3/D4/D5/D7/D8/D11 and the
-crash refusals; the residues those fixes did not reach (the
-frozen-form parsers, D6/D9/D10) stay asserted under their names.
+crash refusals; round 2026-12-18x closed what w left named (the
+frozen-form residues, D6/D9/D10, the offset witness splice).  What
+stays asserted as residue: btc_proof's signed version (D7), the
+bridge-to-wire decision (D11), the rehearsal splices.
 """
 import sys
 import unittest
@@ -106,8 +108,8 @@ class Agreements(unittest.TestCase):
                     o.bp._put_varint, o.bg._varint, o.gc._compact)
         for n in (0, 1, 252, 253, 65_535, 65_536, 1_000_000, 2 ** 32 - 1):
             self.assertEqual(len({e(n) for e in encoders}), 1, n)
-        # Only four of the six can write the 8-byte form (D10).
-        for e in encoders[:4]:
+        # All six write the 8-byte form since 2026-12-18x (D10).
+        for e in encoders:
             self.assertEqual(e(2 ** 32), b"\xff" + (2 ** 32).to_bytes(
                 8, "little"))
 
@@ -143,17 +145,18 @@ class Divergences(unittest.TestCase):
     """Current behaviour, named.  See TX_FORMAT.md for severity."""
 
 
-    def test_d1_noncanonical_refused_at_the_owners_bc_reader_residue(self):
-        # Fixed 2026-12-18w at the owner: btc_proof refuses long-form
-        # varints, so stripped_tx re-encoding is the identity on
-        # parsed bytes and no txid is reassigned.  Residue, named:
-        # buffered_coverage's reader alone still accepts the long
-        # form; exact-byte equality downstream saves its verifier,
-        # and that is not the same as a canonical reader.
+    def test_d1_noncanonical_refused_at_every_owner(self):
+        # Fixed 2026-12-18w at btc_proof, and the last loose reader
+        # (buffered_coverage) closed 2026-12-18x: every parser now
+        # refuses the long form by name, in both bent widths, instead
+        # of exact-byte equality downstream saving one verifier.
+        for name in ("non_canonical_varint",
+                     "non_canonical_varint_8byte"):
+            for parser_name, parser in o.PARSERS.items():
+                status, why = o.verdict(parser, MUTATIONS[name])
+                self.assertEqual(status, "refused", (name, parser_name))
+                self.assertIn("non-canonical", why, (name, parser_name))
         raw = MUTATIONS["non_canonical_varint"]
-        for parser in (REF, BP, CT, VF, GC):
-            self.assertEqual(o.verdict(parser, raw)[0], "refused")
-        self.assertEqual(o.verdict(BC, raw)[0], "ok")  # reader alone
         self.assertEqual(BP(VECTORS["funding"][0])["txid"],
                          REF(VECTORS["funding"][0])["txid"])
 
@@ -202,77 +205,63 @@ class Divergences(unittest.TestCase):
                          REF(raw)["txid"])
 
 
-    def test_d5_empty_and_outputless_frozen_parser_residue(self):
-        # btc_proof and the tracker refuse both shapes since
-        # 2026-12-18w.  Residue, named: the frozen-form parsers
-        # (verify_funding, guard_crypto, buffered_coverage) still
-        # accept outputless bytes, and two of them the empty
-        # transaction; their callers re-check, the parsers do not
-        # say so.
-        for parser in (REF, BP, CT, GC):
-            self.assertEqual(
-                o.verdict(parser, MUTATIONS["empty_transaction"])[0],
-                "refused")
-        for parser in (VF, BC):
-            self.assertEqual(
-                o.verdict(parser, MUTATIONS["empty_transaction"])[0],
-                "ok")
-        for parser in (REF, BP, CT):
-            self.assertEqual(o.verdict(parser, MUTATIONS["no_outputs"])[0],
-                             "refused")
-        for parser in (VF, GC, BC):
-            self.assertEqual(o.verdict(parser, MUTATIONS["no_outputs"])[0],
-                             "ok")
+    def test_d5_empty_and_outputless_refused_everywhere(self):
+        # Chain half 2026-12-18w, frozen residue closed 2026-12-18x:
+        # no parser accepts the empty or the outputless transaction,
+        # and the parsers say so themselves instead of their callers
+        # re-checking.
+        for name in ("empty_transaction", "no_outputs"):
+            for parser_name, parser in o.PARSERS.items():
+                self.assertEqual(o.verdict(parser, MUTATIONS[name])[0],
+                                 "refused", (name, parser_name))
 
-    def test_d6_verify_funding_misreads_marker_as_zero_inputs(self):
+    def test_d6_marker_refused_by_name_not_misread(self):
+        # Closed 2026-12-18x.  The crafted shape (marker, flag read
+        # as an output count) used to come back from verify_funding
+        # as a plausible zero-input transaction paying 5,000 sats;
+        # every frozen-form parser now refuses the marker by name.
         crafted = ((2).to_bytes(4, "little") + b"\x00\x01"
                    + (5_000).to_bytes(8, "little") + b"\x00" + bytes(4))
-        status, shape = o.verdict(VF, crafted)
-        self.assertEqual(status, "ok")
-        self.assertEqual(shape["inputs"], ())
-        self.assertEqual(shape["outputs"], ((5_000, b""),))
+        for parser in (VF, GC, BC):
+            status, why = o.verdict(parser, crafted)
+            self.assertEqual(status, "refused")
+            self.assertIn("witness marker", why)
         self.assertEqual(o.verdict(REF, crafted)[0], "refused")
-        self.assertEqual(o.verdict(GC, crafted)[0], "refused")
-
 
     def test_d7_signed_version_residue_over_supply_value_refused(self):
-        # Value half settled 2026-12-18w where chain evidence is
-        # read: btc_proof and the tracker refuse the all-ones value
-        # as outside the money supply instead of reporting -1 versus
-        # 2^64-1; the frozen-form parsers still accept it (D8
-        # residue).  Version stays signed in btc_proof (-1) against
-        # unsigned elsewhere: caller policy, still a named wart.
+        # Value half settled 2026-12-18w at the chain parsers and
+        # 2026-12-18x at the frozen ones: nobody reports the all-ones
+        # value as -1 or 2^64-1 any more, it is outside the money
+        # supply everywhere.  Version stays signed in btc_proof (-1)
+        # against unsigned elsewhere: caller policy, the one named
+        # wart this item keeps.
         self.assertEqual(BP(MUTATIONS["version_all_ones"])["version"], -1)
         self.assertEqual(CT(MUTATIONS["version_all_ones"])["version"],
                          2 ** 32 - 1)
-        for parser in (BP, CT):
+        for parser in (BP, CT, VF, GC, BC):
             self.assertEqual(o.verdict(parser,
                                        MUTATIONS["value_all_ones"])[0],
                              "refused")
-        for parser in (VF, GC, BC):
-            self.assertEqual(o.verdict(parser,
-                                       MUTATIONS["value_all_ones"])[0],
-                             "ok")
 
 
-    def test_d8_consensus_shape_at_chain_parsers_frozen_residue(self):
-        # Since 2026-12-18w the chain-evidence parsers (btc_proof,
-        # tracker) own the consensus shape with the CLI: duplicate
-        # outpoints, superfluous witness (BIP 144) and over-supply
-        # values refused.  Coinbase shape and version stay caller
-        # policy on purpose (the tribunal needs coinbases; version
-        # is relay policy), refused only by the CLI gate.  Residue,
-        # named: the frozen-form parsers still accept duplicates
-        # and over-supply values.
+    def test_d8_consensus_shape_at_every_parser(self):
+        # Chain parsers since 2026-12-18w, frozen-form parsers since
+        # 2026-12-18x: duplicate outpoints and over-supply values --
+        # per output and summed, the summed shape added this round --
+        # refused everywhere; superfluous witness where witness is
+        # read.  Coinbase shape and version stay caller policy on
+        # purpose (the tribunal needs coinbases; version is relay
+        # policy), refused only by the CLI gate: layering, not the
+        # CLI copied everywhere.
         for name in ("duplicate_inputs", "value_over_supply",
-                     "superfluous_witness"):
-            for parser in (BP, CT):
+                     "outputs_sum_over_supply"):
+            for parser in (BP, CT, VF, GC, BC):
                 self.assertEqual(o.verdict(parser, MUTATIONS[name])[0],
                                  "refused", name)
-        for name in ("duplicate_inputs", "value_over_supply"):
-            for parser in (VF, GC, BC):
-                self.assertEqual(o.verdict(parser, MUTATIONS[name])[0],
-                                 "ok", name)
+        for parser in (BP, CT):
+            self.assertEqual(
+                o.verdict(parser, MUTATIONS["superfluous_witness"])[0],
+                "refused")
         for name in ("coinbase", "version_zero"):
             for parser_name, parser in o.PARSERS.items():
                 self.assertEqual(o.verdict(parser, MUTATIONS[name])[0],
@@ -287,29 +276,88 @@ class Divergences(unittest.TestCase):
             with self.assertRaises(Exception, msg=name):
                 o.cli._raw_tx_txid(MUTATIONS[name].hex())
 
-    def test_d9_witness_commitment_length_python_vs_solidity(self):
-        script = bytes.fromhex("6a24aa21a9ed") + o._h("txformat w") + b"\x00"
-        coinbase = {"outputs": [{"value_sats": 0, "script_pubkey": script}]}
-        # 39 bytes: Bitcoin and the Solidity reader (>= 38) see a
-        # commitment; btc_proof (== 38) sees none.
-        self.assertIsNone(o.bp.witness_commitment(coinbase))
+    def test_d9_witness_commitment_is_38_or_more_everywhere(self):
+        # Closed 2026-12-18x: trailing bytes past the commitment do
+        # not unmake it, as Bitcoin and the Solidity reader have it,
+        # and the commitment is exactly bytes 6..38 -- never the
+        # longer tail.  Highest matching index still wins; 37 bytes
+        # and a bent prefix are still no commitment.
+        want = o._h("txformat w")
+        def coinbase(*scripts):
+            return {"outputs": [{"value_sats": 0, "script_pubkey": x}
+                                for x in scripts]}
+        head = bytes.fromhex("6a24aa21a9ed")
+        self.assertEqual(o.bp.witness_commitment(
+            coinbase(head + want + b"\x00\x01\x02")), want)  # 41 bytes
+        self.assertEqual(o.bp.witness_commitment(coinbase(head + want)),
+                         want)
+        self.assertEqual(o.bp.witness_commitment(coinbase(
+            head + o._h("first"), head + want + b"tail")), want)
+        self.assertIsNone(o.bp.witness_commitment(
+            coinbase(head + want[:31])))                    # 37 bytes
+        self.assertIsNone(o.bp.witness_commitment(
+            coinbase(b"\x6a\x24" + bytes(36))))
         sol = (o.PROTO / "judges" / "contracts" / "src"
                / "BitcoinSPV.sol").read_text()
         self.assertIn("s.length >= 38", sol)
 
-    def test_d10_size_caps_and_encoder_ranges_disagree(self):
-        raw = MUTATIONS["oversize_150k"]
-        for parser_name, parser in o.PARSERS.items():
-            self.assertEqual(o.verdict(parser, raw)[0], "ok", parser_name)
-        with self.assertRaises(Exception):       # CLI: 100,000-byte cap
+    def test_d10_declared_caps_by_layer_and_full_encoders(self):
+        # Closed 2026-12-18x, by layer and with the numbers in
+        # TX_FORMAT.md: frozen-form parsers and the CPFP reader carry
+        # the CLI gate's 100,000-byte Phase 1 cap (witness form is
+        # never shorter, so nothing broadcastable is refused; the
+        # largest fixed honest shape is 236 bytes), chain evidence
+        # keeps the 4,000,000-byte block-weight bound (a theft
+        # transaction owes the design no shape), and the reference
+        # oracle stays uncapped on purpose -- it is the yardstick,
+        # not a production reader.  Solidity is gas-bounded and Rust
+        # never deserializes; both stated, neither capped here.
+        raw = MUTATIONS["oversize_150k"]               # 150,064 bytes
+        for parser in (VF, GC, BC):
+            status, why = o.verdict(parser, raw)
+            self.assertEqual(status, "refused")
+            self.assertIn("100000", why.replace(",", ""))
+        for parser in (REF, BP, CT):
+            self.assertEqual(o.verdict(parser, raw)[0], "ok")
+        with self.assertRaises(Exception):       # CLI: same cap
             o.cli._raw_tx_txid(raw.hex())
+        self.assertEqual(o.vf.MAX_RAW_TX_BYTES, 100_000)
+        self.assertEqual(o.gc.MAX_RAW_TX_BYTES, 100_000)
+        self.assertEqual(o.bc.MAX_RAW_TX_BYTES, 100_000)
+        self.assertEqual(o.fc.MAX_RAW_TX_BYTES, 100_000)
         self.assertEqual(o.ct.MAX_RAW_TX_BYTES, 4_000_000)
-        with self.assertRaises(Exception):       # tracker: block weight
-            o.ct.parse_tx_any(raw + b"\x6a" * 4_000_000)
+        self.assertEqual(o.bp.MAX_BLOCK_BYTES, 4_000_000)
+        # Just inside each cap still parses; just past refuses
+        # unparsed.  A script is the cheapest honest way to size a
+        # transaction exactly.
+        def sized(total):
+            fixed = (2).to_bytes(4, "little") + b"\x01" + o._h("x") \
+                + bytes(4) + b"\x00" + b"\xff" * 4 + b"\x01" \
+                + (1_000).to_bytes(8, "little") + b"\xfe"
+            script = total - len(fixed) - 4 - 4
+            return (fixed + script.to_bytes(4, "little")
+                    + b"\x6a" * script + bytes(4))
+        self.assertEqual(len(sized(100_000)), 100_000)
+        for parser in (VF, GC, BC):
+            self.assertEqual(o.verdict(parser, sized(100_000))[0], "ok")
+            self.assertEqual(o.verdict(parser, sized(100_001))[0],
+                             "refused")
+        self.assertEqual(o.verdict(BP, sized(4_000_001))[0], "refused")
+        self.assertEqual(o.verdict(CT, sized(4_000_001))[0], "refused")
+        with self.assertRaisesRegex(ValueError, "block weight"):
+            o.bp.parse_block(bytes(4_000_001))
+        # The CPFP verifier's inline reader is bounded too, before
+        # any parse work (its exact-equality checks already owned
+        # duplicates, outputs and values).
+        _terms, plan = o.make_plan()
+        with self.assertRaisesRegex(o.fv.FundingError, "Phase 1 cap"):
+            o.fc.verify_anchor_cpfp(plan, raw, (), o._p2wpkh("back"),
+                                    1_000)
         for encoder in (o.bg._varint, o.gc._compact):
-            with self.assertRaises(OverflowError):
-                encoder(2 ** 32)
-
+            self.assertEqual(encoder(2 ** 32),
+                             b"\xff" + (2 ** 32).to_bytes(8, "little"))
+            self.assertEqual(encoder(2 ** 64 - 1),
+                             b"\xff" + b"\xff" * 8)
 
     def test_d11_stored_order_unchanged_boundary_guarded_by_name(self):
         raw = o.bridge_vector()
@@ -351,11 +399,48 @@ class Divergences(unittest.TestCase):
             self.assertEqual(status, "refused", name)
             self.assertEqual(why.split(":")[0], "ValueError", (name, why))
 
-    def test_witness_assembler_trusts_its_input(self):
-        # assemble_child_witness splices by offset: anchor-only
-        # garbage comes back unchanged, unparsed.
+    def test_witness_assembler_parses_before_it_splices(self):
+        # Closed 2026-12-18x: the offset splice trusted raw[4], so
+        # anchor-only garbage came back unchanged and a 253+-input
+        # child refused on a count byte it could not read.  Now the
+        # strict frozen-form reader decides first.
         garbage = b"\x02\x00\x00\x00\x01garbagegarbage"
-        self.assertEqual(o.fc.assemble_child_witness(garbage, []), garbage)
+        with self.assertRaisesRegex(o.fv.FundingError, "do not parse"):
+            o.fc.assemble_child_witness(garbage, [])
+        child = VECTORS["cpfp_child"][0]
+        for bad, stacks in (
+                (child + b"\x00", [(b"\x11" * 64,)]),       # trailing
+                (MUTATIONS["duplicate_inputs"], [(b"\x11" * 64,)]),
+                (child, [()]),                        # unsigned bumper
+                (child, [(64,)]),                     # item not bytes
+                (child, [(b"\x11" * 100_000,)])):    # past the cap
+            with self.assertRaises(o.fv.FundingError):
+                o.fc.assemble_child_witness(bad, stacks)
+        # Honest bytes are byte-identical to the old splice, and the
+        # txid does not move.
+        signed = o.fc.assemble_child_witness(
+            child, [(b"\x30" * 70, b"\x02" + o._h("txformat k"))])
+        self.assertEqual(signed, VECTORS["cpfp_child_witnessed"][0])
+        self.assertEqual(REF(signed)["txid"], REF(child)["txid"])
+
+    def test_witness_assembler_reads_a_wide_child(self):
+        # 254 inputs: the count is a 0xFD varint the old raw[4]
+        # splice refused outright.  Parsed, it assembles and the
+        # reference reads every stack back.
+        inputs = b"".join(o._h("wide", i) + bytes(4) + b"\x00"
+                          + (0xFFFFFFFD).to_bytes(4, "little")
+                          for i in range(254))
+        raw = ((2).to_bytes(4, "little") + b"\xfd"
+               + (254).to_bytes(2, "little") + inputs + b"\x01"
+               + (1_000).to_bytes(8, "little") + b"\x00" + bytes(4))
+        signed = o.fc.assemble_child_witness(
+            raw, [(b"\x11" * 64,)] * 253)
+        t = o.parse_reference(signed)
+        self.assertEqual(len(t["inputs"]), 254)
+        self.assertEqual(t["witness"][0], [])
+        self.assertTrue(all(w == [b"\x11" * 64]
+                            for w in t["witness"][1:]))
+        self.assertEqual(t["txid"], o.parse_reference(raw)["txid"])
 
 
 class HostileCost(unittest.TestCase):
