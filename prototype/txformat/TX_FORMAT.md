@@ -15,8 +15,14 @@ the parity tests were updated in the same round, never deleted.
 residues and the offset witness splice at their owners, and round
 2026-12-18y closed D7's signed version (the unsigned readers were
 the wart), the rehearsal splices and the tracker's discarded
-witness.** Still open as written: the bridge-to-wire unification
-decision, which no round has taken.
+witness.** **Round 2026-12-18z then took the bridge-to-wire
+decision** ([BRIDGE_WIRE_DECISION.md](BRIDGE_WIRE_DECISION.md),
+DECISIONS 6): the JSON is a permanent emulation boundary, wire is
+the only authority where real wire exists, and the seam is a
+checked correspondence -- books verified against strict wire or
+derived from it, wire never synthesized from JSON. The first slice
+is landed and tested; the economic-shape alignment it exposed is
+the named remainder.
 
 ## The short answer
 
@@ -37,8 +43,9 @@ There is not one format today. There are three, plus one absence:
    txid in the repository is display order (D11; stored order kept
    on purpose 2026-12-18w, the boundary now typed and guarded). A bridge lock and
    the regtest vault transaction it stands for are therefore two
-   different objects with two different names; nothing translates
-   between them.
+   different objects with two different names; since 2026-12-18z a
+   checked correspondence relates them where real wire exists
+   (`bridge_wire.py`), and nothing synthesizes one from the other.
 3. **PSBT**, inside Rust only (`satd-vault/src/tx.rs`, side funding),
    never crossing into Python.
 4. **FROST has no transaction serialization at all** — verified by
@@ -220,9 +227,11 @@ Severity is about consequence inside this design, not style.
   form; `require_bridge_item` and `proof_for` refuse a display-order
   copy -- typed, smuggled or bare -- as a named byte-order mismatch
   instead of the silent `None` measured before. Bridge-to-wire
-  unification remains stated, not taken: a display-order bridge id
-  is still the name of a JSON item printed the other way, not of any
-  Bitcoin transaction.
+  unification was decided 2026-12-18z as a checked correspondence,
+  not a conversion ([BRIDGE_WIRE_DECISION.md](BRIDGE_WIRE_DECISION.md)):
+  a display-order bridge id is still the name of a JSON item printed
+  the other way, a `WireTxId` is a third type again, and only a
+  verified pair relates them.
 
 The offset splice closed 2026-12-18x with the rest:
 `assemble_child_witness` parses with the strict frozen-form reader
@@ -286,9 +295,16 @@ parser would have to say — a description, not an adoption:
 
 The bridge JSON cannot join this format by renaming: it has no
 scripts, sequences, locktime or witness, and its ids run the other
-way (D11). Unifying it is a design decision — teach the emulation
-wire bytes, or declare the JSON a permanent emulation boundary with
-a translation that is tested — and this round does not make it.
+way (D11). That design decision was taken 2026-12-18z
+([BRIDGE_WIRE_DECISION.md](BRIDGE_WIRE_DECISION.md)): permanent
+emulation boundary, checked correspondence, no synthesized wire --
+synthesis would invent 10 fields and drop 10 on the funding
+vector alone, and of the three chains on the JSON shape exactly
+one is Bitcoin-shaped. The adapter verifies the funding, CET,
+CPFP child and refund pairs from producer terms and refuses
+today's bridge CET against today's wire settlement by name (3
+outputs against 5, no anchor): the shapes, not the encoding, are
+the remainder.
 
 ## Measured cost (2026-12-18, shared machine, best of repeats)
 
@@ -354,4 +370,10 @@ bytes present.
   items above, parity suite green after. Measured cost was
   re-measured 2026-12-18x before/after, on a contended machine and
   labelled as such; an uncontended re-measurement is still owed.
+- The strict reference reader lives in `wire_reader.py` since
+  2026-12-18z, extracted unchanged when the bridge-to-wire adapter
+  became its second caller; the oracle re-exports it. The adapter
+  has tests, not a production caller yet, and its registry is in
+  memory -- both named in the decision record, neither quoted as
+  wired.
 - No network, no real money, no mainnet bytes anywhere in this area.

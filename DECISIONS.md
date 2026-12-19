@@ -212,3 +212,26 @@ saving was tested against a patient coalition and refused. Chosen shape:
 with risky EXAMPLE yield), charged to the minter if to anyone. A coverage
 gate does not create a tribunal: slashing theft itself remains the open
 construction. Record: [prototype/remediation/SECURITY_PROFILE.md](prototype/remediation/SECURITY_PROFILE.md).
+
+## 6. Bridge to wire: checked correspondence, never synthesis (2026-12-18)
+
+Internal technical decision, council rule, numbers in
+[prototype/txformat/BRIDGE_WIRE_DECISION.md](prototype/txformat/BRIDGE_WIRE_DECISION.md).
+The bridge emulation's canonical JSON is a permanent emulation
+boundary; Bitcoin wire bytes are the only authority where real
+wire exists; the seam verifies a book against strict wire or
+derives the book from it, through a bijective registry whose only
+trust boundary is an explicitly seeded external coin. Wire is
+never synthesized from JSON (10 invented and 10 dropped fields on
+the funding vector, a txid naming a transaction nobody built), the
+emulation is not taught wire bytes (of the three chains on the
+JSON shape exactly one is Bitcoin-shaped, and the real producers
+already exist), and stored bridge ids do not move. The first slice
+verifies funding, CET, CPFP child and refund pairs from producer
+terms and refuses today's bridge CET against today's wire
+settlement by name (3 outputs against 5, no anchor); aligning the
+economic shapes, a production caller, registry persistence, script
+derivation per role and the commitment home are the named
+remainder. No author decision is inside this one: the rollup/L2
+and wrapped-BTC direction, real money, and the frozen accrual rule
+are untouched.
