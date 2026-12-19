@@ -361,7 +361,7 @@ def decide_window(observations, *, oracle_set_id, vault_id, twap_end,
     medians = tuple(pc.lower_median(sorted(r[name] for r in usable))
                     for name in _INPUTS)
     selection = stress_twap.select_attested_price(
-        **dict(zip(_INPUTS, medians)))
+        **dict(zip(_INPUTS, medians, strict=True)))
     tier = "stress" if selection.breaker_active else "normal"
     h = hashlib.sha256()
     h.update(b"SATD-WINDOW-DECISION-v1\x00")

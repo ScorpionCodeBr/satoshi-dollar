@@ -658,7 +658,7 @@ class FundingTracker:
         reorg_depth = 0
         if self._last_hashes:
             common = 0
-            for a, b in zip(self._last_hashes, hashes):
+            for a, b in zip(self._last_hashes, hashes, strict=True):
                 if a != b:
                     break
                 common += 1

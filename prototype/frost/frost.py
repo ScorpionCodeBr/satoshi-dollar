@@ -497,7 +497,7 @@ def _session_context(
         for c in commitments
     )
     group_nonce = None
-    for commitment, (_, rho) in zip(commitments, binding_factors):
+    for commitment, (_, rho) in zip(commitments, binding_factors, strict=True):
         hiding = _decode_point(commitment.hiding, "hiding commitment")
         binding = _decode_point(commitment.binding, "binding commitment")
         group_nonce = bip340._point_add(

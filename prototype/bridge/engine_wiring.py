@@ -1314,7 +1314,7 @@ class WiredBridgeEngine:
                 "the whole grid births nothing here")
         txids = []
         for entry, (outcome, expected) in zip(
-                presigned, self._presigned_grid(record)):
+                presigned, self._presigned_grid(record), strict=True):
             # String equality against the re-derived bytes: caller
             # hex is never scanned or decoded, so a garbage grid
             # costs the re-derivations and one compare each,

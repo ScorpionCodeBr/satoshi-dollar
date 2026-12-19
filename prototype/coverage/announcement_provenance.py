@@ -208,7 +208,7 @@ def _checked_commitments(operator_id, commitments):
             f"operator {operator_id}: {len(commitments)} nonce pairs, "
             f"exactly {len(wanted)} required (15 subsets x 603); a "
             "partial announcement pins a partial vault")
-    for pair, (subset, index) in zip(commitments, wanted):
+    for pair, (subset, index) in zip(commitments, wanted, strict=True):
         if not isinstance(pair, NoncePairAnnouncement) \
                 or tuple(pair.subset) != subset \
                 or pair.outcome_index != index:

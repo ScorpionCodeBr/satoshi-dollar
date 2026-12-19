@@ -199,7 +199,7 @@ def _opened_closes(closes, proposal, start, end, what):
             f"{what} closes are {_CLOSES_PER_HOUR} positive integer "
             "cents in candle-grid order; a gap, an extra minute or "
             "a typed endpoint opens no commitment")
-    by_time = dict(zip(range(start, end, 60), closes))
+    by_time = dict(zip(range(start, end, 60), closes, strict=True))
     if price_consensus.samples_hash(
             by_time, start, end, proposal["sources"]) \
             != proposal["samples_hash"]:

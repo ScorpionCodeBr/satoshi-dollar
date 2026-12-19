@@ -140,7 +140,7 @@ def build_grid(bars, first_open_s, last_open_s, step_s=60):
                              f"with a real volume")
         closes[i], volumes[i] = close, volume
     cum_vol, cum_vol_close, cum_vol_index = [0.0], [0.0], [0.0]
-    for i, (close, volume) in enumerate(zip(closes, volumes)):
+    for i, (close, volume) in enumerate(zip(closes, volumes, strict=True)):
         cum_vol.append(cum_vol[-1] + volume)
         cum_vol_close.append(cum_vol_close[-1]
                              + (volume * close if close else 0.0))

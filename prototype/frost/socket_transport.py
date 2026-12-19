@@ -499,7 +499,7 @@ def _check_keepalive(value):
             "(idle_seconds, interval_seconds, probe_count) tuple"
         )
     for name, item in zip(
-        ("idle_seconds", "interval_seconds", "probe_count"), value
+        ("idle_seconds", "interval_seconds", "probe_count"), value, strict=True
     ):
         if isinstance(item, bool) or not isinstance(item, int) \
                 or item < 1:

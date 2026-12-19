@@ -181,7 +181,7 @@ class _FixedBase:
                 z_inverses[i] = inverse * (prefix[i - 1] if i else 1) % _P
                 inverse = inverse * points[i][2] % _P
             window = [None]
-            for (x, y, _), zi in zip(points, z_inverses):
+            for (x, y, _), zi in zip(points, z_inverses, strict=True):
                 zi_sq = zi * zi % _P
                 window.append((x * zi_sq % _P, y * zi_sq % _P * zi % _P))
             self._windows.append(window)
@@ -492,7 +492,7 @@ class BundleCryptoVerifier:
         point = _decode_compressed(announced, "announced adaptor point")
         sighash = self._sighashes[entry.outcome_index]
         mul_g = self._table("G", _G).mul
-        for guard, signature in zip(guards, entry.guard_signatures):
+        for guard, signature in zip(guards, entry.guard_signatures, strict=True):
             try:
                 _check_adaptor(self._keys[guard],
                                signature, sighash, point, mul_g,

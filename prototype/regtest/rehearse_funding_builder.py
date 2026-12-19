@@ -334,7 +334,7 @@ def main():
         def guard_double(e, env):       # labelled seam, see docstring
             return all(s == tag("guard", g, tuple(e.subset), e.outcome_index,
                                 bytes(e.adaptor_point))
-                       for g, s in zip(e.guard_ids, e.guard_signatures))
+                       for g, s in zip(e.guard_ids, e.guard_signatures, strict=True))
 
         bare = fv.FundingSession(plan, fv.ReplayRegistry())
         try:

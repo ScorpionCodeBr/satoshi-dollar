@@ -304,7 +304,7 @@ def migration_signing_plan(ledger, body):
         "topups": [{"outpoint": f"{t['txid']}:{t['vout']}",
                     "sats": t["sats"], "script": t["script"],
                     "keypath_sighash": s.hex()}
-                   for t, s in zip(c["topups"], c["topup_sighashes"])],
+                   for t, s in zip(c["topups"], c["topup_sighashes"], strict=True)],
         "sighash_type": "SIGHASH_DEFAULT, no annex, every prevout "
                         "amount and script committed",
         "prevouts_chain_verified": False}
@@ -384,7 +384,7 @@ def _stacks(c, signatures):
     stack += [c["leaf"], c["control"]]
     stacks = [stack]
     for i, (topup, sighash, value) in enumerate(zip(
-            c["topups"], c["topup_sighashes"], signatures["topups"])):
+            c["topups"], c["topup_sighashes"], signatures["topups"], strict=True)):
         signature = _signature(value, f"top-up {i + 1}")
         if not bip340.schnorr_verify(bytes.fromhex(topup["script"])[2:],
                                      sighash, signature):
@@ -512,7 +512,7 @@ def verify_migration_witness(ledger, body, witnessed):
         _err(f"{present} old guard signature(s) in the stack, below "
              f"the {ts.GUARD_THRESHOLD} the leaf demands")
     for i, (topup, sighash) in enumerate(
-            zip(c["topups"], c["topup_sighashes"])):
+            zip(c["topups"], c["topup_sighashes"], strict=True)):
         stack = stacks[i + 1]
         if len(stack) != 1 or len(stack[0]) != 64 \
                 or not bip340.schnorr_verify(

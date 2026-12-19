@@ -134,7 +134,7 @@ def validate_book(label, book):
                                  f"{row!r} is not [price, quantity]")
             levels.append((_decimal(row[0], f"{label} price"),
                            _decimal(row[1], f"{label} quantity")))
-        for (p0, _), (p1, _) in zip(levels, levels[1:]):
+        for (p0, _), (p1, _) in zip(levels, levels[1:], strict=False):
             if not (p0 > p1 if descending else p0 < p1):
                 raise ValueError(f"source {label} {side} not strictly "
                                  f"ordered at {p0} then {p1}")

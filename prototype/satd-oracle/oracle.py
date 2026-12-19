@@ -617,7 +617,7 @@ def price_at(samples, ts):
         return samples[0][1]
     if ts >= samples[-1][0]:
         return samples[-1][1]
-    for (t0, p0), (t1, p1) in zip(samples, samples[1:]):
+    for (t0, p0), (t1, p1) in zip(samples, samples[1:], strict=False):
         if t0 <= ts <= t1:
             if t1 == t0:
                 return p1
@@ -644,7 +644,7 @@ def twap(samples, start, end):
     points.append((end, price_at(samples, end)))
     area = sum(
         (t1 - t0) * (p0 + p1) / 2
-        for (t0, p0), (t1, p1) in zip(points, points[1:])
+        for (t0, p0), (t1, p1) in zip(points, points[1:], strict=False)
     )
     return area / (end - start)
 
@@ -694,7 +694,7 @@ def require_twap_density(samples, start, end):
             f"spec section 5.2 needs at least {needed} "
             f"(one per minute)")
     anchors = [start] + stamps + [end]
-    worst = max(b - a for a, b in zip(anchors, anchors[1:]))
+    worst = max(b - a for a, b in zip(anchors, anchors[1:], strict=False))
     if worst > MAX_SAMPLE_GAP_SECONDS:
         raise ValueError(
             f"sample gap of {worst}s inside the TWAP window exceeds "

@@ -928,7 +928,7 @@ class ReplacingRound0Oracle:
             raise Round0SocketError("one policy per epoch, or none")
         failures = []
         for epoch, (addresses, policy) in enumerate(
-                zip(epochs, policies)):
+                zip(epochs, policies, strict=True)):
             if epoch < start:
                 continue
             try:

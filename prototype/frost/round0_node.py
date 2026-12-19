@@ -1250,7 +1250,7 @@ def run_node(config_path, pinned_digest, job_path, progress=None):
 
 
 def main(argv):
-    args = dict(zip(argv[::2], argv[1::2]))
+    args = dict(zip(argv[::2], argv[1::2], strict=True))
     if set(args) not in ({"--config", "--pin", "--job", "--result"},
                          {"--config", "--pin", "--job", "--result",
                           "--progress"}):
