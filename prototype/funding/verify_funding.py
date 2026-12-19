@@ -51,6 +51,17 @@ MIN_COLLATERAL_SATS = 2648
 STABILITY_FEE_BPS_ANNUAL = 300   # guard policy; pinned by test
 BUFFER_DAYS = 7                  # one 604,800-second vault life
 
+# TX_FORMAT.md D10, declared: the pre-broadcast CLI gate refuses a
+# raw transaction past 100,000 bytes, and witness serialization is
+# never shorter than the frozen form, so the same cap here refuses
+# nothing that could ever broadcast.  The largest fixed-shape honest
+# transaction in the design is 236 bytes (five-output CET/refund);
+# funding scales at 41 bytes per input, so 100,000 still admits
+# about 2,400 inputs -- a 423x margin on the fixed shapes, not a
+# guess.  Uncapped was not fast, it was unbounded.
+MAX_RAW_TX_BYTES = 100_000
+MAX_MONEY_SATS = 21_000_000 * 100_000_000
+
 
 class FundingTxError(ValueError):
     """The bytes are not the funding transaction the terms describe."""
@@ -85,19 +96,47 @@ class _Reader:
 def parse_tx(raw):
     if not isinstance(raw, (bytes, bytearray)):
         raise FundingTxError("raw transaction must be bytes")
+    if len(raw) > MAX_RAW_TX_BYTES:
+        raise FundingTxError(
+            f"raw transaction is {len(raw)} bytes, past the "
+            f"{MAX_RAW_TX_BYTES}-byte Phase 1 cap; refused unparsed")
     r = _Reader(bytes(raw))
     version = r.uint(4)
-    inputs = []
-    for _ in range(r.varint()):
+    # TX_FORMAT.md D5/D6/D8 at this owner: the frozen form says what
+    # its callers used to re-check.  A zero input count is the segwit
+    # marker or an empty transaction -- refused by name, never
+    # misread with the flag as an output count (D6).  Duplicate
+    # outpoints, no outputs and values outside the money supply
+    # (per output and summed) are consensus shape, as at the chain
+    # parsers; coinbase shape and version stay caller policy.
+    count = r.varint()
+    if count == 0:
+        raise FundingTxError("no inputs (or a witness marker): the "
+                             "frozen form here is non-witness")
+    inputs, seen = [], set()
+    for _ in range(count):
         txid = r.take(32)[::-1].hex()
         vout = r.uint(4)
+        if (txid, vout) in seen:
+            raise FundingTxError("duplicate input outpoint; the same "
+                                 "coin cannot be spent twice in one "
+                                 "transaction")
+        seen.add((txid, vout))
         script_sig = r.take(r.varint())
         inputs.append({"txid": txid, "vout": vout,
                        "script_sig": script_sig, "sequence": r.uint(4)})
-    outputs = []
+    outputs, total = [], 0
     for _ in range(r.varint()):
         value = r.uint(8)
+        if value > MAX_MONEY_SATS:
+            raise FundingTxError(f"output value {value} sats is "
+                                 "outside the money supply")
+        total += value
+        if total > MAX_MONEY_SATS:
+            raise FundingTxError("outputs exceed the money supply")
         outputs.append((value, r.take(r.varint())))
+    if not outputs:
+        raise FundingTxError("transaction with no outputs")
     locktime = r.uint(4)
     if r.at != len(r.raw):
         raise FundingTxError("trailing bytes after locktime")

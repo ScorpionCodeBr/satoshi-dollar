@@ -11,8 +11,11 @@ D1/D2/D3/D4 and the chain-parser half of D5/D7/D8 at their owners,
 and guarded D11's boundary without flipping stored ids** -- each
 item below now states what closed and what residue stays named, and
 the parity tests were updated in the same round, never deleted.
-Still open as written: D6, D9, D10, the frozen-form residues, and
-the bridge-to-wire unification decision, which no round has taken.
+**Round 2026-12-18x then closed D6, D9, D10, the frozen-form
+residues and the offset witness splice at their owners.** Still open
+as written: `btc_proof`'s signed version (D7's wart), the rehearsal
+splices, and the bridge-to-wire unification decision, which no
+round has taken.
 
 ## The short answer
 
@@ -22,7 +25,8 @@ There is not one format today. There are three, plus one absence:
    regtest, the CLI, the Rust vault and the Solidity tribunal — with
    nine separate parsers that agree on every honest transaction and
    disagreed on eleven hostile or edge shapes (D1–D11 below; the
-   chain-evidence half closed 2026-12-18w, residues named per item).
+   chain-evidence half closed 2026-12-18w, the frozen-form half
+   2026-12-18x, residues named per item).
 2. **The bridge emulation's canonical JSON**
    (`bridge/chains.py:462` `encode_tx` / `:468` `decode_tx`): exactly
    one encoding, duplicate keys and reordered keys refused, but not
@@ -50,11 +54,11 @@ Wire parsers (9):
 | `funding/confirmation_tracking.py` `parse_tx_any` | witness + legacy | canonical varints, flag exactly 1, no empty lists, consensus shape since 2026-12-18w (no duplicate outpoint, no superfluous witness, values inside the money supply), 4,000,000-byte cap; witness discarded; coinbase/version caller policy |
 | `cli/satd.py:1376` `_raw_tx_txid` | witness + legacy, txid only | the strictest: canonical, version 1..3, no coinbase, no duplicate outpoint, no superfluous witness, money supply, 100,000-byte cap, signature material required except one declared, exactly-empty P2A anchor input (`--anchor-input`, D4) |
 | `judges/contracts/src/BitcoinSPV.sol:302` `parseTx` | witness + legacy | canonical, flag exactly 1, non-empty lists, counts bounded by length, trailing refused; no size cap beyond gas |
-| `regtest/btc_proof.py` `parse_tx_at` | witness + legacy, blocks | canonical varints, flag exactly 1, counts bounded before any loop, consensus shape, named `ValueError`s since 2026-12-18w; signed version and D9 remain |
-| `funding/verify_funding.py:85` `parse_tx` | frozen legacy only | canonical, trailing refused; empty and outputless accepted (D5 residue, D6) |
-| `coverage/guard_crypto.py:192` `_parse_tx` | non-witness CET only | canonical, marker refused by name; outputless accepted (D5/D8 residue) |
-| `coverage/buffered_coverage.py:362` `_parse_outputs` | non-witness CET only | non-canonical varints accepted by the reader; exact-byte equality downstream saves the verifier (D1 reader residue) |
-| `funding/funding_cpfp.py` `verify_anchor_cpfp` (inline) | non-witness child | canonical varints since 2026-12-18w (D2 closed end to end) |
+| `regtest/btc_proof.py` `parse_tx_at` | witness + legacy, blocks | canonical varints, flag exactly 1, counts bounded before any loop, consensus shape, named `ValueError`s since 2026-12-18w; 4,000,000-byte block-weight cap and D9 closed 2026-12-18x; signed version remains |
+| `funding/verify_funding.py` `parse_tx` | frozen legacy only | canonical, marker refused by name, consensus shape, 100,000-byte Phase 1 cap since 2026-12-18x |
+| `coverage/guard_crypto.py` `_parse_tx` | non-witness CET only | canonical, marker refused by name, consensus shape, 100,000-byte cap since 2026-12-18x |
+| `coverage/buffered_coverage.py` `_parse_outputs` | non-witness CET only | canonical, marker refused by name, consensus shape, 100,000-byte cap since 2026-12-18x; exact-byte equality still decides the rest |
+| `funding/funding_cpfp.py` `verify_anchor_cpfp` (inline) | non-witness child | canonical varints since 2026-12-18w (D2), 100,000-byte cap since 2026-12-18x; duplicates/outputs/values owned by its exact-equality checks |
 | Rust `bitcoin` crate 0.32 | builds, never deserializes | `satd-vault` constructs `Transaction` values and serializes; no wire bytes are ever parsed back in Rust |
 
 Wire producers (Python): `funding_v2.FundingPlan.raw`,
@@ -99,15 +103,15 @@ seven modules; all agree on honest bytes.
 Severity is about consequence inside this design, not style.
 
 
-- **D1 — closed at the owner 2026-12-18w; one reader residue.**
-  `btc_proof` now refuses non-canonical varints, bounds counts by
-  the bytes present before any loop, and raises named `ValueError`s
-  instead of `struct.error`/`OverflowError`/`IndexError` crashes;
-  with canonicity enforced, `stripped_tx` re-encoding is the
-  identity on parsed bytes, so no txid is reassigned. Residue:
-  `buffered_coverage`'s reader alone still accepts the long form --
-  exact-byte equality downstream saves its verifier, which is not
-  the same as a canonical reader.
+- **D1 — closed at every owner (2026-12-18w, last reader
+  2026-12-18x).** `btc_proof` refuses non-canonical varints, bounds
+  counts by the bytes present before any loop, and raises named
+  `ValueError`s instead of `struct.error`/`OverflowError`/
+  `IndexError` crashes; with canonicity enforced, `stripped_tx`
+  re-encoding is the identity on parsed bytes, so no txid is
+  reassigned. `buffered_coverage`'s reader, the one residue, now
+  refuses both bent widths by name instead of being read loosely
+  and caught later as an unexplained divergence.
 
 
 - **D2 — closed 2026-12-18w.** The CPFP verifier's inline reader is
@@ -129,45 +133,66 @@ Severity is about consequence inside this design, not style.
   there, never confirmed by this gate.
 
 
-- **D5 — chain half closed 2026-12-18w; frozen residue.**
-  `btc_proof` and the tracker refuse empty and outputless bytes.
-  `verify_funding`, `guard_crypto` and `buffered_coverage` still
-  accept outputless ones, two of them the empty transaction;
-  callers mostly re-check, the parsers do not say so.
+- **D5 — closed (chain 2026-12-18w, frozen 2026-12-18x).** No
+  parser accepts the empty or the outputless transaction; the
+  parsers say so themselves instead of their callers re-checking.
 
-- **D6 — low. `verify_funding` misreads the segwit marker as zero
-  inputs** on a crafted shape (marker, flag-as-output-count),
-  returning a plausible empty-input transaction instead of refusing
-  the marker by name as `guard_crypto` does.
+- **D6 — closed 2026-12-18x.** The crafted marker shape (flag read
+  as an output count) that came back from `verify_funding` as a
+  plausible zero-input transaction paying 5,000 sats now refuses by
+  name at all three frozen-form parsers: a zero input count is the
+  witness marker or an empty transaction, and neither is the frozen
+  form.
 
 - **D7 — value half settled 2026-12-18w; signed version remains.**
   The all-ones value is refused by `btc_proof` and the tracker as
   outside the money supply instead of reported -1 versus 2^64-1
-  (the frozen-form parsers still accept it, D8 residue). Version is
+  (the frozen-form parsers joined 2026-12-18x). Version is
   still signed in `btc_proof` (-1) against unsigned elsewhere:
   caller policy, a named wart in logs and comparisons.
 
 
-- **D8 — consensus shape at the chain parsers 2026-12-18w; frozen
-  residue.** Duplicate outpoints, superfluous witness (BIP 144) and
-  over-supply values (per output and summed) are refused by
-  `btc_proof`, the tracker and the CLI. Coinbase shape and version
-  stay caller policy on purpose -- the tribunal needs coinbases,
-  version is relay policy -- refused only by the CLI gate. The
-  frozen-form parsers (`verify_funding`, `guard_crypto`,
-  `buffered_coverage`) still accept duplicates and over-supply
-  values; that is the named residue, not a silent pass.
+- **D8 — consensus shape at every parser (chain 2026-12-18w,
+  frozen 2026-12-18x).** Duplicate outpoints and over-supply values
+  (per output and summed; the summed shape is a mutation since this
+  round) are refused by `btc_proof`, the tracker, the CLI and all
+  three frozen-form parsers; superfluous witness (BIP 144) where
+  witness is read. Coinbase shape and version stay caller policy on
+  purpose -- the tribunal needs coinbases, version is relay policy
+  -- refused only by the CLI gate, and the parity tests still pin
+  the coinbase and version-zero shapes as accepted everywhere else.
+  Layering, not the CLI copied everywhere: no guard is asked to
+  sighash a transaction no block can contain, and no tribunal
+  reader lost a coinbase to get there.
 
-- **D9 — low. Witness commitment length.** `btc_proof.py:173`
-  requires exactly 38 bytes; Bitcoin and `BitcoinSPV.sol` accept
-  38 or more. A 39-byte commitment is a commitment on chain and in
-  the contract, and invisible to the Python extractor.
-- **D10 — low. Size caps and encoder ranges disagree.** CLI 100,000
-  bytes, tracker 4,000,000, everyone else uncapped (uncapped is not
-  "fast", it is unbounded — a 150,000-byte script parses everywhere
-  but the CLI). Two of six compact-size encoders
-  (`buffered_guard._varint`, `guard_crypto._compact`) cannot write
-  the 8-byte form and raise `OverflowError` past 2^32-1.
+- **D9 — closed 2026-12-18x.** `btc_proof.witness_commitment`
+  accepts 38 bytes or more and returns exactly bytes 6..38, as
+  Bitcoin and `BitcoinSPV.sol` do; highest matching index still
+  wins, 37 bytes or a bent prefix still none. A 39-byte commitment
+  is no longer a commitment on chain and in the contract that the
+  Python extractor cannot see.
+- **D10 — closed 2026-12-18x, by layer, not by one number.** The
+  two existing caps were each right for their layer, so the uncapped
+  parsers joined their own instead of a third value being invented:
+
+  | Layer | Cap | Why that number |
+  | --- | --- | --- |
+  | frozen form (`verify_funding`, `guard_crypto`, `buffered_coverage`, CPFP verifier and assembler output) | 100,000 bytes | the CLI broadcast gate's Phase 1 cap. Witness serialization is never shorter than the frozen form, so nothing that could broadcast is refused — lossless, not merely generous. Largest fixed honest shape 236 bytes (five-output CET/refund, measured), funding 210 bytes at two inputs and 41 bytes per input after that, so the cap is a 423x margin on fixed shapes and still admits about 2,400 funding inputs |
+  | chain evidence (`btc_proof` transaction and block, tracker) | 4,000,000 bytes | block weight: weight is three times the stripped size plus the total, never below the raw count, so no mined transaction or block passes it. A theft transaction owes the design no shape, so the tribunal's reader keeps the consensus bound, never the design's 100,000 |
+  | reference oracle | none, on purpose | it is the yardstick that judges the caps; capping it would hide what the others refuse |
+  | Solidity `parseTx` | none added | gas is the bound, and a 4,000,000-byte clause would be dead code: calldata alone at 16 gas per byte prices 100,000 bytes at 1.6M gas before any parsing. Stated as design, not silently uncapped |
+  | Rust | n/a | never deserializes wire bytes |
+
+  Refusal is by name and before any parse or hash work; exactly at
+  each cap still parses, one byte past refuses, pinned by test at
+  100,000/100,001 and 4,000,001. All six compact-size encoders now
+  write the 8-byte form (`buffered_guard._varint` and
+  `guard_crypto._compact` were the two raising `OverflowError` past
+  2^32-1), pinned at 2^32 and 2^64-1. What a per-transaction cap
+  does not bound, stated: a caller already holding 603 submitted
+  CETs holds the bytes before any parser speaks — each is now
+  bounded before parse work, the bundle's total size is the
+  transport's problem, not this parser's.
 - **D11 — stored order kept, boundary guarded 2026-12-18w**
   (`bridge/ID_ORDER_DECISION.md`). Stored item ids do not flip:
   they sit inside hashed transaction inputs, judge-signed
@@ -182,10 +207,19 @@ Severity is about consequence inside this design, not style.
   is still the name of a JSON item printed the other way, not of any
   Bitcoin transaction.
 
-Also recorded, below defect grade: `assemble_child_witness` splices
-by offset without parsing (anchor-only garbage returns unchanged),
-the rehearsal witness splices assume one input and a count under
-0xFD, and the tracker discards witness contents it parsed.
+The offset splice closed 2026-12-18x with the rest:
+`assemble_child_witness` parses with the strict frozen-form reader
+before splicing, so anchor-only garbage refuses by name instead of
+returning unchanged, a 254-input child (0xFD count the old `raw[4]`
+splice refused outright) assembles and reads back stack for stack,
+an empty bumper stack, a non-bytes witness item and an over-cap
+assembly all refuse, and honest bytes are byte-identical to the old
+splice with the txid unmoved. That input 0 really is the anchor and
+what the sequences say stay caller policy — `verify_anchor_cpfp`
+against a plan decides that. Still below defect grade, named: the
+two rehearsal witness splices assume one input and a count under
+0xFD (rehearsal scripts building their own known shape, no third
+party bytes), and the tracker discards witness contents it parsed.
 
 ## The shared format, stated from evidence
 
@@ -207,8 +241,10 @@ parser would have to say — a description, not an adoption:
 - Refusals a shared parser should own: non-canonical varints,
   trailing bytes, empty lists, duplicate outpoints, superfluous
   witness, over-supply values, a declared size cap. Since
-  2026-12-18w the chain-evidence parsers own all of those except a
-  common size cap (D10); the frozen-form parsers are the residue.
+  2026-12-18x every production parser owns all of those that its
+  layer can see, with the cap declared per layer (D10) rather than
+  common — the one place the evidence says one number would be
+  wrong in both directions.
   Coinbase shape and signature material are caller policy (the
   tribunal needs coinbases; the anchor child has no signature),
   which is how D4 and D8 were in fact settled -- by layering, not
@@ -236,6 +272,24 @@ transaction before its cap speaks. A 150,000-byte script parses in
 0.009–0.53 ms where uncapped — linear, but uncapped is unbounded,
 not fast (D10).
 
+Re-measured 2026-12-18x, before/after on the same shared machine
+(load average 4–9, other fronts running, best of repeats — the
+honest-path deltas below are at that noise floor, the hostile ones
+are not). Honest funding (210 bytes): frozen parsers 0.0083–0.0098
+ms before, 0.0093–0.0107 ms after (the duplicate set and supply
+sum); CET 0.0062–0.0072 to 0.0068–0.0078 ms; 2,000-input
+transaction (82,021 bytes, inside the cap) 2.9–4.0 to 3.1–4.5 ms
+frozen, 7.0 ms `btc_proof`, 11.1 ms tracker. Hostile: the
+150,064-byte script parsed in ~0.009 ms frozen before and refuses
+unparsed in 0.0010–0.0013 ms after; a 4.1 MB blob cost `btc_proof`
+12.3 ms of parsing and hashing before and 0.0013 ms of length check
+after, matching the tracker's 0.0011 ms. Giant count and length
+claims still refuse in 0.003–0.006 ms everywhere: no parser
+allocates or iterates by the claim. `assemble_child_witness` on the
+honest child: 0.0052 ms splicing blind, 0.0119 ms parsing first —
+the price of knowing what it witnessed, stated rather than hidden.
+No test, check or verification was cut for any of these numbers.
+
 ## Honest limits
 
 - Solidity is pinned by source clause, not executed here; the
@@ -246,7 +300,7 @@ not fast (D10).
 - Divergence tests assert current behaviour under each defect name;
   fixing a defect breaks its test on purpose, and the fix finishes
   by updating test and table together -- done 2026-12-18w for the
-  items above, parity suite green after. Measured-cost numbers
-  predate that round's added checks; the hostile-cost bounds still
-  pass in suite, an uncontended re-measurement is owed.
+  items above, parity suite green after. Measured cost was
+  re-measured 2026-12-18x before/after, on a contended machine and
+  labelled as such; an uncontended re-measurement is still owed.
 - No network, no real money, no mainnet bytes anywhere in this area.

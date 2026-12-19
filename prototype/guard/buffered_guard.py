@@ -290,7 +290,9 @@ def _varint(n):
         return bytes([n])
     if n <= 0xFFFF:
         return b"\xfd" + n.to_bytes(2, "little")
-    return b"\xfe" + n.to_bytes(4, "little")
+    if n <= 0xFFFFFFFF:
+        return b"\xfe" + n.to_bytes(4, "little")
+    return b"\xff" + n.to_bytes(8, "little")   # D10: the 8-byte form
 
 
 def roll_transaction(inputs, outputs, locktime=0):

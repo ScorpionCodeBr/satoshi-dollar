@@ -112,6 +112,16 @@ CET_SEQUENCE = 0xFFFF_FFFE              # guarded.rs spend_tx
 DISTINCT_BUFFERED_CETS = 602            # buffered.rs tests, canonical
 _U64_MAX = 2**64 - 1
 
+# TX_FORMAT.md D10, declared: the pre-broadcast CLI gate refuses a
+# raw transaction past 100,000 bytes, and witness serialization is
+# never shorter than the frozen form, so the same cap here refuses
+# nothing that could ever broadcast.  A buffered CET is at most 236
+# bytes (one input, five outputs) -- a 423x margin, not a guess.
+# Uncapped was not fast, it was unbounded; 603 submitted CETs are
+# now each bounded before any parse work is spent on them.
+MAX_RAW_TX_BYTES = 100_000
+MAX_MONEY_SATS = 21_000_000 * SATS_PER_BTC
+
 
 class BufferedBundleError(ValueError):
     """The buffered bundle is not the whole committed set; do not fund."""
@@ -362,6 +372,10 @@ def expected_cets(terms, scripts, cet_fee_sats,
 def _parse_outputs(raw, index):
     """Outputs read back from submitted bytes, nothing trusted."""
     raw = bytes(raw)
+    if len(raw) > MAX_RAW_TX_BYTES:
+        raise BufferedBundleError(
+            f"CET {index}: {len(raw)} bytes, past the "
+            f"{MAX_RAW_TX_BYTES}-byte Phase 1 cap; refused unparsed")
     at = 0
 
     def take(n):
@@ -376,22 +390,58 @@ def _parse_outputs(raw, index):
         return int.from_bytes(take(n), "little")
 
     def varint():
+        # TX_FORMAT.md D1 reader residue: canonical or refused.
+        # Exact-byte equality downstream saved the verifier, and
+        # that was not the same as a canonical reader -- a bent CET
+        # now refuses by name here instead of being read loosely
+        # and caught later as an unexplained divergence.
         first = take(1)[0]
         if first < 0xFD:
             return first
-        return uint({0xFD: 2, 0xFE: 4, 0xFF: 8}[first])
+        size = {0xFD: 2, 0xFE: 4, 0xFF: 8}[first]
+        value = uint(size)
+        if value < {2: 0xFD, 4: 0x1_0000, 8: 0x1_0000_0000}[size]:
+            raise BufferedBundleError(
+                f"CET {index}: non-canonical varint: {value} in "
+                f"{size}-byte form")
+        return value
 
     version = uint(4)
-    inputs = []
-    for _ in range(varint()):
+    # D5/D6/D8 at this owner, as at the chain parsers: a zero input
+    # count is the segwit marker or an empty transaction, duplicate
+    # outpoints, no outputs and over-supply values (per output and
+    # summed) refuse by name.  Coinbase and version stay caller
+    # policy; the verifier's exact equality still decides the rest.
+    count = varint()
+    if count == 0:
+        raise BufferedBundleError(
+            f"CET {index}: no inputs (or a witness marker): CET "
+            "bytes here are non-witness")
+    inputs, seen = [], set()
+    for _ in range(count):
         txid = take(32)[::-1].hex()
         vout = uint(4)
+        if (txid, vout) in seen:
+            raise BufferedBundleError(
+                f"CET {index}: duplicate input outpoint; the same "
+                "coin cannot be spent twice in one transaction")
+        seen.add((txid, vout))
         script_sig = take(varint())
         inputs.append((txid, vout, script_sig, uint(4)))
-    outputs = []
+    outputs, total = [], 0
     for _ in range(varint()):
         value = uint(8)
+        if value > MAX_MONEY_SATS:
+            raise BufferedBundleError(
+                f"CET {index}: output value {value} sats is outside "
+                "the money supply")
+        total += value
+        if total > MAX_MONEY_SATS:
+            raise BufferedBundleError(
+                f"CET {index}: outputs exceed the money supply")
         outputs.append((value, take(varint())))
+    if not outputs:
+        raise BufferedBundleError(f"CET {index}: no outputs")
     locktime = uint(4)
     if at != len(raw):
         raise BufferedBundleError(f"CET {index}: trailing bytes")
