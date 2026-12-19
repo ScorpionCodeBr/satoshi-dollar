@@ -505,3 +505,21 @@ otherwise honest witness costs the honest verification, ~1,364 ms,
 bounded by seven seats, sixteen top-ups and the byte ceiling --
 nothing here is unbounded, and no regular expression exists in the
 module.
+
+## Guard sighash signing under decision memory (2026-12-18)
+
+`migration_signing.py`, process CPU on the shared, contended VM,
+best of three.  One guard act -- ledger judging the body whole,
+sighash/leaf/control re-derived, every input outpoint read from the
+pinned store under the lock, one BIP-340 signing, the burn commit --
+~247 ms for the sweep and ~247 ms for the roll, most of it the
+plan's pure-Python Taproot tweaks; the locked section is at most 17
+pinned decision reads, one signing and one commit.  Re-releasing
+the burned signature ~305 ms (the plan again, plus BIP-340
+re-verification of what memory holds); an equivocation refusal,
+burned into the refusal ledger, ~160 ms.  Hostile memory: a
+decision file grown past the store's 16,000,000-byte ceiling
+refused in ~5 ms by size before parsing, a corrupted one by its
+pin -- the store's declared ceilings, reused, nothing new and
+nothing unbounded.  Counts are the ledger's (16 top-ups, 4,096
+transaction bytes) and no regular expression exists in the module.
