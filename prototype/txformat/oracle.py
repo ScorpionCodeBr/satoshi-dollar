@@ -76,10 +76,12 @@ def parse_reference(raw):
 
     Counts are bounded by the minimum serialized size of what they
     count before any loop runs, so a count claim can never drive
-    allocation or iteration past the bytes present.  Values and
-    version are reported unsigned *and* the raw bytes are kept, so
-    a signed/unsigned disagreement in another parser is visible
-    rather than normalized away.  Consensus questions above the
+    allocation or iteration past the bytes present.  The version
+    is reported as Bitcoin serializes it, a signed int32
+    (nVersion): all-ones is -1, never 2^32-1, which unsigned
+    would also pass a >= 2 BIP 68 gate.  Output values stay
+    unsigned here and are flagged over-supply rather than refused,
+    so the layer that refuses them remains visible.  Consensus questions above the
     serialization layer (duplicate outpoints, coinbase shape,
     money supply, superfluous witness) are reported as flags, not
     refusals: which layer refuses them is exactly where the
@@ -117,7 +119,7 @@ def parse_reference(raw):
                                 f"{len(raw)} bytes")
         return n
 
-    version = uint(4)
+    version = int.from_bytes(take(4), "little", signed=True)
     segwit = False
     if raw[at:at + 1] == b"\x00":
         take(1)
@@ -214,7 +216,9 @@ def _from_verify_funding(raw):
 
 def _from_guard_crypto(raw):
     version, inputs, outputs, locktime = gc._parse_tx(raw)
-    return _shape(int.from_bytes(version, "little"),
+    # guard_crypto keeps the four bytes (the sighash wants
+    # bytes); read as the signed int32 they are.
+    return _shape(int.from_bytes(version, "little", signed=True),
                   [(op[:32][::-1].hex(),
                     int.from_bytes(op[32:], "little"), sig,
                     int.from_bytes(seq, "little"))

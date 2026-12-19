@@ -150,11 +150,37 @@ def control_block():
 CONTROL = control_block()
 
 def witness_tx(raw, guard_sigs, user_sig, hp_sig):
+    """One-input segwit form; stack [HP, U, G7..G1, leaf, control].
+
+    Parsed first with the strict frozen-form reader (TX_FORMAT.md,
+    2026-12-18y), never spliced by offset: the old splice trusted
+    ``raw[:4]``/``raw[-4:]``, so a two-input transaction came back
+    with one stack for two inputs, trailing or bent bytes were
+    witnessed as if honest, an already-witnessed transaction got a
+    second marker, and a witness item past 65,535 bytes crashed its
+    two-byte varint lambda.  These scripts build their own known
+    shape, so a shape that is not that shape is a rehearsal bug and
+    refuses by name here instead of as an unexplained Core refusal.
+    Honest bytes are byte-identical to the old splice."""
+    if not isinstance(raw, (bytes, bytearray)):
+        raise ValueError("transaction bytes must be bytes")
+    raw = bytes(raw)
+    version, inputs, _outputs, _locktime = gc._parse_tx(raw)
+    if int.from_bytes(version, "little", signed=True) != 2:
+        raise ValueError("rehearsal spends are version 2, signed int32")
+    if len(inputs) != 1:
+        raise ValueError(f"{len(inputs)} inputs: this stack witnesses "
+                         "exactly the one vault input")
+    if inputs[0][1]:
+        raise ValueError("scriptSig must be empty: the vault signs in "
+                         "the witness")
     stack = [hp_sig, user_sig] \
         + [guard_sigs.get(i, b"") for i in range(7, 0, -1)] \
         + [LEAF, CONTROL]
-    varint = lambda n: bytes([n]) if n < 0xFD else b"\xfd" + n.to_bytes(2, "little")
-    witness = varint(len(stack)) + b"".join(varint(len(x)) + x for x in stack)
+    if any(not isinstance(x, (bytes, bytearray)) for x in stack):
+        raise ValueError("witness items must be bytes")
+    witness = gc._compact(len(stack)) + b"".join(
+        gc._compact(len(x)) + bytes(x) for x in stack)
     return raw[:4] + b"\x00\x01" + raw[4:-4] + witness + raw[-4:]
 
 def main():

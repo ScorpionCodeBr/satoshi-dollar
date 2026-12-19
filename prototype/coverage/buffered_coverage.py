@@ -406,7 +406,12 @@ def _parse_outputs(raw, index):
                 f"{size}-byte form")
         return value
 
-    version = uint(4)
+    # TX_FORMAT.md D7 closed 2026-12-18y: the version is a signed
+    # int32 in Bitcoin's own serialization (nVersion), so all-ones
+    # is -1 here as in btc_proof and the CLI, never 2^32-1 -- an
+    # unsigned reading would also make -1 look >= 2, the BIP 68
+    # gate.  Which versions are acceptable stays caller policy.
+    version = int.from_bytes(take(4), "little", signed=True)
     # D5/D6/D8 at this owner, as at the chain parsers: a zero input
     # count is the segwit marker or an empty transaction, duplicate
     # outpoints, no outputs and over-supply values (per output and
