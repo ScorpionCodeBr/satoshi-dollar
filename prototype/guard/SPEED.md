@@ -478,3 +478,30 @@ nothing honest and prices nothing by the submitter).  Tampered
 bytes meet the strict parser and the re-derived outputs in ~8 ms.
 No size here is unbounded: what is not capped is the number of acts,
 which custodied memory already caps at 65,536 a chain.
+
+## Migration sighashes and witnesses (2026-12-18)
+
+`migration_sighash.py`, process CPU on the shared, contended VM,
+best of five.  A signing plan -- the ledger judging the act whole,
+leaf and control block re-derived and judged, coin and top-up
+sighashes -- ~150 ms for the 307-byte roll and ~151 ms for the
+135-byte sweep, nearly all of it pure-Python Taproot tweaks; either
+sighash alone is ~0.02 ms.  Assembling the roll witness (eight
+BIP-340 verifications: five guards, both parties, the top-up owner)
+~1,283 ms, verifying witnessed bytes from anywhere ~1,341 ms -- the
+stdlib reference arithmetic, named, not a production shape; the
+Rust gate is.  Sizes, measured: roll 307 bytes non-witness, 1,179
+witnessed, 525 vbytes, its 1,000-sat fee 1,904 milli-sat/vbyte;
+sweep 135, 840, 312 vbytes, 3,000 sats at 9,615.  The ledger caps
+fees in basis points and never judged virtual size; the summary now
+reports the rate, and a fee a node would not relay remains possible
+on paper until the regtest round prices it.
+
+Hostile: a 1 MB witnessed blob refused in ~0.02 ms by the declared
+8,192-byte ceiling before parsing, 10,000 guard entries in ~0.03 ms
+by count before the act is re-derived (147.9 ms when the count ran
+after the context; moved, same refusal).  A garbage signature in an
+otherwise honest witness costs the honest verification, ~1,364 ms,
+bounded by seven seats, sixteen top-ups and the byte ceiling --
+nothing here is unbounded, and no regular expression exists in the
+module.
