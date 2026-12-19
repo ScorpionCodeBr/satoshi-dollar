@@ -2309,6 +2309,100 @@ material ready with numbers and a recommendation in
 wired, nothing else stopped on it. Nothing deployed, no real
 funds, no mainnet.
 
+**Update 2026-12-18 (twenty-seventh parallel round).** The collect
+grace is counted in the reserve it used to escape, the transaction
+version is signed int32 everywhere, the buffered successor bundle
+and exact migration bytes are verified inside custodied acts, and
+liquidity finally has a book -- a calm one, said so.
+(1) Grace in the sum, waits that span it, a coordinator driver
+(item 3, partial; `frost/SLOT_BUDGET.md`): the old claim was worse
+than the 0.456 s excess suggested -- at the old 7-second defaults
+the uncounted graces were 7.456 s, a worst epoch 67.456 s against
+the 60 claimed. Counting all four graces, solved on its piece:
+phase about 5.978 s, I/O about 1.494 s, graces 7.157 s, reserve
+exactly 60 again, two epochs still 109 (graces do not halve with
+the phase, which strengthens the refusal). The 7 s / 1.75 s figures
+in earlier rounds above are dated records of what was claimed then;
+the README tables now carry the correction. Counting the grace
+exposed a liveness defect at any numbers: an unselected oracle
+allowed 7 s against a signing the coordinator may spend 28.4 s on.
+Each wait is now the coordinator timeline it spans, every term
+counted once in the reserve; an infinite policy deadline is
+refused. `coordinator_driver.serve_coordinator_epoch` runs the
+whole epoch back to back, failure declared by name, proved over
+real loopback TCP on its branch. Still named: epoch-start skew,
+serial broadcasts counted once, the handshake accept tail unpriced
+against a shorter phase, whether 5.978 s holds on an operator's
+machine, fsyncs and wide area external.
+(2) Signed version, rehearsals parse first, tracker keeps witness
+(cross-cutting, partial; `txformat/TX_FORMAT.md` D7): `btc_proof`
+was not the wart -- consensus serializes `nVersion` as signed
+int32 and the CLI gate already read it so; the unsigned readers
+moved, in Python and Solidity, pinned at -1, -2^31, 2^31-1, 0, 1,
+2, 3, txid unmoved, acceptable versions still caller policy. Both
+rehearsal witness builders parse with the strict frozen-form reader
+first (honest bytes byte-identical); the tracker keeps one witness
+stack per input, kept explicitly not verified -- witness attribution
+stays the tribunal's commitment-checked business. A signed read
+costs nothing measurable; a 1,003,066-byte witness parses in
+1.6-4.7 ms contended, bounded by the 4,000,000-byte cap. Still
+open: bridge-to-wire unification, a decision no round has taken.
+(3) Buffered successor bundle and exact migration bytes (item 5,
+partial; `guard/buffered_migration.py`, labeled emulation): a
+current-set buffered guard verifies the successor whole through its
+own acts -- old terms bound to the inventoried coin so an unbuffered
+coin cannot migrate as buffered, attested price to the cent, last
+the 21 x 603 bundle and 603 CET bytes spending output 0 of the
+exact roll; two exact-bytes acts re-derive every script and share
+and re-parse strict, capped at 4,096 bytes before parsing; a restart
+re-proves quorum, clocks, conservation and bytes, and says it does
+not re-verify bundle entries the store does not hold. About 691 ms
+CPU whole, hostile bundle or 1 MB transaction refused in about
+0.1 ms by declared ceilings. Still named: tapscript sighashes,
+witnesses and regtest (no Bitcoin node here, checked), adaptor
+verification, trigger rolls, settlement bytes past the observer
+seam, a second rotation mid-drain, custodian coordination.
+(4) A book, and a fourth present source (item 8, partial;
+`backtest/LIQUIDITY_AND_FOURTH_SOURCE.md`): one provenance-gated
+real order-book snapshot per design venue (2026-12-19 UTC,
+sequential seconds, fees excluded, never consolidated) -- 100
+correlated mints single-digit bps on every venue in calm
+conditions, 1,000 mints through one door 22-24 bps to 15-77% by
+venue, capped depth a lower bound never a total (the first run
+printed equal totals; fixed and pinned). Crash-minute depth stays
+unmeasured and named; a calm instant must never be quoted as a
+crash cost. Source E, not C and not adopted, through the same
+oracle and gates in March 2020: 713 minute samples rescued and 7
+lost, 18 of 29 refused hours rescued and none lost, attested price
+moved median 2.14 bps; real traded volume a scale, never slippage.
+No constant, source set or accrual rule changed.
+Next named residues: epoch-start skew, serial broadcasts and the
+accept tail; migration sighashes, witnesses and regtest;
+bridge-to-wire unification; crash-minute depth and roll-execution
+lag; uncontended re-measurement and the full suites.
+Integration verification on the merged tree (2026-12-18, shared
+contended CPU, four disjoint branches merged sequentially with no
+conflict, targeted tests between merges): collect grace 10/10,
+slot deadlines 13/13, txformat parity 26/26, buffered migration
+2/2 (138 s wall contended), liquidity book 13/13. The coordinator
+driver's real-TCP tests, the full suites, cargo, regtest, contract
+tests and a whole check_docs run (started, stopped at a 300-second
+timeout unfinished under contention; README counts updated by the
+fronts' new-test diff: frost +5, guard +2, txformat 24 to 26,
+backtest +13) were NOT rerun to completion here -- the fronts' own
+evidence stands as theirs, and the sample above is not those suites.
+Denominator unchanged: **0 of 8 closed without qualification**, 8
+partial with smaller named remainders; items 9-11 honest external
+limits, never a denominator. No new percentage is claimed, and
+"100%" remains only the declared v1.0 scope (design plus
+prototypes), never a deployable stablecoin. The author's open
+decisions, none blocking other work: the frozen accrual's rule and
+source (needed before accrual is wired); rollup/L2 and wrapped-BTC
+direction; who decides a roster or guard successor plus any
+recovery rule below quorum; and whether source E is adopted,
+replaces C, or stays a measurement. Nothing deployed, no real
+funds, no mainnet.
+
 1. **Stability buffer and HP-leg escrow: transaction half built and
    regtest-proved (2026-12-17); wiring remains.** Rust
    `satd-vault/src/buffered.rs`: 2C + buffer in one joint UTXO, five

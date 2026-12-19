@@ -6,6 +6,43 @@ contract exists, and no real funds have ever been involved. Dates
 are commit dates; details live in the linked documents and in git
 history.
 
+
+## 2026-12-18 — Grace counted in the reserve, version signed, successor bundle verified, liquidity with a book
+
+- **Collect grace in the sum, coordinator driver** (gap 3, partial):
+  the uncounted graces made a worst epoch 67.456 s against the 60
+  claimed; counting all four, phase about 5.978 s (was 7), I/O about
+  1.494 s, reserve exactly 60, oracle waits spanning the coordinator
+  timeline (an unselected oracle's 7 s against a 28.4 s signing was a
+  liveness defect at any numbers), and the coordinator epoch driven
+  back to back over real loopback TCP. Epoch skew, serial broadcasts,
+  accept tail and operator hardware stay named.
+- **Version signed int32 everywhere** (txformat D7, partial): the
+  unsigned readers were the wart, not `btc_proof`; Python and Solidity
+  pinned at the boundaries, txid unmoved, rehearsals parsing before
+  splicing, the tracker keeping witness stacks it does not verify.
+  Bridge-to-wire unification still not decided.
+- **Buffered successor bundle, exact migration bytes** (gap 5, partial,
+  labeled emulation): successor verified whole at the attested price,
+  old terms bound to the inventoried coin, 12,663-entry bundle and 603
+  CETs byte for byte, exact bytes inside the signed custodied act,
+  about 691 ms CPU, hostile sizes refused by declared ceilings.
+  Sighashes, witnesses, regtest and a second rotation named.
+- **Liquidity with a book, a fourth present source** (gap 8, partial):
+  one calm real snapshot per venue, fees excluded, never consolidated
+  -- 100 mints single-digit bps, 1,000 through one door 22 bps to 77%
+  by venue, capped depth a lower bound; crash-minute depth unmeasured.
+  Source E, not C and not adopted: 18 of 29 refused March 2020 hours
+  rescued, none lost. Adoption is the author's decision.
+- Merged-tree verification, contended CPU: collect grace 10/10, slot
+  deadlines 13/13, txformat parity 26/26, buffered migration 2/2,
+  liquidity book 13/13; coordinator-driver TCP tests, full suites,
+  cargo, regtest, contracts and whole check_docs (timed out at 300 s
+  under contention; counts by new-test diff) not rerun here, claimed
+  as nothing more. Code-only queue items 1-8: 0 of 8 closed without
+  qualification, 8 partial; limits 9-11 unchanged. Nothing deployed,
+  no real funds, no mainnet.
+
 ## 2026-12-18 — Frozen parsers strict, collect grace derived, migration in custodied memory, frozen accrual quantified
 
 - **Frozen transaction parsers strict, caps by layer** (txformat
