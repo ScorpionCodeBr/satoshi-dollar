@@ -7,6 +7,30 @@ are commit dates; details live in the linked documents and in git
 history.
 
 
+## 2026-12-18 — Memoised consensus, burn store dated, migration mined, guards sign under memory, booking door wired
+
+- **Memoisation and fsync** (gap 3, partial): per-actor bounded BIP340
+  memo, equivalence counted (0 calls after ingest against 21, offer
+  3.288 CPU s to 0.001 s, 2,000-signature flood bounded), no constant
+  changed. Fsync room proved only for a young burn store: 0.821 s
+  fresh, 82.603 s at a year of hourly sessions -- nothing prunes the
+  store; a dated liveness defect, store design named.
+- **Migration in Core regtest** (gap 5, partial): 14/14, roll mined at
+  exactly 525 vB and 1,000 sats, escrow sweep 312 vB, five Core
+  refusals including the one-satoshi mis-stated top-up. Transactions
+  proved, plain-signed keys; the guard act is the next entry.
+- **Signing under decision memory** (gap 5, partial, labeled
+  emulation): one immutable decision per input outpoint, no caller
+  sighash, equivocation/restart/corrupt memory refused. A replaced
+  guard has no witnessed path -- retained-key memory named.
+- **Booking door and shape** (partial): mint, engine claim and escrow
+  funding verify strict wire before any mutation when wire is
+  presented; no upstream supplier yet. Shape alignment priced over
+  603 outcomes with named losers (bridge fee 212 is under 0.5 sat/vB
+  for the real 438 vB CET) -- the author's decision, option A
+  recommended.
+- 0 of 8 closed without qualification; nothing deployed, no real funds.
+
 ## 2026-12-18 — Skew and tail priced, top-ups signed, correspondence not synthesis, crash lag bounded
 
 - **Skew, broadcasts, handshake tail, offer build** (gap 3, partial):

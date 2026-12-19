@@ -2531,6 +2531,107 @@ successor plus any recovery rule below quorum; and whether source E
 is adopted, replaces C, or stays a measurement. Nothing deployed, no
 real funds, no mainnet.
 
+**Update 2026-12-18 (twenty-ninth parallel round).** Consensus
+signatures are memoised per actor and fsync room is refuted as a
+general claim, the migration ran in real Core regtest, guards now
+sign under decision memory, and the bridge booking door is wired
+with shape alignment priced -- and left to the author, because it
+has named losers.
+(1) Memoisation and the burn store (item 3, partial;
+`frost/signature_memo.py`, `frost/SLOT_BUDGET.md`): the bounded,
+partitioned BIP340 memo was extracted below both judgments rather
+than copied; one memo per actor, never the session's, default no
+memo, exact key (pubkey, whole unsigned record digest, signature),
+structural limits and certificate judgment always whole. Equivalence
+counted, not timed: after ingest the offer's consensus half makes 0
+BIP340 calls against 21, identical result and refusals; mutations
+verified whole and refused; a refusal is remembered as a refusal; a
+flood of 2,000 distinct invalid signatures leaves the memo bounded
+and evicts no honest positive. Measured contended: offer 3.288 CPU
+seconds to 0.001 s after ingest already paid; no constant changed
+(60, 11, offer build 3.392 -- the priced cold ceiling the oracle's
+wait must survive). The round's finding: seven real durable writes
+cost 0.821 s wall on a fresh store (fits, 1.324 s of the 11 to
+spare), 9.602 s at 1,000 sessions, 82.603 s at 8,760 hourly sessions
+-- above the 11 in CPU alone, above the 60 reserve in wall. Nothing
+prunes the burn store and every write rewrites it whole: fsync room
+proved only for a young store on this disk, refuted in general, a
+dated liveness defect declared, not absorbed. Fixing it is its own
+safety round (burns must never be forgotten; what may be archived,
+plus the rollback anchor, needs design).
+(2) Migration in Core regtest (item 5, partial;
+`regtest/rehearse_migration_sighash.py`): the Python guard's own
+acts, coins created on real regtest and verified by `gettxout`
+before the untouched ledger, plan and witness assembly ran. Core
+v32.1.0, 14/14: roll mined at exactly 525 vB, 1,000-sat fee, outputs
+and scripts exact, successor live; escrow sweep mined at 312 vB with
+the CLTV fallback sibling executed by Core; five refusals, including
+the top-up mis-stated by one satoshi with all signatures over it,
+unsigned top-up, four guards, and 1,000 sats moved after signing. No
+defect in `migration_sighash.py`. Plain-signed test keys prove the
+transactions, not the guard act -- which is (3). Hand-made blocks,
+no fee market, script-path top-ups and a second rotation mid-drain
+remain named.
+(3) Signing under decision memory (item 5, partial;
+`guard/migration_signing.py`, labeled emulation): no sighash
+parameter exists; the body is re-judged and the sighash re-derived.
+Memory is keyed per input outpoint -- coin and every top-up, one
+immutable decision each, burned in the commit that releases the
+signature -- because digest-keyed memory would sign two conflicting
+migrations, and a one-satoshi top-up mutation has byte-identical
+transaction bytes, so bytes-keyed memory would sign the second
+sighash too; both reproduced. Equivocation, restart, stale process,
+top-up reuse, guarded-coin top-up (a free denial if burned),
+corrupt and oversized memory all refused; five real acts assemble
+and verify through the independent witness path. Named defect: a
+replaced guard has no witnessed signing path -- a rotation replacing
+five or more seats would leave no custodied quorum for old coins;
+retained-key witnessed memory is the next round. Burn-first lock-in
+stated: fee-rate and owner judgment must precede the act.
+(4) Booking door wired, shape priced (cross-cutting, partial;
+`txformat/BRIDGE_SHAPE_ALIGNMENT.md`): proved from code that no
+bridge path received wire, so a narrow typed door now sits on the
+real booking paths -- `verify_lock` and through it `mint` and the
+engine claim, and `fund_escrow` -- verifying strict wire field by
+field before any mutation, seeded or verified parents only, no
+synthesis, encoder-free adapter pin intact, registry in memory and
+fail-closed. Honest label: door wired and proved, no upstream
+supplier yet; birth is not wire-verified. Alignment over all 603
+outcomes: the 240-sat anchor is paid by the HP in 601, the buffer at
+0.5x, the holder in tail-low -- redistribution with a named loser
+per region, the author's decision, options A (wire is the economic
+truth, recommended) / B / C with sub-decisions in the document. Two
+findings travel: the bridge's fixed fee 212 is under 0.5 sat/vB for
+the real signed 438 vB buffered CET, and a hidden minimum vault size
+(wire refuses a holder output of 330 sats or less; the bridge books
+it).
+Next named residues: burn-store design (archiving, O(1) writes,
+rollback anchor); retained-key witnessed memory; upstream wire
+supplier and registry persistence; gossip ingest memo; uncontended
+re-measurement and the full suites.
+Integration verification on the merged tree (2026-12-18, shared
+contended CPU, four disjoint branches merged sequentially with no
+conflict; separate interpreters per suite, as module names collide
+across suites): bridge caller 6/6, consensus memo and fsync 5/5,
+migration signing 6/6. The regtest rehearsal was not rerun at
+integration (the front's 14/14 against Core stands as theirs), and
+the full frost, guard, bridge and backtest suites, cargo and
+contract tests were NOT rerun here. README counts updated by the
+fronts' new-test diff (frost 688 to 693, guard 148 to 154, txformat
+39 to 45) and confirmed by the whole `scripts/check_docs.py` -- 0 failures, 0 warnings, every count in both languages.
+Denominator unchanged: **0 of 8 closed without qualification**, 8
+partial with smaller named remainders; items 9-11 honest external
+limits, never a denominator. No new percentage is claimed, and
+"100%" remains only the declared v1.0 scope (design plus
+prototypes), never a deployable stablecoin. The author's open
+decisions, none blocking other work: the frozen accrual's rule and
+source; rollup/L2 and wrapped-BTC direction; who decides a roster or
+guard successor plus any recovery rule below quorum; whether source
+E is adopted, replaces C, or stays a measurement; and now, with
+numbers in `BRIDGE_SHAPE_ALIGNMENT.md`, bridge economic-shape
+alignment (option A recommended), its anchor, fee and minimum-vault
+sub-decisions. Nothing deployed, no real funds, no mainnet.
+
 1. **Stability buffer and HP-leg escrow: transaction half built and
    regtest-proved (2026-12-17); wiring remains.** Rust
    `satd-vault/src/buffered.rs`: 2C + buffer in one joint UTXO, five
