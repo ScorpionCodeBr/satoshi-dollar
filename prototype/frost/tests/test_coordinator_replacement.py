@@ -364,7 +364,12 @@ class TestReplacementAdversarial(ReplacementFixture):
         # Silence.  The phase deadline, not a sleep here, advances
         # the oracle; the impostor holding the wrong key for id 100
         # cannot handshake, so that epoch establishes nobody.
-        self.assertEqual(epochs[1]["server"].accept_oracles(1), ())
+        # A failed handshake frees its slot now, so the phase runs
+        # to its wire deadline instead of ending on the junk: name
+        # a deadline the silent epoch's wait fits inside, not the
+        # generous policy's quarter hour.
+        self.assertEqual(
+            epochs[1]["server"].accept_oracles(1, deadline=180.0), ())
         server2 = epochs[2]["server"]
         self.assertEqual(server2.accept_oracles(1), (1,))
         self.assertEqual(sorted(server2.collect_proposals().delivered), [1])
@@ -395,7 +400,7 @@ class TestReplacementAdversarial(ReplacementFixture):
         clients, threads = self.spawn_clients(
             (1,), [rs.EpochAddresses(unlisted.address)]
             + [e["addresses"] for e in epochs], got)
-        self.assertEqual(unlisted.accept_oracles(1), ())
+        self.assertEqual(unlisted.accept_oracles(1, deadline=30.0), ())
 
         # Epoch 1: a one-proposal set makes no quorum, so the oracle
         # advances with nothing burned.  Keep the exact wire bytes.

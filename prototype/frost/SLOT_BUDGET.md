@@ -458,3 +458,79 @@ reading can block its send for one I/O timeout and delay the peers
 behind it; the handshake accept phase joins only to its deadline,
 its serialised crypto tail unpriced, now against a shorter phase;
 fsyncs, wide area, independent machines and clocks stay external.
+
+## Closed since: skew, serial broadcasts, the handshake tail (2026-12-18, later still)
+
+The three residues named above, measured first (shared contended
+machine, load about 3.9–6.8 on four cores, CPU time, real code, one
+seven-oracle sample). The coordinator's serialised handshake crypto
+is 2.772 CPU seconds for seven (1.198 begin + 1.573 finish, 0.468
+the dearest single; an oracle's own side 0.414 at most, parallel on
+its own machine). Measuring the broadcasts exposed a larger
+uncounted term beside them: building the signing offer after the
+acceptances collect — consensus, quorum certificate, the
+certificate again inside the unsigned fields — is 3.392 CPU
+seconds, against the one I/O timeout (about 1.494 s then) the
+oracle's offer wait charged for the build plus the broadcast. Wall
+is never under CPU, so that wait was a liveness defect at any
+contention. The result's attestation was verified per peer, 1.000
+CPU seconds for seven; proposal-set, offer and round-2 frames are
+milliseconds for all seven.
+
+Three defects were in the mechanisms, not only the sum. Serial
+broadcasts: a send that raised meant the peers after it were never
+sent anything — one dead oracle could cost the honest rest the
+result — and a peer that stopped reading blocked the rest for an
+I/O timeout each, seven times the counted term. The accept phase:
+the first `expected` connections were the phase, so seven stalled
+strangers spent it whole and no honest oracle was ever accepted;
+each handshake thread held a fresh phase from whenever it landed
+while the join ended at the wire deadline, so a late handshake was
+cut from the answer and could still mutate the connection table
+after the phase returned. Skew: a coordinator one second late was a
+refused connection and a lost epoch at once.
+
+Now broadcasts build frames serially (channel state is the
+adapter's) and send in parallel against one I/O deadline, failures
+recorded per peer — measured at the transport seam, seven peers
+delaying 0.4 s each broadcast in 0.401 s wall, one never-reading
+peer dropped at its 0.3 s deadline with six delivered, an instant
+seven in about 1 ms. The result is verified once per exact inputs
+(0.146 CPU seconds; tampered field, another instant or the breaker
+moving re-verified in full). Admission ends at the accept wire
+deadline and a priced grace (2.772 × 1.5 = 4.158 s, both accepts
+counted) joins the tail; a hello gets one I/O timeout, junk frees
+its slot, admissions are capped at expected plus the junk budget
+(500 junk connections: 9 admissions at the test policy, 2 ms), and
+nothing mutates the table after the phase returns. A refused
+connect is retried inside a 2-second skew allowance — policy, not
+a measurement, counted once in the reserve; the hello was never
+transmitted, so nothing replays. The offer and result CPU ride
+inside the 11-second allowance, named there, and the waits they sit
+in charge them with headroom.
+
+The price, named: phase about 4.555 s, I/O about 1.139 s, reserve
+exactly 60 again; two worst-case epochs 107 s and a phase of about
+1.231 s to fit them, which strengthens that refusal; 14 s of gossip
+means about a 2.588-second phase. The 11 is tight in the
+conservative sum — oracle 5.489 + offer and result with headroom
+about 5.307 = 10.796, though much oracle CPU sits inside phases the
+sum also waits out in full — so fsyncs have no proven room in it.
+A selected oracle also spends its offer verification (the
+certificate twice) before dialling the signing accept, inside a
+4.555-second admission window: CPU fits at the measured numbers,
+an operator's machine is still the measurement owed. The named cut
+not taken: memoising the consensus records' signature answers as
+the window agreement does would shrink the 3.392-second offer build
+and the oracle's mirror of it.
+
+Still named, not absorbed: skew past 2 s and whether real operators
+start inside it; an unauthenticated flood can exhaust the admission
+cap before an honest oracle dials (bounded cost, silence, never a
+wrong record — proof-of-work or pinned addresses are deployment
+choices not taken here); the flights after a deadline handshake
+arrival live only in the grace's headroom; whether 4.555 s holds on
+operator hardware with a real BIP340 library; fsyncs, wide area,
+independent machines and clocks stay external. The bounded terms
+close by construction at the measured CPU; that is not a claim a
+real slot on real networks closes.

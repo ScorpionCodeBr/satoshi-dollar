@@ -85,10 +85,10 @@ class Arithmetic(unittest.TestCase):
             (a["before_start_stress_s"],
              a["stress_fetch_network_timeout_s"],
              a["before_start_worst_case_s"]), (60, 10.0, 60.0))
-        # Graces counted: the phase they left, by hand --
-        # (49 - 1.833 - 1.707 - 2.1225) / 7.25, commitments'
-        # grace being the I/O timeout at this phase.
-        phase = (49.0 - 1.833 - 1.138 * 1.5 - 2.1225) / 7.25
+        # Graces, handshake tails and skew counted: the phase
+        # they left, by hand -- commitments' grace being the I/O
+        # timeout at this phase, every other grace at its floor.
+        phase = (47.0 - 1.833 - 1.138 * 1.5 - 2.1225 - 2 * 2.772 * 1.5) / 7.25
         self.assertEqual(a["session_reserve_s"], 60)
         self.assertAlmostEqual(a["derived_phase_deadline_s"], phase)
         self.assertAlmostEqual(a["derived_io_timeout_s"], phase / 4)
@@ -99,17 +99,18 @@ class Arithmetic(unittest.TestCase):
             1.833 + 1.138 * 1.5 + phase / 4 + 2.1225)
         # The old permitted worst cases, for the record: 90 s of
         # sequential fetch timeouts, and a policy whose own sum,
-        # graces counted, is 491 s against a 60 s reserve.  The
-        # old derived defaults themselves were 67.456 s, not 60:
-        # no grace was in the sum that claimed them.
+        # graces counted, is 523 s against a 60 s reserve.  The
+        # old derived defaults themselves were 77.772 s in the
+        # full sum, not 60: no grace, tail or skew was in the sum
+        # that claimed them.
         fits, spent = sd.policy_fits_reserve(rs.SocketPolicy(
             io_timeout=1.75, phase_deadline=7.0, retry_wait=1.75))
         self.assertFalse(fits)
-        self.assertAlmostEqual(spent, 67.4555)
+        self.assertAlmostEqual(spent, 77.7715)
         self.assertEqual(2 * 3 * 15, 90)
         fits, spent = sd.policy_fits_reserve(rs.SocketPolicy(
             io_timeout=15.0, phase_deadline=60.0, retry_wait=5.0))
-        self.assertEqual((fits, spent), (False, 491.0))
+        self.assertEqual((fits, spent), (False, 523.0))
         self.assertEqual(sd.policy_fits_reserve(rs.SocketPolicy()),
                          (True, 60.0))
 
@@ -289,21 +290,27 @@ class PhaseDeadlines(unittest.TestCase):
             flights.append(timeout), Sock())[1]
         rs.st.write_framed = slow
         rs.st.read_framed = slow
+        saved_wrap = rs._wrap
+        self.addCleanup(lambda: setattr(rs, "_wrap", saved_wrap))
+        rs._wrap = lambda sock, channel, pol: "conn"
         policy = rs.SocketPolicy(io_timeout=0.5, phase_deadline=0.5,
-                                 retry_wait=0.1)
-        started = time.monotonic()
-        with self.assertRaises(rs.Round0SocketError):
-            rs._connect_adapter(Adapter(), ("127.0.0.1", 1), policy)
-        # Five flights of 0.5 would be 2.5 s of timeouts; one total
-        # deadline ends it at about 0.5, and the socket is closed.
-        self.assertLess(time.monotonic() - started, 1.5)
-        self.assertIn("closed", flights)
+                                 retry_wait=0.1, start_skew_allowance=0.0)
+        rs._connect_adapter(Adapter(), ("127.0.0.1", 1), policy)
+        # One total deadline -- the phase plus the priced handshake
+        # grace (2.772 CPU seconds x 1.5), no skew in this policy --
+        # and every flight's timeout is what the flights before it
+        # left, never a fresh number.
         timeouts = [f for f in flights if isinstance(f, float)]
+        self.assertAlmostEqual(timeouts[0], 0.5 + 2.772 * 1.5, delta=0.5)
+        self.assertEqual(len(timeouts), 5)
         self.assertEqual(timeouts, sorted(timeouts, reverse=True))
+        # Four 0.2 s flights after the instant connect: the last
+        # timeout is the first minus the time already spent.
+        self.assertLess(timeouts[-1], timeouts[0] - 0.55)
 
     def test_defaults_are_the_derived_numbers(self):
         policy = rs.SocketPolicy()
-        phase = (49.0 - 1.833 - 1.138 * 1.5 - 2.1225) / 7.25
+        phase = (47.0 - 1.833 - 1.138 * 1.5 - 2.1225 - 2 * 2.772 * 1.5) / 7.25
         self.assertAlmostEqual(policy.phase_deadline, phase)
         self.assertAlmostEqual(policy.io_timeout, phase / 4)
         self.assertAlmostEqual(policy.retry_wait, phase / 4)

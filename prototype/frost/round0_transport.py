@@ -528,6 +528,7 @@ class Round0Coordinator(auth._EndpointClaimedAdapter):
         self._proposals = {}      # oracle_id -> [records]
         self._acceptances = {}    # oracle_id -> [records]
         self._unsigned = None
+        self._result_verdict = None   # (exact inputs, verdict), one entry
 
     @property
     def session(self):
@@ -682,10 +683,27 @@ class Round0Coordinator(auth._EndpointClaimedAdapter):
         } != self._unsigned:
             raise Round0TransportError(
                 "result fields are not the fields that were offered")
-        verdict = attestation_v3.verify_attestation_v3(
-            attestation, tier_pubkeys=self._session.tier_pubkeys,
-            breaker_active=breaker_active, now=now,
-            expected_vault_id=self._session.vault_id)
+        # Verified once per exact inputs, not once per peer: seven
+        # identical verifications were 1.000 CPU seconds of the
+        # result broadcast (slot_deadlines.py).  The key is the
+        # canonical attestation plus every other input, so a
+        # tampered field, another instant or the breaker moving
+        # is verified in full; one entry, never a cache a sender
+        # can grow.
+        try:
+            key = (json.dumps(attestation, sort_keys=True,
+                              separators=(",", ":")),
+                   bool(breaker_active), now)
+        except (TypeError, ValueError):
+            key = None      # unserialisable: verified, never memoised
+        if key is None or self._result_verdict is None \
+                or self._result_verdict[0] != key:
+            self._result_verdict = (key, attestation_v3
+                .verify_attestation_v3(
+                    attestation, tier_pubkeys=self._session.tier_pubkeys,
+                    breaker_active=breaker_active, now=now,
+                    expected_vault_id=self._session.vault_id))
+        verdict = self._result_verdict[1]
         if not verdict.accepted:
             raise Round0TransportError(
                 f"result does not verify: {verdict.reason} {verdict.detail}")

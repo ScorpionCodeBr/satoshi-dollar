@@ -30,13 +30,17 @@ from test_round0_transport import NOW  # noqa: E402
 
 class WaitsSpanTheTimeline(unittest.TestCase):
     def test_every_wait_by_hand_at_the_old_defaults(self):
-        # p=7, io=1.75; graces 1.833 / 1.75 / 1.75 / 2.1225.
+        # p=7, io=1.75; collect graces 1.833 / 1.75 / 1.75 / 2.1225,
+        # handshake grace 2.772 x 1.5, offer build 3.392 x 1.5,
+        # result verify 0.146 x 1.5.
+        h, offer, result = 2.772 * 1.5, 3.392 * 1.5, 0.146 * 1.5
         want = {
-            "proposal_set": 7 + 7 + 1.833 + 1.75,
-            "offer": 7 + 1.75 + 1.75,
-            "round2": 7 + 7 + 1.75 + 1.75,
-            "result_selected": 7 + 2.1225 + 1.75,
-            "result_unselected": 7 + 7 + 1.75 + 1.75 + 7 + 2.1225 + 1.75,
+            "proposal_set": 7 + h + 7 + 1.833 + 1.75,
+            "offer": 7 + 1.75 + offer + 1.75,
+            "round2": 7 + h + 7 + 1.75 + 1.75,
+            "result_selected": 7 + 2.1225 + result + 1.75,
+            "result_unselected": (7 + h + 7 + 1.75 + 1.75 + 7
+                                  + 2.1225 + result + 1.75),
         }
         for wait, seconds in want.items():
             self.assertAlmostEqual(
@@ -88,7 +92,8 @@ class WaitsSpanTheTimeline(unittest.TestCase):
         started = time.monotonic()
         self.assertEqual(client.receive("proposal_set"), b"frame")
         self.assertAlmostEqual(client._conn.deadline - started,
-                               7 + 7 + 1.833 + 1.75, delta=0.5)
+                               7 + 2.772 * 1.5 + 7 + 1.833 + 1.75,
+                               delta=0.5)
         # Unnamed stays one phase, for a frame no timeline prices.
         started = time.monotonic()
         client.receive()
@@ -115,8 +120,10 @@ class DrivenEpoch(ReplacementFixture):
         self.assertEqual(
             outcome.selected_signer_ids,
             tuple(ALL[:self.session.threshold]))
-        self.assertEqual(outcome.dropped,
-                         {"proposals": {}, "acceptances": {}})
+        self.assertEqual(outcome.dropped, {
+            "proposals": {}, "acceptances": {},
+            "send_proposal_sets": {}, "send_offer": {},
+            "send_round2": {}, "send_result": {}})
         self.assertEqual(
             sorted(outcome.phase_seconds),
             ["accept_oracles", "accept_signers", "acceptances",

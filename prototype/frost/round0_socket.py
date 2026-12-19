@@ -163,6 +163,12 @@ class SocketPolicy:
     retry_wait: float = slot_deadlines.DERIVED_RETRY_WAIT_SECONDS
     max_retransmissions: int = 3
     max_rejected_frames: int = 8
+    # How far apart oracle and coordinator may start and still
+    # meet (``slot_deadlines.START_SKEW_ALLOWANCE_SECONDS``,
+    # policy, counted once in the reserve): a refused connect is
+    # retried inside it instead of losing the epoch at once.
+    start_skew_allowance: float = \
+        slot_deadlines.START_SKEW_ALLOWANCE_SECONDS
 
     def __post_init__(self):
         for name in ("io_timeout", "phase_deadline", "retry_wait"):
@@ -178,6 +184,13 @@ class SocketPolicy:
             if isinstance(value, bool) or not isinstance(value, int) \
                     or value < 0:
                 raise Round0SocketError(f"{name} must be a count >= 0")
+        if isinstance(self.start_skew_allowance, bool) \
+                or not isinstance(self.start_skew_allowance, (int, float)) \
+                or not math.isfinite(self.start_skew_allowance) \
+                or self.start_skew_allowance < 0:
+            raise Round0SocketError(
+                "start_skew_allowance must be finite seconds >= 0; "
+                "an infinite allowance is a slot that never starts")
         if self.max_rejected_frames <= self.max_retransmissions:
             raise Round0SocketError(
                 "junk budget must exceed honest retransmissions")
@@ -214,7 +227,10 @@ class _Connection:
     def readable(self, seconds):
         if seconds <= 0:
             return False
-        ready, _, _ = select.select([self.sock], [], [], seconds)
+        try:
+            ready, _, _ = select.select([self.sock], [], [], seconds)
+        except (ValueError, OSError):
+            return False        # closed under us (a failed broadcast)
         return bool(ready)
 
     def close(self):
@@ -253,10 +269,33 @@ def _connect_adapter(adapter, address, policy, **handshake):
     ``policy_fits_reserve`` sums it that way too.
     """
     hello = adapter.begin_handshake(**handshake)
-    deadline = time.monotonic() + max(policy.phase_deadline,
-                                      policy.io_timeout)
-    sock = st.connect_socket(
-        address, timeout=_remaining(deadline, "handshake"))
+    started = time.monotonic()
+    # Skew, then the accept phase, then its priced handshake tail:
+    # an oracle that arrived at the wire deadline is judged inside
+    # the grace, and one whose coordinator starts late inside the
+    # skew allowance still meets it.  One total deadline still --
+    # no flight buys the next a fresh timeout.
+    deadline = (started + policy.start_skew_allowance
+                + max(policy.phase_deadline, policy.io_timeout)
+                + slot_deadlines.handshake_grace_seconds(
+                    policy.io_timeout))
+    sock = None
+    while sock is None:
+        try:
+            sock = st.connect_socket(
+                address, timeout=_remaining(deadline, "handshake"))
+        except st.SocketTransportError as exc:
+            # Only a refusal is a coordinator not yet listening;
+            # the hello was never transmitted, so retrying it
+            # replays nothing.  Any other failure, and skew past
+            # the allowance, ends the epoch by name.
+            if not isinstance(exc.__cause__, ConnectionRefusedError) \
+                    or time.monotonic() >= (started
+                                            + policy.start_skew_allowance):
+                raise
+            time.sleep(min(0.05, max(
+                0.0, started + policy.start_skew_allowance
+                - time.monotonic())))
     try:
         st.write_framed(sock, hello,
                         timeout=_remaining(deadline, "handshake"))
@@ -272,13 +311,17 @@ def _connect_adapter(adapter, address, policy, **handshake):
     return _wrap(sock, channel, policy)
 
 
-def _accept_adapter(adapter, sock, policy, lock):
-    # One total deadline, as on the dialling side.  Time spent
-    # waiting for the adapter lock is inside it: a queue of slow
-    # handshakes is the phase's cost, not a reason to extend it.
-    deadline = time.monotonic() + max(policy.phase_deadline,
-                                      policy.io_timeout)
-    hello = st.read_framed(sock, timeout=_remaining(deadline, "handshake"))
+def _accept_adapter(adapter, sock, policy, lock, deadline):
+    # The phase's one absolute join deadline, wire deadline plus
+    # the priced handshake grace -- never a fresh phase from
+    # whenever this connection happened to land, which let a late
+    # handshake outlive the phase that had already answered
+    # without it.  The hello itself gets one I/O timeout: an
+    # honest oracle built it before dialling and sends it at once,
+    # so a stalled stranger holds its slot for an I/O timeout, not
+    # a phase, and the slot then frees for an honest connection.
+    hello = st.read_framed(sock, timeout=min(
+        policy.io_timeout, _remaining(deadline, "handshake")))
     with lock:      # adapter endpoint state is not thread-safe
         pending, response = adapter.begin_handshake(hello)
     st.write_framed(sock, response,
@@ -310,40 +353,82 @@ class _Server:
     def accept_peers(self, expected, deadline=None):
         """Handshakes for up to ``expected`` peers, one thread each.
 
-        A connection that fails or stalls its handshake is closed
-        and counted as nobody; the deadline, not the slowest peer,
-        ends the phase.  Returns the peer ids actually established.
+        Admission ends at the wire deadline; the priced handshake
+        grace (``slot_deadlines.handshake_grace_seconds``) then
+        joins the serialised-crypto tail, counted in the reserve.
+        A connection that fails, stalls its hello or is junk is
+        closed and frees its slot -- before, the first ``expected``
+        connections were the phase, so seven stalled strangers
+        spent it whole and no honest oracle was ever accepted.
+        Total admissions are capped at ``expected`` plus the junk
+        budget, in-flight handshakes at ``expected``, so a flood
+        buys bounded threads and bounded crypto.  Nothing mutates
+        the connection table after the phase returns: a handshake
+        still running at the join deadline is discarded and its
+        socket closed whenever it surfaces.  Returns the peer ids
+        actually established.
         """
-        deadline = time.monotonic() + (self._policy.phase_deadline
-                                       if deadline is None else deadline)
-        threads, errors = [], []
+        wire = time.monotonic() + (self._policy.phase_deadline
+                                   if deadline is None else deadline)
+        join_deadline = wire + slot_deadlines.handshake_grace_seconds(
+            self._policy.io_timeout)
+        cap = expected + self._policy.max_rejected_frames
+        threads, errors, established = [], [], set()
+        state = {"in_flight": 0, "admitted": 0, "closed": False}
+        state_lock = threading.Lock()
 
         def serve(sock):
             try:
                 conn = _accept_adapter(self._adapter, sock,
-                                       self._policy, self._lock)
+                                       self._policy, self._lock,
+                                       join_deadline)
             except Exception as exc:            # noqa: BLE001 - recorded
-                errors.append(f"{type(exc).__name__}: {exc}")
+                with state_lock:
+                    errors.append(f"{type(exc).__name__}: {exc}")
+                    state["in_flight"] -= 1
                 sock.close()
                 return
-            with self._lock:
+            with state_lock:
+                state["in_flight"] -= 1
+                if state["closed"] or conn.peer_id in established:
+                    conn.close()    # late or duplicate: never a ghost
+                    return
+                established.add(conn.peer_id)
                 self.connections[conn.peer_id] = conn
 
-        while len(threads) < expected:
-            remaining = deadline - time.monotonic()
-            if remaining <= 0:
+        while True:
+            with state_lock:
+                done = (len(established) >= expected
+                        or state["admitted"] >= cap)
+                busy = state["in_flight"] >= expected
+            remaining = wire - time.monotonic()
+            if done or remaining <= 0:
                 break
+            if busy:
+                time.sleep(min(0.01, remaining))
+                continue
             try:
-                sock = self._listener.accept_socket(timeout=remaining)
-            except st.SocketTransportError:
+                sock = self._listener.accept_socket(
+                    timeout=min(remaining, 0.05))
+            except st.SocketTransportError as exc:
+                if isinstance(exc.__cause__, TimeoutError):
+                    continue        # re-check who established meanwhile
                 break
+            with state_lock:
+                state["admitted"] += 1
+                state["in_flight"] += 1
             thread = threading.Thread(target=serve, args=(sock,),
                                       daemon=True)
             thread.start()
             threads.append(thread)
-        for thread in threads:
-            thread.join(max(0.0, deadline - time.monotonic()))
-        self.handshake_errors = tuple(errors)
+        with state_lock:
+            full = len(established) >= expected
+        if not full:    # success never waits out a stranger's tail
+            for thread in threads:
+                thread.join(max(0.0, join_deadline - time.monotonic()))
+        with state_lock:
+            state["closed"] = True
+            self.handshake_errors = tuple(errors)
         return tuple(sorted(self.connections))
 
     def collect(self, peer_ids, handler, deadline=None, grace=None):
@@ -417,6 +502,48 @@ class _Server:
 
     def send(self, peer_id, frame):
         self.connections[peer_id].conn.send_frame(frame)
+
+    def broadcast(self, peer_ids, frame_for):
+        """One frame per peer, one I/O deadline for every peer.
+
+        Frames are built serially first -- channel sequence state
+        is the adapter's, and the priced frame CPU is milliseconds
+        (the result's one verification apart, ``slot_deadlines``)
+        -- then sent in parallel against one absolute deadline, so
+        the budget's one I/O term per broadcast is the worst case,
+        not a seventh of it.  Serial sends let a peer that stopped
+        reading block every peer behind it for an I/O timeout each,
+        and a send that raised -- a disconnect, a timeout -- meant
+        the peers after it were never sent anything at all: one
+        dead oracle could cost the honest rest the result.  Now a
+        failure is that peer's alone, recorded by name; the caller
+        decides what a dropped peer costs the epoch (the next
+        collect drops it again, silent).  Returns {peer_id: reason}.
+        """
+        peer_ids = tuple(peer_ids)
+        frames = {peer_id: frame_for(peer_id) for peer_id in peer_ids}
+        deadline = time.monotonic() + self._policy.io_timeout
+        dropped, delivered = {}, set()
+
+        def send_one(peer_id):
+            try:
+                self.connections[peer_id].conn.send_frame_before(
+                    frames[peer_id], deadline)
+                delivered.add(peer_id)
+            except Exception as exc:            # noqa: BLE001 - recorded
+                dropped[peer_id] = f"{type(exc).__name__}: {exc}"
+
+        threads = [threading.Thread(target=send_one, args=(i,),
+                                     daemon=True) for i in peer_ids]
+        for thread in threads:
+            thread.start()
+        for thread in threads:
+            thread.join(max(0.0, deadline - time.monotonic()))
+        for peer_id in peer_ids:
+            if peer_id not in delivered and peer_id not in dropped:
+                dropped[peer_id] = "silent: broadcast deadline"
+                self.connections[peer_id].close()
+        return dropped
 
     def close(self):
         self._listener.close()
@@ -531,9 +658,8 @@ class SocketRound0Coordinator:
             grace=self._server.grace_for("proposals"))
 
     def send_proposal_sets(self, peer_ids):
-        for peer_id in peer_ids:
-            self._server.send(
-                peer_id, self.coordinator.proposal_set_frame(peer_id))
+        return self._server.broadcast(
+            peer_ids, self.coordinator.proposal_set_frame)
 
     def collect_acceptances(self, peer_ids, deadline=None):
         return self._server.collect(
@@ -543,16 +669,15 @@ class SocketRound0Coordinator:
             grace=self._server.grace_for("acceptances"))
 
     def send_offer(self, offer, peer_ids):
-        for peer_id in peer_ids:
-            self._server.send(peer_id, self.coordinator
-                              .signing_offer_frame(peer_id, offer))
+        return self._server.broadcast(
+            peer_ids,
+            lambda i: self.coordinator.signing_offer_frame(i, offer))
 
     def send_result(self, attestation, peer_ids, *, breaker_active, now):
-        for peer_id in peer_ids:
-            self._server.send(peer_id, self.coordinator
-                              .attestation_result_frame(
-                                  peer_id, attestation,
-                                  breaker_active=breaker_active, now=now))
+        return self._server.broadcast(
+            peer_ids,
+            lambda i: self.coordinator.attestation_result_frame(
+                i, attestation, breaker_active=breaker_active, now=now))
 
     def close(self):
         self._server.close()
@@ -670,9 +795,8 @@ class SocketSigningCoordinator:
         return self._round(peer_ids, "commitments")
 
     def send_round2(self, wire, peer_ids):
-        for peer_id in peer_ids:
-            self._server.send(peer_id,
-                              self.coordinator.frame_for(peer_id, wire))
+        return self._server.broadcast(
+            peer_ids, lambda i: self.coordinator.frame_for(i, wire))
 
     def collect_partials(self, peer_ids):
         """Returns the result wire carrying the group signature."""
