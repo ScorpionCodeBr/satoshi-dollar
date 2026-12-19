@@ -473,7 +473,7 @@ def run_scheduled_node(supervisor, vault_id, work_dir, *, clock, sleep,
 
 
 def main(argv):
-    args = dict(zip(argv[::2], argv[1::2]))
+    args = dict(zip(argv[::2], argv[1::2], strict=True))
     if set(args) != {"--config", "--pin", "--vault", "--dir",
                      "--sessions"} or not args["--sessions"].isdigit():
         print("usage: scheduled_node.py --config P --pin HEX "
@@ -484,7 +484,7 @@ def main(argv):
         args["--vault"], args["--dir"],
         clock=lambda: int(time.time()), sleep=time.sleep,
         max_sessions=int(args["--sessions"]))
-    for end, result in zip(outcome.ran, outcome.results):
+    for end, result in zip(outcome.ran, outcome.results, strict=True):
         print(f"slot {end}: {result.status}"
               + (f" ({result.error})" if result.error else ""))
     print(f"skipped {outcome.skipped} stale slot(s)")

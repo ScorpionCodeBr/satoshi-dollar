@@ -582,7 +582,7 @@ class WindowAgreementNode:
                        else self._verify(kind, record)
                        for kind, record, skipped in plans]
             with lock:
-                for (kind, record, skipped), ok in zip(plans, answers):
+                for (kind, record, skipped), ok in zip(plans, answers, strict=True):
                     if skipped is not None:
                         continue
                     result = self._add_verified(kind, record, ok)

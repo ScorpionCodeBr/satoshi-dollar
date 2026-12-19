@@ -148,7 +148,7 @@ def aggregate_pubkey(user_pubkey33, hp_pubkey33):
     key_list_hash = _tagged_hash("KeyAgg list", b"".join(keys))
     second_key = next(k for k in keys if k != keys[0])
     aggregate = None
-    for key, point in zip(keys, points):
+    for key, point in zip(keys, points, strict=True):
         if key == second_key:
             coefficient = 1
         else:

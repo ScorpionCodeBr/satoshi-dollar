@@ -471,7 +471,7 @@ def _phase_for_budget(budget, epochs=1):
     # Pieces in increasing p: between breakpoints the set of
     # graces still at their floor is fixed.
     points = [0.0] + sorted(f / _IO_PER_PHASE for f in floors)
-    for low, high in zip(points, points[1:] + [math.inf]):
+    for low, high in zip(points, points[1:] + [math.inf], strict=False):
         floored = [f for f in floors if f / _IO_PER_PHASE > low]
         slope = units + (len(floors) - len(floored)) * _IO_PER_PHASE
         phase = (per_epoch - sum(floored)) / slope

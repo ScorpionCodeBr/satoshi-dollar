@@ -294,7 +294,7 @@ def _read_wire(raw, policy):
             f"{len(policy.sequences)} sequences declared for "
             f"{len(tx['inputs'])} wire inputs")
     for index, (inp, want) in enumerate(
-            zip(tx["inputs"], policy.sequences)):
+            zip(tx["inputs"], policy.sequences, strict=True)):
         if inp["sequence"] != want:
             raise BridgeWireError(
                 f"input {index} sequence {inp['sequence']:#010x}, "
@@ -412,7 +412,7 @@ class Correspondence:
                 f"{len(wire['outputs'])}; an anchor or a change "
                 "output is never ignored to make the counts meet")
         for index, ((parent, vout), inp) in enumerate(
-                zip(book["inputs"], wire["inputs"])):
+                zip(book["inputs"], wire["inputs"], strict=True)):
             known = self._by_bridge.get(BridgeItemId(parent))
             if known is None:
                 raise BridgeWireError(
@@ -435,7 +435,7 @@ class Correspondence:
                     f"input {index} spends vout {inp['vout']}, "
                     f"the book says {vout}")
         for vout, (out, (value, script), want) in enumerate(zip(
-                book["outputs"], wire["outputs"], output_scripts)):
+                book["outputs"], wire["outputs"], output_scripts, strict=True)):
             if value != out["sats"]:
                 raise BridgeWireError(
                     f"output {vout} carries {value} satoshis on "
@@ -498,6 +498,6 @@ class Correspondence:
             {"sats": value, "script": book.script,
              "commitment": book.commitment}
             for (value, _s), book in zip(wire["outputs"],
-                                         output_books)])
+                                         output_books, strict=True)])
         _read_book(raw)      # the derived book passes its own door
         return raw

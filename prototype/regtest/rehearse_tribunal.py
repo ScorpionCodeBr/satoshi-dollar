@@ -120,7 +120,7 @@ def _word(n): return int(n).to_bytes(32, "big")
 def abi_encode(types, values):
     head_size = sum(32 if _dynamic(t) else _static_size(t) for t in types)
     head, tail = b"", b""
-    for t, v in zip(types, values):
+    for t, v in zip(types, values, strict=True):
         if _dynamic(t):
             head += _word(head_size + len(tail))
             tail += _encode_one(t, v)
@@ -528,7 +528,7 @@ def main():
 
         claim_gas = []
         paid_ok = True
-        for b, share in zip(beneficiaries, SHARES):
+        for b, share in zip(beneficiaries, SHARES, strict=True):
             before = evm.balance(b)
             r = tribunal.send(b, "claimCompensation", theft_vault["id"])
             claim_gas.append(r["gas"])

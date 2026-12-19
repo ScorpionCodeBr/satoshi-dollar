@@ -2072,7 +2072,7 @@ class WiredExitsEngine(WiredBridgeEngine):
                     "queue jump, refused whole")
             booked = []
             for (vault_id, vault, remaining), x, proof in zip(
-                    expected, settlements, proofs):
+                    expected, settlements, proofs, strict=True):
                 birth = self._registry[vault_id]
                 if vault["redeemed_cents"]:
                     raise WiringRefused(

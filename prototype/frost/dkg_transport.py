@@ -1148,7 +1148,7 @@ def _encrypt_share_value(
         hashlib.sha256,
     ).digest()
     plaintext = value.to_bytes(32, "big")
-    ciphertext = bytes(p ^ k for p, k in zip(plaintext, keystream))
+    ciphertext = bytes(p ^ k for p, k in zip(plaintext, keystream, strict=True))
     message = _base_message(_TYPE_SHARE, session_id, tier, set_digest)
     message["sender_id"] = sender_id
     message["recipient_id"] = recipient_id
@@ -1211,7 +1211,7 @@ def _decrypt_share_message(message, *, transport_secret, recipient_pubkey):
         hashlib.sha256,
     ).digest()
     ciphertext = bytes.fromhex(payload["ciphertext"])
-    plaintext = bytes(c ^ k for c, k in zip(ciphertext, keystream))
+    plaintext = bytes(c ^ k for c, k in zip(ciphertext, keystream, strict=True))
     value = int.from_bytes(plaintext, "big")
     if not 1 <= value <= _N - 1:
         raise SessionAborted(

@@ -291,7 +291,7 @@ def complete_months(bars):
         if start_ms < bars[0][0] or start_ms + days * DAY_S * 1000 > last_end_ms:
             partial.append(f"{year:04d}-{month:02d}")
             continue
-        pairs = [(a[4], b[4]) for a, b in zip(rows, rows[1:])
+        pairs = [(a[4], b[4]) for a, b in zip(rows, rows[1:], strict=False)
                  if b[0] - a[0] == 4 * 3600 * 1000]
         months.append({
             "month": f"{year:04d}-{month:02d}", "bars": rows,

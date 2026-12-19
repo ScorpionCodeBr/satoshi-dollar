@@ -186,7 +186,7 @@ def _venue_payloads(end, minutes, price=100_000.0):
     sources = list(oracle._CANDLE_URLS)
     if len(sources) != len(shapes):
         raise RuntimeError("venue count changed; re-derive the shapes")
-    return dict(zip(sources, shapes))
+    return dict(zip(sources, shapes, strict=True))
 
 
 def measure_fetch():

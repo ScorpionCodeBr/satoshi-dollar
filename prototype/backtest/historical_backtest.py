@@ -249,7 +249,7 @@ def calendar_chains(obs, rows, step_ms):
     for year in years:
         lo = datetime(year, 1, 1, tzinfo=timezone.utc).timestamp() * 1000
         hi = datetime(year + 1, 1, 1, tzinfo=timezone.utc).timestamp() * 1000
-        seg = [o for o, (t, _) in zip(obs, rows) if lo <= t + step_ms <= hi]
+        seg = [o for o, (t, _) in zip(obs, rows, strict=True) if lo <= t + step_ms <= hi]
         chain = simulate_price_path(seg)
         assert all(leg["holder_shortfall_usd"] == 0 for leg in chain["legs"])
         fee_coef = (1 - FUND_SHARE) * sum(

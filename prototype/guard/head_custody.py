@@ -516,7 +516,7 @@ class HeadCustodian:
             raise gp.GuardError(
                 "pinned sets do not seat this guard, or seat a "
                 "witness key; refusing the custody file whole")
-        for certificate, receipt in zip(state["set_rotations"], receipts):
+        for certificate, receipt in zip(state["set_rotations"], receipts, strict=True):
             verify_rotation_receipt(receipt, certificate,
                                     state["genesis_witness_xonly"],
                                     state["rotations"])

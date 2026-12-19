@@ -189,7 +189,7 @@ def verify_funding_tx(raw, declaration):
     if len(tx["inputs"]) != len(declared):
         raise FundingTxError("input count differs from the declaration")
     seen = set()
-    for got, want in zip(tx["inputs"], declared):
+    for got, want in zip(tx["inputs"], declared, strict=True):
         if (got["txid"], got["vout"]) != (want["txid"].lower(), want["vout"]):
             raise FundingTxError("input missing, extra or reordered")
         if (got["txid"], got["vout"]) in seen:

@@ -838,7 +838,7 @@ class AuthenticatedChannel:
         keystream = _keystream(
             self._send_encryption_key, sequence, len(plaintext)
         )
-        ciphertext = bytes(p ^ k for p, k in zip(plaintext, keystream))
+        ciphertext = bytes(p ^ k for p, k in zip(plaintext, keystream, strict=True))
         mac = self._frame_mac(
             self._send_mac_key, self._local_id, self._peer_id,
             sequence, ciphertext,
@@ -902,7 +902,7 @@ class AuthenticatedChannel:
         keystream = _keystream(
             self._receive_encryption_key, sequence, length
         )
-        plaintext = bytes(c ^ k for c, k in zip(ciphertext, keystream))
+        plaintext = bytes(c ^ k for c, k in zip(ciphertext, keystream, strict=True))
         self._receive_sequence += 1
         return plaintext
 
@@ -4488,7 +4488,7 @@ def _validate_outcome_message(message):
             raise coordinator.WireError(
                 "commitments must carry exactly one entry per announced step"
             )
-        for entry, step in zip(commitments, steps):
+        for entry, step in zip(commitments, steps, strict=True):
             if not isinstance(entry, dict) or set(entry) != {
                 "cet_step", "hiding", "binding",
             }:

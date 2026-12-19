@@ -470,7 +470,7 @@ class FundingPlan:
 
     def _changes(self):
         changes = {}
-        for owner, share in zip(("user", "hp"), self.extra_shares):
+        for owner, share in zip(("user", "hp"), self.extra_shares, strict=True):
             have = sum(i.value_sats for i in self.inputs if i.owner == owner)
             # The issuer pre-funds the buffer with the lock
             # (simulate.py, AUD-01); the hedge provider owes C alone.
@@ -595,7 +595,7 @@ def expected_initial_refund(terms, funding_txid_hex, funding_vout):
     scripts = terms.settlement_scripts.ordered()
     outputs = [(payout.holder_sats, scripts[0])]
     for value, script in zip((payout.hp_leg_sats, payout.hp_fee_sats,
-                              payout.fund_sats), scripts[1:]):
+                              payout.fund_sats), scripts[1:], strict=False):
         if value > 0:
             outputs.append((value, script))
     outputs.append((ANCHOR_SATS, ANCHOR_SCRIPT))
@@ -670,7 +670,7 @@ def _verify_initial_refund_signatures(terms, envelope):
                 "a CET signature; that pair publishes the party's secret")
     adaptor_nonces = {}
     for entry in envelope.entries:
-        for guard_id, sig in zip(entry.guard_ids, entry.guard_signatures):
+        for guard_id, sig in zip(entry.guard_ids, entry.guard_signatures, strict=True):
             if isinstance(sig, (bytes, bytearray)) and len(sig) == 65:
                 adaptor_nonces.setdefault(guard_id, set()).add(bytes(sig)[1:33])
     for i, sig in enumerate(guards, 1):
@@ -688,7 +688,7 @@ def _verify_initial_refund_signatures(terms, envelope):
     named = [("user", bytes(terms.user_pubkey)[1:], refund.user_signature),
              ("hp", bytes(terms.hp_pubkey)[1:], refund.hp_signature)]
     named += [(f"guard {i}", key, sig) for i, (key, sig)
-              in enumerate(zip(terms.guard_xonly, guards), 1)]
+              in enumerate(zip(terms.guard_xonly, guards, strict=True), 1)]
     for name, key, sig in named:
         try:
             ps.verify_plain_signature(key, sighash, sig)

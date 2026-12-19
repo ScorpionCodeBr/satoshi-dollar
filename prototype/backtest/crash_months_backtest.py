@@ -162,7 +162,7 @@ def month_ranking():
 def _blind_stretches(hours):
     """Gaps between consecutive attestations, in hours."""
     ends = [h["end_s"] for h in hours if h["attested"]]
-    gaps = [(b - a) // 3600 for a, b in zip(ends, ends[1:])]
+    gaps = [(b - a) // 3600 for a, b in zip(ends, ends[1:], strict=False)]
     return max(gaps) if gaps else None
 
 
