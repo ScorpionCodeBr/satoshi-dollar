@@ -378,22 +378,28 @@ class Round0Session:
     def threshold(self):
         return threshold_policy.V3_TIER_THRESHOLDS[self.tier]
 
-    def consensus_from(self, proposals):
+    def consensus_from(self, proposals, *, verified=None):
+        # ``verified`` is the calling actor's own signature memo,
+        # never the session's: a session object is shared between
+        # roles in emulation, and a shared memo would blur whose
+        # verification happened (``signature_memo.py``).
         return pc.select_consensus(
             proposals, session_id=self.session_id,
             twap_start=self.twap_start, twap_end=self.twap_end,
             identity_pubkeys=self.identity_pubkeys,
-            threshold=self.threshold, band_bps=self.band_bps)
+            threshold=self.threshold, band_bps=self.band_bps,
+            verified=verified)
 
     def unsigned_from(self, consensus, acceptances, *,
-                      breaker_active, now):
+                      breaker_active, now, verified=None):
         return attestation_v3.unsigned_attestation_v3(
             tier=self.tier, tier_pubkeys=self.tier_pubkeys,
             vault_id=self.vault_id,
             attestation_type=self.attestation_type,
             consensus=consensus, acceptances=acceptances,
             identity_pubkeys=self.identity_pubkeys,
-            breaker_active=breaker_active, now=now)
+            breaker_active=breaker_active, now=now,
+            verified=verified)
 
 
 #: Sanity cap on succession length.  Three epochs (primary plus two
@@ -529,6 +535,10 @@ class Round0Coordinator(auth._EndpointClaimedAdapter):
         self._acceptances = {}    # oracle_id -> [records]
         self._unsigned = None
         self._result_verdict = None   # (exact inputs, verdict), one entry
+        # This coordinator's own bounded signature memo: records
+        # verified at ingest are not paid again -- the certificate
+        # twice -- when the offer is built (``SLOT_BUDGET.md``).
+        self._verified = pc.VerifiedSignatures()
 
     @property
     def session(self):
@@ -610,7 +620,8 @@ class Round0Coordinator(auth._EndpointClaimedAdapter):
                 proposal, session_id=self._session.session_id,
                 twap_start=self._session.twap_start,
                 twap_end=self._session.twap_end,
-                identity_pubkeys=self._session.identity_pubkeys):
+                identity_pubkeys=self._session.identity_pubkeys,
+                verified=self._verified):
             raise Round0TransportError(
                 "proposal does not verify under the pinned identity "
                 "key for this session; refused at the door")
@@ -633,7 +644,8 @@ class Round0Coordinator(auth._EndpointClaimedAdapter):
             proposals=list(self.proposals)))
 
     def consensus(self):
-        return self._session.consensus_from(list(self.proposals))
+        return self._session.consensus_from(list(self.proposals),
+                                         verified=self._verified)
 
     def receive_acceptance_frame(self, channel, frame):
         message = self._receive(channel, frame, "acceptance")
@@ -645,7 +657,8 @@ class Round0Coordinator(auth._EndpointClaimedAdapter):
                 "authenticated peer")
         if not pc.verify_acceptance(
                 record, session_id=self._session.session_id,
-                identity_pubkeys=self._session.identity_pubkeys):
+                identity_pubkeys=self._session.identity_pubkeys,
+                verified=self._verified):
             raise Round0TransportError(
                 "acceptance does not verify under the pinned identity key")
         _record(self._acceptances, channel.peer_id, record, "acceptance")
@@ -657,12 +670,14 @@ class Round0Coordinator(auth._EndpointClaimedAdapter):
         acceptors = pc.verify_quorum_certificate(
             list(self.acceptances), result=consensus,
             identity_pubkeys=self._session.identity_pubkeys,
-            threshold=self._session.threshold)
+            threshold=self._session.threshold,
+            verified=self._verified)
         selected = _checked_selected(selected_signer_ids, acceptors,
                                      self._session.threshold)
         self._unsigned = self._session.unsigned_from(
             consensus, list(self.acceptances),
-            breaker_active=breaker_active, now=now)
+            breaker_active=breaker_active, now=now,
+            verified=self._verified)
         return _envelope(self._session, "signing_offer",
                          unsigned=self._unsigned,
                          acceptances=list(self.acceptances),
@@ -778,6 +793,10 @@ class Round0Oracle(auth._EndpointClaimedAdapter):
         self._minted = False
         self._peer_acceptances = []
         self._peer_proposals = []
+        # This oracle's own bounded signature memo, minted before
+        # the restore so the records the restore re-verifies are
+        # not paid again by the first offer (``SLOT_BUDGET.md``).
+        self._verified = pc.VerifiedSignatures()
         self._restore()
 
     def _persist(self, **fields):
@@ -821,7 +840,8 @@ class Round0Oracle(auth._EndpointClaimedAdapter):
                         r, session_id=self._session.session_id,
                         twap_start=self._session.twap_start,
                         twap_end=self._session.twap_end,
-                        identity_pubkeys=self._session.identity_pubkeys)
+                        identity_pubkeys=self._session.identity_pubkeys,
+                        verified=self._verified)
                         for r in held) \
                     or self._bounded_proposals(held) != held:
                 raise bad
@@ -833,7 +853,8 @@ class Round0Oracle(auth._EndpointClaimedAdapter):
                     * _MAX_RECORDS_PER_ORACLE \
                     or not all(pc.verify_acceptance(
                         r, session_id=self._session.session_id,
-                        identity_pubkeys=self._session.identity_pubkeys)
+                        identity_pubkeys=self._session.identity_pubkeys,
+                        verified=self._verified)
                         for r in held) \
                     or self._bounded_acceptances(held) != held:
                 raise bad
@@ -849,7 +870,8 @@ class Round0Oracle(auth._EndpointClaimedAdapter):
                         proposal, session_id=self._session.session_id,
                         twap_start=self._session.twap_start,
                         twap_end=self._session.twap_end,
-                        identity_pubkeys=self._session.identity_pubkeys):
+                        identity_pubkeys=self._session.identity_pubkeys,
+                verified=self._verified):
                 raise bad
             self._proposal = proposal
         if ("judged_proposals" in state) != ("acceptance" in state):
@@ -863,14 +885,15 @@ class Round0Oracle(auth._EndpointClaimedAdapter):
                     or self._proposal not in judged:
                 raise bad
             try:
-                consensus = self._session.consensus_from(judged)
+                consensus = self._session.consensus_from(judged, verified=self._verified)
             except Exception as exc:
                 raise bad from exc
             burned = self._burn_store.snapshot()["payload"][
                 "acceptances"].get(self._session.session_id)
             if not pc.verify_acceptance(
                     acceptance, session_id=self._session.session_id,
-                    identity_pubkeys=self._session.identity_pubkeys) \
+                    identity_pubkeys=self._session.identity_pubkeys,
+                    verified=self._verified) \
                     or acceptance["oracle_id"] != self.oracle_id \
                     or (acceptance["evidence_root"],
                         acceptance["price_usd_cents"]) != (
@@ -1050,7 +1073,8 @@ class Round0Oracle(auth._EndpointClaimedAdapter):
                            or pc.verify_acceptance(
                                r, session_id=self._session.session_id,
                                identity_pubkeys=(
-                                   self._session.identity_pubkeys))
+                                   self._session.identity_pubkeys),
+                               verified=self._verified)
                            for r in records):
             raise Round0TransportError(
                 "peer acceptances must be a bounded list of records "
@@ -1094,7 +1118,8 @@ class Round0Oracle(auth._EndpointClaimedAdapter):
                                twap_start=self._session.twap_start,
                                twap_end=self._session.twap_end,
                                identity_pubkeys=(
-                                   self._session.identity_pubkeys))
+                                   self._session.identity_pubkeys),
+                               verified=self._verified)
                            for r in records):
             raise Round0TransportError(
                 "peer proposals must be a bounded list of records "
@@ -1266,7 +1291,7 @@ class Round0Oracle(auth._EndpointClaimedAdapter):
             raise Round0TransportError(
                 "the relayed set does not carry this oracle's own exact "
                 "proposal; silent exclusion is refused, not accepted")
-        candidate = self._session.consensus_from(proposals)
+        candidate = self._session.consensus_from(proposals, verified=self._verified)
         if self._consensus is not None:
             if (candidate.evidence_root, candidate.price_usd_cents) != (
                     self._consensus.evidence_root,
@@ -1322,7 +1347,8 @@ class Round0Oracle(auth._EndpointClaimedAdapter):
         acceptors = pc.verify_quorum_certificate(
             acceptances, result=self._consensus,
             identity_pubkeys=self._session.identity_pubkeys,
-            threshold=self._session.threshold)
+            threshold=self._session.threshold,
+            verified=self._verified)
         selected = _checked_selected(message["selected_signer_ids"],
                                      acceptors, self._session.threshold)
         if self.oracle_id not in acceptors:
@@ -1331,7 +1357,8 @@ class Round0Oracle(auth._EndpointClaimedAdapter):
                 "oracle's acceptance; it is not this oracle's epoch")
         unsigned = self._session.unsigned_from(
             self._consensus, acceptances,
-            breaker_active=breaker_active, now=now)
+            breaker_active=breaker_active, now=now,
+            verified=self._verified)
         if message["unsigned"] != unsigned:
             raise Round0TransportError(
                 "offered v3 fields are not the fields this oracle "

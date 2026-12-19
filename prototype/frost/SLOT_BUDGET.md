@@ -534,3 +534,80 @@ operator hardware with a real BIP340 library; fsyncs, wide area,
 independent machines and clocks stay external. The bounded terms
 close by construction at the measured CPU; that is not a claim a
 real slot on real networks closes.
+
+## Closed since: the consensus memo, and fsyncs priced (2026-12-18, later still)
+
+The named cut is taken. The bounded, partitioned BIP340 answer memo
+moved below both judgments (`signature_memo.py`; the window agreement
+imports the price consensus, so copying it was the only alternative
+and two flood partitionings drift), and each actor mints its own —
+never the session's, which emulation shares between roles. The key
+is exactly (pubkey, digest of the whole unsigned record, signature);
+every structural bound still runs on every record, the certificate
+is still judged in full inside the unsigned fields, and no memo is
+the default, so an independent re-verification inherits nothing.
+Coordinator ingest, consensus, both certificates and the oracle's
+restore, peer evidence, judgment and offer all pass their actor's
+memo. Counted in `tests/test_consensus_memo_fsync.py`, not timed:
+after ingest the offer's consensus half makes zero BIP340 calls
+(was 21) with the identical result object, acceptors and refusal; a
+mutated signature, price, samples hash or pinned key is verified in
+full and refused, a refusal is remembered as a refusal, 2,000
+distinct invalid signatures across the roster leave the memo at most
+14 + 7×16 entries and evict no honest positive, and eviction under
+a tiny capacity costs one re-verification, never an answer.
+
+Measured (`slot_budget.measure_memo_and_burn_store`; shared contended
+machine, load about 7.3 falling to 2.1 on four cores, CPU time, one
+seven-oracle sample): the offer's consensus half — consensus, the
+certificate, the certificate again — 3.288 CPU seconds unmemoised,
+0.001 after the 2.293 CPU seconds of ingest a coordinator already
+paid inside its collects. The unsigned fields' construction beyond
+that judgment was not re-measured and is not claimed; the oracle's
+mirror saves its second certificate (the 1.12 charged above, all
+hits by construction — same list, a line apart), not its first
+judgment, which is where its records arrive. No constant moves:
+`OFFER_BUILD_CPU_SECONDS` stays 3.392 as the cold-or-evicted ceiling
+the oracle's wait must survive (a key's own valid flood can evict
+its own quota; forged records cannot touch positives), the 11 and
+the 60 stay, and shrinking a wait would buy no reserve anyway.
+
+Fsyncs, finally measured on a real disk (this machine's btrfs, not
+tmpfs; wall time, because fsync is waiting, and wall here includes
+the contention stated above — the CPU column does not). One selected
+oracle makes seven durable writes in one coordinator epoch (epoch,
+proposal, acceptance burn, judged set, unsigned fields, nonce burn,
+participant minted), each a whole-store rewrite: load, canonicalise,
+file fsync, rename, directory fsync, the anchor the same again.
+Fresh store, 5,060 bytes: 0.097–0.180 s a write, 0.821 s the epoch,
+0.018 of it CPU. Against the conservative sum after the memo —
+oracle 5.489 − 1.12 = 4.369, offer and result still charged at their
+priced 5.307 with headroom, 1.324 s of the 11 left — a fresh store's
+epoch fits on this disk. Progress checkpoints ride the waits, not
+the allowance: median 17 ms, max 74 ms over 20, throttled to one per
+0.25 s unless the stage changed.
+
+And there the room ends, which is the finding. Nothing prunes the
+burn store, and every write rewrites all of it. Seeded with 1,000
+finished sessions (4,827,060 bytes) the same seven writes took
+9.602 s of wall, 1.212 of CPU — the CPU alone nearly the whole
+remainder. At 8,760, a year of hourly sessions (42,245,780 bytes):
+82.603 s of wall, 14.018 CPU seconds — over the 11 in CPU before
+any disk is consulted, over the 60-second reserve in wall on this
+machine. Contention inflates the wall; it does not manufacture the
+CPU, and a faster disk does not bound a term that grows with every
+session an oracle ever served. So fsync room is proven for a young
+store on this disk and disproven as a general claim: the unpruned
+whole-file store is a liveness defect with a date on it, declared,
+not absorbed. The fix is its own round and is safety work, not
+tidying — acceptance and nonce burns may never be forgotten, so what
+may be archived (finished session state), what must stay O(1) to
+check, and how a rollback anchor covers both has to be designed,
+not pruned by appetite.
+
+Still named: that store design; operator disks and hardware (this
+VM's btrfs is neither); the unsigned fields' residual beyond the
+certificate; the gossip node's own ingest, which still verifies
+without a memo (the oracle it feeds now has one); skew past 2 s,
+the admission-cap flood, wide area and independent machines and
+clocks, as above.

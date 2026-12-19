@@ -128,7 +128,8 @@ _message_hash = message_hash_v3
 
 def unsigned_attestation_v3(*, tier, tier_pubkeys, vault_id,
                             attestation_type, consensus, acceptances,
-                            identity_pubkeys, breaker_active, now):
+                            identity_pubkeys, breaker_active, now,
+                            verified=None):
     """The exact v3 fields a signer may sign, or refusal.
 
     The price, window, sources, session and root all come from the
@@ -150,9 +151,13 @@ def unsigned_attestation_v3(*, tier, tier_pubkeys, vault_id,
     if consensus.session_id != expected_session:
         raise AttestationV3Error(
             "consensus session does not bind this set/vault/type/tier/window")
+    # The certificate is judged in full here even when the caller
+    # judged it a line earlier; ``verified`` (the actor's own
+    # bounded signature memo) only spares the pure BIP340 answers
+    # for exact inputs already verified, never the judgment.
     price_consensus.verify_quorum_certificate(
         acceptances, result=consensus, identity_pubkeys=identity_pubkeys,
-        threshold=threshold)
+        threshold=threshold, verified=verified)
     unsigned = {
         "version": 3, "oracle_set_id": set_id, "vault_id": vault_id,
         "attestation_type": attestation_type, "threshold_tier": tier,

@@ -98,8 +98,6 @@ from __future__ import annotations
 import hashlib
 import json
 import sys
-import threading
-from collections import OrderedDict
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -110,6 +108,7 @@ for _path in (_HERE, _HERE.parent / "keeper", _HERE.parent / "satd-oracle"):
 
 import bip340  # noqa: E402
 import price_consensus as pc  # noqa: E402
+import signature_memo  # noqa: E402
 import stress_twap  # noqa: E402
 import threshold_policy as tp  # noqa: E402
 
@@ -187,89 +186,21 @@ def _sign(unsigned, identity_secret):
             "signature": bip340.schnorr_sign(identity_secret, digest).hex()}
 
 
-class VerifiedSignatures:
-    """Bounded memo of one pure function, never of a judgment.
+class VerifiedSignatures(signature_memo.VerifiedSignatures):
+    """The shared bounded memo (``signature_memo.py``), this name.
 
-    ``bip340.schnorr_verify(pubkey, digest, signature)`` is
-    deterministic, so remembering its answer for exactly those
-    three inputs changes no output and no refusal -- the structural
-    bounds in :func:`verify_observation` and
-    :func:`verify_window_acceptance` still run on every record, and
-    the digest commits to the whole unsigned record, so a tampered
-    field, another key or another signature is another key and is
-    verified in full.  It exists because the agreement store
-    verifies every record at ingest and the judgment then verified
-    them all again, on every store change: measured 2026-12-18,
-    one decide plus one certificate at the store cap (14 + 14
-    records) cost about 4.4 CPU seconds of pure-Python BIP340,
-    started as late as the slot end and charged to nobody's budget
-    (``SLOT_BUDGET.md``).  With the node's own memo the judgment
-    re-checks structure and arithmetic only.
-
-    Bounded and least-recently-used, in partitions a flood cannot
-    cross (2026-12-18; one shared LRU let eight forged signatures
-    evict an honest positive from a capacity-8 memo, measured, and
-    256 did the same at the real capacity).  Positives and refusals
-    are separate pools, so forged records -- the only kind a sender
-    can mint under another oracle's key -- can never evict a verified
-    honest answer.  Each pool also caps one pubkey at an eighth of
-    the capacity: only a key's holder can produce its positives, so
-    a flooding oracle evicts its own answers, and seven roster keys
-    at that cap cannot fill the pool between them.  Exact bound: at
-    the default 256, positives <= 256 (<= 32 a pubkey), refusals
-    <= 128 (<= 16 a pubkey); the cross-key guarantee is stated for
-    at most eight pubkeys, which the seven-oracle roster satisfies
-    and a call-local judgment memo also sees.  Eviction still costs
-    time, never correctness.  Refusals are remembered, so exact
-    retransmissions of a forged record are one verification; a
-    caller that wants no memo at all (an independent
-    re-verification) passes none to the single-record functions,
-    and the set judgments then use a memo that lives only for that
-    call.
+    The class lived here until 2026-12-18; it moved below both this
+    module and ``price_consensus`` so Round 0 could take the same
+    cut without a second copy of the flood partitioning.  Only the
+    refusal type for a bad capacity stays this module's.
     """
 
     def __init__(self, capacity=256):
-        if not _is_int(capacity) or not 1 <= capacity <= 4096:
+        try:
+            super().__init__(capacity)
+        except signature_memo.MemoCapacityError as exc:
             raise AgreementRefusal(
-                "memo_capacity", "capacity must be 1..4096 entries; "
-                "an unbounded memo of third-party signatures is a "
-                "memory budget the sender chooses")
-        self._capacity = capacity
-        # (pool, pool cap, per-pubkey cap); refusals get half.
-        self._pools = {
-            True: (OrderedDict(), capacity, max(1, capacity // 8)),
-            False: (OrderedDict(), max(1, capacity // 2),
-                    max(1, capacity // 16))}
-        self._lock = threading.Lock()
-
-    def __len__(self):
-        with self._lock:
-            return sum(len(pool) for pool, _, _ in self._pools.values())
-
-    def verify(self, pubkey, digest, signature):
-        key = (bytes(pubkey), bytes(digest), bytes(signature))
-        with self._lock:
-            for answer, (pool, _, _) in self._pools.items():
-                if key in pool:
-                    pool.move_to_end(key)
-                    return answer
-        # Outside the lock: verification is the slow step and two
-        # threads verifying the same new signature is wasted work,
-        # not a wrong answer.
-        answer = bool(bip340.schnorr_verify(*key))
-        with self._lock:
-            pool, cap, per_pubkey = self._pools[answer]
-            pool[key] = answer
-            pool.move_to_end(key)
-            # This pubkey's oldest first: a flood spends its own
-            # quota before it can touch anyone else's answers.
-            mine = [k for k in pool if k[0] == key[0]]
-            for stale in mine[:max(0, len(mine) - per_pubkey)]:
-                del pool[stale]
-            while len(pool) > cap:
-                pool.popitem(last=False)
-        return answer
-
+                "memo_capacity", str(exc).split(": ", 1)[-1]) from exc
 
 def _signature_ok(record, pubkey, verified=None):
     unsigned = {k: v for k, v in record.items() if k != "signature"}
