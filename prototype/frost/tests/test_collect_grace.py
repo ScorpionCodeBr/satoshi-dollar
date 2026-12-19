@@ -43,7 +43,7 @@ class DerivedGrace(unittest.TestCase):
             "commitments": 0.603, "partials": 1.415})
         io = sd.DERIVED_IO_TIMEOUT_SECONDS
         self.assertAlmostEqual(
-            io, (49.0 - 1.833 - 1.138 * 1.5 - 2.1225) / 7.25 / 4)
+            io, (47.0 - 1.833 - 1.138 * 1.5 - 2.1225 - 2 * 2.772 * 1.5) / 7.25 / 4)
         self.assertAlmostEqual(
             sd.collect_grace_seconds("partials", io), 2.1225)
         self.assertAlmostEqual(

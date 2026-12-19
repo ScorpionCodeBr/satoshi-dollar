@@ -246,14 +246,14 @@ class GossipPriced(unittest.TestCase):
         self.assertEqual(
             sd.policy_fits_reserve(policy, reserve=70.0,
                                    gossip_seconds=10.0), (True, 70.0))
-        # By hand: graces counted, commitments' at the I/O timeout
-        # until the phase is short enough to floor it too.
-        floors = 1.833 + 1.138 * 1.5 + 2.1225
+        # By hand: skew once, collect and handshake graces counted,
+        # commitments' at the I/O timeout only at the derived phase.
+        floors = 1.833 + 1.138 * 1.5 + 2.1225 + 2 * 2.772 * 1.5
         for gossip, phase in (
-                (0.0, (49.0 - floors) / 7.25),
-                (7.0, (42.0 - floors) / 7.25),
-                (14.0, (35.0 - floors) / 7.25),
-                (28.0, (21.0 - 6.567) / 7)):
+                (0.0, (47.0 - floors) / 7.25),
+                (7.0, (40.0 - floors - 0.603 * 1.5) / 7),
+                (14.0, (33.0 - floors - 0.603 * 1.5) / 7),
+                (28.0, (19.0 - floors - 0.603 * 1.5) / 7)):
             self.assertAlmostEqual(sd.phase_for_gossip(gossip), phase)
             # Independent check: that phase, run, spends the 60.
             fits, spent = sd.policy_fits_reserve(

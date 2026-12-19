@@ -29,15 +29,17 @@ the acceptors and the threshold.
 Failure is declared, never patched: fewer proposals or acceptances
 than the threshold, a signer missing from the signing accept, or
 an incomplete FROST round ends the epoch by name, and the oracles'
-own replacement driver tries the next pinned coordinator.  What
-this does not align, named: epoch starts.  Oracles and coordinator
-that begin apart -- unsynchronised clocks, a listener backlog, a
-late wake -- spend part of a wait before the timeline it spans;
-synchronising starts across machines is deployment's, and no
-wide-area or independent-clock measurement exists here.  Broadcasts
-are serial sends, counted once in the budget: a peer that stops
-reading can block its send for one I/O timeout and delay the peers
-behind it, a hostile cost named rather than absorbed.  Who runs a
+own replacement driver tries the next pinned coordinator.  A
+broadcast failure is one peer's alone, recorded in ``dropped``:
+broadcasts run in parallel against one I/O deadline, so a peer
+that stops reading or disconnects cannot delay or starve the rest
+-- serial sends once let one dead oracle cost the honest rest the
+result.  Epoch starts are priced, not aligned: a 2-second skew
+allowance counted in the reserve, a refused connect retried inside
+it, handshake tails joined in a counted grace
+(``slot_deadlines.py``); skew past the allowance, wide area and
+independent clocks stay deployment limits no emulation here
+measures.  Who runs a
 coordinator or a standby, discovery and NAT are not answered here.
 Signet/test design only: no mainnet, no real funds, no token.
 """
@@ -115,8 +117,9 @@ def serve_coordinator_epoch(server, signing_listener, *, identity,
             f"{len(proposers)} proposals against a threshold of "
             f"{session.threshold}, dropped {proposals.dropped}; "
             "the epoch ends, no set is invented")
-    timed("send_proposal_sets",
-          lambda: server.send_proposal_sets(proposers))
+    dropped["send_proposal_sets"] = timed(
+        "send_proposal_sets",
+        lambda: server.send_proposal_sets(proposers))
     acceptances = timed("acceptances",
                         lambda: server.collect_acceptances(proposers))
     dropped["acceptances"] = dict(acceptances.dropped)
@@ -129,7 +132,7 @@ def serve_coordinator_epoch(server, signing_listener, *, identity,
     selected = (acceptors[:session.threshold]
                 if selected_signer_ids is None
                 else tuple(selected_signer_ids))
-    offer = timed("send_offer", lambda: _offer(
+    offer, dropped["send_offer"] = timed("send_offer", lambda: _offer(
         server, selected, acceptors, breaker_active, now))
 
     wall = time.time if clock is None else clock
@@ -156,15 +159,16 @@ def serve_coordinator_epoch(server, signing_listener, *, identity,
                 "session is not patched mid-flight")
         round2 = timed("commitments",
                        lambda: sign_server.collect_commitments(selected))
-        timed("send_round2",
-              lambda: sign_server.send_round2(round2, selected))
+        dropped["send_round2"] = timed(
+            "send_round2",
+            lambda: sign_server.send_round2(round2, selected))
         result = timed("partials",
                        lambda: sign_server.collect_partials(selected))
     finally:
         sign_server.close()
     signature = signing.decode_message(result)["payload"]["signature"]
     attestation = {**offer["unsigned"], "signature": signature}
-    timed("send_result", lambda: server.send_result(
+    dropped["send_result"] = timed("send_result", lambda: server.send_result(
         attestation, acceptors, breaker_active=breaker_active, now=now))
     return EpochOutcome(attestation, tuple(selected), acceptors,
                         dropped, timings)
@@ -173,5 +177,4 @@ def serve_coordinator_epoch(server, signing_listener, *, identity,
 def _offer(server, selected, acceptors, breaker_active, now):
     offer = server.coordinator.signing_offer(
         list(selected), breaker_active=breaker_active, now=now)
-    server.send_offer(offer, acceptors)
-    return offer
+    return offer, server.send_offer(offer, acceptors)
