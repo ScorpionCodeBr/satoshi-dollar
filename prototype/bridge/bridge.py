@@ -112,6 +112,12 @@ import os
 import sys
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+# The checked bridge-to-wire correspondence (txformat, DECISIONS 6):
+# imported by name, never copied, so this booking door and the
+# adapter's own tests judge with one module and one registry type.
+sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)),
+                                "..", "txformat"))
+import bridge_wire  # noqa: E402
 from chains import (ChainError, IssuanceChain, L1Chain, canonical,  # noqa: E402
                     check_hex, check_id, check_int, decode_tx, item_id,
                     load_store_json, store_bytes)
@@ -314,6 +320,15 @@ class Bridge:
         self.escrow_sats = 0
         self.obligation_cents = 0
         self.payouts = []            # verified instructions, in order
+        # Book-to-wire pairs verified in this process (DECISIONS 6).
+        # In memory on purpose and fail-closed: a restart forgets
+        # every pair, so a wire-checked booking after one refuses
+        # on the unregistered parent until the external coins are
+        # re-seeded and the parents re-verified -- never a stored
+        # mapping trusted without the bytes that proved it.
+        # Persistence with ceilings and restart re-verification is
+        # the named remainder, not a silent gap here.
+        self._wire = bridge_wire.Correspondence()
         if path and os.path.exists(path):
             self._load()
 
@@ -374,6 +389,47 @@ class Bridge:
         self.issuance.validate()
         replay_issuance(self.issuance.blocks, self.mints)
 
+    # -- real wire, when a caller has it (DECISIONS 6) --
+    def seed_wire_coin(self, bridge_id, wire_txid):
+        """Name which real coin an external book coin stands for.
+
+        The correspondence's one trust boundary, typed on both
+        sides (``chains.BridgeItemId``, ``bridge_wire.WireTxId``)
+        and bijective.  Seeding a transaction this bridge could
+        have verified from bytes is the caller's stated choice,
+        visible in its code; nothing seeds implicitly, and a
+        booking whose parents were never seeded or verified
+        refuses by name."""
+        try:
+            self._wire.seed_external(bridge_id, wire_txid)
+        except bridge_wire.BridgeWireError as exc:
+            raise BridgeError(f"wire coin refused: {exc}") from None
+
+    def _check_wire(self, raw, wire):
+        """The book against the wire, whole, before anything books.
+
+        ``wire`` is a ``bridge_wire.WireEvidence`` or the booking
+        refuses -- bare bytes carry no declared policy and no
+        scripts derived from terms, so accepting them would mean
+        defaulting a locktime and copying expectations out of the
+        bytes under check.  Registration inside the correspondence
+        happens only after every field agreed, and every caller
+        here runs this after its own book checks and before its
+        first mutation, so a refusal books nothing and registers
+        nothing.  Wire is never synthesized from the book."""
+        if not isinstance(wire, bridge_wire.WireEvidence):
+            raise BridgeError(
+                "wire evidence must be bridge_wire.WireEvidence "
+                "(bytes, scripts derived from the terms, declared "
+                "policy); bare bytes would default the policy")
+        try:
+            return self._wire.verify_and_register(
+                raw, wire.wire_raw,
+                output_scripts=wire.output_scripts, policy=wire.policy)
+        except bridge_wire.BridgeWireError as exc:
+            raise BridgeError(
+                f"wire correspondence refused: {exc}") from None
+
     def _canonical_l1(self, blocks):
         """The bridge is an L1 node, not a proof vending machine: a
         presented chain is adopted only with strictly more work than
@@ -392,7 +448,7 @@ class Bridge:
 
     # -- mint: L1 lock in, SATD out --
     def verify_lock(self, l1_blocks, proof, vout, vault_id, mint_cents,
-                    recipient, terms_hash):
+                    recipient, terms_hash, *, wire=None):
         """Verify a lock whole WITHOUT claiming its nullifiers.
 
         Canonical-chain adoption still happens (a node follows the
@@ -405,7 +461,19 @@ class Bridge:
         the block timestamps of the lock and the tip.  Timestamps are
         what the emulated headers claim; on Bitcoin they would be
         miner-claimed and bounded by median-time-past, not a clock
-        this code trusts beyond that."""
+        this code trusts beyond that.
+
+        When ``wire`` (a ``bridge_wire.WireEvidence``) is present,
+        the lock book read from the verified chain -- never a book
+        the presenter also supplied -- must correspond to those
+        strict wire bytes field for field through parents seeded
+        or already verified, or the whole verification refuses by
+        name before any claim; the result then carries
+        ``wire_txid``, read from the bytes.  No upstream path
+        supplies wire yet: the wired birth record carries no
+        funding plan, so this door is wired and its supplier is
+        the named remainder, quoted as such.
+        """
         check_id(vault_id, "vault_id")
         check_int(mint_cents, "mint cents", lo=1, hi=MAX_CENTS)
         check_hex(recipient, "recipient")
@@ -430,21 +498,26 @@ class Bridge:
             raise BridgeError("lock outpoint already minted (nullifier)")
         if vault_id in self.mints:
             raise BridgeError("vault already minted (nullifier)")
-        return {"vault_id": vault_id, "cents": mint_cents,
+        pair = self._check_wire(raw, wire) if wire is not None else None
+        result = {"vault_id": vault_id, "cents": mint_cents,
                 "l1_height": height, "confirmations": confs,
                 "outpoint": outpoint, "collateral_sats": out["sats"],
                 "inputs": [f"{t}:{v}" for t, v in tx["inputs"]],
                 "lock_timestamp": l1_blocks[height]["header"]["timestamp"],
                 "tip_height": len(l1_blocks) - 1,
                 "tip_timestamp": l1_blocks[-1]["header"]["timestamp"]}
+        if pair is not None:
+            result["wire_txid"] = pair.wire_txid.hex
+        return result
 
     def _claim_lock(self, l1_blocks, proof, vout, vault_id, mint_cents,
-                    recipient, terms_hash, *, issue_record):
+                    recipient, terms_hash, *, issue_record, wire=None):
         # Re-verify at claim time, never trust a dict a caller carried
         # back from verify_lock: the check and the claim see the same
         # chain, in one step.
         verified = self.verify_lock(l1_blocks, proof, vout, vault_id,
-                                    mint_cents, recipient, terms_hash)
+                                    mint_cents, recipient, terms_hash,
+                                    wire=wire)
         record = {"kind": "mint", "vault_id": vault_id,
                   "outpoint": verified["outpoint"],
                   "recipient": recipient, "cents": mint_cents}
@@ -456,17 +529,21 @@ class Bridge:
         return verified
 
     def mint(self, l1_blocks, proof, vout, vault_id, mint_cents,
-             recipient, terms_hash):
+             recipient, terms_hash, *, wire=None):
         verified = self._claim_lock(l1_blocks, proof, vout, vault_id,
                                     mint_cents, recipient, terms_hash,
-                                    issue_record=True)
-        return {"vault_id": vault_id, "cents": mint_cents,
-                "l1_height": verified["l1_height"],
-                "confirmations": verified["confirmations"],
-                "outpoint": verified["outpoint"]}
+                                    issue_record=True, wire=wire)
+        result = {"vault_id": vault_id, "cents": mint_cents,
+                  "l1_height": verified["l1_height"],
+                  "confirmations": verified["confirmations"],
+                  "outpoint": verified["outpoint"]}
+        if "wire_txid" in verified:
+            result["wire_txid"] = verified["wire_txid"]
+        return result
 
     def claim_lock_for_engine(self, l1_blocks, proof, vout, vault_id,
-                              mint_cents, recipient, terms_hash):
+                              mint_cents, recipient, terms_hash, *,
+                              wire=None):
         """Claim the nullifiers with NO issuance-chain mint record.
 
         The wired path (engine_wiring.py) books SATD in the engine and
@@ -477,7 +554,7 @@ class Bridge:
         burns against engine balances are not wired by this claim."""
         return self._claim_lock(l1_blocks, proof, vout, vault_id,
                                 mint_cents, recipient, terms_hash,
-                                issue_record=False)
+                                issue_record=False, wire=wire)
 
     # -- issuance side --
     def submit_record(self, raw: bytes):
@@ -500,7 +577,16 @@ class Bridge:
 
     # -- escrow in --
     def fund_escrow(self, l1_blocks, proof, vout, vault_id,
-                    obligation_cents):
+                    obligation_cents, *, wire=None):
+        # With wire present the escrow book read from the verified
+        # chain must correspond to it whole before a satoshi is
+        # booked.  Today that refusal is the honest answer for a
+        # real settlement: the bridge CET is at most three outputs
+        # and the wire settlement five (separate fee leg, anchor,
+        # dust folded), so a wire-checked escrow refuses by name
+        # until the economic shapes are aligned by decision --
+        # never by ignoring the anchor here.  See
+        # txformat/BRIDGE_SHAPE_ALIGNMENT.md.
         check_int(obligation_cents, "obligation cents", lo=1, hi=MAX_CENTS)
         l1_blocks = self._canonical_l1(l1_blocks)
         raw, height, _ = self.l1.verify_inclusion(
@@ -521,13 +607,18 @@ class Bridge:
         outpoint = f"{txid}:{vout}"
         if outpoint in self.escrow_outpoints or vault_id in self.settled_vaults:
             raise BridgeError("escrow already booked (nullifier)")
+        pair = self._check_wire(raw, wire) if wire is not None else None
         self.escrow_outpoints.add(outpoint)
         self.settled_vaults.add(vault_id)
         self.escrow_sats += out["sats"]
         self.obligation_cents += obligation_cents
         self._save()
-        return {"vault_id": vault_id, "sats": out["sats"],
-                "obligation_cents": obligation_cents, "l1_height": height}
+        result = {"vault_id": vault_id, "sats": out["sats"],
+                  "obligation_cents": obligation_cents,
+                  "l1_height": height}
+        if pair is not None:
+            result["wire_txid"] = pair.wire_txid.hex
+        return result
 
     # -- payouts --
     def _verified_records(self, issuance_blocks, proofs, kind):
