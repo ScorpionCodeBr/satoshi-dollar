@@ -42,14 +42,18 @@ class DerivedGrace(unittest.TestCase):
             "proposals": 1.222, "acceptances": 1.138,
             "commitments": 0.603, "partials": 1.415})
         io = sd.DERIVED_IO_TIMEOUT_SECONDS
-        self.assertEqual(io, 1.75)
+        self.assertAlmostEqual(
+            io, (49.0 - 1.833 - 1.138 * 1.5 - 2.1225) / 7.25 / 4)
         self.assertAlmostEqual(
             sd.collect_grace_seconds("partials", io), 2.1225)
         self.assertAlmostEqual(
             sd.collect_grace_seconds("proposals", io), 1.833)
-        # Already covered by the I/O timeout, headroom included:
-        self.assertLess(1.138 * 1.5, io + 0.001)
-        self.assertEqual(sd.collect_grace_seconds("acceptances", io), io)
+        # Acceptances now stand on their own floor -- the phase
+        # the graces left has an I/O timeout below it -- and
+        # commitments are still covered by the I/O timeout.
+        self.assertGreater(1.138 * 1.5, io)
+        self.assertAlmostEqual(
+            sd.collect_grace_seconds("acceptances", io), 1.138 * 1.5)
         self.assertEqual(sd.collect_grace_seconds("commitments", io), io)
         # A pile-up at the deadline fits every phase, by the numbers.
         for phase, cpu in sd.COLLECT_HANDLER_CPU_MAX_SECONDS.items():
@@ -59,10 +63,14 @@ class DerivedGrace(unittest.TestCase):
                          sd.COLLECT_HANDLER_CPU_MAX_SECONDS["partials"])
         self.assertEqual(sb.COORDINATOR_PILEUP_CPU[7]["commitments_max"],
                          sd.COLLECT_HANDLER_CPU_MAX_SECONDS["commitments"])
-        # Excess over the old grace, a worst epoch: said, not hidden.
-        excess = sum(sd.collect_grace_seconds(p, io) - io
+        # At the old defaults the uncounted graces were 7.456 s a
+        # worst epoch, 0.456 of it excess over the old grace; now
+        # the total is in the sum (test_slot_deadlines.py).
+        excess = sum(sd.collect_grace_seconds(p, 1.75) - 1.75
                      for p in sd.COLLECT_HANDLER_CPU_MAX_SECONDS)
         self.assertAlmostEqual(excess, 0.4555)
+        self.assertAlmostEqual(sd.collect_grace_total_seconds(1.75),
+                               7.4555)
 
     def test_an_unpriced_phase_or_bad_timeout_is_refused(self):
         for phase in ("handshakes", "", None, 7, ["partials"]):

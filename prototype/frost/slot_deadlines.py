@@ -86,16 +86,35 @@ offer's second certificate verification have since been measured
 into it (``signing_budget.py``: 5.489 worst of the 11), fsyncs
 still unmeasured in the remainder)::
 
-    60 = 6 phases + 4 x (phase / 4) + 11   ->   phase = 7 s,
-    I/O = 1.75 s, retry wait = 1.75 s (a quarter phase, so the three
-    exact-frame retransmissions can all happen inside one phase)
+    60 = 6 phases + 4 x (phase / 4) + 4 collect graces + 11
+         ->   phase about 5.978 s, I/O and retry wait about 1.494 s
+    (a quarter phase, so the three exact-frame retransmissions can
+    all happen inside one phase)
+
+The graces were the term this sum first left out, old one-I/O-timeout
+grace and derived grace alike: a collect returns at its wire deadline
+plus its grace and the next phase cannot start before it returns, so
+at the old 7-second phase a worst epoch was 67.456 s against the 60
+it claimed.  Counting them (``collect_grace_total_seconds``; each
+grace the larger of the I/O timeout and its handler's priced CPU with
+half again as headroom) makes the phase piecewise linear, solved on
+its piece in ``_phase_for_budget``.  The price, named: the phase
+shrank from 7 s to about 5.978, and the one handshake measurement
+(2 s established three oracles of seven) does not say 5.978 holds on
+an operator's machine -- uncontended operator hardware remains the
+deployment measurement owed, and a phase that does not hold is
+silence, never a wrong record.  An oracle's waits span the timeline
+they wait through (``oracle_wait_seconds``), and the coordinator's
+phases run back to back in ``coordinator_driver.py``; start skew
+across machines stays named there.
 
 Before: phase 60 s, I/O 15 s -- one silent coordinator spent the
 whole reserve in the first phase, a handshake alone could spend
 75 s of flight timeouts, and a frame that became readable at the
 deadline bought a further full I/O timeout past it.  After: a
 phase deadline bounds the frame read itself, a handshake is one
-deadline, and the six phases plus their sends sum to 49 of the 60.
+deadline, and the six phases, their sends and the graces sum to 49
+of the 60.
 What this does **not** close, stated plainly: gossip's pinned
 window runs before the coordinator path, fits no slack in the 60,
 and is priced below (``phase_for_gossip``);
@@ -106,8 +125,7 @@ unsynchronised clocks and wakes do not promise; and the
 coordinator's signing handlers, priced in ``signing_budget.py``,
 once did not fit the collect grace if every partial landed at the
 deadline; the grace is now derived from each handler's priced CPU
-(``collect_grace_seconds``) and stays outside this sum, as it
-always was.  An explicit pinned policy can still choose other numbers
+(``collect_grace_seconds``) and counted in this sum.  An explicit pinned policy can still choose other numbers
 -- deployment owns that choice -- but ``policy_fits_reserve``
 says, with the same arithmetic, whether the choice fits, instead
 of the config copying a default nobody summed.
@@ -120,12 +138,13 @@ time at all, followed by an epoch that waits out its phases, is
 over 60 by that time, and two worst-case epochs are 109 s -- a
 reserve a stress slot only has if it started about 49 s before
 its latest start.  Fitting two worst-case epochs into 60 by
-construction means halving the phase to 3.5 s (I/O 0.875 s), and
+construction means a phase of about 2.562 s (the graces do not
+halve with the phase), and
 the one measurement that bears on that is against it: a
 two-second handshake deadline established three oracles of seven
 in the real-TCP suite, because the coordinator serialises seven
 handshakes' pure-Python crypto behind its lock, and nothing
-measured since says 3.5 s holds on an operator's machine.  So the
+measured since says 2.562 s holds on an operator's machine.  So the
 stress slot stays one epoch by construction and the second epoch
 is what an early start or the normal window buys, never a promise
 the deadlines make: coordinator failure late in a stress slot is
@@ -188,7 +207,8 @@ __all__ = [
     "DERIVED_RETRY_WAIT_SECONDS", "policy_fits_reserve",
     "deadline_arithmetic", "phase_for_gossip",
     "COLLECT_HANDLER_CPU_MAX_SECONDS", "COLLECT_GRACE_HEADROOM",
-    "collect_grace_seconds",
+    "collect_grace_seconds", "collect_grace_total_seconds",
+    "oracle_wait_seconds", "ORACLE_WAITS",
     "gossip_seconds_that_fit",
 ]
 
@@ -274,23 +294,6 @@ RESERVE_CPU_ALLOWANCE_SECONDS = 11.0
 _IO_PER_PHASE = 0.25     # one I/O operation, as a fraction of a phase
 
 
-def _derived_phase():
-    budget = sch.SESSION_RESERVE_SECONDS - RESERVE_CPU_ALLOWANCE_SECONDS
-    phases = (ORACLE_PHASES_PER_EPOCH
-              + ORACLE_IO_OPERATIONS_PER_EPOCH * _IO_PER_PHASE)
-    phase = budget / phases
-    if phase <= 0:
-        raise RuntimeError(
-            "the reserve leaves no phase deadline; re-derive the "
-            "budget instead of running a negative one")
-    return phase
-
-
-#: 7 s, 1.75 s and 1.75 s at the published numbers; see the header.
-DERIVED_PHASE_DEADLINE_SECONDS = _derived_phase()
-DERIVED_IO_TIMEOUT_SECONDS = DERIVED_PHASE_DEADLINE_SECONDS * _IO_PER_PHASE
-DERIVED_RETRY_WAIT_SECONDS = DERIVED_PHASE_DEADLINE_SECONDS * _IO_PER_PHASE
-
 #: Every collect handler's priced CPU for a whole phase's pile-up --
 #: all seven frames landing at the wire deadline, handlers serial
 #: under the collect lock (``round0_socket._Server.collect``).
@@ -320,6 +323,63 @@ COLLECT_HANDLER_CPU_MAX_SECONDS = {
 COLLECT_GRACE_HEADROOM = 1.5
 
 
+
+def _grace_floors():
+    return tuple(cpu * COLLECT_GRACE_HEADROOM
+                 for cpu in COLLECT_HANDLER_CPU_MAX_SECONDS.values())
+
+
+def _phase_for_budget(budget, epochs=1):
+    """The phase whose epoch(s) spend exactly ``budget`` seconds.
+
+    One epoch at phase ``p`` (I/O a quarter phase) spends the six
+    phases, four I/O operations and the four collect graces,
+    ``max(p/4, priced CPU x headroom)`` each: piecewise linear in
+    ``p``, with a breakpoint wherever the I/O timeout crosses a
+    grace floor.  Solved on the piece the budget lands in, never
+    iterated toward, so the derived defaults sum to the reserve
+    by arithmetic rather than by approximation.  A budget the
+    graces alone exhaust leaves no phase and is refused.
+    """
+    floors = _grace_floors()
+    per_epoch = budget / epochs
+    if per_epoch <= sum(floors):
+        raise ValueError(
+            "the budget leaves no phase deadline at all once the "
+            "collect graces are counted; refused by arithmetic, "
+            "not run as a negative phase")
+    units = (ORACLE_PHASES_PER_EPOCH
+             + ORACLE_IO_OPERATIONS_PER_EPOCH * _IO_PER_PHASE)
+    # Pieces in increasing p: between breakpoints the set of
+    # graces still at their floor is fixed.
+    points = [0.0] + sorted(f / _IO_PER_PHASE for f in floors)
+    for low, high in zip(points, points[1:] + [math.inf]):
+        floored = [f for f in floors if f / _IO_PER_PHASE > low]
+        slope = units + (len(floors) - len(floored)) * _IO_PER_PHASE
+        phase = (per_epoch - sum(floored)) / slope
+        if low <= phase <= high:
+            return phase
+    raise RuntimeError("no piece of the phase budget matched; "
+                       "the arithmetic, not the caller, is wrong")
+
+
+def _derived_phase():
+    budget = sch.SESSION_RESERVE_SECONDS - RESERVE_CPU_ALLOWANCE_SECONDS
+    try:
+        return _phase_for_budget(budget)
+    except ValueError as exc:
+        raise RuntimeError(
+            "the reserve leaves no phase deadline; re-derive the "
+            "budget instead of running a negative one") from exc
+
+#: About 5.978 s and 1.494 s at the published numbers -- the
+#: phase the graces left, down from 7 s when no grace was counted;
+#: see the header.
+DERIVED_PHASE_DEADLINE_SECONDS = _derived_phase()
+DERIVED_IO_TIMEOUT_SECONDS = DERIVED_PHASE_DEADLINE_SECONDS * _IO_PER_PHASE
+DERIVED_RETRY_WAIT_SECONDS = DERIVED_PHASE_DEADLINE_SECONDS * _IO_PER_PHASE
+
+
 def collect_grace_seconds(phase, io_timeout):
     """The join grace past a collect phase's wire deadline.
 
@@ -334,18 +394,18 @@ def collect_grace_seconds(phase, io_timeout):
     cost, the CPU was, and only a process pool (a new trust and
     deployment surface) could parallelise it.  So the duplicate and
     misplaced CPU was cut first, and the grace is now derived from
-    what remains: at the derived defaults proposals 1.833 s,
-    partials 2.123 s, acceptances and commitments the 1.75 s I/O
-    timeout, which already covers them with headroom.  Admission is
+    what remains: proposals 1.833 s, acceptances 1.707 s,
+    partials 2.123 s, commitments the I/O timeout (about 1.494 s
+    at the derived defaults), which already covers them with
+    headroom.  Admission is
     unchanged -- a frame must still land by the wire deadline -- and
     a silent peer still ends its thread at that deadline, so the
     longer grace delays nothing but a handler actually running.
-    What it does not do, named: ``policy_fits_reserve`` counts an
-    oracle's phases and never counted any collect grace, old or new
-    (the excess over the old grace is 0.456 s a worst epoch), and an
-    oracle's wait for the next message is not synchronised to the
-    coordinator's phase start -- no coordinator driver exists yet to
-    align them, and that alignment, not this grace, is the residue.
+    The graces are counted in ``policy_fits_reserve`` and in the
+    derived phase itself, and an oracle's wait spans the phases
+    it actually waits through (``oracle_wait_seconds``); a grace
+    the waiting side gave up before would judge a tail nobody
+    stayed to hear.
     """
     if not isinstance(phase, str) \
             or phase not in COLLECT_HANDLER_CPU_MAX_SECONDS:
@@ -362,6 +422,69 @@ def collect_grace_seconds(phase, io_timeout):
                * COLLECT_GRACE_HEADROOM)
 
 
+def collect_grace_total_seconds(io_timeout):
+    """All four collect graces of one epoch, at one I/O timeout."""
+    return sum(collect_grace_seconds(phase, io_timeout)
+               for phase in COLLECT_HANDLER_CPU_MAX_SECONDS)
+
+
+#: The waits one oracle makes, named by the frame waited for.
+ORACLE_WAITS = ("proposal_set", "offer", "round2",
+                "result_selected", "result_unselected")
+
+
+def oracle_wait_seconds(wait, phase_deadline, io_timeout):
+    """How long an oracle may wait for one coordinator frame.
+
+    One phase deadline for every wait was the misalignment the
+    grace exposed: a collect returns at its wire deadline plus
+    its grace, so an oracle that gave up at the wire deadline
+    abandoned exactly the pile-up the grace was derived to judge;
+    an oracle that connected first also waits out the rest of the
+    accept phase before the collect it is waiting on even starts;
+    and an unselected oracle waits through the whole signing --
+    accept, commitments, round 2, partials -- which one phase
+    never held at any numbers (at the old defaults, 7 s allowed
+    against a signing the coordinator may spend 28.4 s on).
+    Each wait here is the coordinator timeline it spans, phases,
+    graces and the broadcast that ends it, every term already
+    counted once in ``policy_fits_reserve``: a longer wait
+    overlaps counted phases, it does not add uncounted ones.
+    What it cannot align, named: start skew.  An oracle whose
+    handshake finished before the coordinator's accept phase
+    began (a listener backlog), or clocks that start the epoch
+    apart, spend part of a wait before the timeline it spans;
+    the coordinator driver runs its phases back to back
+    (``coordinator_driver.py``), and synchronising epoch starts
+    across machines is deployment's, unmeasured here.
+    """
+    if wait not in ORACLE_WAITS:
+        raise ValueError(
+            f"oracle wait {wait!r} is not one of {ORACLE_WAITS}; "
+            "this budget invents no wait for another frame")
+    for name, value in (("phase deadline", phase_deadline),
+                        ("I/O timeout", io_timeout)):
+        if isinstance(value, bool) \
+                or not isinstance(value, (int, float)) \
+                or not math.isfinite(value) or value <= 0:
+            raise ValueError(f"{name} {value!r} is not positive seconds")
+    p, io = float(phase_deadline), float(io_timeout)
+    g = {phase: collect_grace_seconds(phase, io)
+         for phase in COLLECT_HANDLER_CPU_MAX_SECONDS}
+    signing = (p + p + g["commitments"] + io
+               + p + g["partials"] + io)
+    return {
+        # Rest of the accept, the proposals collect, the set.
+        "proposal_set": p + p + g["proposals"] + io,
+        # The acceptances collect began before this wait did.
+        "offer": p + g["acceptances"] + io,
+        # Rest of the signing accept, commitments, round 2.
+        "round2": p + p + g["commitments"] + io,
+        "result_selected": p + g["partials"] + io,
+        "result_unselected": signing,
+    }[wait]
+
+
 def _checked_epochs(epochs):
     if isinstance(epochs, bool) or not isinstance(epochs, int) \
             or not 1 <= epochs <= 16:
@@ -376,17 +499,13 @@ def phase_for_epochs(epochs, *, reserve=None):
     """The phase deadline ``epochs`` worst-case epochs would need.
 
     Arithmetic, not a recommendation: two epochs in the 60-second
-    reserve is a 3.5-second phase, and the header states the
-    measurement that is against running one.
+    reserve, graces counted, is about a 2.562-second phase, and
+    the header states the measurement that is against running one.
     """
     epochs = _checked_epochs(epochs)
     reserve = sch.SESSION_RESERVE_SECONDS if reserve is None else reserve
-    budget = reserve - RESERVE_CPU_ALLOWANCE_SECONDS
-    units = epochs * (ORACLE_PHASES_PER_EPOCH
-                      + ORACLE_IO_OPERATIONS_PER_EPOCH * _IO_PER_PHASE)
-    if budget <= 0:
-        raise ValueError("the reserve leaves no phase deadline at all")
-    return budget / units
+    return _phase_for_budget(
+        reserve - RESERVE_CPU_ALLOWANCE_SECONDS, epochs)
 
 
 def _checked_gossip(gossip_seconds):
@@ -411,8 +530,13 @@ def policy_fits_reserve(policy, *, reserve=None, epochs=1,
     same stated allowance, not measured apart), plus gossip's
     pinned window when the caller names it.  Gossip runs before the
     coordinator path and shortens no worst case in it -- a silent
-    coordinator still waits out every phase -- so it is additive,
-    and at the derived defaults the slack is exactly zero: any
+    coordinator still waits out every phase -- so it is additive.
+    The four collect graces are counted per epoch: a collect
+    returns at its wire deadline plus its grace, and the next
+    phase cannot start before it returns, so a sum without them
+    (the first version of this function) understated a worst
+    epoch at the old 7-second defaults by 7.456 s.  At the
+    derived defaults the slack is exactly zero: any
     positive gossip window is over the stress reserve, priced in
     :func:`phase_for_gossip` rather than absorbed.  A coordinator's
     accept window remains outside the sum, so fitting is necessary,
@@ -424,7 +548,8 @@ def policy_fits_reserve(policy, *, reserve=None, epochs=1,
     handshake = max(policy.phase_deadline, policy.io_timeout)
     per_epoch = (2 * handshake
                  + (ORACLE_PHASES_PER_EPOCH - 2) * policy.phase_deadline
-                 + ORACLE_IO_OPERATIONS_PER_EPOCH * policy.io_timeout)
+                 + ORACLE_IO_OPERATIONS_PER_EPOCH * policy.io_timeout
+                 + collect_grace_total_seconds(policy.io_timeout))
     spent = (epochs * per_epoch + RESERVE_CPU_ALLOWANCE_SECONDS
              + gossip_seconds)
     return spent <= reserve, spent
@@ -442,9 +567,10 @@ def phase_for_gossip(gossip_seconds, *, reserve=None, epochs=1):
     """The phase deadline charging gossip inside the reserve needs.
 
     Arithmetic, not a recommendation, like :func:`phase_for_epochs`.
-    The derived 7-second phase leaves zero slack, so a gossip window
-    inside the 60 is bought from the phases: 7 s of gossip means a
-    6-second phase, 14 s a 5-second phase, 28 s a 3-second phase --
+    The derived phase (about 5.978 s, graces counted) leaves zero
+    slack, so a gossip window inside the 60 is bought from the
+    phases: 7 s of gossip means about a 5.012-second phase, 14 s
+    about 4.047, 28 s about 2.062 --
     and the one measurement that bears on short phases is against
     them (a 2-second handshake deadline established three oracles
     of seven, the coordinator serialising seven handshakes' crypto
@@ -462,14 +588,13 @@ def phase_for_gossip(gossip_seconds, *, reserve=None, epochs=1):
     gossip_seconds = _checked_gossip(gossip_seconds)
     reserve = sch.SESSION_RESERVE_SECONDS if reserve is None else reserve
     budget = reserve - RESERVE_CPU_ALLOWANCE_SECONDS - gossip_seconds
-    if budget <= 0:
+    try:
+        return _phase_for_budget(budget, epochs)
+    except ValueError as exc:
         raise ValueError(
             f"a {gossip_seconds:g}-second gossip window leaves no "
             "phase deadline in this reserve at all; refused by "
-            "arithmetic, not run as a negative phase")
-    units = epochs * (ORACLE_PHASES_PER_EPOCH
-                      + ORACLE_IO_OPERATIONS_PER_EPOCH * _IO_PER_PHASE)
-    return budget / units
+            "arithmetic, not run as a negative phase") from exc
 
 
 def deadline_arithmetic():
@@ -504,6 +629,7 @@ def deadline_arithmetic():
             ORACLE_PHASES_PER_EPOCH * DERIVED_PHASE_DEADLINE_SECONDS
             + ORACLE_IO_OPERATIONS_PER_EPOCH
             * DERIVED_IO_TIMEOUT_SECONDS
+            + collect_grace_total_seconds(DERIVED_IO_TIMEOUT_SECONDS)
             + RESERVE_CPU_ALLOWANCE_SECONDS),
         # The second epoch, in the same arithmetic (header): not
         # in the 60, and what fitting it would cost the phase.
@@ -511,7 +637,9 @@ def deadline_arithmetic():
             2 * (ORACLE_PHASES_PER_EPOCH
                  * DERIVED_PHASE_DEADLINE_SECONDS
                  + ORACLE_IO_OPERATIONS_PER_EPOCH
-                 * DERIVED_IO_TIMEOUT_SECONDS)
+                 * DERIVED_IO_TIMEOUT_SECONDS
+                 + collect_grace_total_seconds(
+                     DERIVED_IO_TIMEOUT_SECONDS))
             + RESERVE_CPU_ALLOWANCE_SECONDS),
         "phase_for_two_epochs_s": phase_for_epochs(2),
         # Gossip, in the same arithmetic: the derived defaults
@@ -522,12 +650,20 @@ def deadline_arithmetic():
             - (ORACLE_PHASES_PER_EPOCH * DERIVED_PHASE_DEADLINE_SECONDS
                + ORACLE_IO_OPERATIONS_PER_EPOCH
                * DERIVED_IO_TIMEOUT_SECONDS
+               + collect_grace_total_seconds(
+                   DERIVED_IO_TIMEOUT_SECONDS)
                + RESERVE_CPU_ALLOWANCE_SECONDS)),
         "phase_with_14s_gossip_s": phase_for_gossip(14.0),
         # The collect graces, derived from each handler's priced
-        # CPU (collect_grace_seconds); outside the reserve sum
-        # above, as the one-I/O-timeout grace always was.
+        # CPU (collect_grace_seconds) and counted in the reserve
+        # sum above; and the oracle waits that span them.
         "collect_grace_s": {
             phase: collect_grace_seconds(phase, DERIVED_IO_TIMEOUT_SECONDS)
             for phase in COLLECT_HANDLER_CPU_MAX_SECONDS},
+        "collect_grace_total_s": collect_grace_total_seconds(
+            DERIVED_IO_TIMEOUT_SECONDS),
+        "oracle_wait_s": {
+            wait: oracle_wait_seconds(
+                wait, DERIVED_PHASE_DEADLINE_SECONDS,
+                DERIVED_IO_TIMEOUT_SECONDS) for wait in ORACLE_WAITS},
     }

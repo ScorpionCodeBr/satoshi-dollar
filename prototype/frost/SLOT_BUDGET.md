@@ -404,3 +404,57 @@ synchronised to the coordinator's phase start, and no coordinator
 driver exists yet to align them; the handshake accept phase joins
 only to its deadline, its serialised crypto tail unpriced;
 fsyncs, wide area, independent machines and clocks stay external.
+
+## Closed since: the grace in the sum, waits that span it, a driver (2026-12-18, later still)
+
+`policy_fits_reserve` now counts all four collect graces per epoch,
+and so does the derived phase itself. The old claim was worse than
+the 0.456 s excess suggested: at the old 7-second defaults the
+uncounted graces were 7.456 s, so a worst epoch was 67.456 s against
+the 60 it claimed. Counting them makes the phase piecewise linear
+(each grace the larger of the I/O timeout and its handler's priced
+CPU × 1.5), solved on its piece: phase about 5.978 s, I/O about
+1.494 s, graces 1.833 + 1.707 + 1.494 + 2.123 = 7.157 s, the reserve
+exactly 60 again, two epochs still 109, and the phase two epochs or
+a gossip window would need recomputed in the same arithmetic (two
+epochs about 2.562 s — graces do not halve with the phase, which
+strengthens the refusal). The price, named: the phase shrank from
+7 s, and the one handshake measurement (2 s established three
+oracles of seven) does not say 5.978 s holds on an operator's
+machine; uncontended operator hardware stays the deployment
+measurement owed.
+
+Counting the grace exposed the waiting side. An oracle allowed one
+phase for every frame, so it abandoned exactly the pile-up the grace
+judges; one that connected first also waited out the rest of the
+accept phase; and an unselected oracle waited through the whole
+signing — at the old defaults 7 s allowed against a signing the
+coordinator may spend 28.4 s on, a liveness defect at any numbers,
+hidden by tests with generous deadlines. Each wait is now the
+coordinator timeline it spans (`oracle_wait_seconds`: proposal set
+about 15.283 s at the defaults, offer 9.179, round 2 14.944, result
+9.594 selected / 24.538 unselected), every term already counted once
+in the reserve — longer waits overlap counted phases, they add no
+uncounted ones. An infinite policy deadline, which the policy
+accepted, is now refused.
+
+The coordinator sequence no longer exists only in tests:
+`coordinator_driver.serve_coordinator_epoch` runs accept, both
+Round 0 collects, offer, signing accept, commitments, round 2,
+partials and result back to back, each phase starting when the
+previous returns, the signing expiry set from the same priced
+timeline, failure declared by name below threshold or with a signer
+missing, and every phase's measured duration returned. Proved over
+real loopback TCP in `tests/test_coordinator_driver.py`, the
+attestation checked independently, selected and unselected oracles
+holding the same record.
+
+Still named, not absorbed: epoch start skew — oracles and a
+coordinator that begin apart (unsynchronised clocks, a listener
+backlog, a late wake) spend part of a wait before the timeline it
+spans, and synchronising starts across machines is deployment's;
+broadcasts are serial sends counted once, so a peer that stops
+reading can block its send for one I/O timeout and delay the peers
+behind it; the handshake accept phase joins only to its deadline,
+its serialised crypto tail unpriced, now against a shorter phase;
+fsyncs, wide area, independent machines and clocks stay external.
