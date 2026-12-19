@@ -359,7 +359,11 @@ def fourth_source_effect(rows, bars, march_start, april_start):
 
 
 def volume_measurement(bars, refused_end_s, march_start, april_start):
-    """What actually traded on E, per minute; never a slippage."""
+    """What actually traded on E, per minute; never a slippage.
+
+    Dollar figures are close times BTC volume -- close-marked, the
+    snapshot holds no traded average -- not dollars that traded.
+    """
     minutes = {t: close * volume for t, (close, volume) in bars.items()
                if march_start <= t < april_start}
     refused = {t: usd for t, usd in minutes.items()

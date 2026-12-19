@@ -33,6 +33,17 @@ regimes, the fund, and every limit attached to the numbers — is
   attested staleness single digits and conditional on attesting, the
   stress window never attested on a clock hour, delay past the
   freshness bounds unhedged exposure; liquidity sized, never invented.
+- `liquidity_book_backtest.py` — real order books of all four design
+  venues at one calm 2026 instant, walked at stated sizes, and a
+  fourth present source (E, not C, not adopted) in March 2020;
+  [LIQUIDITY_AND_FOURTH_SOURCE.md](LIQUIDITY_AND_FOURTH_SOURCE.md).
+- `crash_execution_lag_backtest.py` — crash execution bounded by
+  source E's real March 2020 traded volume: participation schedules
+  (a hindsight lower bound on time, drift measured, impact unmeasured
+  on top), the lag size makes for the real legs' exits and hedge
+  rebalances beside the fixed declared lags, and a constructive proof
+  that a crash book is not identifiable from closes and volume;
+  [CRASH_EXECUTION_LAG.md](CRASH_EXECUTION_LAG.md).
 - `data/` — the committed snapshots and their manifests
   (`PROVENANCE.json`, `PROVENANCE_OHLC.json`), which the loaders
   enforce (source, collection date, hash, declared gaps).
