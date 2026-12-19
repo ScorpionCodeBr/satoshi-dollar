@@ -203,3 +203,47 @@ nodes; the parent was above minimum relay; only the anchor-only pin
 was replaced, a large or descendant-chained pin is untested; the bundle
 is not rebuilt here (the builder rehearsal owns it) — what survived is
 exactly what it commits, txid and vault output.
+
+## Guard migration witnesses, executed (`rehearse_migration_sighash.py`)
+
+```
+python3 prototype/regtest/rehearse_migration_sighash.py
+```
+
+The verdicts `guard/migration_sighash.py` named as a node's --
+script execution, sigop budget, relay -- on the Python guard's own
+acts, not the Rust builder's roll above: custodied ledger, successor
+bundle verified whole, exact bytes re-derived, sighashes from the
+signing plan, witnesses from the module untouched. One labelled
+injection: the test fixture invents funding txids, so the driver
+first creates the coins it describes on chain (guarded vault
+22,228,615 sats at vout 0, declared P2TR top-up 10,607,822 at
+vout 1, holder escrow 800,000, 3,000-sat fee top-up), reads them
+back with `gettxout` exact, and hands the real txids in before any
+act is built -- prevouts chain-verified here, not claimed. Run
+2026-12-18, Core 32.1.0: **14/14 checks, Core accepted 2, refused
+5**, 84.5 s wall on a heavily loaded VM (14.1 s user CPU; the pure
+Python Schnorr of the ledger and witnesses is the cost, Core's own
+verdicts were 6--412 ms including CLI process starts). Refused, all
+`mempool-script-verify-flag-failed`: every signature over a top-up
+mis-stated by one satoshi (Invalid Schnorr signature -- the failure
+the module exists to make visible), the top-up unsigned, four guards
+where the leaf demands five (OP_VERIFY), 1,000 sats moved from the
+successor to the change after signing, and the escrow sweep below
+quorum. The refused variants are hand-assembled because the module
+refuses to assemble them, checked and labelled. Mined and read back
+exact: the roll at Core's 525 vB, the module's 525 vB and the
+claimed 525 vB, 1,000-sat fee (1.904 sat/vB), 1,179 witnessed
+bytes, outputs [20,207,832, 12,121,212, 5,115, 1,278, 500,000], old
+coin and top-up spent; and the two-leaf escrow sweep, 312 vB both
+ways, 3,000-sat fee, 65-byte control block with the CLTV fallback
+as sibling, 800,000 sats preserved under the current set. No defect
+in the module was exposed. One observation kept: the sweep's fee
+top-up is the fund script, an untweaked output key signed directly,
+and consensus accepts it -- the tweak is wallet convention, not a
+script rule. Bound: the driver holds every labelled test key and
+plain-signs the plan, so this proves the transactions, not the guard
+act under decision memory that should produce the signatures;
+script-path top-ups stay refused, blocks are made by hand, no fee
+market, no relay between nodes, no second rotation mid-drain.
+Regtest only, no real money.
