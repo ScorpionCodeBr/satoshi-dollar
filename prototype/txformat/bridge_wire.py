@@ -96,7 +96,7 @@ from chains import BridgeItemId, ChainError  # noqa: E402
 from wire_reader import TxFormatError, parse_reference  # noqa: E402
 
 __all__ = ["BridgeWireError", "WireTxId", "WirePolicy", "OutputBook",
-           "VerifiedPair", "Correspondence", "MAX_WIRE_BYTES",
+           "VerifiedPair", "WireEvidence", "Correspondence", "MAX_WIRE_BYTES",
            "L1_KINDS"]
 
 MAX_WIRE_BYTES = 100_000      # frozen-form ceiling, TX_FORMAT D10
@@ -176,6 +176,39 @@ class OutputBook:
                 chains.check_hex(self.commitment, "output commitment")
         except ChainError as exc:
             raise BridgeWireError(str(exc)) from None
+
+
+@dataclass(frozen=True)
+class WireEvidence:
+    """What a booking door is handed when real wire exists.
+
+    The wire bytes themselves, one expected scriptPubKey per output
+    derived from the terms (never copied out of the bytes under
+    check -- provenance cannot be judged here, so the caller's code
+    must show the derivation), and the declared policy.  There is
+    deliberately no field for a parent mapping, a txid claim or a
+    tolerance: parents come from the registry, the txid is read
+    from the bytes, and every field agrees or the booking refuses.
+    Bounds are the correspondence's own, applied before parsing;
+    this type only refuses shapes no check could start from."""
+
+    wire_raw: bytes
+    output_scripts: tuple
+    policy: WirePolicy
+
+    def __post_init__(self):
+        if not isinstance(self.wire_raw, (bytes, bytearray)) \
+                or not self.wire_raw:
+            raise BridgeWireError("wire evidence carries wire bytes")
+        if not isinstance(self.output_scripts, (tuple, list)) \
+                or not 1 <= len(self.output_scripts) <= _MAX_FIELDS:
+            raise BridgeWireError(
+                "wire evidence names one expected scriptPubKey per "
+                f"output, at most {_MAX_FIELDS}")
+        object.__setattr__(self, "output_scripts",
+                           tuple(self.output_scripts))
+        if not isinstance(self.policy, WirePolicy):
+            raise BridgeWireError("wire evidence declares a WirePolicy")
 
 
 @dataclass(frozen=True)
