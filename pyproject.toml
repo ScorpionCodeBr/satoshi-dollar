@@ -1,0 +1,19 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "satoshi-dollar-prototype"
+version = "0.2.0"
+description = "Satoshi Dollar (SATD) — BTC-backed synthetic dollar DLC/FROST prototype & simulator."
+readme = "README.md"
+license = { file = "LICENSE" }
+requires-python = ">=3.10"
+dependencies = []
+
+[project.scripts]
+satd-stress-matrix = "prototype.tools.stress_matrix:main"
+
+[tool.setuptools]
+packages = ["prototype", "prototype.tools"]
+py-modules = ["simulate"]
