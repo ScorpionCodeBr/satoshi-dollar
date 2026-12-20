@@ -35,13 +35,19 @@ class TestSignetEnvCheck(unittest.TestCase):
         """A tool present only in a persistent toolchain dir still
         counts — /usr/local/bin is ephemeral on this VM (wiped
         2026-12-10), so the check must not depend on it alone."""
-        present, where = check_signet_env.check_tool("bitcoind")
-        self.assertTrue(present)
-        self.assertTrue(where)
-        allowed = [os.path.join(d, "bitcoind")
-                   for d in check_signet_env.PERSISTENT_BINS]
-        allowed.append(shutil.which("bitcoind"))
-        self.assertIn(where, allowed)
+        import tempfile
+        from unittest import mock
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            tool_name = "satd-persistent-only-bin"
+            fake_bin = os.path.join(tmpdir, tool_name)
+            with open(fake_bin, "w", encoding="utf-8") as fh:
+                fh.write("#!/bin/sh\nexit 0\n")
+            os.chmod(fake_bin, 0o755)
+            with mock.patch.object(check_signet_env, "PERSISTENT_BINS", (tmpdir,)):
+                present, where = check_signet_env.check_tool(tool_name)
+            self.assertTrue(present)
+            self.assertEqual(where, fake_bin)
 
     def test_report_lists_all_wp1_tools(self):
         """The report covers every WP1 prerequisite from PHASE1_PLAN.md
