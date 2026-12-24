@@ -60,6 +60,41 @@ class ProvenanceGate(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "not evidence"):
             hb.load_series(tmp)
 
+    def test_oversize_series_refused_by_size_before_reading(self):
+        # Sparse file above the real ceiling: refused naming the
+        # ceiling, and left byte-for-byte intact (never read whole
+        # only to fail the hash, the pre-ceiling behaviour).
+        tmp = self._copy()
+        big = tmp / "btcusdt_spot_4h_close.csv"
+        with open(big, "wb") as f:
+            f.seek(hb.MAX_SERIES_BYTES + 1)
+            f.write(b"x")
+        size = big.stat().st_size
+        with self.assertRaisesRegex(ValueError, "refused by size"):
+            hb.load_series(tmp)
+        self.assertEqual(big.stat().st_size, size)
+
+    def test_oversize_manifest_refused_by_size(self):
+        tmp = self._copy()
+        big = tmp / "PROVENANCE.json"
+        with open(big, "wb") as f:
+            f.seek(hb.MAX_MANIFEST_BYTES + 1)
+            f.write(b"x")
+        with self.assertRaisesRegex(ValueError, "refused by size"):
+            hb.load_series(tmp)
+
+    def test_valid_series_refused_only_under_a_reduced_ceiling(self):
+        tmp = self._copy()
+        real = hb.MAX_SERIES_BYTES
+        hb.MAX_SERIES_BYTES = 10
+        try:
+            with self.assertRaisesRegex(ValueError, "refused by size"):
+                hb.load_series(tmp)
+        finally:
+            hb.MAX_SERIES_BYTES = real
+        _man, rows = hb.load_series(tmp)
+        self.assertEqual(len(rows), 15255)
+
     def test_missing_source_or_date_refused(self):
         for key in ("source_label", "collected_utc", "sha256", "copied_from"):
             tmp = self._copy()

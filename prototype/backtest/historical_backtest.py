@@ -68,6 +68,17 @@ FUND_TARGET_FRAC = 0.105      # design target, in BTC at entry prices
 # wired) and the v1 sequential roll executed on Signet. Fee rates are
 # assumptions, labelled as such wherever they are used.
 ROLL_VB = {"guarded_v2_floor": 339, "v1_sequential": 632}
+# Declared load ceilings, judged by size before a byte is read (and
+# re-judged after, for a file that grew). The committed series is
+# ~1.2 MB and its manifest ~1.4 KB; the ceilings leave an order of
+# magnitude of headroom while refusing a hostile or stray file by
+# size instead of reading it whole only to fail the hash check
+# (measured 2026-12-24: a sparse 300 MB data file cost 0.873 s of
+# CPU before the hash refusal). Same values as the ceilings the
+# funding registry (1 MB manifest-class file) and the liquidity
+# snapshot loader (16 MB data file) already declare.
+MAX_MANIFEST_BYTES = 1_000_000
+MAX_SERIES_BYTES = 16_000_000
 REQUIRED_MANIFEST = {
     "file", "sha256", "source_label", "endpoint_constant", "pair",
     "market", "interval", "field", "columns", "step_ms", "rows",
@@ -94,6 +105,10 @@ def load_series(data_dir=DATA):
     if not manifest_path.exists():
         raise ValueError("no PROVENANCE.json: a series without source, "
                          "collection date and hash is not evidence")
+    if manifest_path.stat().st_size > MAX_MANIFEST_BYTES:
+        raise ValueError(f"provenance manifest is larger than "
+                         f"{MAX_MANIFEST_BYTES} bytes; refused by size "
+                         "before a byte is read")
     man = json.loads(manifest_path.read_text())
     missing = REQUIRED_MANIFEST - set(man)
     if missing:
@@ -102,7 +117,15 @@ def load_series(data_dir=DATA):
         if not isinstance(man[key], str) or not man[key].strip():
             raise ValueError(f"provenance field {key} is empty")
     datetime.strptime(man["collected_utc"], "%Y-%m-%d")  # a real date
-    raw = (data_dir / man["file"]).read_bytes()
+    data_path = data_dir / man["file"]
+    if data_path.stat().st_size > MAX_SERIES_BYTES:
+        raise ValueError(f"series file is larger than "
+                         f"{MAX_SERIES_BYTES} bytes; refused by size "
+                         "before a byte is read")
+    raw = data_path.read_bytes()
+    if len(raw) > MAX_SERIES_BYTES:
+        raise ValueError(f"series file is larger than "
+                         f"{MAX_SERIES_BYTES} bytes; refused by size")
     digest = hashlib.sha256(raw).hexdigest()
     if digest != man["sha256"]:
         raise ValueError(f"sha256 {digest} != manifest {man['sha256']}: "
