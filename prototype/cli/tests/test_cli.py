@@ -3726,6 +3726,33 @@ class TestLedgerFilesystemResistance(unittest.TestCase):
                 ledger_mod.Ledger(path).data["insurance_fund_cents"],
                 7)
 
+    def test_oversized_ledger_refused_by_size_before_parse(self):
+        with tempfile.TemporaryDirectory() as d:
+            path = os.path.join(d, "ledger.json")
+            with open(path, "wb") as f:
+                f.seek(ledger_mod.MAX_LEDGER_BYTES)
+                f.write(b"\x00")
+            before = os.path.getsize(path)
+            with self.assertRaisesRegex(
+                    ledger_mod.LedgerError, "ceiling"):
+                ledger_mod.Ledger(path)
+            self.assertEqual(os.path.getsize(path), before)
+
+    def test_valid_ledger_refused_with_lowered_ceiling_then_loads(self):
+        with tempfile.TemporaryDirectory() as d:
+            path = os.path.join(d, "ledger.json")
+            led = ledger_mod.Ledger(path)
+            led.save()
+            size = os.path.getsize(path)
+            self.assertGreater(size, 0)
+            with unittest.mock.patch.object(
+                    ledger_mod, "MAX_LEDGER_BYTES", size - 1):
+                with self.assertRaisesRegex(
+                        ledger_mod.LedgerError, "ceiling"):
+                    ledger_mod.Ledger(path)
+            self.assertEqual(
+                ledger_mod.Ledger(path).data["version"], 1)
+
     def test_hard_linked_lock_refused_and_after_load(self):
         with tempfile.TemporaryDirectory() as d:
             path = os.path.join(d, "ledger.json")

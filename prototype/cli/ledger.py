@@ -212,6 +212,18 @@ class LedgerError(Exception):
     """A rejected operation. The ledger state is left unchanged."""
 
 
+# Declared byte ceiling for the ledger file, judged from the opened
+# descriptor's size before a single byte is read and re-judged as
+# the bytes are read (a file growing between the two still refuses).
+# Same value as the engine store's MAX_STORE_BYTES: a ledger this
+# writer derived (bounded vault/event records) cannot be that
+# large, so the ceiling only ever refuses foreign or corrupted
+# files -- without it, load read, decoded and parsed a file of any
+# size before any shape check could judge it (a 300 MB sparse file
+# cost ~2.9 s CPU just to be refused as not-JSON).
+MAX_LEDGER_BYTES = 256_000_000
+
+
 # Filesystem aliasing/replacement resistance (2026-12-16, parity
 # with the engine store in prototype/engine/engine_store.py and
 # the frost durable stores, reimplemented locally so this CLI
@@ -661,11 +673,25 @@ def _load_ledger_file(path):
                     "once the directory is quiet")
             _refuse_foreign_owned(info, path, "ledger")
             _refuse_hard_linked(info, path, "ledger")
+            if info.st_size > MAX_LEDGER_BYTES:
+                raise LedgerError(
+                    f"ledger file {path} is {info.st_size} bytes, "
+                    f"past the declared {MAX_LEDGER_BYTES}-byte "
+                    f"ceiling for a ledger; refusing before reading "
+                    f"it -- a ledger this writer derived cannot be "
+                    f"that large, so the file is foreign or corrupted")
             chunks = []
+            total = 0
             while True:
                 chunk = os.read(fd, 65536)
                 if not chunk:
                     break
+                total += len(chunk)
+                if total > MAX_LEDGER_BYTES:
+                    raise LedgerError(
+                        f"ledger file {path} grew past the declared "
+                        f"{MAX_LEDGER_BYTES}-byte ceiling while it "
+                        f"was being read; refusing")
                 chunks.append(chunk)
             raw = b"".join(chunks)
         finally:
