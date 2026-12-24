@@ -34,6 +34,7 @@ from bridge import (ESCROW_SCRIPT, FORCED_EXIT_WINDOW_BLOCKS,  # noqa: E402
                     escrow_commitment, exit_request_commitment,
                     pubkey_from_secret)
 from chains import L1Chain, encode_tx, item_id  # noqa: E402
+import engine_exits  # noqa: E402
 from engine_exits import (HP_LEG_SCRIPT, WiredExitsEngine,  # noqa: E402
                           exit_anchor_commitment, hp_leg_commitment,
                           sign_claim)
@@ -549,6 +550,41 @@ class PersistenceTests(unittest.TestCase):
             self.assertEqual(system.next_seq, 2)
             self.assertEqual(system.exit_state()["pool_sats"], 0)
             self.assertEqual(system.state()["satd_supply_cents"], MINT)
+
+
+class ReplayScaleTests(unittest.TestCase):
+    """The replay is linear in the log, and exact at scale.
+
+    Every load and booking replays the whole exit log, so the
+    membership books inside the replay are sets: with list scans a
+    4,000-entry log cost ~272 ms of CPU per replay, growing with the
+    square of the log (measured 2026-12-24); as sets the same log
+    costs ~5 ms and grows linearly.  No wall-clock assertion here --
+    shared machines lie -- the pin is that a large log replays to
+    the exact books an independent sum derives, and that a repeated
+    outpoint or vault anywhere in it is still refused by name."""
+
+    def test_two_thousand_escrows_replay_exact_and_duplicates_refused(self):
+        n = 2_000
+        log = [{"kind": "escrow", "outpoint": f"{i:064x}:0",
+                "vault_id": f"vault-{i}", "sats": 1_000 + i,
+                "obligation_cents": 500 + i} for i in range(n)]
+        books, coins, outstanding, _, _ = \
+            engine_exits._replay_exit_log(log, {})
+        self.assertEqual(books["pool_sats"],
+                         sum(1_000 + i for i in range(n)))
+        self.assertEqual(books["pool_claim_cents"],
+                         sum(500 + i for i in range(n)))
+        self.assertEqual(len(books["escrow_outpoints"]), n)
+        self.assertEqual(len(books["settled_vaults"]), n)
+        self.assertEqual(outstanding, {})
+        self.assertEqual(len(coins), n)
+        dup_outpoint = log + [dict(log[7], vault_id="vault-other")]
+        with self.assertRaises(WiringRefused):
+            engine_exits._replay_exit_log(dup_outpoint, {})
+        dup_vault = log + [dict(log[7], outpoint=f"{n:064x}:0")]
+        with self.assertRaises(WiringRefused):
+            engine_exits._replay_exit_log(dup_vault, {})
 
 
 if __name__ == "__main__":

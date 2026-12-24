@@ -785,7 +785,14 @@ def _replay_exit_log(log, locks, genesis_fingerprint=None):
     books when it was instructed and leaves the coins only when the
     guards execute it."""
     pool_sats = pool_claims = 0
-    seen, settled, paid, nonces = [], [], [], {}
+    # Membership books are sets, never lists: every load and booking
+    # replays the whole log, and a list scan per entry made that
+    # quadratic in the log's length (measured: 4,000 escrow entries
+    # cost ~272 ms of CPU per replay before, ~linear after; the
+    # books are only ever membership-tested, appended after a failed
+    # test, and returned sorted, so the outputs and refusals are
+    # identical).
+    seen, settled, paid, nonces = set(), set(), set(), {}
     coins, outstanding = {}, {}
     # External fee coins are nobody's pool money, but their outpoints
     # are still nullifiers: one fee coin pays for one payout, its
@@ -804,9 +811,9 @@ def _replay_exit_log(log, locks, genesis_fingerprint=None):
                 entry["outpoint"] in fee_spent | fee_changes.keys() or \
                 entry["vault_id"] in settled:
             raise WiringRefused("exit log books one escrow twice")
-        seen.append(entry["outpoint"])
+        seen.add(entry["outpoint"])
         coins[entry["outpoint"]] = entry["sats"]
-        settled.append(entry["vault_id"])
+        settled.add(entry["vault_id"])
         pool_sats += entry["sats"]
         pool_claims += entry["obligation_cents"]
 
@@ -824,7 +831,7 @@ def _replay_exit_log(log, locks, genesis_fingerprint=None):
                 raise WiringRefused(
                     "exit log payout does not re-derive from the "
                     "pool snapshot it was paid from")
-            paid.append(q["nullifier"])
+            paid.add(q["nullifier"])
         pool_sats -= sum(q["sats"] for q in payouts)
         pool_claims -= sum(q["net_cents"] for q in payouts)
         for q in payouts:
@@ -1112,7 +1119,7 @@ def _replay_exit_log(log, locks, genesis_fingerprint=None):
             for p in parents:
                 del coins[p["outpoint"]]
             if entry["change_outpoint"]:
-                seen.append(entry["change_outpoint"])
+                seen.add(entry["change_outpoint"])
                 coins[entry["change_outpoint"]] = entry["change_sats"]
             # The payouts left the pool when instructed; only the
             # network fee is new money out of the holders' coins.
