@@ -10,7 +10,7 @@ signatures over the real BIP-342 sighashes (test-only Jacobian
 signer; the equation itself is locked to Rust bytes in
 coverage/tests/test_party_signatures.py, never to this signer).
 """
-import hashlib, re, sys, tempfile, unittest
+import hashlib, json, re, sys, tempfile, unittest
 from dataclasses import replace
 from pathlib import Path
 
@@ -180,6 +180,35 @@ class OrderAndReplay(unittest.TestCase):
             s2.publish(lambda dg,e: {"digest": dg})
             with self.assertRaisesRegex(fv.FundingError, "replay"):
                 s2.fund(lambda r: s2.plan.txid_hex)
+    def test_registry_over_ceiling_refused_by_size(self):
+        with tempfile.TemporaryDirectory() as d:
+            path = Path(d) / "registry.json"
+            with open(path, "wb") as f:      # sparse, over the ceiling
+                f.seek(fv.ReplayRegistry.MAX_REGISTRY_BYTES + 1)
+                f.write(b"x")
+            with self.assertRaisesRegex(fv.FundingError, "ceiling"):
+                fv.ReplayRegistry(path)
+            self.assertEqual(
+                path.stat().st_size,
+                fv.ReplayRegistry.MAX_REGISTRY_BYTES + 2)
+    def test_registry_malformed_or_wrong_shape_is_funding_error(self):
+        with tempfile.TemporaryDirectory() as d:
+            bad = Path(d) / "bad.json"; bad.write_text("{not json")
+            with self.assertRaises(fv.FundingError):
+                fv.ReplayRegistry(bad)
+            lst = Path(d) / "list.json"; lst.write_text('["a", "b"]')
+            with self.assertRaises(fv.FundingError):
+                fv.ReplayRegistry(lst)
+            num = Path(d) / "num.json"; num.write_text('{"v": 7}')
+            with self.assertRaises(fv.FundingError):
+                fv.ReplayRegistry(num)
+    def test_registry_valid_file_still_loads(self):
+        with tempfile.TemporaryDirectory() as d:
+            path = Path(d) / "registry.json"
+            path.write_text(json.dumps({"ab" * 32: "cd" * 32}))
+            r = fv.ReplayRegistry(path)
+            with self.assertRaisesRegex(fv.FundingError, "already claimed"):
+                r.claim("ab" * 32, "ef" * 32)
     def test_unknown_broadcast_never_blind_retries(self):
         s = session(); s.verify_bundle(envelope(s.plan), sigs(s.plan))
         s.publish(lambda d,e: {"digest": d})

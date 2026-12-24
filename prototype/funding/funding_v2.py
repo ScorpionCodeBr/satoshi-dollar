@@ -763,11 +763,55 @@ class ReplayRegistry:
     door open.
     """
 
+    # One claim is a vault id and a txid, both 64 hex characters:
+    # ~140 bytes of JSON per claim, so this ceiling is room for
+    # thousands of funded vaults, and a hostile or corrupted file
+    # cannot make the constructor read unbounded input into memory
+    # or fail with a bare parse error instead of a FundingError.
+    MAX_REGISTRY_BYTES = 1_000_000
+
     def __init__(self, path=None):
         self.path = Path(path) if path else None
         self._claims = {}
         if self.path and self.path.exists():
-            self._claims = json.loads(self.path.read_text())
+            self._claims = self._load_claims(self.path)
+
+    @classmethod
+    def _load_claims(cls, path):
+        try:
+            size = path.stat().st_size
+        except OSError as exc:
+            raise FundingError(
+                f"cannot read replay registry {path}: {exc}") from exc
+        if size > cls.MAX_REGISTRY_BYTES:
+            raise FundingError(
+                f"replay registry {path} is larger than the declared "
+                f"{cls.MAX_REGISTRY_BYTES}-byte ceiling; refused by "
+                "size before a byte is read")
+        try:
+            raw = path.read_bytes()
+        except OSError as exc:
+            raise FundingError(
+                f"cannot read replay registry {path}: {exc}") from exc
+        if len(raw) > cls.MAX_REGISTRY_BYTES:
+            raise FundingError(
+                f"replay registry {path} grew past the declared "
+                f"{cls.MAX_REGISTRY_BYTES}-byte ceiling while it was "
+                "being read; refused")
+        try:
+            claims = json.loads(raw.decode("utf-8"))
+        except (ValueError, UnicodeDecodeError) as exc:
+            raise FundingError(
+                f"replay registry {path} is not valid JSON: {exc}"
+            ) from exc
+        if not isinstance(claims, dict) or not all(
+                isinstance(k, str) and isinstance(v, str)
+                for k, v in claims.items()):
+            raise FundingError(
+                f"replay registry {path} must be a JSON object of "
+                "vault id to txid strings; refusing to start from "
+                "a registry whose claims cannot be checked")
+        return claims
 
     def claim(self, vault_id_hex, txid_hex):
         if vault_id_hex in self._claims:

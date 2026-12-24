@@ -658,7 +658,12 @@ class FundingTracker:
         reorg_depth = 0
         if self._last_hashes:
             common = 0
-            for a, b in zip(self._last_hashes, hashes, strict=True):
+            # Not strict: a chain that grew since the last poll is
+            # the normal case, and strict zip raised a bare
+            # ValueError on it instead of counting the common
+            # prefix (measured 2026-12-24: every observe-after-
+            # growth path errored, 8 suite tests red on HEAD).
+            for a, b in zip(self._last_hashes, hashes):
                 if a != b:
                     break
                 common += 1
