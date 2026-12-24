@@ -108,6 +108,14 @@ INTENT_DOMAIN = "satd-engine-emulation-v1"
 # map only after a successful intent, so stored values start at 1;
 # the cap keeps persisted state in signed-64-bit range.
 MAX_NONCE = 2 ** 63 - 1
+# Declared ceiling on a serialized nonce map, judged by length before
+# any account is validated: restoring an entry costs a curve-point
+# parse (~0.2 ms measured), so an unbounded map is unbounded restore
+# CPU (~193 s at 1M entries), not a slow one.  The value matches the
+# ledger's own serialized-entry limit (token_ledger
+# MAX_SERIALIZED_ENTRIES): a nonce map paired with a ledger that
+# itself restores under that limit never legitimately exceeds it.
+MAX_NONCE_ENTRIES = 100_000
 
 # Exact param keys per user-signed action. The actor field in each is
 # pinned to the signing account.
@@ -398,8 +406,10 @@ class AuthenticatedEngine:
         old nonce map cannot resurrect spent intents against a newer
         ledger. Nonce values must be canonical -- integers in
         [1, MAX_NONCE]; a zero entry is rejected because
-        ``to_dict`` never produces one (absent means zero). Atomic:
-        a rejected restore changes nothing.
+        ``to_dict`` never produces one (absent means zero). A map
+        above ``MAX_NONCE_ENTRIES`` entries is refused by length,
+        before any account is validated. Atomic: a rejected restore
+        changes nothing.
         """
         if not isinstance(data, dict) or set(data) != {
                 "format", "ledger_fingerprint", "nonces"}:
@@ -414,6 +424,11 @@ class AuthenticatedEngine:
         nonces = data["nonces"]
         if not isinstance(nonces, dict):
             raise IntentError("nonces must be a dict")
+        if len(nonces) > MAX_NONCE_ENTRIES:
+            raise IntentError(
+                f"serialized nonce state has {len(nonces)} entries, "
+                f"above the {MAX_NONCE_ENTRIES} entry limit; its "
+                "length is judged before any account is validated")
         restored = {}
         for account, nonce in nonces.items():
             _parse_account(account)

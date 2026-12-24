@@ -263,6 +263,24 @@ class PersistenceTest(unittest.TestCase):
             other.restore_nonces(saved)
         self.assertEqual(other.next_nonce(ALICE), 0)
 
+    def test_nonce_map_above_entry_limit_refused_by_length(self):
+        # Regression (round 42): restore validated every account with
+        # a curve-point parse and had no entry limit, so a hostile
+        # nonce map cost ~0.2 ms per entry with no ceiling (~193 s
+        # CPU at 1M entries).  The limit is judged by length before
+        # any account is read: the entries below are not valid
+        # accounts at all, and the refusal must name the limit, not
+        # an account.  A rejected restore changes nothing.
+        from signed_intents import MAX_NONCE_ENTRIES
+        engine = make_engine()
+        saved = engine.to_dict()
+        hostile = {**saved, "nonces": {
+            f"bogus-{i}": 1 for i in range(MAX_NONCE_ENTRIES + 1)}}
+        with self.assertRaises(IntentError) as ctx:
+            engine.restore_nonces(hostile)
+        self.assertIn("entry limit", str(ctx.exception))
+        self.assertEqual(engine.next_nonce(ALICE), 0)
+
     def test_tampered_nonce_state_rejected(self):
         engine = make_engine()
         saved = engine.to_dict()
