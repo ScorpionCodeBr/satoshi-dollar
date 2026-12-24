@@ -416,5 +416,40 @@ class TestKillAndRestart(NodeFixture):
         self.join_all(threads, timeout=60)
 
 
+class TestSupervisorFileCeiling(unittest.TestCase):
+    """Round 47: progress/result reads carry the declared ceiling."""
+
+    def _sparse(self, path, size):
+        with open(path, "wb") as f:
+            f.seek(size - 1)
+            f.write(b"x")
+
+    def test_declared_result_above_real_ceiling_refused_by_size(self):
+        import tempfile
+        with tempfile.TemporaryDirectory() as td:
+            p = Path(td) / "result.json"
+            self._sparse(p, node._MAX_FILE + 1)
+            self.assertIsNone(node._declared_result(p))
+            self.assertEqual(p.stat().st_size, node._MAX_FILE + 1)
+
+    def test_declared_result_valid_still_read(self):
+        import tempfile
+        with tempfile.TemporaryDirectory() as td:
+            p = Path(td) / "result.json"
+            p.write_text(json.dumps({"ok": True}))
+            self.assertEqual(node._declared_result(p), {"ok": True})
+
+    def test_progress_oversize_is_no_progress(self):
+        import tempfile
+        with tempfile.TemporaryDirectory() as td:
+            p = Path(td) / "progress.json"
+            self._sparse(p, node._MAX_FILE + 1)
+            sup = object.__new__(node.NodeSupervisor)
+            sup._progress_path = p
+            sup._progress_token = "t"
+            sup._process = type("P", (), {"pid": 1})()
+            self.assertIsNone(sup._progress_seen(0))
+
+
 if __name__ == "__main__":
     unittest.main()

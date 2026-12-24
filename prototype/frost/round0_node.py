@@ -761,6 +761,26 @@ class SupervisionOutcome:
 
 
 
+def _read_capped(path):
+    """Bytes of a small supervisor file, or None if oversize/unreadable.
+
+    The progress checkpoint and the declared result are both written
+    by the child as tiny JSON records, yet they were read whole on
+    every poll with no ceiling (measured 2026-12-24: a sparse 64 MiB
+    file cost 0.101 s of CPU per _declared_result call, and the
+    checkpoint is polled in a loop).  Size is judged by stat before a
+    byte is read and re-judged after, for a file that grew, against
+    the same _MAX_FILE ceiling _strict_json already declares.
+    """
+    try:
+        if Path(path).stat().st_size > _MAX_FILE:
+            return None
+        blob = Path(path).read_bytes()
+    except (OSError, TypeError, ValueError):
+        return None
+    return blob if len(blob) <= _MAX_FILE else None
+
+
 class NodeSupervisor:
     """One node process, started only from a pinned configuration."""
 
@@ -918,9 +938,12 @@ class NodeSupervisor:
         forge checkpoints; this is liveness on one operator's
         machine, not a security boundary, and is named as such.)
         """
+        blob = _read_capped(self._progress_path)
+        if blob is None:
+            return None
         try:
-            value = json.loads(self._progress_path.read_bytes())
-        except (OSError, ValueError, AttributeError):
+            value = json.loads(blob)
+        except ValueError:
             return None
         if not isinstance(value, dict) \
                 or value.get("token") != self._progress_token \
@@ -1068,9 +1091,12 @@ def _declared_result(path):
     "nothing was declared": ``start`` unlinked any stale file, and
     the atomic write means a real declaration is whole or absent.
     """
+    blob = _read_capped(path)
+    if blob is None:
+        return None
     try:
-        value = json.loads(Path(path).read_bytes())
-    except (OSError, ValueError):
+        value = json.loads(blob)
+    except ValueError:
         return None
     if isinstance(value, dict) and isinstance(value.get("ok"), bool):
         return value
