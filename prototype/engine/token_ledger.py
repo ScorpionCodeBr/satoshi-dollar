@@ -335,16 +335,32 @@ class TokenLedger:
                      "escrow_assets_cents": 0, "global_loss_cents": 0,
                      "forced_redeem_queue": [], "next_request_id": 1}
         self._events = []         # append-only log of accepted operations
+        self._replay_fast = False  # audit() sets this on its throwaway
+        # replay ledger only; see _atomic.
 
     # -- internal helpers -------------------------------------------------
 
     def _atomic(self, fn):
-        """Run fn(); on any rejection restore the exact prior state."""
+        """Run fn(); on any rejection restore the exact prior state.
+
+        The event log is append-only (``_log`` is its only writer and
+        nothing mutates an existing event), so its snapshot is its
+        length and rollback is a truncation -- measured round 37:
+        deep-copying the whole log on every operation made building
+        or replaying N vaults quadratic.  The remaining components
+        still get a full deep copy.  In audit replay mode
+        (``_replay_fast``) no snapshot is taken at all: ``audit``
+        discards the replay ledger on any failure, so a partially
+        applied replay operation is never observable.
+        """
+        if getattr(self, "_replay_fast", False):
+            return fn()
+        events_len = len(self._events)
         backup = (copy.deepcopy(self._satd), copy.deepcopy(self._bull2),
                   copy.deepcopy(self._vaults),
                   copy.deepcopy(self._issuance),
                   copy.deepcopy(self._force_exits), self._clock,
-                  copy.deepcopy(self._rem), copy.deepcopy(self._events),
+                  copy.deepcopy(self._rem),
                   copy.deepcopy(self._cap), copy.deepcopy(self._coverage),
                   copy.deepcopy(self._birth))
         try:
@@ -352,8 +368,9 @@ class TokenLedger:
         except Exception:
             (self._satd, self._bull2, self._vaults,
              self._issuance, self._force_exits, self._clock,
-             self._rem, self._events, self._cap,
+             self._rem, self._cap,
              self._coverage, self._birth) = backup
+            del self._events[events_len:]
             raise
 
     def _log(self, event_type, **fields):
@@ -2949,6 +2966,10 @@ class TokenLedger:
         otherwise.
         """
         replay = TokenLedger(genesis_block=self._cap.genesis_block)
+        # The replay ledger is discarded whole on any failure, so its
+        # operations need no per-operation rollback snapshot; taking
+        # one per event made the replay quadratic in the log length.
+        replay._replay_fast = True
         try:
             for event in self._events:
                 if not isinstance(event, dict) or "type" not in event:

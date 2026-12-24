@@ -483,6 +483,20 @@ class AuditTest(unittest.TestCase):
         with self.assertRaises(TokenLedgerError):
             TokenLedger.from_dict({"satd_balances": {}})
 
+    def test_load_audit_scales_to_many_vaults(self):
+        # Regression for the round-36/37 speed defect: load + audit
+        # replay deep-copied the whole state per operation and was
+        # quadratic.  Behavioural only (no wall-clock assertion): a
+        # 200-vault store must round-trip exactly and audit True.
+        ledger = TokenLedger()
+        for i in range(200):
+            make_vault(ledger, vault_id=f"vault-{i}",
+                       user=f"user-{i}", hp=f"hp-{i}",
+                       mint_cents=1000)
+        restored = TokenLedger.from_dict(ledger.to_dict())
+        self.assertEqual(restored.to_dict(), ledger.to_dict())
+        self.assertTrue(restored.audit())
+
     def test_event_log_is_append_only_record(self):
         ledger = self.build()
         events = ledger.events()
