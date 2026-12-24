@@ -677,7 +677,10 @@ def agreement_runner_from_config(config, work_dir, *, clock, fetch=None,
 
 def main(argv):
     """One agreement slot from the pinned config; the result is a file."""
-    args = dict(zip(argv[::2], argv[1::2], strict=True))
+    try:
+        args = dict(zip(argv[::2], argv[1::2], strict=True))
+    except ValueError:
+        args = {}   # odd-length argv: usage error below, not a crash
     if set(args) != {"--config", "--pin", "--vault", "--dir", "--slot-end",
                      "--observation-seconds", "--acceptance-seconds"} \
             or not args["--slot-end"].isdigit():

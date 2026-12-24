@@ -181,6 +181,34 @@ class TestBurnStore(unittest.TestCase):
             with self.assertRaises(burns.BurnStoreError):
                 burns.EvidenceBurnStore(path, 1, anchor_path=anchor)
 
+    def test_oversized_store_refused_by_size_before_reading(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(f"{tmp}/burn.json")
+            with open(path, "wb") as f:
+                f.seek(burns.MAX_STORE_BYTES + 1 - 1)
+                f.write(b"\0")
+            with self.assertRaises(burns.BurnStoreError) as caught:
+                burns.EvidenceBurnStore(path, 1)
+            self.assertIn("ceiling", str(caught.exception))
+            self.assertEqual(path.stat().st_size,
+                             burns.MAX_STORE_BYTES + 1)  # untouched
+
+    def test_valid_store_refused_under_reduced_ceiling_then_loads(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = f"{tmp}/burn.json"
+            store = burns.EvidenceBurnStore(path, 1)
+            store.burn_acceptance("s" * 64, "a" * 64, 100)
+            real = burns.MAX_STORE_BYTES
+            burns.MAX_STORE_BYTES = 10
+            try:
+                with self.assertRaises(burns.BurnStoreError):
+                    burns.EvidenceBurnStore(path, 1)
+            finally:
+                burns.MAX_STORE_BYTES = real
+            reopened = burns.EvidenceBurnStore(path, 1)
+            self.assertFalse(
+                reopened.burn_acceptance("s" * 64, "a" * 64, 100))
+
     def test_missing_store_does_not_silently_unburn(self):
         with tempfile.TemporaryDirectory() as tmp:
             with self.assertRaises(burns.BurnStoreError):

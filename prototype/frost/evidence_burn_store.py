@@ -62,7 +62,19 @@ import json
 import os
 from pathlib import Path
 
-__all__ = ["BurnStoreError", "BurnRefusal", "EvidenceBurnStore"]
+__all__ = ["BurnStoreError", "BurnRefusal", "EvidenceBurnStore",
+           "MAX_STORE_BYTES"]
+
+#: Declared ceiling for a store or anchor file, judged by size
+#: BEFORE any byte is read.  Same value as the engine store's
+#: MAX_STORE_BYTES: a burn store accumulates one small record per
+#: burned decision for the life of a signer, so the ceiling is
+#: generous -- but it is declared, so a hostile or corrupted file
+#: is refused by size instead of being read whole and parsed
+#: before any check can judge it (measured 2026-12-24: a sparse
+#: 300 MB file was read in full and refused only as malformed
+#: JSON after ~0.77 s of CPU).
+MAX_STORE_BYTES = 256_000_000
 
 _FORMAT = "satd-evidence-burn-store"
 _NAMESPACES = ("acceptances", "nonce_commitments", "outcomes",
@@ -159,10 +171,33 @@ class EvidenceBurnStore:
                 {"generation": generation, "sha256": digest,
                  "signer_id": self._signer_id}))
 
+    def _read_capped(self, path, what):
+        try:
+            size = path.stat().st_size
+        except OSError as exc:
+            raise BurnStoreError(f"unreadable {what}: {exc}") from exc
+        if size > MAX_STORE_BYTES:
+            raise BurnStoreError(
+                f"{what} is larger than the declared "
+                f"{MAX_STORE_BYTES}-byte ceiling; refused by size "
+                "before a byte is read")
+        try:
+            raw = path.read_bytes()
+        except OSError as exc:
+            raise BurnStoreError(f"unreadable {what}: {exc}") from exc
+        if len(raw) > MAX_STORE_BYTES:
+            raise BurnStoreError(
+                f"{what} grew past the declared {MAX_STORE_BYTES}"
+                "-byte ceiling while it was being read; refused")
+        return raw
+
     def _load(self):
         try:
-            record = json.loads(self._path.read_bytes())
-        except (OSError, ValueError) as exc:
+            record = json.loads(self._read_capped(self._path,
+                                                  "burn store"))
+        except BurnStoreError:
+            raise
+        except ValueError as exc:
             raise BurnStoreError(f"unreadable burn store: {exc}") from exc
         if not isinstance(record, dict) or set(record) != {
                 "format", "version", "signer_id", "generation",
@@ -181,8 +216,11 @@ class EvidenceBurnStore:
             raise BurnStoreError("burn store checksum mismatch; refusing")
         if self._anchor is not None and self._anchor.exists():
             try:
-                anchor = json.loads(self._anchor.read_bytes())
-            except (OSError, ValueError) as exc:
+                anchor = json.loads(self._read_capped(self._anchor,
+                                                       "anchor"))
+            except BurnStoreError:
+                raise
+            except ValueError as exc:
                 raise BurnStoreError(f"unreadable anchor: {exc}") from exc
             if anchor.get("signer_id") != self._signer_id:
                 raise BurnStoreError("anchor belongs to another signer")

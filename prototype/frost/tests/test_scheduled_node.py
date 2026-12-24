@@ -55,6 +55,12 @@ def fetch_of(data, calls=None):
     return fetch
 
 
+class TestMainUsage(unittest.TestCase):
+    def test_odd_length_argv_is_usage_error_not_a_crash(self):
+        self.assertEqual(sn.main(["--nope"]), 64)
+        self.assertEqual(node.main(["--nope"]), 64)
+
+
 class FakeSupervisor:
     def __init__(self, status="completed"):
         self.jobs, self.status = [], status

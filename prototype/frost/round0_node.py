@@ -1250,7 +1250,10 @@ def run_node(config_path, pinned_digest, job_path, progress=None):
 
 
 def main(argv):
-    args = dict(zip(argv[::2], argv[1::2], strict=True))
+    try:
+        args = dict(zip(argv[::2], argv[1::2], strict=True))
+    except ValueError:
+        args = {}   # odd-length argv: usage error below, not a crash
     if set(args) not in ({"--config", "--pin", "--job", "--result"},
                          {"--config", "--pin", "--job", "--result",
                           "--progress"}):

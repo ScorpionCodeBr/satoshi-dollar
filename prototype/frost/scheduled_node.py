@@ -473,7 +473,10 @@ def run_scheduled_node(supervisor, vault_id, work_dir, *, clock, sleep,
 
 
 def main(argv):
-    args = dict(zip(argv[::2], argv[1::2], strict=True))
+    try:
+        args = dict(zip(argv[::2], argv[1::2], strict=True))
+    except ValueError:
+        args = {}   # odd-length argv: usage error below, not a crash
     if set(args) != {"--config", "--pin", "--vault", "--dir",
                      "--sessions"} or not args["--sessions"].isdigit():
         print("usage: scheduled_node.py --config P --pin HEX "
