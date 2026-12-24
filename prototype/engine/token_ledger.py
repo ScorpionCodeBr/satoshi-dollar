@@ -146,7 +146,8 @@ import copy
 
 try:
     from supply_cap import CAP_TIERS_CENTS, CLEAN_BLOCKS_REQUIRED, SupplyCap
-    from stake_coverage import CoverageRefused, StakeCoverage
+    from stake_coverage import (CoverageRefused, StakeCoverage,
+                                count_serialized_entries)
     from issuance_state import IssuanceRefused, IssuanceState
     from birth_proof import (MIN_CONFIRMATIONS_FLOOR, BirthProofRefused,
                              BirthProofRegime,
@@ -194,11 +195,16 @@ MAX_FUND_COINS_PER_SWEEP = 64    # one consolidation, bounded as batches are
 MAX_ID_LENGTH = 128
 MAX_AMOUNT_CENTS = 10 ** 18
 # Total entries (events + vaults + balance entries + pending forced
-# exits) a serialized ledger passed to ``from_dict`` may carry.  The
-# length is judged before any entry is deep-copied or replayed, so an
-# oversized store is refused in O(1) instead of after a full replay;
-# the bound matches the accrual verdict book's MAX_ENTRIES.  A store
-# above it is not "slow", it is refused -- this is the declared limit.
+# exits, plus every entry nested inside the issuance, stake-coverage
+# and remediation sub-stores) a serialized ledger passed to
+# ``from_dict`` may carry.  The length is judged before any entry is
+# deep-copied or replayed, so an oversized store is refused in O(1)
+# instead of after a full replay; the bound matches the accrual
+# verdict book's MAX_ENTRIES.  A store above it is not "slow", it is
+# refused -- this is the declared limit.  (Round 41: the sub-stores
+# were not counted at first, so a store could carry a million nested
+# remediation entries under a small top-level count and pay the full
+# deep-copy + replay before refusal -- measured 26 s.)
 MAX_SERIALIZED_ENTRIES = 100_000
 
 FORCE_EXIT_WINDOW_SECONDS = 7 * 24 * 3600   # 7-day window, spec section 9
@@ -3164,7 +3170,20 @@ class TokenLedger:
             len(data["events"]) + len(data["vaults"])
             + len(data["satd_balances"]) + len(data["force_exits"])
             + sum(1 + (len(holders) if isinstance(holders, dict) else 1)
-                  for holders in data["bull2_balances"].values()))
+                  for holders in data["bull2_balances"].values())
+            # The sub-stores are deep-copied and (for coverage and
+            # issuance) re-validated below, and the audit replay
+            # re-derives them: their nested entries are restore cost
+            # exactly like the top-level ones, so they are judged
+            # against the same limit, before any deep copy.  Each
+            # walk stops just past the limit, so counting a hostile
+            # sub-store is itself bounded.
+            + count_serialized_entries(data["issuance"],
+                                       MAX_SERIALIZED_ENTRIES)
+            + count_serialized_entries(data["stake_coverage"],
+                                       MAX_SERIALIZED_ENTRIES)
+            + count_serialized_entries(data["remediation"],
+                                       MAX_SERIALIZED_ENTRIES))
         if total_entries > MAX_SERIALIZED_ENTRIES:
             raise TokenLedgerError(
                 f"serialized ledger has {total_entries} entries, above "

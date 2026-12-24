@@ -254,7 +254,8 @@ _spec.loader.exec_module(_chains)
 
 import signed_intents  # noqa: E402  (the engine's secp256k1 keys)
 from stake_coverage import (  # noqa: E402
-    MAX_PRICE_AGE_SECONDS, CoverageRefused, StakeCoverage)
+    MAX_PRICE_AGE_SECONDS, CoverageRefused, StakeCoverage,
+    count_serialized_entries)
 
 ChainError = _chains.ChainError
 canonical = _chains.canonical
@@ -266,6 +267,12 @@ BOND_DOMAIN = "satd-tribunal-bond-emulation-v1"
 # chain's finality rule replaces the depth, and its block time the age.
 MIN_CONFIRMATIONS = 6
 MAX_TIP_AGE_SECONDS = 3_600
+# Total serialized entries a verified-bonds store passed to
+# ``from_dict`` may carry, judged before the deep copy that restore
+# starts with; the bound matches the ledger's MAX_SERIALIZED_ENTRIES
+# and the accrual verdict book's MAX_ENTRIES.  Above it the store is
+# refused, not slowly copied -- this is the declared limit.
+MAX_SERIALIZED_ENTRIES = 100_000
 # Two chains, two clocks.  Coverage ``attested_now`` is the L1 tip the
 # bitcoin price is fresh against; the tribunal chain and the bond
 # price are fresh against the operator instant that observed them.
@@ -1290,6 +1297,12 @@ class VerifiedStakeCoverage(StakeCoverage):
             raise CoverageRefused(
                 "not a verified-bonds gate; an attested gate cannot be "
                 "restored as a verified one")
+        if count_serialized_entries(data, MAX_SERIALIZED_ENTRIES) \
+                > MAX_SERIALIZED_ENTRIES:
+            raise CoverageRefused(
+                f"serialized verified-bonds store is above the "
+                f"{MAX_SERIALIZED_ENTRIES} entry limit; its length is "
+                "judged before any entry is deep-copied")
         data = copy.deepcopy(data)
         meta = data.pop("verified")
         base = StakeCoverage.from_dict(data)

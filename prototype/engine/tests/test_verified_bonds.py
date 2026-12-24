@@ -266,6 +266,22 @@ class VerifiedBondTest(unittest.TestCase):
         with self.assertRaisesRegex(CoverageRefused, "cannot be restored"):
             vb.VerifiedStakeCoverage.from_dict(raw.to_dict())
 
+    def test_from_dict_refuses_oversized_store_by_length(self):
+        # Round-41: restore started with a deep copy of the whole
+        # store, so an oversized store paid the copy before any
+        # refusal.  The entry count is now judged first, against the
+        # same declared limit the ledger uses.
+        b = Builder().lock_all().bury()
+        g = gate(b)
+        commit(g, b.blocks)
+        data = g.to_dict()
+        data["charges"] = {
+            f"c{i}": {} for i in range(vb.MAX_SERIALIZED_ENTRIES + 1)}
+        with self.assertRaisesRegex(CoverageRefused, "entry limit"):
+            vb.VerifiedStakeCoverage.from_dict(data)
+        again = vb.VerifiedStakeCoverage.from_dict(g.to_dict())
+        self.assertEqual(again.to_dict(), g.to_dict())
+
 
 if __name__ == "__main__":
     unittest.main()

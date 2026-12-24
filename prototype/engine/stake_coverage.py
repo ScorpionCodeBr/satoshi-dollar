@@ -110,6 +110,34 @@ def _int(value, what, low=0):
     return value
 
 
+def count_serialized_entries(node, limit):
+    """Count the entries of a serialized subtree, stopping past ``limit``.
+
+    Every dict key and every list/tuple element counts as one entry;
+    containers are walked iteratively, so a deeply nested store cannot
+    exhaust the call stack while being counted.  The count is exact up
+    to ``limit``; once it exceeds ``limit`` the walk stops and returns
+    a value above ``limit`` -- callers judge "oversized" from that,
+    never an exact total, so a hostile store is refused after at most
+    ``limit`` steps instead of after a full deep copy or replay.
+    """
+    count = 0
+    stack = [node]
+    while stack:
+        current = stack.pop()
+        if isinstance(current, dict):
+            count += len(current)
+            if count > limit:
+                return count
+            stack.extend(current.values())
+        elif isinstance(current, (list, tuple)):
+            count += len(current)
+            if count > limit:
+                return count
+            stack.extend(current)
+    return count
+
+
 def exposure_sats(mint_cents, stability_buffer_cents, price_cents_per_btc):
     """Satoshis one mint puts within reach: 2C plus buffer, ceiling.
 

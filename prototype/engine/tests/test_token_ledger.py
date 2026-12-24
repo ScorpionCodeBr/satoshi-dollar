@@ -510,6 +510,40 @@ class AuditTest(unittest.TestCase):
         restored = TokenLedger.from_dict(ledger.to_dict())
         self.assertEqual(restored.to_dict(), ledger.to_dict())
 
+    def test_from_dict_refuses_oversized_substores_by_length(self):
+        # Round-41: the round-39 count covered only the top-level
+        # fields, so the issuance, stake-coverage and remediation
+        # sub-stores could each carry an unbounded number of nested
+        # entries under a small top-level count and pay the full
+        # deep-copy + audit replay before refusal (measured: 1M
+        # remediation entries took 26 s to refuse).  Each sub-store
+        # is now judged against the same limit, before any deep copy:
+        # the refusal is a plain TokenLedgerError naming the limit.
+        ledger = self.build()
+        for field, inflate in (
+                ("remediation",
+                 lambda d: d.update(
+                     {f"r{i}": {} for i in range(
+                         MAX_SERIALIZED_ENTRIES + 1)})),
+                ("stake_coverage",
+                 lambda d: d["charges"].update(
+                     {f"c{i}": {} for i in range(
+                         MAX_SERIALIZED_ENTRIES + 1)})),
+                ("issuance",
+                 lambda d: d.update(
+                     {"applied_events":
+                      [f"e{i}" for i in range(
+                          MAX_SERIALIZED_ENTRIES + 1)]}))):
+            data = ledger.to_dict()
+            inflate(data[field])
+            with self.assertRaises(TokenLedgerError) as ctx:
+                TokenLedger.from_dict(data)
+            self.assertNotIsInstance(ctx.exception, AuditError)
+            self.assertIn("entry limit", str(ctx.exception))
+        # A store at ordinary scale still round-trips exactly.
+        restored = TokenLedger.from_dict(ledger.to_dict())
+        self.assertEqual(restored.to_dict(), ledger.to_dict())
+
     def test_load_audit_scales_to_many_vaults(self):
         # Regression for the round-36/37 speed defect: load + audit
         # replay deep-copied the whole state per operation and was
