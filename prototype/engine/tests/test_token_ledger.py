@@ -4,6 +4,7 @@ Standard library only. Run from the repo root:
     python3 -m unittest discover -s prototype/engine/tests -v
 """
 
+import copy
 import os
 import sys
 import unittest
@@ -522,6 +523,65 @@ class AuditTest(unittest.TestCase):
         restored = TokenLedger.from_dict(ledger.to_dict())
         self.assertEqual(restored.to_dict(), ledger.to_dict())
         self.assertTrue(restored.audit())
+
+    def test_lock_nullifier_survives_roll_and_restore(self):
+        # Regression for the round-40 speed defect: _check_birth
+        # scanned every vault record on each activation, so load /
+        # audit replay and the public build were quadratic in the
+        # vault count.  The nullifier is now a derived index; this
+        # pins its exact semantics -- a lock births once, the refusal
+        # names the FIRST vault born on it, rolled locks stay spent,
+        # a refused reuse changes nothing, and the index rebuilt by
+        # from_dict refuses the same locks with the same names.
+        ledger = TokenLedger()
+        make_vault(ledger, vault_id="vault-1", mint_cents=1000)
+        make_vault(ledger, vault_id="vault-2", mint_cents=1000)
+        before = ledger.to_dict()
+        with self.assertRaisesRegex(TokenLedgerError,
+                                    "already birthed vault 'vault-1'"):
+            ledger.activate_vault("vault-3", "alice", "henry", 1000,
+                                  lock_proof_id="lock-vault-1")
+        self.assertEqual(ledger.to_dict(), before)
+        ledger.roll_vault("vault-1", "vault-9", "lock-vault-9")
+        # The rolled successor's lock is spent, and so is the
+        # predecessor's: a roll reusing either is refused, naming
+        # the vault that was born on that lock.
+        with self.assertRaisesRegex(TokenLedgerError,
+                                    "already birthed vault 'vault-9'"):
+            ledger.roll_vault("vault-2", "vault-8", "lock-vault-9")
+        with self.assertRaisesRegex(TokenLedgerError,
+                                    "already birthed vault 'vault-1'"):
+            ledger.roll_vault("vault-2", "vault-8", "lock-vault-1")
+        restored = TokenLedger.from_dict(ledger.to_dict())
+        self.assertEqual(restored.to_dict(), ledger.to_dict())
+        with self.assertRaisesRegex(TokenLedgerError,
+                                    "already birthed vault 'vault-9'"):
+            restored.activate_vault("vault-7", "alice", "henry", 1000,
+                                    lock_proof_id="lock-vault-9")
+        with self.assertRaisesRegex(TokenLedgerError,
+                                    "already birthed vault 'vault-1'"):
+            restored.activate_vault("vault-7", "alice", "henry", 1000,
+                                    lock_proof_id="lock-vault-1")
+        restored.activate_vault("vault-7", "alice", "henry", 1000,
+                                lock_proof_id="lock-vault-7")
+        self.assertTrue(restored.audit())
+
+    def test_restore_refuses_vault_record_missing_lock_fields(self):
+        # The round-40 index rebuild skips records that are not dicts
+        # or lack lock_proof_id / vault_id; that skip must never turn
+        # into acceptance -- the audit inside from_dict re-derives the
+        # live state from the event log and refuses such a store.
+        ledger = TokenLedger()
+        make_vault(ledger, vault_id="vault-1", mint_cents=1000)
+        data = ledger.to_dict()
+        broken = copy.deepcopy(data)
+        del broken["vaults"]["vault-1"]["lock_proof_id"]
+        with self.assertRaises(AuditError):
+            TokenLedger.from_dict(broken)
+        broken = copy.deepcopy(data)
+        broken["vaults"]["vault-1"] = "garbage"
+        with self.assertRaises(AuditError):
+            TokenLedger.from_dict(broken)
 
     def test_public_build_scales_and_rollback_is_exact(self):
         # Regression for the round-38 speed defect: _atomic deep-copied

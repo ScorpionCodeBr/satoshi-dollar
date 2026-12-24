@@ -611,6 +611,33 @@ class SerializationTest(unittest.TestCase):
         with self.assertRaises(BridgeError):
             VaultBridge.from_dict(tampered)
 
+    def test_restore_computes_engine_ids_once(self):
+        # Regression for the round-40 speed defect: from_dict called
+        # ledger.vault_ids() (a fresh sorted list) once per registry
+        # entry, making bridge restore quadratic in the vault count.
+        # The id set is now computed once, before the loop; counting
+        # the calls pins that without any wall-clock assertion.
+        led = phase1.Ledger()
+        bridge = VaultBridge()
+        for i in range(3):
+            bridge.sync_activation(
+                active_vault(led, mint_cents=MINT + i))
+        data = bridge.to_dict()
+        calls = []
+        original = TokenLedger.vault_ids
+
+        def counting(ledger):
+            calls.append(1)
+            return original(ledger)
+
+        TokenLedger.vault_ids = counting
+        try:
+            restored = VaultBridge.from_dict(copy.deepcopy(data))
+        finally:
+            TokenLedger.vault_ids = original
+        self.assertEqual(len(calls), 1)
+        self.assertEqual(restored.to_dict(), data)
+
 
 if __name__ == "__main__":
     unittest.main()

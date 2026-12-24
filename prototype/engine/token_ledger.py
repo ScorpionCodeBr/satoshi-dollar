@@ -531,6 +531,13 @@ class TokenLedger:
                             {a: 0 for a in sorted(RESERVED_ACCOUNTS)})
         self._bull2 = _JDict(self._journal)   # series -> {holder: units}
         self._vaults = _JDict(self._journal)  # vault_id -> record dict
+        # Derived index for the one-lock-one-birth nullifier:
+        # lock_proof_id -> vault_id of the FIRST vault born on it
+        # (insertion order, exactly what the former full scan found).
+        # Journaled like the vaults themselves, so an aborted
+        # operation rolls the index back with the record; rebuilt
+        # from the vault records in from_dict; never serialized.
+        self._lock_index = _JDict(self._journal)
         # Pause / oracle rotation / adjudicated-theft halt, one
         # explicit machine (issuance_state.py).  The section 5.4
         # breaker is a state of it, not a boolean beside it.
@@ -1040,12 +1047,12 @@ class TokenLedger:
         declared: the certificate the engine re-derives, or nothing.
         Never declared: a certificate is refused too, so no caller can
         dress an opaque ledger in verified clothing."""
-        for vault in self._vaults.values():
-            if vault["lock_proof_id"] == lock_proof_id:
-                raise TokenLedgerError(
-                    f"lock proof {lock_proof_id!r} already birthed vault "
-                    f"{vault['vault_id']!r}; one lock backs one supply, "
-                    "whatever the second vault is called")
+        holder = self._lock_index.get(lock_proof_id)
+        if holder is not None:
+            raise TokenLedgerError(
+                f"lock proof {lock_proof_id!r} already birthed vault "
+                f"{holder!r}; one lock backs one supply, "
+                "whatever the second vault is called")
         if not self._birth.required:
             if lock_proof is not None:
                 raise TokenLedgerError(
@@ -1168,6 +1175,7 @@ class TokenLedger:
                 stability_buffer_cents=buffer,
                 oracle_set_id=issuing_set, birth_proof=verified)
             self._vaults[vault_id] = vault
+            self._lock_index.setdefault(lock_proof_id, vault_id)
             # The tracked container stores its own wrapped copy of
             # the record; rebind so the fee charge below mutates the
             # stored record, not the local one.
@@ -1464,6 +1472,7 @@ class TokenLedger:
                 stability_buffer_cents=buffer,
                 oracle_set_id=issuing_set, birth_proof=verified)
             self._vaults[new_vault_id] = new
+            self._lock_index.setdefault(lock_proof_id, new_vault_id)
             self._bull2[new_vault_id] = {hp: old["mint_cents"]}
             pending = self._force_exits.pop(old_vault_id, None)
             if pending is not None:
@@ -3168,6 +3177,17 @@ class TokenLedger:
                               ledger._journal)
         ledger._vaults = _wrap(copy.deepcopy(data["vaults"]),
                                ledger._journal)
+        # Rebuild the derived lock index from the restored records:
+        # first record in insertion order wins, exactly the vault
+        # the former full scan in _check_birth would have named.
+        lock_index = {}
+        for record in ledger._vaults.values():
+            if isinstance(record, dict) \
+                    and "lock_proof_id" in record \
+                    and "vault_id" in record:
+                lock_index.setdefault(record["lock_proof_id"],
+                                      record["vault_id"])
+        ledger._lock_index = _wrap(lock_index, ledger._journal)
         try:
             ledger._issuance = IssuanceState.from_dict(
                 copy.deepcopy(data["issuance"]))

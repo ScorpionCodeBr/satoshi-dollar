@@ -1150,6 +1150,13 @@ class VaultBridge:
         except TokenLedgerError as exc:
             raise BridgeError(
                 f"engine state does not restore: {exc}") from exc
+        # The engine id set is computed once, before the loop: the
+        # ledger is not mutated anywhere in this method (vault_record
+        # returns a deep copy), so membership judged against this set
+        # is exactly membership judged against a fresh vault_ids()
+        # per entry -- without the per-entry sorted-list rebuild that
+        # made restore quadratic in the number of vaults.
+        engine_ids = set(ledger.vault_ids())
         registry = {}
         for vault_id, fingerprint in data["registry"].items():
             if not _is_hex(vault_id, 64):
@@ -1199,7 +1206,7 @@ class VaultBridge:
                 "hp_txid": fingerprint["hp_txid"],
                 "rolled_from": rolled_from,
             }
-            if vault_id not in ledger.vault_ids():
+            if vault_id not in engine_ids:
                 raise BridgeError(
                     f"registry vault {vault_id} is absent from the "
                     "engine state")
@@ -1212,7 +1219,7 @@ class VaultBridge:
                     f"registry fingerprint for {vault_id} does not "
                     "match the engine vault record")
             registry[vault_id] = normalized
-        unregistered = sorted(set(ledger.vault_ids()) - set(registry))
+        unregistered = sorted(engine_ids - set(registry))
         if unregistered:
             raise BridgeError(
                 f"engine vaults missing from the bridge registry: "
