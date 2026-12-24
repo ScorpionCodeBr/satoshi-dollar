@@ -1,7 +1,11 @@
 # The frozen accrual's verdict: numbers, a recommendation, a mechanism
 
-Material and mechanism, 2026-12-18. **No release rule is adopted
-here.** The residue `RECOVERY_BUFFER_DECISION.md` and
+Material and mechanism, 2026-12-18. **No release rule was adopted
+in this file as written; the author adopted its recommendation
+whole on 2026-12-19** (DECISIONS.md section 7; implemented
+2026-12-24 as `adopted_policy` / `adopted_policy_for` in
+`accrual_verdict.py`, with the adoption section at the end of this
+file). The body below is the pre-decision material, unchanged. The residue `RECOVERY_BUFFER_DECISION.md` and
 `FUND_SWEEP_DECISION.md` named — a recovery freezes the still-open
 stability-fee claims exact, and "no verdict threshold, no share rule
 and no price rule for accrual exists anywhere in the design" — turns
@@ -238,3 +242,41 @@ prices u64, cents by the books' amount bound.
   decision is untouched. Emulation, rollup-agnostic.
 
 No real money, no mainnet, no deploy, no token. Test keys only.
+
+## Adoption (author's decision, 2026-12-19; implemented 2026-12-24)
+
+The author adopted the recommendation above whole, with one point
+stated explicitly: a buyer of the hedge-provider output may inherit
+the frozen fee, because under this rule the fee is capped and known
+at entry. The adopted rule, fixed in advance and deterministic:
+entry-price satoshis capped at the waterfall room; holder-senior,
+the holders' shortfall reserved before any accrued satoshi moves;
+the source is the hedge-provider output — the debtor's own coin —
+where it exists; a shortage is split pro-rata and the unpaid
+residue is written off by name as a known loss; the reserve does
+not pay (candidate 4 rejected), and neither do the escrow pool or
+the judges' bonds; no new judge power. Where the hedge-provider
+coin is gone, the same rule closes the claim as a write-off naming
+every unpaid satoshi. The verdict layer pays no network fee (the
+recovery record already booked its own); any on-chain batch fee
+belongs to the wiring that spends real coins, which still does not
+exist.
+
+Implemented as `adopted_policy()` / `adopted_policy_for(claim)` in
+`accrual_verdict.py` — an explicit policy a caller must name, not a
+default: the generic mechanism still refuses any policy missing a
+field, exactly as before. Pinned by tests on the canonical vault:
+the exact policy dict; the canonical claim pays 200/40 fee-free
+with the rest as change; at half price it pays the entry-price 240,
+never the cents-par 480 and never past the waterfall room, at every
+price tested (¼×–10× entry); holders short 100,000 satoshis are
+reserved first, 100 satoshis split 83/17 pro-rata and the other 140
+named unpaid; a recovery whose hedge-provider coin is gone closes
+only as a write-off naming the whole 240. Speed, measured
+2026-12-24 on shared CPU (load ~1.5): one adopted quote 0.114 ms
+CPU, one adopted verdict booked 0.315 ms, a one-entry restart
+re-verified 0.290 ms — the adopted branch adds no path the generic
+mechanism did not already price. Still not wired to the system
+sequence, store, engine or custody: which coins a release spends
+on a real chain remains the wiring slice, now with its rule
+decided instead of guessed.

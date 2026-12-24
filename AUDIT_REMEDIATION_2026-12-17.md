@@ -2632,6 +2632,43 @@ numbers in `BRIDGE_SHAPE_ALIGNMENT.md`, bridge economic-shape
 alignment (option A recommended), its anchor, fee and minimum-vault
 sub-decisions. Nothing deployed, no real funds, no mainnet.
 
+**Update 2026-12-24 (thirtieth round, first after the quota pause
+of 2026-12-19 to 2026-12-24).** The frozen accrual's rule is no
+longer an open decision: the author adopted the recommendation
+whole on 2026-12-19 (DECISIONS.md section 7), and this round
+implemented it. `accrual_verdict.py` gains `adopted_policy()` /
+`adopted_policy_for(claim)` -- an explicit policy a caller must
+name, never a default (the generic mechanism still refuses any
+policy missing a field): deterministic, entry price capped at the
+waterfall room, holder-senior, source the hedge-provider output
+where it exists, a shortage split pro-rata with the residue
+written off by name, the reserve rejected as a source, and the
+write-off branch closing a claim whose hedge-provider coin is
+gone; a buyer of that output inherits at most the adopted quote,
+capped and known at entry. Five new tests pin the exact policy and
+its payouts on the canonical vault (200/40 fee-free; half price
+pays 240, never the cents-par 480; holders short 100,000 reserved
+first, 83/17 paid, 140 named unpaid; coin gone closes only as a
+write-off naming the whole 240). Speed measured on shared CPU
+(load ~1.5): adopted quote 0.114 ms, verdict booked 0.315 ms,
+one-entry restart re-verified 0.290 ms. Verification: accrual
+suite 15/15, fund-sweep neighbours 8/8, `scripts/check_docs.py`
+green (235 links, 0 failures) after it caught the bridge count
+250 -> 255 in both READMEs; the full bridge suite was started and
+its run was lost to a runtime restart with no confirmed result --
+NOT rerun in this round, declared, not assumed. Origin had also
+advanced eight commits during the pause (pull requests #1-#4:
+CI/pyproject portability, strict zip, a stress matrix, /tmp and
+default-argument fixes); local main fast-forwarded to 667924e
+before this round's work, no conflict. Denominator unchanged:
+**0 of 8 closed without qualification**, 8 partial -- the accrual
+rule is decided and implemented, but a release is still not wired
+to the system sequence, store, engine or custody, which is the
+named remainder. The author's remaining open decisions: rollup/L2
+and wrapped-BTC direction; roster/guard successor and below-quorum
+recovery; source E; bridge shape alignment. Nothing deployed, no
+real funds, no mainnet.
+
 1. **Stability buffer and HP-leg escrow: transaction half built and
    regtest-proved (2026-12-17); wiring remains.** Rust
    `satd-vault/src/buffered.rs`: 2C + buffer in one joint UTXO, five

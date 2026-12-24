@@ -323,5 +323,86 @@ class TheVerdictTests(unittest.TestCase):
                 av.AccrualVerdictBook.from_dict(store)
 
 
+class AdoptedPolicyTests(unittest.TestCase):
+    """The author's adopted rule (2026-12-19, DECISIONS.md section 7).
+
+    The generic mechanism above still has no default and these tests
+    do not give it one: the adopted rule is a policy stated whole by
+    an explicit function, pinned field by field, and what it pays is
+    pinned against the same hand-stated canonical vault."""
+
+    def test_the_adopted_policy_exactly(self):
+        self.assertEqual(av.adopted_policy(), {
+            "rule_id": av.ADOPTED_RULE_ID, "price_rule": "entry",
+            "source": "hp_output", "cap": "waterfall_room",
+            "shortage": "pro_rata", "holder_senior": True,
+            "max_fee_sats": 0, "max_price_age_seconds": None,
+            "authority": {"kind": "deterministic"}})
+        self.assertEqual(av.adopted_writeoff_policy()["source"],
+                         "write_off")
+        # The reserve is rejected by name: it is not a branch.
+        self.assertNotIn(av.adopted_policy()["source"],
+                         ("reserve", "escrow_pool", "bonds"))
+
+    def test_canonical_claim_pays_200_40_fee_free(self):
+        c, book = claim(), av.AccrualVerdictBook()
+        pol = av.adopted_policy_for(c)
+        self.assertEqual(pol, av.adopted_policy())
+        entry = book.apply(c, verdict(c, pol, fee=0), {})
+        v = entry["verdict"]
+        self.assertEqual(v["payouts_sats"], {"hp": 200, "fund": 40})
+        self.assertEqual(v["change_sats"], 1_000_368 - 240)
+        self.assertEqual(entry["quote"]["unpaid_sats"],
+                         {"hp": 0, "fund": 0})
+        with self.assertRaises(VerdictRefused):
+            # The adopted layer pays no network fee at all.
+            av.quote_release(c, pol, c["hp_output_sats"], 1)
+
+    def test_crash_pays_entry_price_never_better_than_presigned(self):
+        # Half price: cents-par would want 480; the adopted rule
+        # pays the entry-price 240 out of the 368-satoshi coin,
+        # capped by the waterfall room, change 128 back.
+        c = claim(2_000_000, 368, P0 // 2)
+        q = av.quote_release(c, av.adopted_policy_for(c), 368, 0)
+        self.assertEqual((q["desired_sats"], q["cap_sats"],
+                          q["payouts_sats"]),
+                         ({"hp": 200, "fund": 40}, 368,
+                          {"hp": 200, "fund": 40}))
+        # At every price the adopted payouts stay inside the room
+        # the presigned waterfall had -- a buyer of the hedge-
+        # provider output inherits at most this, known at entry.
+        for price in (P0 // 4, P0 // 2, P0, 2 * P0, 10 * P0):
+            c = claim(1_000_000, 1_000_368, price)
+            q = av.quote_release(c, av.adopted_policy(), 1_000_368, 0)
+            self.assertLessEqual(sum(q["payouts_sats"].values()),
+                                 av.waterfall_room_sats(c))
+
+    def test_holders_first_then_pro_rata_residue_written_off(self):
+        # Holders short 100,000 beside a 100,100 coin: the reserve
+        # is booked first, 100 satoshis remain, split pro-rata
+        # 83/17, and the other 140 are named unpaid -- written off,
+        # not owed by the reserve, the pool or the bonds.
+        c = claim(900_000, 100_100)
+        q = av.quote_release(c, av.adopted_policy_for(c), 100_100, 0)
+        self.assertEqual(q["holder_reserve_sats"], 100_000)
+        self.assertEqual(q["payouts_sats"], {"hp": 83, "fund": 17})
+        self.assertEqual(q["unpaid_sats"], {"hp": 117, "fund": 23})
+
+    def test_coin_gone_closes_as_write_off_naming_every_satoshi(self):
+        c = claim(2_000_368, 0, P0 // 4)   # the fee took the coin
+        pol = av.adopted_policy_for(c)
+        self.assertEqual(pol, av.adopted_writeoff_policy())
+        book = av.AccrualVerdictBook()
+        entry = book.apply(c, verdict(c, pol, fee=0), {})
+        self.assertEqual(entry["verdict"]["payouts_sats"],
+                         {"hp": 0, "fund": 0})
+        self.assertEqual(entry["quote"]["unpaid_sats"],
+                         {"hp": 200, "fund": 40})
+        with self.assertRaises(VerdictRefused):
+            # The hp branch over a recovery that paid no hp coin.
+            av.AccrualVerdictBook().apply(
+                c, verdict(c, av.adopted_policy(), fee=0), {})
+
+
 if __name__ == "__main__":
     unittest.main()

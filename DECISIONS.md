@@ -235,3 +235,23 @@ derivation per role and the commitment home are the named
 remainder. No author decision is inside this one: the rollup/L2
 and wrapped-BTC direction, real money, and the frozen accrual rule
 are untouched.
+
+## 7. Frozen accrual: the recommendation adopted (2026-12-19)
+
+Author's decision, paraphrased without names: adopt the SATD
+recommendation in
+[prototype/bridge/FROZEN_ACCRUAL_VERDICT.md](prototype/bridge/FROZEN_ACCRUAL_VERDICT.md)
+whole. The rule for the ~240-satoshi frozen fee is fixed in advance
+and deterministic: the holder receives first (holder-senior, the
+shortfall reserved before any accrued satoshi moves); the fee is
+taken from the debtor's coin — the hedge-provider output — where
+it exists, priced at entry and capped at the waterfall room, so it
+never pays better than the presigned path; an impossible residue
+is written off as a known loss, named, not owed by anyone else;
+the reserve does not pay (rejected); a buyer of the hedge-provider
+output may inherit the capped frozen fee, known at entry.
+Implemented 2026-12-24 as `adopted_policy` /
+`adopted_policy_for` in `prototype/bridge/accrual_verdict.py`
+(an explicit policy, not a default), pinned by tests. Wiring a
+release to the system sequence and custody remains a named
+remainder; nothing here deploys anything.

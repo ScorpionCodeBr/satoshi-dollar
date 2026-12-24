@@ -15,9 +15,14 @@ Who bears the loss of an unsegregated spend when the coins the buffer
 was in are gone -- the hedge-provider output, the holders' pool, the
 insurance reserve, the judges' bonds, or the claimants themselves --
 is an economic decision, and so is any new power for judges.  Those
-are the author's, and this module chooses neither: there is no
+were the author's, and this module chose neither: there is no
 default policy anywhere below, and a policy missing one field is
-refused rather than completed.
+refused rather than completed.  On 2026-12-19 the author adopted
+the recommendation in FROZEN_ACCRUAL_VERDICT.md whole (recorded in
+DECISIONS.md section 7); it is stated below as an explicit policy
+(``adopted_policy`` / ``adopted_policy_for``), never as a default:
+a caller must name it, and the generic mechanism still completes
+no policy on anyone's behalf.
 
 What the mechanism does, for any policy stated whole: it re-derives
 the satoshis per claimant from the frozen record and the policy, so a
@@ -334,6 +339,57 @@ def _checked_policy(policy):
             "meet alone is not a threshold")
     _bounded(authority["threshold"], 1, len(judges), "threshold")
     return policy
+
+
+# -- the adopted rule (author's decision, 2026-12-19) -------------------
+#
+# DECISIONS.md section 7 adopts the verdict file's recommendation
+# whole: deterministic, fixed in advance; the entry price, capped at
+# the waterfall room, so no claimant is ever paid better than the
+# presigned path would have paid and a buyer of the hedge-provider
+# output inherits at most this quote, computable from the entry
+# record before they buy; holders senior, their shortfall reserved
+# first; the source is the hedge-provider output -- the debtor's own
+# coin -- where it exists; a shortage is split pro-rata and the
+# unpaid remainder is the written-off residue, named in the quote,
+# never silently dropped; the reserve does not pay (rejected by
+# name), no escrow, no bonds, no new judge power.  Where the
+# hedge-provider coin is gone there is nothing to take, so the same
+# rule closes the claim as a write-off with the whole amount named
+# unpaid.  This layer pays no network fee: the recovery record
+# already booked its own, and any on-chain batch fee belongs to the
+# wiring that spends real coins, which does not exist yet.
+
+ADOPTED_RULE_ID = "satd-frozen-accrual-v1-adopted-2026-12-19"
+
+
+def adopted_policy():
+    """The author's adopted rule, stated whole, as a policy."""
+    return {"rule_id": ADOPTED_RULE_ID, "price_rule": "entry",
+            "source": "hp_output", "cap": "waterfall_room",
+            "shortage": "pro_rata", "holder_senior": True,
+            "max_fee_sats": 0, "max_price_age_seconds": None,
+            "authority": {"kind": "deterministic"}}
+
+
+def adopted_writeoff_policy():
+    """The adopted rule's other branch: the debtor's coin is gone."""
+    policy = adopted_policy()
+    policy["source"] = "write_off"
+    return policy
+
+
+def adopted_policy_for(claim):
+    """Which branch of the adopted rule closes this claim.
+
+    The hedge-provider output at its observed satoshis, or -- when
+    the recovery paid the hedge provider nothing -- a write-off
+    naming every unpaid satoshi.  No third branch exists: the
+    reserve, the escrow pool and the bonds are not sources under
+    the adopted rule, however liquid they look."""
+    _checked_claim(claim)
+    return adopted_policy() if claim["hp_output_sats"] \
+        else adopted_writeoff_policy()
 
 
 # -- the quote: every satoshi re-derived ---------------------------------
