@@ -13,6 +13,7 @@ sys.path.insert(0, os.path.join(os.path.dirname(__file__), ".."))
 from token_ledger import (  # noqa: E402
     FEE_SINK_ACCOUNT,
     INSURANCE_FUND_ACCOUNT,
+    MAX_SERIALIZED_ENTRIES,
     AuditError,
     TokenLedger,
     TokenLedgerError,
@@ -482,6 +483,31 @@ class AuditTest(unittest.TestCase):
             TokenLedger.from_dict(data)
         with self.assertRaises(TokenLedgerError):
             TokenLedger.from_dict({"satd_balances": {}})
+
+    def test_from_dict_refuses_oversized_store_by_length(self):
+        # Round-39 declared limit: a serialized store above
+        # MAX_SERIALIZED_ENTRIES total entries is refused by its
+        # length, before any entry is deep-copied or replayed -- the
+        # refusal is a plain TokenLedgerError naming the limit, not
+        # an AuditError raised after a full replay of bogus entries.
+        ledger = self.build()
+        data = ledger.to_dict()
+        data["events"] = data["events"] + (
+            [{"type": "bogus"}] * (MAX_SERIALIZED_ENTRIES + 1))
+        with self.assertRaises(TokenLedgerError) as ctx:
+            TokenLedger.from_dict(data)
+        self.assertNotIsInstance(ctx.exception, AuditError)
+        self.assertIn("entry limit", str(ctx.exception))
+        data = ledger.to_dict()
+        data["vaults"] = {
+            f"phantom-{i}": {} for i in range(MAX_SERIALIZED_ENTRIES + 1)}
+        with self.assertRaises(TokenLedgerError) as ctx:
+            TokenLedger.from_dict(data)
+        self.assertNotIsInstance(ctx.exception, AuditError)
+        self.assertIn("entry limit", str(ctx.exception))
+        # A store at ordinary scale still round-trips exactly.
+        restored = TokenLedger.from_dict(ledger.to_dict())
+        self.assertEqual(restored.to_dict(), ledger.to_dict())
 
     def test_load_audit_scales_to_many_vaults(self):
         # Regression for the round-36/37 speed defect: load + audit

@@ -193,6 +193,13 @@ MAX_FUND_COINS_PER_SWEEP = 64    # one consolidation, bounded as batches are
 
 MAX_ID_LENGTH = 128
 MAX_AMOUNT_CENTS = 10 ** 18
+# Total entries (events + vaults + balance entries + pending forced
+# exits) a serialized ledger passed to ``from_dict`` may carry.  The
+# length is judged before any entry is deep-copied or replayed, so an
+# oversized store is refused in O(1) instead of after a full replay;
+# the bound matches the accrual verdict book's MAX_ENTRIES.  A store
+# above it is not "slow", it is refused -- this is the declared limit.
+MAX_SERIALIZED_ENTRIES = 100_000
 
 FORCE_EXIT_WINDOW_SECONDS = 7 * 24 * 3600   # 7-day window, spec section 9
 MAX_TIMESTAMP = 2 ** 63 - 1                 # attested Unix seconds bound
@@ -3144,6 +3151,16 @@ class TokenLedger:
         _check_timestamp(data["clock"], "clock")
         if not isinstance(data["events"], list):
             raise TokenLedgerError("events must be a list")
+        total_entries = (
+            len(data["events"]) + len(data["vaults"])
+            + len(data["satd_balances"]) + len(data["force_exits"])
+            + sum(1 + (len(holders) if isinstance(holders, dict) else 1)
+                  for holders in data["bull2_balances"].values()))
+        if total_entries > MAX_SERIALIZED_ENTRIES:
+            raise TokenLedgerError(
+                f"serialized ledger has {total_entries} entries, above "
+                f"the {MAX_SERIALIZED_ENTRIES} entry limit; its length "
+                "is judged before any entry is read")
         ledger = cls()
         ledger._satd = _wrap(copy.deepcopy(data["satd_balances"]),
                              ledger._journal)
