@@ -497,6 +497,33 @@ class AuditTest(unittest.TestCase):
         self.assertEqual(restored.to_dict(), ledger.to_dict())
         self.assertTrue(restored.audit())
 
+    def test_public_build_scales_and_rollback_is_exact(self):
+        # Regression for the round-38 speed defect: _atomic deep-copied
+        # every container per operation, so building through the
+        # public door was quadratic (~15 s at 1,000 vaults).  The
+        # journal rollback must restore the exact prior state after a
+        # refused operation at scale, not an approximation of it.
+        # Behavioural only (no wall-clock assertion).
+        ledger = TokenLedger()
+        for i in range(200):
+            make_vault(ledger, vault_id=f"vault-{i}",
+                       user=f"user-{i}", hp=f"hp-{i}",
+                       mint_cents=1000)
+        ledger.transfer_satd("user-0", "user-1", 100)
+        ledger.redeem("vault-2", "user-2", 100)
+        before = ledger.to_dict()
+        with self.assertRaises(TokenLedgerError):
+            ledger.transfer_satd("user-0", "user-1", 10 ** 12)
+        with self.assertRaises(TokenLedgerError):
+            ledger.redeem("vault-3", "user-3", 10 ** 12)
+        with self.assertRaises(TokenLedgerError):
+            ledger.activate_vault("vault-0", "x", "y", 1000,
+                                  lock_proof_id="lock-dup")
+        self.assertEqual(ledger.to_dict(), before)
+        self.assertTrue(ledger.audit())
+        restored = TokenLedger.from_dict(ledger.to_dict())
+        self.assertEqual(restored.to_dict(), ledger.to_dict())
+
     def test_event_log_is_append_only_record(self):
         ledger = self.build()
         events = ledger.events()

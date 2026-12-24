@@ -298,6 +298,212 @@ def _redeem_fee_cents(amount_cents):
     return _ceil_div(amount_cents * REDEEM_FEE_BPS, 10_000)
 
 
+# -- rollback journal -------------------------------------------------------
+#
+# _atomic used to deep-copy every state container on every operation:
+# building N vaults through the public door cost O(N^2) (measured
+# rounds 36-38: 1,000 vaults took ~15 s of CPU, ~99% of it deepcopy).
+# The containers below journal their mutations while an operation
+# runs -- first write of each dict key, a contents snapshot on first
+# list mutation -- so rollback replays a short undo log instead of
+# copying the world.  The small regime objects (cap, coverage, birth,
+# issuance) still get a plain deep copy: they are constant-size in the
+# number of vaults.  Equivalence with the deep-copy implementation is
+# proven by a differential oracle (acceptances, refusal messages and
+# serialized state compared step by step), not assumed.
+
+_MISSING = object()
+
+
+class _Journal:
+    """One ledger's undo log; ``entries is None`` means disarmed."""
+
+    __slots__ = ("entries", "op_id")
+
+    def __init__(self):
+        self.entries = None
+        self.op_id = 0
+
+
+def _wrap(value, journal):
+    """Recursively wrap plain dicts/lists as journal-tracked ones."""
+    if isinstance(value, _JDict):
+        if value._j is journal:
+            return value
+        return _JDict(journal, value)
+    if isinstance(value, _JList):
+        if value._j is journal:
+            return value
+        return _JList(journal, value)
+    if isinstance(value, dict):
+        return _JDict(journal, value)
+    if isinstance(value, list):
+        return _JList(journal, value)
+    return value
+
+
+class _JDict(dict):
+    """dict that journals the first write of each key per operation."""
+
+    __slots__ = ("_j", "_jop", "_jseen")
+
+    def __init__(self, journal, initial=()):
+        self._j = journal
+        self._jop = -1
+        self._jseen = set()
+        dict.__init__(self)
+        for key, value in dict(initial).items():
+            dict.__setitem__(self, key, _wrap(value, journal))
+
+    def _record(self, key):
+        journal = self._j
+        if journal.entries is None:
+            return
+        if self._jop != journal.op_id:
+            self._jop = journal.op_id
+            self._jseen = set()
+        if key not in self._jseen:
+            self._jseen.add(key)
+            journal.entries.append(
+                ("dict", self, key, dict.get(self, key, _MISSING)))
+
+    def __setitem__(self, key, value):
+        self._record(key)
+        dict.__setitem__(self, key, _wrap(value, self._j))
+
+    def __delitem__(self, key):
+        self._record(key)
+        dict.__delitem__(self, key)
+
+    def pop(self, key, *default):
+        if key in self:
+            self._record(key)
+        return dict.pop(self, key, *default)
+
+    def popitem(self):
+        if not self:
+            raise KeyError("popitem(): dictionary is empty")
+        self._record(next(reversed(self)))
+        return dict.popitem(self)
+
+    def clear(self):
+        for key in list(self):
+            self._record(key)
+        dict.clear(self)
+
+    def update(self, *args, **kwargs):
+        for key, value in dict(*args, **kwargs).items():
+            self[key] = value
+
+    def setdefault(self, key, default=None):
+        if key not in self:
+            self[key] = default
+        return self[key]
+
+    def __ior__(self, other):
+        self.update(other)
+        return self
+
+    def __deepcopy__(self, memo):
+        if id(self) in memo:
+            return memo[id(self)]
+        out = {}
+        memo[id(self)] = out
+        for key, value in self.items():
+            out[key] = copy.deepcopy(value, memo)
+        return out
+
+
+class _JList(list):
+    """list that journals a contents snapshot on first mutation per op."""
+
+    __slots__ = ("_j", "_jop")
+
+    def __init__(self, journal, initial=()):
+        self._j = journal
+        self._jop = -1
+        list.__init__(self, [_wrap(value, journal) for value in initial])
+
+    def _record(self):
+        journal = self._j
+        if journal.entries is None or self._jop == journal.op_id:
+            return
+        self._jop = journal.op_id
+        journal.entries.append(("list", self, list(self)))
+
+    def append(self, value):
+        self._record()
+        list.append(self, _wrap(value, self._j))
+
+    def extend(self, values):
+        self._record()
+        list.extend(self, [_wrap(value, self._j) for value in values])
+
+    def insert(self, index, value):
+        self._record()
+        list.insert(self, index, _wrap(value, self._j))
+
+    def pop(self, index=-1):
+        self._record()
+        return list.pop(self, index)
+
+    def remove(self, value):
+        self._record()
+        list.remove(self, value)
+
+    def clear(self):
+        self._record()
+        list.clear(self)
+
+    def __setitem__(self, index, value):
+        self._record()
+        if isinstance(index, slice):
+            value = [_wrap(item, self._j) for item in value]
+        else:
+            value = _wrap(value, self._j)
+        list.__setitem__(self, index, value)
+
+    def __delitem__(self, index):
+        self._record()
+        list.__delitem__(self, index)
+
+    def __iadd__(self, values):
+        self.extend(values)
+        return self
+
+    def sort(self, **kwargs):
+        self._record()
+        list.sort(self, **kwargs)
+
+    def reverse(self):
+        self._record()
+        list.reverse(self)
+
+    def __deepcopy__(self, memo):
+        if id(self) in memo:
+            return memo[id(self)]
+        out = []
+        memo[id(self)] = out
+        out.extend(copy.deepcopy(value, memo) for value in self)
+        return out
+
+
+def _rollback_journal(journal, mark):
+    """Undo journal entries back to ``mark``, newest first."""
+    entries = journal.entries
+    while len(entries) > mark:
+        entry = entries.pop()
+        if entry[0] == "dict":
+            _, target, key, old = entry
+            if old is _MISSING:
+                dict.pop(target, key, None)
+            else:
+                dict.__setitem__(target, key, old)
+        else:
+            _, target, saved = entry
+            list.__setitem__(target, slice(None), saved)
+
+
 class TokenLedger:
     """Emulated Phase 2 rollup accounting: SATD + BULL2 + vaults."""
 
@@ -313,16 +519,18 @@ class TokenLedger:
         # The birth-proof regime (birth_proof.py): genesis-pinned
         # verifier keys or a stated opaque string, never a quiet mix.
         self._birth = BirthProofRegime()
-        self._satd = {a: 0 for a in sorted(RESERVED_ACCOUNTS)}
-        self._bull2 = {}          # series (vault_id) -> {holder: units}
-        self._vaults = {}         # vault_id -> record dict
+        self._journal = _Journal()
+        self._satd = _JDict(self._journal,
+                            {a: 0 for a in sorted(RESERVED_ACCOUNTS)})
+        self._bull2 = _JDict(self._journal)   # series -> {holder: units}
+        self._vaults = _JDict(self._journal)  # vault_id -> record dict
         # Pause / oracle rotation / adjudicated-theft halt, one
         # explicit machine (issuance_state.py).  The section 5.4
         # breaker is a state of it, not a boolean beside it.
         self._issuance = IssuanceState()
         # Pending forced-exit requests: vault_id -> {vault_id,
         # requester, requested_at, deadline}. At most one per vault.
-        self._force_exits = {}
+        self._force_exits = _JDict(self._journal)
         # Latest attested timestamp seen in any accepted forced-exit
         # operation; forced-exit timestamps must never regress below
         # it. Caller-supplied in this emulation, not L1 block time.
@@ -331,9 +539,11 @@ class TokenLedger:
         # fund fees; escrow backing for vaults settled on L1 without
         # a roll; socialised loss pool; secondary-holder forced
         # redemption queue clocked in Bitcoin block height.
-        self._rem = {"reserve_btc_sats": 0, "escrow_obligation_cents": 0,
-                     "escrow_assets_cents": 0, "global_loss_cents": 0,
-                     "forced_redeem_queue": [], "next_request_id": 1}
+        self._rem = _JDict(self._journal,
+                           {"reserve_btc_sats": 0,
+                            "escrow_obligation_cents": 0,
+                            "escrow_assets_cents": 0, "global_loss_cents": 0,
+                            "forced_redeem_queue": [], "next_request_id": 1})
         self._events = []         # append-only log of accepted operations
         self._replay_fast = False  # audit() sets this on its throwaway
         # replay ledger only; see _atomic.
@@ -347,31 +557,43 @@ class TokenLedger:
         nothing mutates an existing event), so its snapshot is its
         length and rollback is a truncation -- measured round 37:
         deep-copying the whole log on every operation made building
-        or replaying N vaults quadratic.  The remaining components
-        still get a full deep copy.  In audit replay mode
-        (``_replay_fast``) no snapshot is taken at all: ``audit``
-        discards the replay ledger on any failure, so a partially
-        applied replay operation is never observable.
+        or replaying N vaults quadratic.  The dict/list containers
+        (balances, vaults, forced exits, remediation) journal their
+        mutations instead of being deep-copied -- measured round 38:
+        deep-copying them on every operation made building N vaults
+        through the public door quadratic too (~15 s at 1,000).
+        The regime objects (issuance, cap, coverage, birth) are
+        constant-size in the number of vaults and still get a plain
+        deep copy.  In audit replay mode (``_replay_fast``) no
+        snapshot is taken at all: ``audit`` discards the replay
+        ledger on any failure, so a partially applied replay
+        operation is never observable.
         """
         if getattr(self, "_replay_fast", False):
             return fn()
+        journal = self._journal
+        outermost = journal.entries is None
+        if outermost:
+            journal.entries = []
+        journal.op_id += 1
+        mark = len(journal.entries)
         events_len = len(self._events)
-        backup = (copy.deepcopy(self._satd), copy.deepcopy(self._bull2),
-                  copy.deepcopy(self._vaults),
-                  copy.deepcopy(self._issuance),
-                  copy.deepcopy(self._force_exits), self._clock,
-                  copy.deepcopy(self._rem),
+        backup = (copy.deepcopy(self._issuance), self._clock,
                   copy.deepcopy(self._cap), copy.deepcopy(self._coverage),
                   copy.deepcopy(self._birth))
         try:
-            return fn()
+            result = fn()
         except Exception:
-            (self._satd, self._bull2, self._vaults,
-             self._issuance, self._force_exits, self._clock,
-             self._rem, self._cap,
+            _rollback_journal(journal, mark)
+            (self._issuance, self._clock, self._cap,
              self._coverage, self._birth) = backup
             del self._events[events_len:]
+            if outermost:
+                journal.entries = None
             raise
+        if outermost:
+            journal.entries = None
+        return result
 
     def _log(self, event_type, **fields):
         event = {"seq": len(self._events), "type": event_type}
@@ -939,6 +1161,10 @@ class TokenLedger:
                 stability_buffer_cents=buffer,
                 oracle_set_id=issuing_set, birth_proof=verified)
             self._vaults[vault_id] = vault
+            # The tracked container stores its own wrapped copy of
+            # the record; rebind so the fee charge below mutates the
+            # stored record, not the local one.
+            vault = self._vaults[vault_id]
             self._credit_satd(user, mint_cents - fee_cents)
             to_fund, to_sink = self._charge_fee(
                 vault, "mint", fee_cents, FUND_SHARE_MINT_REDEEM_BPS,
@@ -2919,9 +3145,12 @@ class TokenLedger:
         if not isinstance(data["events"], list):
             raise TokenLedgerError("events must be a list")
         ledger = cls()
-        ledger._satd = copy.deepcopy(data["satd_balances"])
-        ledger._bull2 = copy.deepcopy(data["bull2_balances"])
-        ledger._vaults = copy.deepcopy(data["vaults"])
+        ledger._satd = _wrap(copy.deepcopy(data["satd_balances"]),
+                             ledger._journal)
+        ledger._bull2 = _wrap(copy.deepcopy(data["bull2_balances"]),
+                              ledger._journal)
+        ledger._vaults = _wrap(copy.deepcopy(data["vaults"]),
+                               ledger._journal)
         try:
             ledger._issuance = IssuanceState.from_dict(
                 copy.deepcopy(data["issuance"]))
@@ -2931,11 +3160,13 @@ class TokenLedger:
             raise TokenLedgerError(
                 "breaker_active disagrees with the issuance state; "
                 "the machine is the record, the boolean is a view")
-        ledger._force_exits = copy.deepcopy(data["force_exits"])
+        ledger._force_exits = _wrap(copy.deepcopy(data["force_exits"]),
+                                    ledger._journal)
         ledger._clock = data["clock"]
         if not isinstance(data["remediation"], dict):
             raise TokenLedgerError("remediation must be a dict")
-        ledger._rem = copy.deepcopy(data["remediation"])
+        ledger._rem = _wrap(copy.deepcopy(data["remediation"]),
+                            ledger._journal)
         try:
             ledger._cap = SupplyCap.from_dict(data["supply_cap"])
         except ValueError as exc:
