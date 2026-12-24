@@ -404,5 +404,89 @@ class AdoptedPolicyTests(unittest.TestCase):
                 c, verdict(c, av.adopted_policy(), fee=0), {})
 
 
+class AdoptedReleaseWiringTests(unittest.TestCase):
+    """The adopted release wired into the book's own sequence.
+
+    Round 51 (2026-12-24): until here the adopted policy existed but
+    no caller built its verdict -- the book was only ever fed
+    hand-built verdicts in tests.  ``release_adopted`` derives every
+    field a presenter could otherwise type (branch, coin, payouts,
+    fee, change, sequence) from the claim and the adopted policy;
+    the caller names only genesis, destinations and the instant.
+    Wiring into the exit store and the engine books is still a
+    named remainder, not claimed here."""
+
+    DESTS = {"hp": "22" * 32, "fund": "33" * 32, "change": "44" * 32}
+
+    def test_canonical_release_is_derived_whole_and_closes_once(self):
+        c, book = claim(), av.AccrualVerdictBook()
+        entry = av.release_adopted(book, c, GENESIS, self.DESTS,
+                                   1_000_000)
+        v = entry["verdict"]
+        self.assertEqual(v["policy"], av.adopted_policy())
+        self.assertEqual(v["source_coins"], [
+            {"outpoint": "ab" * 32 + ":1", "sats": 1_000_368}])
+        self.assertEqual(v["payouts_sats"], {"hp": 200, "fund": 40})
+        self.assertEqual((v["fee_sats"], v["change_sats"], v["seq"]),
+                         (0, 1_000_368 - 240, 0))
+        self.assertEqual(entry["quote"]["unpaid_sats"],
+                         {"hp": 0, "fund": 0})
+        with self.assertRaises(VerdictRefused):      # closes once
+            av.release_adopted(book, c, GENESIS, self.DESTS, 1_000_001)
+        self.assertEqual(len(book), 1)
+
+    def test_sequence_is_the_books_own_and_restart_reverifies(self):
+        book = av.AccrualVerdictBook()
+        first = claim()
+        second = claim(vault="v2", txid="cd" * 32)
+        av.release_adopted(book, first, GENESIS, self.DESTS, 1_000_000)
+        entry = av.release_adopted(book, second, GENESIS, self.DESTS,
+                                   1_000_100)
+        self.assertEqual(entry["verdict"]["seq"], 1)
+        again = av.AccrualVerdictBook.from_dict(
+            copy.deepcopy(book.to_dict()))
+        self.assertEqual(len(again), 2)
+        store = copy.deepcopy(book.to_dict())
+        store["entries"][0]["verdict"]["payouts_sats"]["hp"] = 201
+        with self.assertRaises(VerdictRefused):
+            av.AccrualVerdictBook.from_dict(store)
+
+    def test_holders_first_and_write_off_branches_run_wired(self):
+        short = claim(900_000, 100_100)
+        book = av.AccrualVerdictBook()
+        entry = av.release_adopted(book, short, GENESIS, self.DESTS,
+                                   1_000_000)
+        self.assertEqual(entry["verdict"]["payouts_sats"],
+                         {"hp": 83, "fund": 17})
+        self.assertEqual(entry["quote"]["holder_reserve_sats"],
+                         100_000)
+        self.assertEqual(entry["quote"]["unpaid_sats"],
+                         {"hp": 117, "fund": 23})
+        gone = claim(2_000_368, 0, P0 // 4)
+        book = av.AccrualVerdictBook()
+        entry = av.release_adopted(book, gone, GENESIS, self.DESTS,
+                                   1_000_000)
+        v = entry["verdict"]
+        self.assertEqual(v["policy"], av.adopted_writeoff_policy())
+        self.assertEqual((v["source_coins"], v["payouts_sats"],
+                          v["change_sats"]),
+                         ([], {"hp": 0, "fund": 0}, 0))
+        self.assertEqual(entry["quote"]["unpaid_sats"],
+                         {"hp": 200, "fund": 40})
+
+    def test_a_second_genesis_or_bad_destination_refuses(self):
+        c, book = claim(), av.AccrualVerdictBook()
+        av.release_adopted(book, c, GENESIS, self.DESTS, 1_000_000)
+        other = claim(vault="v2", txid="cd" * 32)
+        with self.assertRaises(VerdictRefused):      # another system
+            av.release_adopted(book, other, "99" * 32, self.DESTS,
+                               1_000_100)
+        with self.assertRaises(VerdictRefused):      # unnamed change
+            av.release_adopted(av.AccrualVerdictBook(), c, GENESIS,
+                               {"hp": "22" * 32, "fund": "33" * 32},
+                               1_000_000)
+        self.assertEqual(len(book), 1)
+
+
 if __name__ == "__main__":
     unittest.main()

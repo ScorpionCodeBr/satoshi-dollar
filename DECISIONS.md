@@ -252,6 +252,12 @@ the reserve does not pay (rejected); a buyer of the hedge-provider
 output may inherit the capped frozen fee, known at entry.
 Implemented 2026-12-24 as `adopted_policy` /
 `adopted_policy_for` in `prototype/bridge/accrual_verdict.py`
-(an explicit policy, not a default), pinned by tests. Wiring a
-release to the system sequence and custody remains a named
-remainder; nothing here deploys anything.
+(an explicit policy, not a default), pinned by tests. Wired the
+same day into that book's own release sequence as
+`release_adopted` / `adopted_verdict`: branch, source coin,
+payouts, fee and change are all re-derived from the claim and the
+adopted policy, the caller naming only genesis, destinations and
+the verdict instant, booked once in order and re-verified on
+restart. Wiring that release into the exit store and the engine
+books, and custody of the spent coin, remain named remainders;
+nothing here deploys anything.

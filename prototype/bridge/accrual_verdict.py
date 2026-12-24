@@ -42,14 +42,16 @@ custody.  For the hedge-provider output the coin is derived from the
 recovery record itself, outpoint and satoshis; for a pool, reserve or
 bond source the caller books must prove the named coins exist, are
 that source's, and were spent as the verdict says, exactly as the
-engine's attested doors already state.  It is not wired into the
-system sequence, the exit store or the engine books, because which
-custody a release spends is the unchosen half; wiring a guessed
-source would choose it.  The hedge provider's destination key is
-signed in the verdict, but no book here can yet prove that key is the
-hedge provider of record's -- BULL2's enforceable claim and fund
-custody are open in the whitepaper, and this module does not paper
-over them.  Emulation, rollup-agnostic, no L2 chosen.
+engine's attested doors already state.  The adopted release is wired
+into this book's own sequence (``release_adopted``, 2026-12-24): the
+verdict is built from the adopted policy alone -- policy branch,
+source coin, payouts and change all re-derived, nothing typed by a
+presenter -- and booked once, in order, re-verified on restart.  It
+is still not wired into the exit store or the engine books, and no
+book here can yet prove that a destination key is the hedge provider
+of record's -- BULL2's enforceable claim and fund custody are open
+in the whitepaper, and this module does not paper over them.
+Emulation, rollup-agnostic, no L2 chosen.
 
 Standard library only.  No real money, no mainnet, no token.
 """
@@ -649,12 +651,71 @@ def _checked_verdict(claim, verdict, signatures):
     return quote
 
 
+# -- the adopted release, wired into this book's sequence ---------------
+#
+# DECISIONS.md section 7 chose the custody half for the adopted rule:
+# the debtor's own coin (the hedge-provider output, derived from the
+# recovery record) where it exists, a named write-off where it does
+# not.  So the release sequence needs no guessed source: the caller
+# names only what no book can derive -- the system genesis, the three
+# destination commitments and the verdict instant -- and every other
+# field of the verdict is re-derived here from the claim and the
+# adopted policy.  A presenter cannot type a payout, a coin, a fee or
+# a policy branch, because none of those is a parameter.
+
+
+def adopted_verdict(claim, seq, genesis_fingerprint, destinations,
+                    verdict_at):
+    """The verdict the adopted rule gives this claim, built whole.
+
+    Branch, source coins, payouts and change come from
+    ``adopted_policy_for`` and ``quote_release`` alone; the fee is
+    the adopted policy's own zero.  The built verdict is passed
+    through the same check a presented verdict faces, so what this
+    builder returns is exactly what the book will honour."""
+    _checked_claim(claim)
+    policy = adopted_policy_for(claim)
+    coins = ([{"outpoint": claim["recovery_outpoint"][:-1] + "1",
+               "sats": claim["hp_output_sats"]}]
+             if policy["source"] == "hp_output" else [])
+    source = sum(c["sats"] for c in coins)
+    quote = quote_release(claim, policy, source, 0, None, verdict_at)
+    verdict = {"version": 1, "seq": seq,
+               "genesis_fingerprint": genesis_fingerprint,
+               "claim_id": claim["claim_id"], "policy": policy,
+               "release_price": None, "verdict_at": verdict_at,
+               "source_coins": coins,
+               "payouts_sats": quote["payouts_sats"],
+               "destinations": destinations, "fee_sats": 0,
+               "change_sats": source
+               - sum(quote["payouts_sats"].values())}
+    _checked_verdict(claim, verdict, {})
+    return verdict
+
+
+def release_adopted(book, claim, genesis_fingerprint, destinations,
+                    verdict_at):
+    """Close ``claim`` in ``book`` under the adopted rule, once.
+
+    The sequence number is the book's own next one, so a caller
+    cannot leave a gap for a verdict it prefers later; the book's
+    apply re-checks the whole verdict, the claim, the vault and the
+    source coin, so a second release of the same recovery -- or of
+    the same coin under another recovery -- is refused by the
+    nullifiers, not by this helper's memory."""
+    verdict = adopted_verdict(claim, len(book), genesis_fingerprint,
+                              destinations, verdict_at)
+    return book.apply(claim, verdict, {})
+
+
 class AccrualVerdictBook:
     """Closed claims, once each, in order, re-verified on restart.
 
-    The sequence here is this book's own, labelled as such: the system
-    sequence belongs to the wiring slice that knows which custody a
-    release spends.  What already holds at this layer is everything a
+    The sequence here is this book's own, labelled as such, and since
+    2026-12-24 it is the sequence the adopted release runs in
+    (``release_adopted`` above); wiring it into the exit store or the
+    engine books remains a separate, named remainder.  What already
+    holds at this layer is everything a
     replay could otherwise bless -- a claim or a vault closed twice, a
     source coin spent on two verdicts, a gap or a repeat in the
     sequence, a hand-edited store -- because a restart replays every
