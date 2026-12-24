@@ -50,7 +50,11 @@ nonce accounts must be valid ``pk:`` accounts, and whose nonce
 values must be canonical: integers in [1, 2**63 - 1], because a
 zero entry is a state ``AuthenticatedEngine`` never produces --
 absent means zero). The re-serialized payload must equal the
-loaded payload exactly. Any corruption, truncation, tampering,
+loaded payload exactly. The file's size is judged against the
+declared ``MAX_STORE_BYTES`` ceiling (256,000,000 bytes, the same
+value as the bridge chain store's) from the opened descriptor
+before any byte is read, and again on the bytes actually read.
+Any corruption, truncation, tampering,
 wrong format/version, or audit failure raises ``StoreError`` and
 leaves the file untouched. The store NEVER silently starts empty
 and NEVER falls back to an older state: silently rolling back a
@@ -205,6 +209,17 @@ except ImportError:  # imported as part of a package
 FORMAT = "satd-engine-store"
 VERSION = 6
 MAX_GENERATION = 2 ** 63 - 1
+# Declared byte ceiling for the state file, judged from the opened
+# descriptor's size before a single byte is read and re-judged on
+# the bytes actually read (a file growing between the two still
+# refuses). Same value as the bridge chain store's MAX_STORE_BYTES:
+# the ledger's serialized-entry budget (100,000 entries) keeps any
+# state this engine can derive far below it, so the ceiling only
+# ever refuses foreign or corrupted files -- without it, load read,
+# decoded and parsed a file of any size before any entry limit
+# could judge it (a 300 MB sparse file cost ~1.9 s CPU just to be
+# refused as not-JSON).
+MAX_STORE_BYTES = 256_000_000
 
 _ENVELOPE_KEYS = frozenset(
     {"format", "version", "generation", "payload", "sha256"})
@@ -851,11 +866,26 @@ class EngineStore:
                 info, self._path, "engine store state")
             _refuse_hard_linked(
                 info, self._path, "engine store state")
+            if info.st_size > MAX_STORE_BYTES:
+                raise StoreError(
+                    f"state file {self._path!r} is {info.st_size} "
+                    f"bytes, past the declared {MAX_STORE_BYTES}-byte "
+                    f"ceiling for an engine store; refusing before "
+                    f"reading it -- a state this engine derived "
+                    f"cannot be that large, so the file is foreign "
+                    f"or corrupted")
             chunks = []
+            total = 0
             while True:
                 chunk = os.read(fd, 65536)
                 if not chunk:
                     break
+                total += len(chunk)
+                if total > MAX_STORE_BYTES:
+                    raise StoreError(
+                        f"state file {self._path!r} grew past the "
+                        f"declared {MAX_STORE_BYTES}-byte ceiling "
+                        f"while it was being read; refusing")
                 chunks.append(chunk)
             raw = b"".join(chunks)
         except OSError as exc:

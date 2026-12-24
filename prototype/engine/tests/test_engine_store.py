@@ -31,6 +31,7 @@ sys.path.insert(0, os.path.join(REPO, "prototype", "satd-oracle"))
 
 import bip340  # noqa: E402
 import ledger as phase1  # noqa: E402
+import engine_store  # noqa: E402
 from engine_store import EngineStore, StoreError  # noqa: E402
 from vault_bridge import account_for_pubkey  # noqa: E402
 
@@ -366,6 +367,37 @@ class FailClosedLoadTest(StoreTestCase):
                     999_000)
                 store.close()
         self.assert_no_temp_litter()
+
+
+class StoreByteCeilingTest(StoreTestCase):
+    def test_oversized_file_refused_by_size_before_parsing(self):
+        # Sparse file past the real declared ceiling: refused by
+        # size (the message names the ceiling, not a JSON error,
+        # proving the judgment happens before any byte is read or
+        # parsed), and left byte-identical.
+        with open(self.path, "wb") as handle:
+            handle.truncate(engine_store.MAX_STORE_BYTES + 1)
+        with self.assertRaises(StoreError) as caught:
+            EngineStore.open(self.path)
+        self.assertIn("256000000", str(caught.exception))
+        self.assertEqual(
+            os.path.getsize(self.path),
+            engine_store.MAX_STORE_BYTES + 1)
+        self.assert_no_temp_litter()
+
+    def test_valid_state_refused_when_past_a_lowered_ceiling(self):
+        store = self.open_store()
+        self.activate(store)
+        store.close()
+        good_bytes = self.read_bytes()
+        with mock.patch.object(
+                engine_store, "MAX_STORE_BYTES",
+                len(good_bytes) - 1):
+            with self.assertRaises(StoreError):
+                EngineStore.open(self.path)
+        self.assertEqual(self.read_bytes(), good_bytes)
+        reopened = self.open_store()
+        self.assertEqual(reopened.generation, 1)
 
 
 class LockingAndSymlinkTest(StoreTestCase):
