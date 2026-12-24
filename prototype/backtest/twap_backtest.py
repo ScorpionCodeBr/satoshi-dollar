@@ -105,6 +105,10 @@ def load_minutes(data_dir=DATA):
     if not path.exists():
         raise ValueError(f"no {MANIFEST}: minutes without source, "
                          f"collection date and hash are not evidence")
+    if path.stat().st_size > hb.MAX_MANIFEST_BYTES:
+        raise ValueError(f"provenance manifest is larger than "
+                         f"{hb.MAX_MANIFEST_BYTES} bytes; refused by "
+                         "size before a byte is read")
     man = json.loads(path.read_text())
     missing_keys = REQUIRED_MANIFEST - set(man)
     if missing_keys:
@@ -117,7 +121,15 @@ def load_minutes(data_dir=DATA):
     if any(p["march_2020_rows"] for p in man["source_c_probe"]):
         raise ValueError("the manifest's source C probe returned March "
                          "2020 rows; this three-source snapshot is stale")
-    raw = (data_dir / man["file"]).read_bytes()
+    data_path = data_dir / man["file"]
+    if data_path.stat().st_size > hb.MAX_SERIES_BYTES:
+        raise ValueError(f"series file is larger than "
+                         f"{hb.MAX_SERIES_BYTES} bytes; refused by size "
+                         "before a byte is read")
+    raw = data_path.read_bytes()
+    if len(raw) > hb.MAX_SERIES_BYTES:
+        raise ValueError(f"series file is larger than "
+                         f"{hb.MAX_SERIES_BYTES} bytes; refused by size")
     digest = hashlib.sha256(raw).hexdigest()
     if digest != man["sha256"]:
         raise ValueError(f"sha256 {digest} != manifest {man['sha256']}: "

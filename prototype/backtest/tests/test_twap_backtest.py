@@ -95,6 +95,32 @@ class HandComputedSynthetic(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "not the recorded"):
                 tb.load_minutes(data)
 
+    def test_loader_refuses_oversize_series_by_size(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            data = Path(tmp)
+            for name in (tb.MANIFEST, RUN["manifest"]["file"]):
+                shutil.copy(tb.DATA / name, data / name)
+            big = data / RUN["manifest"]["file"]
+            with open(big, "wb") as f:
+                f.seek(tb.hb.MAX_SERIES_BYTES + 1)
+                f.write(b"x")
+            size = big.stat().st_size
+            with self.assertRaisesRegex(ValueError, "refused by size"):
+                tb.load_minutes(data)
+            self.assertEqual(big.stat().st_size, size)
+
+    def test_loader_refuses_oversize_manifest_by_size(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            data = Path(tmp)
+            for name in (tb.MANIFEST, RUN["manifest"]["file"]):
+                shutil.copy(tb.DATA / name, data / name)
+            big = data / tb.MANIFEST
+            with open(big, "wb") as f:
+                f.seek(tb.hb.MAX_MANIFEST_BYTES + 1)
+                f.write(b"x")
+            with self.assertRaisesRegex(ValueError, "refused by size"):
+                tb.load_minutes(data)
+
     def test_loader_refuses_a_stale_source_c_probe(self):
         with tempfile.TemporaryDirectory() as tmp:
             data = Path(tmp)

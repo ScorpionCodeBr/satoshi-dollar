@@ -594,6 +594,26 @@ class ProvenanceGate(unittest.TestCase):
             shutil.copy(cm.DATA / name, tmp / name)
         return tmp
 
+    def test_oversize_csv_refused_by_size_before_reading(self):
+        tmp = self._copy()
+        big = tmp / "btc_1m_closes_2022_11.csv"
+        with open(big, "wb") as f:
+            f.seek(cm.hb.MAX_SERIES_BYTES + 1)
+            f.write(b"x")
+        size = big.stat().st_size
+        with self.assertRaisesRegex(ValueError, "refused by size"):
+            cm.load_month("2022-11", tmp)
+        self.assertEqual(big.stat().st_size, size)
+
+    def test_oversize_manifest_refused_by_size(self):
+        tmp = self._copy()
+        big = tmp / "PROVENANCE_TWAP_2022_11.json"
+        with open(big, "wb") as f:
+            f.seek(cm.hb.MAX_MANIFEST_BYTES + 1)
+            f.write(b"x")
+        with self.assertRaisesRegex(ValueError, "refused by size"):
+            cm.load_month("2022-11", tmp)
+
     def test_tampered_csv_is_refused(self):
         tmp = self._copy()
         path = tmp / "btc_1m_closes_2022_11.csv"

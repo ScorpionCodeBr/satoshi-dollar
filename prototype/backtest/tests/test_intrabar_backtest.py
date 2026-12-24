@@ -124,6 +124,26 @@ class OhlcProvenanceGate(unittest.TestCase):
         _pinned_man, rows = hb.load_series()
         self.assertEqual([(t, c) for t, _o, _h, _l, c in bars], rows)
 
+    def test_oversize_ohlc_refused_by_size_before_reading(self):
+        tmp = self._copy()
+        big = tmp / "btcusdt_spot_4h_ohlc.csv"
+        with open(big, "wb") as f:
+            f.seek(hb.MAX_SERIES_BYTES + 1)
+            f.write(b"x")
+        size = big.stat().st_size
+        with self.assertRaisesRegex(ValueError, "refused by size"):
+            ib.load_ohlc(tmp)
+        self.assertEqual(big.stat().st_size, size)
+
+    def test_oversize_manifest_refused_by_size(self):
+        tmp = self._copy()
+        big = tmp / "PROVENANCE_OHLC.json"
+        with open(big, "wb") as f:
+            f.seek(hb.MAX_MANIFEST_BYTES + 1)
+            f.write(b"x")
+        with self.assertRaisesRegex(ValueError, "refused by size"):
+            ib.load_ohlc(tmp)
+
     def test_no_manifest_no_extremes(self):
         tmp = self._copy()
         (tmp / "PROVENANCE_OHLC.json").unlink()
