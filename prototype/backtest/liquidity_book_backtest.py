@@ -53,8 +53,9 @@ obtainable, and this module measures exactly that, no more:
   not promise the next $100,000 at its close, so no slippage is
   derived from it here.
 
-Hostile input is bounded, not hoped away: snapshot size and level
-count are capped before parsing walks anything, level text must be
+Hostile input is bounded, not hoped away: manifest size (the same
+declared ceiling as the other provenance loaders) and snapshot size
+and level count are capped before parsing walks anything, level text must be
 plain decimal (no NaN, no infinity, no underscores, no sign),
 sides must be strictly ordered with no duplicate price, and a
 crossed or locked book is refused by name instead of walked.
@@ -76,6 +77,7 @@ from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE))
+import historical_backtest as hb  # noqa: E402
 import stress_boundaries_backtest as sb  # noqa: E402
 import twap_backtest as tb  # noqa: E402
 
@@ -152,7 +154,16 @@ def _gated_bytes(data_dir, manifest_name, required):
     if not path.exists():
         raise ValueError(f"no {manifest_name}: data without source, "
                          f"collection date and hash is not evidence")
-    man = json.loads(path.read_text())
+    if path.stat().st_size > hb.MAX_MANIFEST_BYTES:
+        raise ValueError(f"{manifest_name} is larger than "
+                         f"{hb.MAX_MANIFEST_BYTES} bytes; refused by "
+                         f"size before a byte is read")
+    text = path.read_text()
+    if len(text.encode()) > hb.MAX_MANIFEST_BYTES:
+        raise ValueError(f"{manifest_name} is larger than "
+                         f"{hb.MAX_MANIFEST_BYTES} bytes; refused by "
+                         f"size")
+    man = json.loads(text)
     if required - set(man):
         raise ValueError(f"{manifest_name} lacks "
                          f"{sorted(required - set(man))}")
@@ -165,6 +176,9 @@ def _gated_bytes(data_dir, manifest_name, required):
                          f"bytes, over the declared "
                          f"{MAX_SNAPSHOT_BYTES} ceiling")
     raw = target.read_bytes()
+    if len(raw) > MAX_SNAPSHOT_BYTES:
+        raise ValueError(f"{man['file']} is larger than "
+                         f"{MAX_SNAPSHOT_BYTES} bytes; refused by size")
     if hashlib.sha256(raw).hexdigest() != man["sha256"]:
         raise ValueError(f"{man['file']} hash disagrees with its "
                          f"manifest: not the recorded snapshot")

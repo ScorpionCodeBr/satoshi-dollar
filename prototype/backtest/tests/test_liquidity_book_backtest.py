@@ -8,8 +8,10 @@ text instead of importing the oracle, so a circular error in either
 route has somewhere to show.
 """
 import json
+import shutil
 import statistics
 import sys
+import tempfile
 import unittest
 from decimal import Decimal
 from fractions import Fraction
@@ -192,6 +194,33 @@ class FourthPresentSource(unittest.TestCase):
                          186_799)
         self.assertEqual(v["over_tenth_of_minute"][10_000], 37_262)
         self.assertEqual(v["over_tenth_of_minute"][10_000_000], 44_411)
+
+
+class OversizeManifestRefusedBySize(unittest.TestCase):
+    def _copy(self):
+        tmp = Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, tmp)
+        for f in lb.DATA.iterdir():
+            shutil.copy(f, tmp / f.name)
+        return tmp
+
+    def test_books_manifest_over_ceiling_refused_by_size(self):
+        tmp = self._copy()
+        big = tmp / lb.BOOKS_MANIFEST
+        with open(big, "wb") as f:
+            f.seek(lb.hb.MAX_MANIFEST_BYTES + 1)
+            f.write(b"x")
+        with self.assertRaisesRegex(ValueError, "refused by size"):
+            lb.load_books(tmp)
+
+    def test_source_e_manifest_over_ceiling_refused_by_size(self):
+        tmp = self._copy()
+        big = tmp / lb.E_MANIFEST
+        with open(big, "wb") as f:
+            f.seek(lb.hb.MAX_MANIFEST_BYTES + 1)
+            f.write(b"x")
+        with self.assertRaisesRegex(ValueError, "refused by size"):
+            lb.load_source_e(tmp)
 
 
 if __name__ == "__main__":
