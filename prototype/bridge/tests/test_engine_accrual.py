@@ -21,7 +21,10 @@ book the engine books cannot explain.  Round 54 adds the
 destination binding: the release pays the hedge provider of
 record's own key -- the key the vault record carries -- and a
 store whose book names another provider or pays another key
-refuses to load.
+refuses to load.  Round 55 binds the fund destination the same
+way: it must be the fund leg commitment the CET terms derive for
+that vault, and a store whose book pays the fund's share anywhere
+else refuses to load.
 """
 
 import copy
@@ -33,6 +36,7 @@ import unittest
 sys.path.insert(0, os.path.dirname(__file__))
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), ".."))
 
+from cet_terms import fund_leg_commitment  # noqa: E402
 from chains import L1Chain  # noqa: E402
 from engine_accrual import VERSION, WiredAccrualEngine  # noqa: E402
 from engine_wiring import WiringRefused  # noqa: E402
@@ -41,7 +45,11 @@ from test_engine_wiring import BASE, HP, vault_id  # noqa: E402
 
 # Round 54: the hp destination is the hedge provider of record's
 # own key (HP in the wiring world), not a free commitment.
-DESTS = {"hp": HP, "fund": "33" * 32, "change": "44" * 32}
+# Round 55: the fund destination is the fund leg commitment the
+# CET terms derive for the minted vault (vault_id(1) in this
+# world), not a free commitment either.
+DESTS = {"hp": HP, "fund": fund_leg_commitment(vault_id(1)),
+         "change": "44" * 32}
 VERDICT_AT = 1_700_100_000
 
 
@@ -271,6 +279,55 @@ class WiredAccrualTests(unittest.TestCase):
                 + canonical(body)).hexdigest()
             entry["verdict"]["claim_id"] = entry["claim"]["claim_id"]
             entry["verdict"]["destinations"]["hp"] = "22" * 32
+            envelope["checksum"] = hashlib.sha256(
+                canonical(envelope["state"])).hexdigest()
+            with open(path, "w", encoding="utf-8") as fh:
+                json.dump(envelope, fh)
+            with self.assertRaises(WiringRefused):
+                AccrualWorld(path=path)
+
+    def test_release_to_another_fund_destination_refuses(self):
+        w = AccrualWorld()
+        vault, _out, _r = w.minted_accrued_and_settled()
+        self.assertEqual(DESTS["fund"], fund_leg_commitment(vault))
+        for stranger in ("33" * 32, "00" * 32):
+            with self.assertRaises(WiringRefused):
+                w.system.release_frozen_accrual(
+                    vault, {**DESTS, "fund": stranger}, VERDICT_AT)
+        self.assertEqual(w.system.accrual_state()["entries"], [])
+        entry = w.system.release_frozen_accrual(vault, DESTS,
+                                                VERDICT_AT)
+        self.assertEqual(entry["verdict"]["destinations"]["fund"],
+                         fund_leg_commitment(vault))
+
+    def test_release_to_another_vaults_fund_commitment_refuses(self):
+        w = AccrualWorld()
+        vault, _out, _r = w.minted_accrued_and_settled()
+        other = fund_leg_commitment(vault_id(2))
+        self.assertNotEqual(other, fund_leg_commitment(vault))
+        with self.assertRaises(WiringRefused):
+            w.system.release_frozen_accrual(
+                vault, {**DESTS, "fund": other}, VERDICT_AT)
+        self.assertEqual(w.system.accrual_state()["entries"], [])
+
+    def test_a_book_paying_another_fund_destination_refuses_load(self):
+        with tempfile.TemporaryDirectory() as td:
+            path = os.path.join(td, "store.json")
+            w = AccrualWorld(path=path)
+            vault, _out, _r = w.minted_accrued_and_settled()
+            w.system.release_frozen_accrual(vault, DESTS, VERDICT_AT)
+            # Redirect the verdict's fund destination and re-seal:
+            # the checksum passes, the book re-verifies on its own
+            # terms (destinations are well-formed hex), and only
+            # the cross-check against the CET terms' fund leg
+            # commitment for this vault can refuse it.
+            import hashlib
+            import json
+            from chains import canonical
+            with open(path, encoding="utf-8") as fh:
+                envelope = json.load(fh)
+            envelope["state"]["accrual"]["entries"][0]["verdict"][
+                "destinations"]["fund"] = "33" * 32
             envelope["checksum"] = hashlib.sha256(
                 canonical(envelope["state"])).hexdigest()
             with open(path, "w", encoding="utf-8") as fh:

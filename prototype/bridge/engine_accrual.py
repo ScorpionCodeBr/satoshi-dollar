@@ -25,6 +25,13 @@ are untouched.  ``WiredAccrualEngine`` adds exactly three things.
    other key is refused, as is a stored verdict whose claim names
    another hedge provider than the ledger's vault record or whose
    hedge-provider destination is not that record's key.
+   The fund destination is not the caller's to name freely either:
+   since round 55 it must be the fund leg commitment the CET terms
+   themselves derive for that vault (``fund_leg_commitment`` in
+   ``cet_terms.py`` -- the commitment every presigned fund leg of
+   that vault carries, under the fund leg script), and a release
+   naming any other fund destination is refused, as is a stored
+   verdict whose fund destination is not that vault's commitment.
    The recovery record is the ledger's own
    ``stability_buffer_recovery`` for that vault, the hedge provider
    of record and the mint are the vault record's, the remaining
@@ -76,9 +83,12 @@ What this still does not do, named: no method here moves a satoshi
 on any chain.  The execution is a verified instruction only;
 moving the coin still takes the guard threshold, exactly as the
 escrow custody doors state.  The hedge-provider destination is
-proved against the books (round 54, above); the fund destination
-is not -- no book in this system carries a fund key, fund custody
-being the whitepaper's open item -- and the change destination is
+proved against the books (round 54, above) and the fund
+destination against the CET terms' own per-vault fund leg
+commitment (round 55, above); what that commitment does not prove
+is fund custody -- who can spend a fund coin is still the
+whitepaper's open item, and this binding names the fund's own
+commitment, not a custodian.  The change destination remains
 caller-named, exactly as the verdict layer has always stated.
 """
 
@@ -98,6 +108,7 @@ import engine_exits  # noqa: E402
 import engine_wiring  # noqa: E402
 from accrual_verdict import AccrualVerdictBook, VerdictRefused  # noqa: E402
 from bridge import BridgeError  # noqa: E402
+from cet_terms import fund_leg_commitment  # noqa: E402
 from chains import ChainError, canonical, load_store_json, store_bytes  # noqa: E402
 from engine_exits import WiredExitsEngine, _empty_exits, replay_exit_log  # noqa: E402
 from engine_wiring import WiringRefused  # noqa: E402
@@ -224,6 +235,13 @@ class WiredAccrualEngine(WiredExitsEngine):
                 "provider of record's own key, the key this vault's "
                 "record carries; an accrual released to another key "
                 "pays a stranger with the debtor's coin")
+        if destinations.get("fund") != fund_leg_commitment(vault_id):
+            raise WiringRefused(
+                "the fund destination is not this vault's fund leg "
+                "commitment, the commitment the CET terms derive "
+                "for this vault and every presigned fund leg of it "
+                "carries; an accrual released to another fund "
+                "destination pays a stranger with the fund's share")
         try:
             claim = av.frozen_claim(
                 record, vault_id, vault["hp_of_record"],
@@ -494,6 +512,17 @@ class WiredAccrualEngine(WiredExitsEngine):
                     "than the ledger's vault record, or pays a key "
                     "that is not that provider's own; refusing to "
                     "start from two stories")
+            # The verdict's fund destination is this vault's own
+            # fund leg commitment, the one the CET terms derive:
+            # a re-sealed book paying the fund's share anywhere
+            # else is a release to a stranger wearing the fund's
+            # shape.
+            if verdict["destinations"]["fund"] != \
+                    fund_leg_commitment(claim["vault_id"]):
+                raise WiringRefused(
+                    "a stored verdict pays the fund's share to a "
+                    "destination that is not this vault's fund leg "
+                    "commitment; refusing to start from two stories")
         self._accrual = book
         # The custody log, re-derived entry by entry against the
         # verdicts it executes.  Versions 1--4 carried no log; an

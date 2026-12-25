@@ -276,7 +276,13 @@ key the vault record itself carries as `hp_of_record`, and every
 load cross-checks the stored claim's hedge provider against the
 ledger's vault record and the verdict's hp destination against
 that key, a re-sealed book naming another provider or paying
-another key refusing whole; the fund destination remains unproved
-(no book here carries a fund key; fund custody is the
-whitepaper's open item) and the change destination caller-named.
-Nothing here deploys anything.
+another key refusing whole. The fund destination was bound later
+the same day (round 55): a release must name, as the fund
+destination, the fund leg commitment the CET terms derive for
+that vault -- the commitment every presigned fund leg of that
+vault carries -- and every load cross-checks the stored verdict's
+fund destination against that commitment, a re-sealed book paying
+the fund's share anywhere else refusing whole. The binding names
+the fund's commitment, not a custodian: who can spend a fund coin
+remains the whitepaper's open item. The change destination
+remains caller-named. Nothing here deploys anything.
