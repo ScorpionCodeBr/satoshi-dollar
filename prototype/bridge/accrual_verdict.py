@@ -46,11 +46,14 @@ engine's attested doors already state.  The adopted release is wired
 into this book's own sequence (``release_adopted``, 2026-12-24): the
 verdict is built from the adopted policy alone -- policy branch,
 source coin, payouts and change all re-derived, nothing typed by a
-presenter -- and booked once, in order, re-verified on restart.  It
-is still not wired into the exit store or the engine books, and no
-book here can yet prove that a destination key is the hedge provider
-of record's -- BULL2's enforceable claim and fund custody are open
-in the whitepaper, and this module does not paper over them.
+presenter -- and booked once, in order, re-verified on restart.
+Since round 52 (2026-12-24) ``engine_accrual.WiredAccrualEngine``
+wires it into the exit store and the engine books: the claim is read
+from the engine's own records and the book persists in the same
+atomic store, cross-checked on load.  Still open, not papered over:
+custody of the spent source coin, and no book here can yet prove
+that a destination key is the hedge provider of record's -- BULL2's
+enforceable claim and fund custody are open in the whitepaper.
 Emulation, rollup-agnostic, no L2 chosen.
 
 Standard library only.  No real money, no mainnet, no token.
@@ -713,8 +716,12 @@ class AccrualVerdictBook:
 
     The sequence here is this book's own, labelled as such, and since
     2026-12-24 it is the sequence the adopted release runs in
-    (``release_adopted`` above); wiring it into the exit store or the
-    engine books remains a separate, named remainder.  What already
+    (``release_adopted`` above); since round 52 the book is also
+    wired into the exit store and the engine books by
+    ``engine_accrual.WiredAccrualEngine``, which reads the claim from
+    the engine's own records and persists this book in the same
+    atomic store.  Custody of the spent source coin after a verdict
+    remains a separate, named remainder.  What already
     holds at this layer is everything a
     replay could otherwise bless -- a claim or a vault closed twice, a
     source coin spent on two verdicts, a gap or a repeat in the

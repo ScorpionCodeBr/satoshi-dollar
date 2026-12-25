@@ -258,6 +258,11 @@ same day into that book's own release sequence as
 payouts, fee and change are all re-derived from the claim and the
 adopted policy, the caller naming only genesis, destinations and
 the verdict instant, booked once in order and re-verified on
-restart. Wiring that release into the exit store and the engine
-books, and custody of the spent coin, remain named remainders;
-nothing here deploys anything.
+restart. Wired later the same day (round 52) into the exit store
+and the engine books as `engine_accrual.WiredAccrualEngine`: the
+claim is read from the engine's own records (ledger recovery
+record, vault record, birth registry, booked escrow entry), the
+verdict book persists in the same atomic store (version 4) and is
+cross-checked against the engine books on every load. Custody of
+the spent coin remains a named remainder; nothing here deploys
+anything.
