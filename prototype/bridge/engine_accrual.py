@@ -28,7 +28,8 @@ are untouched.  ``WiredAccrualEngine`` adds exactly three things.
    release; a vault whose recovery froze no accrued cents is refused
    by the claim check itself, exactly as at the book layer.
 
-2. **The book persists in the same atomic store** (store version 4).
+2. **The book persists in the same atomic store** (store version 4
+   at round 52; version 5 since round 53 added the custody log).
    Births, exits and accrual verdicts now share one checksummed
    envelope, written by the same tmp-fsync-replace step, so no crash
    can keep one and lose another.  Stores written at versions 1--3
@@ -49,12 +50,26 @@ are untouched.  ``WiredAccrualEngine`` adds exactly three things.
    it found, so a refused or crashed release leaves the store as it
    was.
 
-What this does not do, named: it does not spend the released coin.
-Custody of the source coin after the verdict -- who holds the
-hedge-provider output between the recovery and the payout the
-verdict orders -- is a separate, still-open remainder, and no method
-here moves a satoshi.  The verdict is the system's order, verified
-and persisted; executing it on a chain is not claimed.
+Round 53 adds the custody half, as an execution record in the
+same labelled emulation the exit doors already use for escrow
+(:meth:`execute_accrual_payout`, store version 5).  Between the
+recovery and the payout the source coin is the guards' threshold
+custody -- that was already true of every escrow coin in this
+system, and this module changes none of it.  What the execution
+adds is the verified instruction: the caller names a vault and an
+instant, and the outputs are re-derived whole from the booked
+verdict -- its source coins, its payouts to its named destinations,
+its fee, its change to its named change destination, conserved to
+the satoshi -- booked once, persisted in the same store, and
+re-derived against the verdict on every load, so a custody entry
+the verdict cannot explain refuses the load whole.  A write-off
+verdict names no coins and has nothing to execute.
+
+What this still does not do, named: no method here moves a satoshi
+on any chain.  The execution is a verified instruction only;
+moving the coin still takes the guard threshold, exactly as the
+escrow custody doors state.  Whether a destination key is the
+hedge provider of record's own key is not proved by any book here.
 """
 
 from __future__ import annotations
@@ -78,7 +93,7 @@ from engine_exits import WiredExitsEngine, _empty_exits, replay_exit_log  # noqa
 from engine_wiring import WiringRefused  # noqa: E402
 from token_ledger import TokenLedger, TokenLedgerError  # noqa: E402
 
-VERSION = 4
+VERSION = 5
 
 
 class WiredAccrualEngine(WiredExitsEngine):
@@ -94,12 +109,17 @@ class WiredAccrualEngine(WiredExitsEngine):
         # The parent's __init__ loads (and may save) through the
         # overridden methods below, so the book exists before it runs.
         self._accrual = AccrualVerdictBook()
+        self._custody = []
         super().__init__(**kwargs)
 
     # -- views ------------------------------------------------------------
 
     def accrual_state(self):
         return self._accrual.to_dict()
+
+    def custody_state(self):
+        return {"version": 1,
+                "entries": copy.deepcopy(self._custody)}
 
     def state(self):
         state = super().state()
@@ -108,6 +128,9 @@ class WiredAccrualEngine(WiredExitsEngine):
                                 e["claim"]["vault_id"]
                                 for e in self._accrual.to_dict()
                                 ["entries"])}
+        state["custody"] = {"executions": len(self._custody),
+                            "executed_vaults": sorted(
+                                e["vault_id"] for e in self._custody)}
         return state
 
     # -- the release --------------------------------------------------------
@@ -174,7 +197,128 @@ class WiredAccrualEngine(WiredExitsEngine):
                 "emulation": "verified in labelled emulation; no "
                              "rollup, no Bitcoin, no token"}
 
-    # -- persistence: one store, version 4 --------------------------------
+    # -- custody execution: the verdict, executed once --------------------
+
+    @staticmethod
+    def _expected_outputs(verdict):
+        """The outputs a verdict orders, re-derived, never typed.
+
+        Positive payouts to the verdict's own named destinations,
+        then its change to its own change destination; the fee is
+        not an output, it is the miners' line of the same
+        conservation the verdict already checked."""
+        outputs = []
+        for kind in ("hp", "fund"):
+            sats = verdict["payouts_sats"][kind]
+            if sats:
+                outputs.append(
+                    {"kind": kind,
+                     "destination": verdict["destinations"][kind],
+                     "sats": sats})
+        if verdict["change_sats"]:
+            outputs.append(
+                {"kind": "change",
+                 "destination": verdict["destinations"]["change"],
+                 "sats": verdict["change_sats"]})
+        return outputs
+
+    def _checked_custody_entry(self, entry, verdicts):
+        """Re-derive one custody entry from its verdict, whole.
+
+        ``verdicts`` maps vault_id to the booked verdict entry.
+        Anything the verdict does not order -- another amount,
+        another destination, another coin, an instant before the
+        verdict -- is refused, so a stored execution is the
+        verdict's execution or it is not stored at all."""
+        if not isinstance(entry, dict) or set(entry) != {
+                "vault_id", "verdict_seq", "claim_id", "source_coins",
+                "outputs", "fee_sats", "executed_at", "custody",
+                "emulation"}:
+            raise WiringRefused("a custody entry is its nine fields")
+        booked = verdicts.get(entry["vault_id"])
+        if booked is None:
+            raise WiringRefused(
+                "a custody entry executes a verdict this store never "
+                "booked; custody of a coin no verdict released is a "
+                "spend nobody authorised")
+        claim, verdict = booked["claim"], booked["verdict"]
+        outputs = self._expected_outputs(verdict)
+        if entry["verdict_seq"] != verdict["seq"] \
+                or entry["claim_id"] != claim["claim_id"] \
+                or entry["source_coins"] != verdict["source_coins"] \
+                or entry["outputs"] != outputs \
+                or entry["fee_sats"] != verdict["fee_sats"] \
+                or not isinstance(entry["executed_at"], int) \
+                or isinstance(entry["executed_at"], bool) \
+                or entry["executed_at"] < verdict["verdict_at"] \
+                or entry["executed_at"] > 2 ** 63:
+            raise WiringRefused(
+                "a custody entry is not its verdict's own execution: "
+                "another sequence, claim, coin, output, fee or an "
+                "instant before the verdict; custody does not "
+                "rewrite the order it executes")
+        if not verdict["source_coins"]:
+            raise WiringRefused(
+                "a write-off verdict names no coins; an execution "
+                "beside it spends coins the verdict never released")
+        if sum(o["sats"] for o in outputs) + entry["fee_sats"] \
+                != sum(c["sats"] for c in verdict["source_coins"]):
+            raise WiringRefused(
+                "custody outputs plus fee are not the source coins "
+                "to the satoshi; a satoshi left that line somewhere "
+                "nobody authorised")
+        return entry
+
+    def execute_accrual_payout(self, vault_id, executed_at):
+        """Execute one released vault's verdict, in emulation.
+
+        The caller names the vault and the instant -- nothing else.
+        The outputs are the booked verdict's own (see
+        :meth:`_expected_outputs`), booked once in a custody log
+        that persists in the same store and is re-derived against
+        the verdict on every load.  A refusal -- no verdict, a
+        write-off, a second execution, an instant before the
+        verdict -- leaves the store exactly as it was.  Custody
+        stays the guard threshold: this is a verified instruction
+        only, and no satoshi moves here."""
+        backup = copy.deepcopy(self._custody)
+        try:
+            booked = next(
+                (e for e in self._accrual.to_dict()["entries"]
+                 if e["claim"]["vault_id"] == vault_id), None)
+            if booked is None:
+                raise WiringRefused(
+                    "no verdict is booked for this vault; there is "
+                    "no released coin for custody to execute")
+            if any(e["vault_id"] == vault_id for e in self._custody):
+                raise WiringRefused(
+                    "this verdict's custody already executed, once; "
+                    "a second execution is a second spend of the "
+                    "same coin")
+            verdict = booked["verdict"]
+            entry = {
+                "vault_id": vault_id,
+                "verdict_seq": verdict["seq"],
+                "claim_id": booked["claim"]["claim_id"],
+                "source_coins": copy.deepcopy(verdict["source_coins"]),
+                "outputs": self._expected_outputs(verdict),
+                "fee_sats": verdict["fee_sats"],
+                "executed_at": executed_at,
+                "custody": "verified instruction only; moving the "
+                           "coin still takes the guard threshold",
+                "emulation": "custody execution verified in "
+                             "labelled emulation; no rollup, no "
+                             "Bitcoin, no token"}
+            self._checked_custody_entry(
+                entry, {vault_id: booked})
+            self._custody.append(entry)
+            self._save()
+        except Exception:
+            self._custody = backup
+            raise
+        return copy.deepcopy(entry)
+
+    # -- persistence: one store, version 5 --------------------------------
 
     def _save(self):
         if not self._path:
@@ -184,7 +328,9 @@ class WiredAccrualEngine(WiredExitsEngine):
                  "ledger": self._ledger.to_dict(),
                  "bridge": self._bridge.state_dict(),
                  "exits": self._exits,
-                 "accrual": self._accrual.to_dict()}
+                 "accrual": self._accrual.to_dict(),
+                 "custody": {"version": 1,
+                             "entries": copy.deepcopy(self._custody)}}
         envelope = {"format": engine_wiring.FORMAT, "version": VERSION,
                     "state": state,
                     "checksum": hashlib.sha256(
@@ -200,7 +346,7 @@ class WiredAccrualEngine(WiredExitsEngine):
         envelope = load_store_json(self._path, WiringRefused)
         if not isinstance(envelope, dict) or \
                 envelope.get("format") != engine_wiring.FORMAT or \
-                envelope.get("version") not in (1, 2, 3, VERSION):
+                envelope.get("version") not in (1, 2, 3, 4, VERSION):
             raise WiringRefused("not a wired bridge-engine store, or a "
                                 "version this code does not read")
         state = envelope["state"]
@@ -257,7 +403,15 @@ class WiredAccrualEngine(WiredExitsEngine):
         # Versions 1--3 carried no book; an empty one is what they had.
         raw = state.get("accrual")
         if raw is None:
+            orphan = state.get("custody")
+            if isinstance(orphan, dict) and orphan.get("entries"):
+                raise WiringRefused(
+                    "a custody log without its verdict book: the "
+                    "executions would vanish and the same coins "
+                    "could execute twice; refusing to start from "
+                    "half a story")
             self._accrual = AccrualVerdictBook()
+            self._custody = []
             return
         try:
             book = AccrualVerdictBook.from_dict(raw)
@@ -280,3 +434,28 @@ class WiredAccrualEngine(WiredExitsEngine):
                     "vault, or a recovery outpoint no escrow booked; "
                     "refusing to start from two stories")
         self._accrual = book
+        # The custody log, re-derived entry by entry against the
+        # verdicts it executes.  Versions 1--4 carried no log; an
+        # empty one is what they had.
+        raw_custody = state.get("custody")
+        if raw_custody is None:
+            self._custody = []
+            return
+        if not isinstance(raw_custody, dict) \
+                or set(raw_custody) != {"version", "entries"} \
+                or raw_custody["version"] != 1 \
+                or not isinstance(raw_custody["entries"], list):
+            raise WiringRefused(
+                "a custody store is version 1 and its entries")
+        verdicts = {e["claim"]["vault_id"]: e
+                    for e in book.to_dict()["entries"]}
+        seen = set()
+        for entry in raw_custody["entries"]:
+            self._checked_custody_entry(entry, verdicts)
+            if entry["vault_id"] in seen:
+                raise WiringRefused(
+                    "one verdict, one custody execution; a second "
+                    "stored execution of the same vault is a second "
+                    "spend of the same coin")
+            seen.add(entry["vault_id"])
+        self._custody = copy.deepcopy(raw_custody["entries"])

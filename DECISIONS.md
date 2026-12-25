@@ -264,5 +264,10 @@ claim is read from the engine's own records (ledger recovery
 record, vault record, birth registry, booked escrow entry), the
 verdict book persists in the same atomic store (version 4) and is
 cross-checked against the engine books on every load. Custody of
-the spent coin remains a named remainder; nothing here deploys
+the spent coin was wired later the same day (round 53) as a
+custody log in the same store (version 5): the payout the verdict
+orders is executed as a verified instruction whose outputs are
+re-derived from the booked verdict alone, booked once and
+re-derived on every load; custody itself remains the guard
+threshold and no satoshi moves on any chain. Nothing here deploys
 anything.

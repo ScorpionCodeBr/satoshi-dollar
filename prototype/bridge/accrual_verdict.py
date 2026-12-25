@@ -50,10 +50,15 @@ presenter -- and booked once, in order, re-verified on restart.
 Since round 52 (2026-12-24) ``engine_accrual.WiredAccrualEngine``
 wires it into the exit store and the engine books: the claim is read
 from the engine's own records and the book persists in the same
-atomic store, cross-checked on load.  Still open, not papered over:
-custody of the spent source coin, and no book here can yet prove
-that a destination key is the hedge provider of record's -- BULL2's
-enforceable claim and fund custody are open in the whitepaper.
+atomic store, cross-checked on load.  Since round 53 the same
+engine also executes the verdict's payout as a custody record in
+that store: the outputs are re-derived from the booked verdict
+alone, booked once and re-derived on every load, custody itself
+staying the guard threshold -- a verified instruction only, no
+satoshi moved.  Still open, not papered over: no book here can
+yet prove that a destination key is the hedge provider of
+record's -- BULL2's enforceable claim and fund custody are open
+in the whitepaper.
 Emulation, rollup-agnostic, no L2 chosen.
 
 Standard library only.  No real money, no mainnet, no token.
@@ -721,7 +726,9 @@ class AccrualVerdictBook:
     ``engine_accrual.WiredAccrualEngine``, which reads the claim from
     the engine's own records and persists this book in the same
     atomic store.  Custody of the spent source coin after a verdict
-    remains a separate, named remainder.  What already
+    is executed at that engine layer (round 53: a custody log in
+    the same store, outputs re-derived from the verdict, custody
+    itself still the guard threshold).  What already
     holds at this layer is everything a
     replay could otherwise bless -- a claim or a vault closed twice, a
     source coin spent on two verdicts, a gap or a repeat in the

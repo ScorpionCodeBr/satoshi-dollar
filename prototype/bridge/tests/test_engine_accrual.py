@@ -6,7 +6,8 @@ fields the claim exists to keep untyped.  ``WiredAccrualEngine``
 reads the claim from the engine's own books -- the ledger's recovery
 record, the vault record, the birth registry, the booked escrow
 entry -- and persists the book in the same atomic store as births
-and exits (version 4).
+and exits (version 4; version 5 since round 53 added the custody
+log that executes a verdict's payout, below).
 
 The oracle is the book layer's own canonical numbers, stated by hand
 in test_accrual_verdict.py and not re-derived here: three accrued
@@ -196,8 +197,139 @@ class WiredAccrualTests(unittest.TestCase):
             self.assertEqual(entry["verdict"]["payouts_sats"],
                              {"hp": 200, "fund": 40})
 
-    def test_store_version_is_4(self):
-        self.assertEqual(VERSION, 4)
+    def test_store_version_is_5(self):
+        self.assertEqual(VERSION, 5)
+
+
+class WiredCustodyTests(unittest.TestCase):
+    """Round 53: custody of the released coin, executed once.
+
+    The oracle is the verdict's own canonical numbers (200/40,
+    fee zero, the rest change, to the verdict's own destinations):
+    the execution must be exactly that, derived from the booked
+    verdict alone, and a store whose custody entry the verdict
+    cannot explain must refuse to load."""
+
+    def test_execution_is_the_verdicts_own_outputs(self):
+        w = AccrualWorld()
+        vault, _out, _r = w.minted_accrued_and_settled()
+        w.system.release_frozen_accrual(vault, DESTS, VERDICT_AT)
+        entry = w.system.execute_accrual_payout(vault, VERDICT_AT + 10)
+        source = w.system.vault_record(
+            vault)["stability_buffer_recovery"]["hp_output_sats"]
+        self.assertEqual(entry["outputs"], [
+            {"kind": "hp", "destination": DESTS["hp"], "sats": 200},
+            {"kind": "fund", "destination": DESTS["fund"], "sats": 40},
+            {"kind": "change", "destination": DESTS["change"],
+             "sats": source - 240}])
+        self.assertEqual(entry["fee_sats"], 0)
+        self.assertEqual(
+            sum(o["sats"] for o in entry["outputs"]) + entry["fee_sats"],
+            sum(c["sats"] for c in entry["source_coins"]))
+        self.assertEqual(entry["source_coins"][0]["sats"], source)
+        self.assertEqual(w.system.state()["custody"],
+                         {"executions": 1, "executed_vaults": [vault]})
+
+    def test_execution_closes_once_and_refusals_leave_no_trace(self):
+        w = AccrualWorld()
+        vault, _out, _r = w.minted_accrued_and_settled()
+        with self.assertRaises(WiringRefused):   # no verdict yet
+            w.system.execute_accrual_payout(vault, VERDICT_AT)
+        w.system.release_frozen_accrual(vault, DESTS, VERDICT_AT)
+        with self.assertRaises(WiringRefused):   # before the verdict
+            w.system.execute_accrual_payout(vault, VERDICT_AT - 1)
+        self.assertEqual(w.system.custody_state()["entries"], [])
+        w.system.execute_accrual_payout(vault, VERDICT_AT)
+        with self.assertRaises(WiringRefused):   # executes once
+            w.system.execute_accrual_payout(vault, VERDICT_AT + 1)
+        self.assertEqual(len(w.system.custody_state()["entries"]), 1)
+
+    def test_restart_rederives_and_keeps_the_execution_closed(self):
+        with tempfile.TemporaryDirectory() as td:
+            path = os.path.join(td, "store.json")
+            w = AccrualWorld(path=path)
+            vault, _out, _r = w.minted_accrued_and_settled()
+            w.system.release_frozen_accrual(vault, DESTS, VERDICT_AT)
+            w.system.execute_accrual_payout(vault, VERDICT_AT + 5)
+            again = AccrualWorld(path=path)
+            self.assertEqual(
+                len(again.system.custody_state()["entries"]), 1)
+            with self.assertRaises(WiringRefused):
+                again.system.execute_accrual_payout(vault,
+                                                    VERDICT_AT + 6)
+
+    def test_a_custody_entry_the_verdict_cannot_explain_refuses_load(self):
+        with tempfile.TemporaryDirectory() as td:
+            path = os.path.join(td, "store.json")
+            w = AccrualWorld(path=path)
+            vault, _out, _r = w.minted_accrued_and_settled()
+            w.system.release_frozen_accrual(vault, DESTS, VERDICT_AT)
+            w.system.execute_accrual_payout(vault, VERDICT_AT)
+            # Move one satoshi from change to the fund output and
+            # re-seal: the checksum passes, and only the re-derivation
+            # against the verdict can refuse it.
+            import hashlib
+            import json
+            from chains import canonical
+            with open(path, encoding="utf-8") as fh:
+                envelope = json.load(fh)
+            outputs = envelope["state"]["custody"]["entries"][0][
+                "outputs"]
+            outputs[1]["sats"] += 1
+            outputs[2]["sats"] -= 1
+            envelope["checksum"] = hashlib.sha256(
+                canonical(envelope["state"])).hexdigest()
+            with open(path, "w", encoding="utf-8") as fh:
+                json.dump(envelope, fh)
+            with self.assertRaises(WiringRefused):
+                AccrualWorld(path=path)
+
+    def test_custody_without_its_verdict_book_refuses_load(self):
+        with tempfile.TemporaryDirectory() as td:
+            path = os.path.join(td, "store.json")
+            w = AccrualWorld(path=path)
+            vault, _out, _r = w.minted_accrued_and_settled()
+            w.system.release_frozen_accrual(vault, DESTS, VERDICT_AT)
+            w.system.execute_accrual_payout(vault, VERDICT_AT)
+            # Drop the verdict book and re-seal: the checksum passes,
+            # and only the orphan check keeps the execution from
+            # vanishing so the same coin could execute twice.
+            import hashlib
+            import json
+            from chains import canonical
+            with open(path, encoding="utf-8") as fh:
+                envelope = json.load(fh)
+            del envelope["state"]["accrual"]
+            envelope["checksum"] = hashlib.sha256(
+                canonical(envelope["state"])).hexdigest()
+            with open(path, "w", encoding="utf-8") as fh:
+                json.dump(envelope, fh)
+            with self.assertRaises(WiringRefused):
+                AccrualWorld(path=path)
+
+    def test_version_4_store_loads_with_an_empty_custody_log(self):
+        with tempfile.TemporaryDirectory() as td:
+            path = os.path.join(td, "store.json")
+            w = AccrualWorld(path=path)
+            vault, _out, _r = w.minted_accrued_and_settled()
+            w.system.release_frozen_accrual(vault, DESTS, VERDICT_AT)
+            import hashlib
+            import json
+            from chains import canonical
+            with open(path, encoding="utf-8") as fh:
+                envelope = json.load(fh)
+            del envelope["state"]["custody"]
+            envelope["version"] = 4
+            envelope["checksum"] = hashlib.sha256(
+                canonical(envelope["state"])).hexdigest()
+            with open(path, "w", encoding="utf-8") as fh:
+                json.dump(envelope, fh)
+            again = AccrualWorld(path=path)
+            self.assertEqual(again.system.custody_state()["entries"],
+                             [])
+            entry = again.system.execute_accrual_payout(
+                vault, VERDICT_AT)
+            self.assertEqual(entry["outputs"][0]["sats"], 200)
 
 
 def out_log(world):
