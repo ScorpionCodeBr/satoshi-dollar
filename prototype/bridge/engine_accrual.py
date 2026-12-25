@@ -32,6 +32,17 @@ are untouched.  ``WiredAccrualEngine`` adds exactly three things.
    that vault carries, under the fund leg script), and a release
    naming any other fund destination is refused, as is a stored
    verdict whose fund destination is not that vault's commitment.
+   The change destination is not the caller's to name freely
+   either: since round 56 it must be the hedge provider of record's
+   own key, the same key as the hp destination.  The change is the
+   remainder of the debtor's own coin -- the source is the
+   hedge-provider output, and what is left after the two payouts
+   and the zero fee is that coin's own remainder, the holders'
+   shortfall reserve reserved inside it included -- so it returns
+   to the source coin's owner of record or it pays a stranger with
+   the debtor's coin, and a release naming any other change
+   destination is refused, as is a stored verdict whose change
+   destination is not that key.
    The recovery record is the ledger's own
    ``stability_buffer_recovery`` for that vault, the hedge provider
    of record and the mint are the vault record's, the remaining
@@ -88,8 +99,11 @@ destination against the CET terms' own per-vault fund leg
 commitment (round 55, above); what that commitment does not prove
 is fund custody -- who can spend a fund coin is still the
 whitepaper's open item, and this binding names the fund's own
-commitment, not a custodian.  The change destination remains
-caller-named, exactly as the verdict layer has always stated.
+commitment, not a custodian.  The change destination is proved
+the same way as the hedge-provider destination (round 56, above):
+it is the remainder of the debtor's own coin, so it is bound to
+that coin's owner of record.  No destination of the adopted
+release is caller-named any more.
 """
 
 from __future__ import annotations
@@ -242,6 +256,15 @@ class WiredAccrualEngine(WiredExitsEngine):
                 "for this vault and every presigned fund leg of it "
                 "carries; an accrual released to another fund "
                 "destination pays a stranger with the fund's share")
+        if destinations.get("change") != _hp_key_of_record(
+                vault["hp_of_record"]):
+            raise WiringRefused(
+                "the change destination is not the hedge provider "
+                "of record's own key; the change is the remainder "
+                "of the debtor's own coin -- the source the release "
+                "spends -- the holders' reserve reserved inside it "
+                "included, and an accrual whose change pays another "
+                "destination pays a stranger with the debtor's coin")
         try:
             claim = av.frozen_claim(
                 record, vault_id, vault["hp_of_record"],
@@ -523,6 +546,19 @@ class WiredAccrualEngine(WiredExitsEngine):
                     "a stored verdict pays the fund's share to a "
                     "destination that is not this vault's fund leg "
                     "commitment; refusing to start from two stories")
+            # The verdict's change destination is the hedge provider
+            # of record's own key, the key already cross-checked
+            # above: the change is the remainder of that provider's
+            # own coin, and a re-sealed book paying it anywhere else
+            # is a release to a stranger wearing the change's shape.
+            if verdict["destinations"]["change"] != \
+                    _hp_key_of_record(record_hp):
+                raise WiringRefused(
+                    "a stored verdict pays the change -- the "
+                    "remainder of the debtor's own coin -- to a "
+                    "destination that is not the hedge provider of "
+                    "record's own key; refusing to start from two "
+                    "stories")
         self._accrual = book
         # The custody log, re-derived entry by entry against the
         # verdicts it executes.  Versions 1--4 carried no log; an

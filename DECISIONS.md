@@ -284,5 +284,13 @@ vault carries -- and every load cross-checks the stored verdict's
 fund destination against that commitment, a re-sealed book paying
 the fund's share anywhere else refusing whole. The binding names
 the fund's commitment, not a custodian: who can spend a fund coin
-remains the whitepaper's open item. The change destination
-remains caller-named. Nothing here deploys anything.
+remains the whitepaper's open item. The change destination was
+bound later the same day (round 56): a release must name, as the
+change destination, the hedge provider of record's own key --
+the change is the remainder of the debtor's own coin, the
+holders' shortfall reserve reserved inside it included, so it
+returns to the source coin's owner of record -- and every load
+cross-checks the stored verdict's change destination against
+that key, a re-sealed book paying the change anywhere else
+refusing whole. No destination of the adopted release is
+caller-named any more. Nothing here deploys anything.

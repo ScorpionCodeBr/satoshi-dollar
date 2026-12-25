@@ -24,7 +24,10 @@ store whose book names another provider or pays another key
 refuses to load.  Round 55 binds the fund destination the same
 way: it must be the fund leg commitment the CET terms derive for
 that vault, and a store whose book pays the fund's share anywhere
-else refuses to load.
+else refuses to load.  Round 56 binds the change destination the
+same way again: the change is the remainder of the debtor's own
+coin, so it must be the hedge provider of record's own key, and a
+store whose book pays the change anywhere else refuses to load.
 """
 
 import copy
@@ -48,8 +51,10 @@ from test_engine_wiring import BASE, HP, vault_id  # noqa: E402
 # Round 55: the fund destination is the fund leg commitment the
 # CET terms derive for the minted vault (vault_id(1) in this
 # world), not a free commitment either.
+# Round 56: the change destination is that same key -- the change
+# is the remainder of the debtor's own coin.
 DESTS = {"hp": HP, "fund": fund_leg_commitment(vault_id(1)),
-         "change": "44" * 32}
+         "change": HP}
 VERDICT_AT = 1_700_100_000
 
 
@@ -328,6 +333,47 @@ class WiredAccrualTests(unittest.TestCase):
                 envelope = json.load(fh)
             envelope["state"]["accrual"]["entries"][0]["verdict"][
                 "destinations"]["fund"] = "33" * 32
+            envelope["checksum"] = hashlib.sha256(
+                canonical(envelope["state"])).hexdigest()
+            with open(path, "w", encoding="utf-8") as fh:
+                json.dump(envelope, fh)
+            with self.assertRaises(WiringRefused):
+                AccrualWorld(path=path)
+
+    def test_release_to_another_change_destination_refuses(self):
+        w = AccrualWorld()
+        vault, _out, _r = w.minted_accrued_and_settled()
+        # A stranger key, and the fund's own commitment: the change
+        # is the debtor's remainder, so neither may receive it.
+        for stranger in ("44" * 32, "00" * 32,
+                         fund_leg_commitment(vault)):
+            with self.assertRaises(WiringRefused):
+                w.system.release_frozen_accrual(
+                    vault, {**DESTS, "change": stranger}, VERDICT_AT)
+        self.assertEqual(w.system.accrual_state()["entries"], [])
+        entry = w.system.release_frozen_accrual(vault, DESTS,
+                                                VERDICT_AT)
+        self.assertEqual(entry["verdict"]["destinations"]["change"],
+                         DESTS["hp"])
+
+    def test_a_book_paying_another_change_destination_refuses_load(self):
+        with tempfile.TemporaryDirectory() as td:
+            path = os.path.join(td, "store.json")
+            w = AccrualWorld(path=path)
+            vault, _out, _r = w.minted_accrued_and_settled()
+            w.system.release_frozen_accrual(vault, DESTS, VERDICT_AT)
+            # Redirect the verdict's change destination and re-seal:
+            # the checksum passes, the book re-verifies on its own
+            # terms (destinations are well-formed hex), and only
+            # the cross-check against the hedge provider of
+            # record's own key can refuse it.
+            import hashlib
+            import json
+            from chains import canonical
+            with open(path, encoding="utf-8") as fh:
+                envelope = json.load(fh)
+            envelope["state"]["accrual"]["entries"][0]["verdict"][
+                "destinations"]["change"] = "44" * 32
             envelope["checksum"] = hashlib.sha256(
                 canonical(envelope["state"])).hexdigest()
             with open(path, "w", encoding="utf-8") as fh:
