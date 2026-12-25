@@ -269,5 +269,14 @@ custody log in the same store (version 5): the payout the verdict
 orders is executed as a verified instruction whose outputs are
 re-derived from the booked verdict alone, booked once and
 re-derived on every load; custody itself remains the guard
-threshold and no satoshi moves on any chain. Nothing here deploys
-anything.
+threshold and no satoshi moves on any chain. The hedge-provider
+destination was bound to the record's own key later the same day
+(round 54): a release must name, as the hp destination, the x-only
+key the vault record itself carries as `hp_of_record`, and every
+load cross-checks the stored claim's hedge provider against the
+ledger's vault record and the verdict's hp destination against
+that key, a re-sealed book naming another provider or paying
+another key refusing whole; the fund destination remains unproved
+(no book here carries a fund key; fund custody is the
+whitepaper's open item) and the change destination caller-named.
+Nothing here deploys anything.

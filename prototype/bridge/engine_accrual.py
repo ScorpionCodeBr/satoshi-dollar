@@ -16,8 +16,15 @@ This module is that wiring, a subclass, not an edit:
 are untouched.  ``WiredAccrualEngine`` adds exactly three things.
 
 1. **The claim is read from the engine's own books.**  The caller of
-   :meth:`release_frozen_accrual` names a vault, the three
+   :meth:`release_frozen_accrual` names a vault, the fund and change
    destination commitments and the verdict instant -- nothing else.
+   The hedge-provider destination is not the caller's to name
+   freely: since round 54 it must be the hedge provider of record's
+   own x-only key, the key the vault record itself carries in
+   ``hp_of_record`` (``xonly:<key>``), and a release naming any
+   other key is refused, as is a stored verdict whose claim names
+   another hedge provider than the ledger's vault record or whose
+   hedge-provider destination is not that record's key.
    The recovery record is the ledger's own
    ``stability_buffer_recovery`` for that vault, the hedge provider
    of record and the mint are the vault record's, the remaining
@@ -68,8 +75,11 @@ verdict names no coins and has nothing to execute.
 What this still does not do, named: no method here moves a satoshi
 on any chain.  The execution is a verified instruction only;
 moving the coin still takes the guard threshold, exactly as the
-escrow custody doors state.  Whether a destination key is the
-hedge provider of record's own key is not proved by any book here.
+escrow custody doors state.  The hedge-provider destination is
+proved against the books (round 54, above); the fund destination
+is not -- no book in this system carries a fund key, fund custody
+being the whitepaper's open item -- and the change destination is
+caller-named, exactly as the verdict layer has always stated.
 """
 
 from __future__ import annotations
@@ -94,6 +104,30 @@ from engine_wiring import WiringRefused  # noqa: E402
 from token_ledger import TokenLedger, TokenLedgerError  # noqa: E402
 
 VERSION = 5
+
+
+def _hp_key_of_record(hp_of_record):
+    """The x-only key a vault record names as its hedge provider.
+
+    Engine births record the hedge provider as ``xonly:<key>``
+    (:meth:`engine_wiring.WiredEngine.account_for`), so the key the
+    books hold for the provider of record is the record itself,
+    parsed -- never a second registry that could disagree with it.
+    A record in any other shape names no key this layer can prove,
+    and a release or a load that needs the key refuses."""
+    if not isinstance(hp_of_record, str) \
+            or not hp_of_record.startswith("xonly:"):
+        raise WiringRefused(
+            "the vault record names its hedge provider in no key "
+            "shape this layer can prove; a destination cannot be "
+            "bound to a key no book carries")
+    key = hp_of_record[len("xonly:"):]
+    if len(key) != 64 or any(c not in "0123456789abcdef"
+                              for c in key):
+        raise WiringRefused(
+            "the vault record's hedge-provider key is not an x-only "
+            "key; a destination cannot be bound to it")
+    return key
 
 
 class WiredAccrualEngine(WiredExitsEngine):
@@ -182,6 +216,14 @@ class WiredAccrualEngine(WiredExitsEngine):
             raise WiringRefused(
                 "this vault's settlement booked no buffer recovery; "
                 "there is no frozen claim for a verdict to release")
+        if not isinstance(destinations, dict) \
+                or destinations.get("hp") != _hp_key_of_record(
+                    vault["hp_of_record"]):
+            raise WiringRefused(
+                "the hedge-provider destination is not the hedge "
+                "provider of record's own key, the key this vault's "
+                "record carries; an accrual released to another key "
+                "pays a stranger with the debtor's coin")
         try:
             claim = av.frozen_claim(
                 record, vault_id, vault["hp_of_record"],
@@ -433,6 +475,25 @@ class WiredAccrualEngine(WiredExitsEngine):
                     "books never froze: another genesis, an unsettled "
                     "vault, or a recovery outpoint no escrow booked; "
                     "refusing to start from two stories")
+            # The claim's hedge provider is the ledger's own, and
+            # the verdict pays that provider's own key: a re-sealed
+            # book naming another provider, or paying another key,
+            # is a release to a stranger wearing the claim's shape.
+            try:
+                record_hp = self._ledger.vault_record(
+                    claim["vault_id"])["hp_of_record"]
+            except (TokenLedgerError, KeyError) as exc:
+                raise WiringRefused(
+                    "a stored verdict closes a claim for a vault "
+                    "the ledger does not carry") from exc
+            if claim["hp_of_record"] != record_hp or \
+                    verdict["destinations"]["hp"] != \
+                    _hp_key_of_record(record_hp):
+                raise WiringRefused(
+                    "a stored verdict names another hedge provider "
+                    "than the ledger's vault record, or pays a key "
+                    "that is not that provider's own; refusing to "
+                    "start from two stories")
         self._accrual = book
         # The custody log, re-derived entry by entry against the
         # verdicts it executes.  Versions 1--4 carried no log; an

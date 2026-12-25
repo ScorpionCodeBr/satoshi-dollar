@@ -17,7 +17,11 @@ at the entry price -- 200 and 40 satoshis, fee zero, the rest change.
 What these tests pin is the wiring: that the engine path reaches
 exactly those numbers from its own books alone, closes once,
 survives a restart by re-verification, and refuses a store whose
-book the engine books cannot explain.
+book the engine books cannot explain.  Round 54 adds the
+destination binding: the release pays the hedge provider of
+record's own key -- the key the vault record carries -- and a
+store whose book names another provider or pays another key
+refuses to load.
 """
 
 import copy
@@ -33,9 +37,11 @@ from chains import L1Chain  # noqa: E402
 from engine_accrual import VERSION, WiredAccrualEngine  # noqa: E402
 from engine_wiring import WiringRefused  # noqa: E402
 from test_engine_exits import ExitWorld  # noqa: E402
-from test_engine_wiring import BASE, vault_id  # noqa: E402
+from test_engine_wiring import BASE, HP, vault_id  # noqa: E402
 
-DESTS = {"hp": "22" * 32, "fund": "33" * 32, "change": "44" * 32}
+# Round 54: the hp destination is the hedge provider of record's
+# own key (HP in the wiring world), not a free commitment.
+DESTS = {"hp": HP, "fund": "33" * 32, "change": "44" * 32}
 VERDICT_AT = 1_700_100_000
 
 
@@ -199,6 +205,78 @@ class WiredAccrualTests(unittest.TestCase):
 
     def test_store_version_is_5(self):
         self.assertEqual(VERSION, 5)
+
+    def test_release_to_another_key_than_the_hp_of_record_refuses(self):
+        w = AccrualWorld()
+        vault, _out, _r = w.minted_accrued_and_settled()
+        record_hp = w.system.vault_record(vault)["hp_of_record"]
+        self.assertEqual(record_hp, "xonly:" + DESTS["hp"])
+        for stranger in ("22" * 32, "00" * 32):
+            with self.assertRaises(WiringRefused):
+                w.system.release_frozen_accrual(
+                    vault, {**DESTS, "hp": stranger}, VERDICT_AT)
+        self.assertEqual(w.system.accrual_state()["entries"], [])
+        entry = w.system.release_frozen_accrual(vault, DESTS,
+                                                VERDICT_AT)
+        self.assertEqual(entry["verdict"]["destinations"]["hp"],
+                         DESTS["hp"])
+
+    def test_a_book_paying_another_key_refuses_load(self):
+        with tempfile.TemporaryDirectory() as td:
+            path = os.path.join(td, "store.json")
+            w = AccrualWorld(path=path)
+            vault, _out, _r = w.minted_accrued_and_settled()
+            w.system.release_frozen_accrual(vault, DESTS, VERDICT_AT)
+            # Redirect the verdict's hp destination and re-seal:
+            # the checksum passes, the book re-verifies on its own
+            # terms (destinations are well-formed hex), and only
+            # the cross-check against the vault record's key can
+            # refuse it.
+            import hashlib
+            import json
+            from chains import canonical
+            with open(path, encoding="utf-8") as fh:
+                envelope = json.load(fh)
+            envelope["state"]["accrual"]["entries"][0]["verdict"][
+                "destinations"]["hp"] = "22" * 32
+            envelope["checksum"] = hashlib.sha256(
+                canonical(envelope["state"])).hexdigest()
+            with open(path, "w", encoding="utf-8") as fh:
+                json.dump(envelope, fh)
+            with self.assertRaises(WiringRefused):
+                AccrualWorld(path=path)
+
+    def test_a_book_naming_another_hp_of_record_refuses_load(self):
+        with tempfile.TemporaryDirectory() as td:
+            path = os.path.join(td, "store.json")
+            w = AccrualWorld(path=path)
+            vault, _out, _r = w.minted_accrued_and_settled()
+            w.system.release_frozen_accrual(vault, DESTS, VERDICT_AT)
+            # Rename the claim's hedge provider (and pay that
+            # provider's key, so the destination binding alone
+            # would pass), re-hash the claim, re-point the verdict
+            # and re-seal: only the cross-check against the
+            # ledger's vault record can refuse it.
+            import hashlib
+            import json
+            from chains import canonical
+            with open(path, encoding="utf-8") as fh:
+                envelope = json.load(fh)
+            entry = envelope["state"]["accrual"]["entries"][0]
+            entry["claim"]["hp_of_record"] = "xonly:" + "22" * 32
+            body = {k: v for k, v in entry["claim"].items()
+                    if k != "claim_id"}
+            entry["claim"]["claim_id"] = hashlib.sha256(
+                b"satd-frozen-accrual-claim-v1\x00"
+                + canonical(body)).hexdigest()
+            entry["verdict"]["claim_id"] = entry["claim"]["claim_id"]
+            entry["verdict"]["destinations"]["hp"] = "22" * 32
+            envelope["checksum"] = hashlib.sha256(
+                canonical(envelope["state"])).hexdigest()
+            with open(path, "w", encoding="utf-8") as fh:
+                json.dump(envelope, fh)
+            with self.assertRaises(WiringRefused):
+                AccrualWorld(path=path)
 
 
 class WiredCustodyTests(unittest.TestCase):
