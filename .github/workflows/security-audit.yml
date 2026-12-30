@@ -13,6 +13,7 @@ on:
 
 permissions:
   contents: read
+  checks: write
 
 concurrency:
   group: satoshi-dollar-security-audit
@@ -29,7 +30,7 @@ jobs:
         uses: rustsec/audit-check@v2
         with:
           token: ${{ secrets.GITHUB_TOKEN }}
-          cargo-lock: prototype/Cargo.lock
+          working-directory: prototype
       - uses: actions/setup-python@v5
         with:
           python-version: '3.12'
