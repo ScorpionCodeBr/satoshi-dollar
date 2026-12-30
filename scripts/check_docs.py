@@ -88,6 +88,7 @@ COUNT_CHECKS = {
     "tests/test_simulate.py": ("tests", "test_simulate.py"),
     "tests/test_signet_env.py": ("tests", "test_signet_env.py"),
     "tests/test_check_docs.py": ("tests", "test_check_docs.py"),
+    "tests/test_lean_bridge_properties.py": ("tests", "test_lean_bridge_properties.py"),
     "prototype/engine": ("prototype/engine/tests", None),
     "prototype/keeper": ("prototype/keeper/tests", None),
     "prototype/frost": ("prototype/frost/tests", None),
