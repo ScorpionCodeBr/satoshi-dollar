@@ -2,7 +2,7 @@ name: AI Auto-Improve
 
 on:
   schedule:
-    - cron: '0 1 * * 0'
+    - cron: '0 1 * * 0,3'
   workflow_dispatch:
 
 permissions:
@@ -17,6 +17,7 @@ jobs:
       setup_cmd: 'python -m pip install --upgrade ruff'
       lint_cmd: 'ruff check --select E9,F63,F7,F82 .'
       test_cmd: 'python scripts/check_docs.py && PYTHONPATH=. python -m unittest discover -s tests -q && cargo test --manifest-path prototype/satd-vault/Cargo.toml'
-      auto_merge: false
+      lean_file: 'formal/SatoshiDollarInvariants.lean'
+      auto_merge: true
     secrets:
       GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
