@@ -1,0 +1,39 @@
+name: Cryptographic Security Pre-Audit (RustSec + Bandit)
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - 'prototype/**'
+      - 'simulate.py'
+      - '.github/workflows/security-audit.yml'
+  schedule:
+    - cron: '15 2 * * 0'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: satoshi-dollar-security-audit
+  cancel-in-progress: true
+
+jobs:
+  security-pre-audit:
+    name: RustSec (prototype/Cargo.lock) + Python Bandit Scan
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+      - name: Check RustSec dependency advisories
+        uses: rustsec/audit-check@v2
+        with:
+          token: ${{ secrets.GITHUB_TOKEN }}
+          cargo-lock: prototype/Cargo.lock
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Run Python Bandit high-severity security scan
+        run: |
+          python3 -m pip install -q bandit
+          bandit -lll -q simulate.py
