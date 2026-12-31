@@ -124,7 +124,15 @@ REQUIRED_LINKED_DOCS = ("OPERATIONS.md", "SECURITY.md", "CHANGELOG.md")
 # and the cases are pinned in tests/test_check_docs.py.
 INLINE_LINK = re.compile(
     r"!?\[[^\[\]]*\]\(\s*(<[^>]+>|[^\s)]+)(?:\s+[\"'][^\"']*[\"'])?\s*\)")
-REFERENCE_DEF = re.compile(r"^\s{0,3}\[[^\]]+\]:\s*(<[^>]+>|\S+)", re.M)
+# The label and the <...> target exclude '\n' as well as their
+# closer. Measured 2026-12-31: with '\n' allowed, [^\]]+ crossed
+# line breaks and rescanned the tail from every line start -- a
+# file of 16,000 lines "[aaaa..." with no ']' anywhere (352 KB)
+# took 4.3 s, growing quadratically. Bounded to one line the scan
+# is linear. Stated limit: a reference label or <...> target that
+# spans a line break is not extracted; the whole repository corpus
+# extracts identically either way, proven in tests/test_check_docs.py.
+REFERENCE_DEF = re.compile(r"^\s{0,3}\[[^\]\n]+\]:\s*(<[^>\n]+>|\S+)", re.M)
 SCHEME = re.compile(r"^[a-zA-Z][a-zA-Z0-9+.-]*:")
 FENCED_CODE = re.compile(r"^(```|~~~).*?^\1\s*$", re.M | re.S)
 # Line-based fence blanking (2026-12-31) replaces the FENCED_CODE scan
@@ -435,9 +443,49 @@ NARRATIVE_COUNT = re.compile(
     r"\(\d+\s+(?:tests?|testes?)\)|#\s+\d+\s+tests?\b")
 
 
+def _strip_md_links(text):
+    """re.sub(r"\\[([^\\]]*)\\]\\([^)]*\\)", r"\\1", text), in linear time.
+
+    Measured 2026-12-31: the regex rescanned the tail from every
+    '[' whose '(' group never closed -- "[a](b " repeated 16,000
+    times (112 KB of heading text) took 1.1 s, growing
+    quadratically. This scan never rescans a consumed region: a
+    '[' whose first ']' is not followed by '(' cannot start a
+    match at any '[' up to that ']' either (they all share the
+    same first ']' and the same following character), so the
+    whole span is skipped at once; a missing ']' or ')' ends the
+    search, because every later match would need one too.
+    Byte-identical to the regex on the whole repository corpus,
+    on pinned constructed cases and on randomized fuzz inputs
+    (tests/test_check_docs.py).
+    """
+    out, i, n = [], 0, len(text)
+    while i < n:
+        j = text.find("[", i)
+        if j == -1:
+            out.append(text[i:])
+            break
+        k = text.find("]", j + 1)
+        if k == -1:
+            out.append(text[i:])
+            break
+        if k + 1 < n and text[k + 1] == "(":
+            m = text.find(")", k + 2)
+            if m == -1:
+                out.append(text[i:])
+                break
+            out.append(text[i:j])
+            out.append(text[j + 1:k])
+            i = m + 1
+            continue
+        out.append(text[i:k + 1])
+        i = k + 1
+    return "".join(out)
+
+
 def github_slug(heading):
     """GitHub heading anchor: lowercase, drop punctuation, spaces to -."""
-    text = re.sub(r"\[([^\]]*)\]\([^)]*\)", r"\1", heading)
+    text = _strip_md_links(heading)
     text = text.replace("`", "").strip().lower()
     text = re.sub(r"[^\w\- ]", "", text, flags=re.UNICODE)
     return text.replace(" ", "-")

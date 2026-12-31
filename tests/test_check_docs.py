@@ -305,6 +305,43 @@ class CheckDocsInlineLinkTests(unittest.TestCase):
             self.assertEqual(links[0], (1, "f0.md"))
             self.assertEqual(links[-1], (16_000, "f15999.md"))
 
+    def test_reference_def_flood_without_closer_stays_linear(self):
+        # Regression 2026-12-31: [^\]]+ in REFERENCE_DEF crossed
+        # line breaks and rescanned the tail from every line start
+        # -- 16,000 "[aaaa..." lines with no ']' anywhere (352 KB)
+        # took 4.3 s, quadratic. No timing assertion -- completing
+        # inside the suite at this size is the bound.
+        text = "[aaaaaaaaaaaaaaaaaaaa\n" * 16_000
+        self.assertEqual(list(check_docs.REFERENCE_DEF.finditer(text)), [])
+        valid = "[lab]: <t u.md>\n[a]: b.md\n"
+        self.assertEqual(
+            [m.group(1) for m in check_docs.REFERENCE_DEF.finditer(valid)],
+            ["<t u.md>", "b.md"])
+
+    def test_slug_incomplete_link_flood_stays_linear(self):
+        # Regression 2026-12-31: the slug link-strip regex rescanned
+        # the tail from every '[' whose '(' never closed -- "[a](b "
+        # x 16,000 (112 KB) took 1.1 s, quadratic. _strip_md_links
+        # is the linear scan in scripts/check_docs.py; outputs below
+        # are the old regex's, pinned case by case.
+        self.assertEqual(
+            check_docs._strip_md_links("[a](b " * 16_000), "[a](b " * 16_000)
+        cases = {
+            "[a](b.md)": "a",
+            "[a [b](c)": "a [b",
+            "[[b](c)": "[b",
+            "[a] (b)": "[a] (b)",
+            "[a](b [c](d)": "a",
+            "[](x)": "",
+            "[a](b) tail [c](d)": "a tail c",
+            "[unclosed": "[unclosed",
+            "[a](unclosed": "[a](unclosed",
+        }
+        for text, expected in cases.items():
+            self.assertEqual(check_docs._strip_md_links(text), expected)
+        self.assertEqual(check_docs.github_slug("5.4 Stress [TWAP](x.md)"),
+                         "54-stress-twap")
+
     def test_bracket_inside_link_text_is_a_stated_limit(self):
         # Balanced-bracket link text is not extracted (see the
         # INLINE_LINK comment in scripts/check_docs.py); a bracketed
