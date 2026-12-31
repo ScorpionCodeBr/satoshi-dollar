@@ -109,7 +109,14 @@ def load_series(data_dir=DATA):
         raise ValueError(f"provenance manifest is larger than "
                          f"{MAX_MANIFEST_BYTES} bytes; refused by size "
                          "before a byte is read")
-    man = json.loads(manifest_path.read_text())
+    try:
+        man = json.loads(manifest_path.read_text())
+    except RecursionError:
+        # RecursionError: a manifest nested 16,000 deep is inside
+        # the 1 MB ceiling and escaped as a raw crash, not this
+        # loader's named ValueError refusal (measured 2026-12-31).
+        raise ValueError("provenance manifest JSON nesting too "
+                         "deep") from None
     missing = REQUIRED_MANIFEST - set(man)
     if missing:
         raise ValueError(f"provenance manifest lacks {sorted(missing)}")

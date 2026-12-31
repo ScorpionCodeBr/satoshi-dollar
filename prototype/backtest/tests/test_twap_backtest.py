@@ -121,6 +121,15 @@ class HandComputedSynthetic(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "refused by size"):
                 tb.load_minutes(data)
 
+    def test_loader_refuses_deeply_nested_manifest_by_name(self):
+        # Regression 2026-12-31: 16,000-deep nesting is inside the
+        # size ceiling and escaped as a raw RecursionError.
+        with tempfile.TemporaryDirectory() as tmp:
+            data = Path(tmp)
+            (data / tb.MANIFEST).write_text("[" * 16000 + "]" * 16000)
+            with self.assertRaisesRegex(ValueError, "nesting too deep"):
+                tb.load_minutes(data)
+
     def test_loader_refuses_a_stale_source_c_probe(self):
         with tempfile.TemporaryDirectory() as tmp:
             data = Path(tmp)

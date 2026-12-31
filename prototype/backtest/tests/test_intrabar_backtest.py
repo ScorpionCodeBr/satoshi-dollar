@@ -144,6 +144,15 @@ class OhlcProvenanceGate(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "refused by size"):
             ib.load_ohlc(tmp)
 
+    def test_deeply_nested_manifest_refused_by_name(self):
+        # Regression 2026-12-31: 16,000-deep nesting is inside the
+        # size ceiling and escaped as a raw RecursionError.
+        tmp = self._copy()
+        (tmp / "PROVENANCE_OHLC.json").write_text(
+            "[" * 16000 + "]" * 16000)
+        with self.assertRaisesRegex(ValueError, "nesting too deep"):
+            ib.load_ohlc(tmp)
+
     def test_no_manifest_no_extremes(self):
         tmp = self._copy()
         (tmp / "PROVENANCE_OHLC.json").unlink()

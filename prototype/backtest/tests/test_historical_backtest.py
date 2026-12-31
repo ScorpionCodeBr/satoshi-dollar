@@ -83,6 +83,14 @@ class ProvenanceGate(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "refused by size"):
             hb.load_series(tmp)
 
+    def test_deeply_nested_manifest_refused_by_name(self):
+        # Regression 2026-12-31: 16,000-deep nesting is inside the
+        # size ceiling and escaped as a raw RecursionError.
+        tmp = self._copy()
+        (tmp / "PROVENANCE.json").write_text("[" * 16000 + "]" * 16000)
+        with self.assertRaisesRegex(ValueError, "nesting too deep"):
+            hb.load_series(tmp)
+
     def test_valid_series_refused_only_under_a_reduced_ceiling(self):
         tmp = self._copy()
         real = hb.MAX_SERIES_BYTES

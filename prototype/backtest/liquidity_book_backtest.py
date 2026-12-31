@@ -163,7 +163,14 @@ def _gated_bytes(data_dir, manifest_name, required):
         raise ValueError(f"{manifest_name} is larger than "
                          f"{hb.MAX_MANIFEST_BYTES} bytes; refused by "
                          f"size")
-    man = json.loads(text)
+    try:
+        man = json.loads(text)
+    except RecursionError:
+        # RecursionError: a manifest nested 16,000 deep is inside
+        # the ceiling and escaped as a raw crash, not this loader's
+        # named ValueError refusal (measured 2026-12-31).
+        raise ValueError(f"{manifest_name} JSON nesting too "
+                         "deep") from None
     if required - set(man):
         raise ValueError(f"{manifest_name} lacks "
                          f"{sorted(required - set(man))}")
@@ -190,7 +197,14 @@ def load_books(data_dir=DATA):
                             {"file", "sha256", "collected_utc",
                              "source_labels", "levels", "quotes",
                              "request_cap_levels", "collection_rule"})
-    books = json.loads(raw.decode())
+    try:
+        books = json.loads(raw.decode())
+    except RecursionError:
+        # RecursionError: same shape as the manifest above; the
+        # snapshot is hash-pinned, but a pinned hostile nesting is
+        # still this loader's ValueError, not a crash.
+        raise ValueError("book snapshot JSON nesting too "
+                         "deep") from None
     if not isinstance(books, dict) or len(books) > MAX_VENUES:
         raise ValueError("book snapshot is not a bounded venue map")
     if sorted(books) != man["source_labels"]:
