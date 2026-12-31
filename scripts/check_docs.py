@@ -112,8 +112,17 @@ RUST_COUNT_CHECKS = {
 README_FILES = ("README.md", "README.pt-BR.md")
 REQUIRED_LINKED_DOCS = ("OPERATIONS.md", "SECURITY.md", "CHANGELOG.md")
 
+# Link text excludes '[' as well as ']'. Measured 2026-12-31: with
+# '[' allowed, a hostile or broken markdown file made finditer rescan
+# the tail from every '[' start -- 64,000 '[' + 64,000 'a' (128 KB,
+# no link at all) took 8.8 s, growing quadratically. Excluding '['
+# bounds each start's scan at the next '[' or ']', so the scan is
+# linear. Stated limit: link text containing a literal '[' (balanced
+# brackets) is not extracted; the whole repository corpus (72 files,
+# 496 matches, raw and code-blanked) extracts identically either way,
+# and the cases are pinned in tests/test_check_docs.py.
 INLINE_LINK = re.compile(
-    r"!?\[[^\]]*\]\(\s*(<[^>]+>|[^\s)]+)(?:\s+[\"'][^\"']*[\"'])?\s*\)")
+    r"!?\[[^\[\]]*\]\(\s*(<[^>]+>|[^\s)]+)(?:\s+[\"'][^\"']*[\"'])?\s*\)")
 REFERENCE_DEF = re.compile(r"^\s{0,3}\[[^\]]+\]:\s*(<[^>]+>|\S+)", re.M)
 SCHEME = re.compile(r"^[a-zA-Z][a-zA-Z0-9+.-]*:")
 FENCED_CODE = re.compile(r"^(```|~~~).*?^\1\s*$", re.M | re.S)

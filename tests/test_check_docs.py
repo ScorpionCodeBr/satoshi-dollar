@@ -237,5 +237,35 @@ class CheckDocsAudit20261217Tests(unittest.TestCase):
             self.assertTrue(any("status coherence" in f for f in failures))
 
 
+class CheckDocsInlineLinkTests(unittest.TestCase):
+    def test_inline_link_targets_extracted(self):
+        text = ("[a](b.md) ![alt](img.png) [c](<d e.md>) "
+                "[f](g.md \"title\") two [h](i.md) [j](k.md)")
+        self.assertEqual(
+            [m.group(1) for m in check_docs.INLINE_LINK.finditer(text)],
+            ["b.md", "img.png", "<d e.md>", "g.md", "i.md", "k.md"])
+
+    def test_bracket_flood_is_not_a_link_and_stays_linear(self):
+        # Regression 2026-12-31: '[' allowed inside link text made
+        # finditer rescan the tail from every '[' start (128 KB of
+        # brackets took 8.8 s, quadratic). No timing assertion --
+        # completing inside the suite at this size is the bound.
+        text = "[" * 64_000 + "a" * 64_000
+        self.assertEqual(list(check_docs.INLINE_LINK.finditer(text)), [])
+        text = "[abc" * 16_000 + "]"
+        self.assertEqual(list(check_docs.INLINE_LINK.finditer(text)), [])
+
+    def test_bracket_inside_link_text_is_a_stated_limit(self):
+        # Balanced-bracket link text is not extracted (see the
+        # INLINE_LINK comment in scripts/check_docs.py); a bracketed
+        # inner link still yields its own target, as before.
+        self.assertEqual(
+            list(check_docs.INLINE_LINK.finditer("[a [b] c](d.md)")), [])
+        self.assertEqual(
+            [m.group(1) for m in check_docs.INLINE_LINK.finditer(
+                "[a [b](c.md)")],
+            ["c.md"])
+
+
 if __name__ == "__main__":
     unittest.main()
