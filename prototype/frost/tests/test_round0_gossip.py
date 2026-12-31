@@ -370,6 +370,15 @@ class Refusals(Fixture):
             gossip.decode_gossip_message(json.dumps(
                 {**base, "record_ids": []}).encode())
 
+    def test_deeply_nested_wire_refused_by_name(self):
+        # Regression 2026-12-31: nested arrays inside the wire cap
+        # escaped decode as a raw RecursionError, not the named
+        # GossipError refusal every caller is told to expect.
+        depth = gossip.MAX_WIRE_BYTES // 2 - 10
+        payload = b"[" * depth + b"]" * depth
+        with self.assertRaises(gossip.GossipError):
+            gossip.decode_gossip_message(payload)
+
 
 if __name__ == "__main__":
     unittest.main()

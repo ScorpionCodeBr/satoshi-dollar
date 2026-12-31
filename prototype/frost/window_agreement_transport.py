@@ -235,7 +235,12 @@ def decode_records_message(wire):
                              parse_float=refuse, parse_constant=refuse)
     except WindowTransportError:
         raise
-    except (ValueError, UnicodeDecodeError) as exc:
+    except (ValueError, UnicodeDecodeError, RecursionError) as exc:
+        # RecursionError included, measured 2026-12-31: deeply nested
+        # arrays inside the 32 KiB cap escaped as a traceback type no
+        # caller was told to expect, where every other malformed wire
+        # is refused by name (round0_transport closed the same hole
+        # on 2026-12-18).
         raise WindowTransportError("malformed_wire", str(exc)) from exc
     _validate_envelope(message)
     if encode_records_message(message) != bytes(wire):

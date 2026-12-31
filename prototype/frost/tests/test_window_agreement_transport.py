@@ -270,6 +270,16 @@ class HostileCost(unittest.TestCase):
         for _reason, seconds in cases.values():
             self.assertLess(seconds, 0.5)
 
+    def test_deeply_nested_wire_refused_by_name(self):
+        # Regression 2026-12-31: nested arrays inside the wire cap
+        # escaped decode as a raw RecursionError, not the named
+        # malformed_wire refusal every caller is told to expect.
+        depth = wat.MAX_WIRE_BYTES // 2 - 10
+        payload = b"[" * depth + b"]" * depth
+        with self.assertRaises(wat.WindowTransportError) as c:
+            wat.decode_records_message(payload)
+        self.assertEqual(c.exception.reason, "malformed_wire")
+
 
 class TcpLoopback(Fixture):
     def test_handshake_and_records_over_real_tcp(self):
