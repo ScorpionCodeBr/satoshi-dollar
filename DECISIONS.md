@@ -293,4 +293,13 @@ returns to the source coin's owner of record -- and every load
 cross-checks the stored verdict's change destination against
 that key, a re-sealed book paying the change anywhere else
 refusing whole. No destination of the adopted release is
-caller-named any more. Nothing here deploys anything.
+caller-named any more. The destinations were then removed from
+the wired release's call altogether (round 57, 2026-12-25): the
+caller names a vault and the verdict instant only, and the
+release derives the hp destination and the change destination
+from the vault record's own key and the fund destination from
+the vault's fund leg commitment -- a wrong destination is no
+longer a refusal a hurried caller can trigger by mistyping the
+values the system already knows, it is unrepresentable at that
+door; the load cross-checks on a stored verdict are unchanged.
+Nothing here deploys anything.

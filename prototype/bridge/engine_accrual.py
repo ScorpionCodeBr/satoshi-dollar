@@ -16,33 +16,30 @@ This module is that wiring, a subclass, not an edit:
 are untouched.  ``WiredAccrualEngine`` adds exactly three things.
 
 1. **The claim is read from the engine's own books.**  The caller of
-   :meth:`release_frozen_accrual` names a vault, the fund and change
-   destination commitments and the verdict instant -- nothing else.
-   The hedge-provider destination is not the caller's to name
-   freely: since round 54 it must be the hedge provider of record's
-   own x-only key, the key the vault record itself carries in
-   ``hp_of_record`` (``xonly:<key>``), and a release naming any
-   other key is refused, as is a stored verdict whose claim names
-   another hedge provider than the ledger's vault record or whose
-   hedge-provider destination is not that record's key.
-   The fund destination is not the caller's to name freely either:
-   since round 55 it must be the fund leg commitment the CET terms
-   themselves derive for that vault (``fund_leg_commitment`` in
-   ``cet_terms.py`` -- the commitment every presigned fund leg of
-   that vault carries, under the fund leg script), and a release
-   naming any other fund destination is refused, as is a stored
-   verdict whose fund destination is not that vault's commitment.
-   The change destination is not the caller's to name freely
-   either: since round 56 it must be the hedge provider of record's
-   own key, the same key as the hp destination.  The change is the
-   remainder of the debtor's own coin -- the source is the
-   hedge-provider output, and what is left after the two payouts
-   and the zero fee is that coin's own remainder, the holders'
-   shortfall reserve reserved inside it included -- so it returns
-   to the source coin's owner of record or it pays a stranger with
-   the debtor's coin, and a release naming any other change
-   destination is refused, as is a stored verdict whose change
-   destination is not that key.
+   :meth:`release_frozen_accrual` names a vault and the verdict
+   instant -- nothing else.  Rounds 54--56 bound each destination
+   a release could name (the hedge provider of record's own x-only
+   key, the key the vault record itself carries in ``hp_of_record``
+   (``xonly:<key>``), for the hp payout; the fund leg commitment
+   the CET terms themselves derive for that vault
+   (``fund_leg_commitment`` in ``cet_terms.py`` -- the commitment
+   every presigned fund leg of that vault carries, under the fund
+   leg script) for the fund's share; that same key for the change,
+   the change being the remainder of the debtor's own coin -- the
+   source is the hedge-provider output, and what is left after the
+   two payouts and the zero fee is that coin's own remainder, the
+   holders' shortfall reserve reserved inside it included -- so it
+   returns to the source coin's owner of record or it pays a
+   stranger with the debtor's coin), and a release naming any
+   other destination was refused.  Since round 57 the caller names
+   no destination at all: the release derives all three from the
+   books and the CET terms, so a wrong destination is not a
+   refusal a hurried caller can trigger by mistyping the very
+   values the system already knows -- it is unrepresentable at
+   this door.  A stored verdict is still cross-checked on every
+   load: a verdict whose claim names another hedge provider than
+   the ledger's vault record, or whose hp, fund or change
+   destination is not the derived one, refuses the load whole.
    The recovery record is the ledger's own
    ``stability_buffer_recovery`` for that vault, the hedge provider
    of record and the mint are the vault record's, the remaining
@@ -102,8 +99,11 @@ whitepaper's open item, and this binding names the fund's own
 commitment, not a custodian.  The change destination is proved
 the same way as the hedge-provider destination (round 56, above):
 it is the remainder of the debtor's own coin, so it is bound to
-that coin's owner of record.  No destination of the adopted
-release is caller-named any more.
+that coin's owner of record.  Since round 57 no destination of
+the adopted release is caller-supplied at all: the wired release
+derives all three, and only the book layer below it -- whose
+callers are this module and its tests, not an operator -- still
+takes destinations as an explicit, checked input.
 """
 
 from __future__ import annotations
@@ -194,30 +194,31 @@ class WiredAccrualEngine(WiredExitsEngine):
 
     # -- the release --------------------------------------------------------
 
-    def release_frozen_accrual(self, vault_id, destinations,
-                               verdict_at):
+    def release_frozen_accrual(self, vault_id, verdict_at):
         """Close one settled vault's frozen accrual, adopted rule.
 
-        Everything but the vault, the destinations and the instant
-        is read from this system's own books (see the module text);
-        the verdict itself is derived whole by
-        ``accrual_verdict.release_adopted`` under this system's
-        pinned genesis.  Returns the booked entry with its quote.
-        A refusal -- no settlement, no recovery record, nothing
-        frozen, a second release of the same vault or coin -- leaves
-        the store exactly as it was."""
+        Everything but the vault and the instant is read from this
+        system's own books (see the module text) -- the claim, and
+        since round 57 the destinations too: the hp and change
+        destinations are the hedge provider of record's own key and
+        the fund destination is this vault's fund leg commitment,
+        derived here, never supplied.  The verdict itself is
+        derived whole by ``accrual_verdict.release_adopted`` under
+        this system's pinned genesis.  Returns the booked entry
+        with its quote.  A refusal -- no settlement, no recovery
+        record, nothing frozen, a second release of the same vault
+        or coin -- leaves the store exactly as it was."""
         backup = self._accrual
         self._accrual = copy.deepcopy(backup)
         try:
-            entry = self._release_from_books(vault_id, destinations,
-                                             verdict_at)
+            entry = self._release_from_books(vault_id, verdict_at)
             self._save()
         except Exception:
             self._accrual = backup
             raise
         return entry
 
-    def _release_from_books(self, vault_id, destinations, verdict_at):
+    def _release_from_books(self, vault_id, verdict_at):
         if vault_id not in self._exits["settled_vaults"]:
             raise WiringRefused(
                 "no escrow settlement is booked for this vault; a "
@@ -241,30 +242,20 @@ class WiredAccrualEngine(WiredExitsEngine):
             raise WiringRefused(
                 "this vault's settlement booked no buffer recovery; "
                 "there is no frozen claim for a verdict to release")
-        if not isinstance(destinations, dict) \
-                or destinations.get("hp") != _hp_key_of_record(
-                    vault["hp_of_record"]):
-            raise WiringRefused(
-                "the hedge-provider destination is not the hedge "
-                "provider of record's own key, the key this vault's "
-                "record carries; an accrual released to another key "
-                "pays a stranger with the debtor's coin")
-        if destinations.get("fund") != fund_leg_commitment(vault_id):
-            raise WiringRefused(
-                "the fund destination is not this vault's fund leg "
-                "commitment, the commitment the CET terms derive "
-                "for this vault and every presigned fund leg of it "
-                "carries; an accrual released to another fund "
-                "destination pays a stranger with the fund's share")
-        if destinations.get("change") != _hp_key_of_record(
-                vault["hp_of_record"]):
-            raise WiringRefused(
-                "the change destination is not the hedge provider "
-                "of record's own key; the change is the remainder "
-                "of the debtor's own coin -- the source the release "
-                "spends -- the holders' reserve reserved inside it "
-                "included, and an accrual whose change pays another "
-                "destination pays a stranger with the debtor's coin")
+        # Round 57: the destinations are derived, not supplied.
+        # The hp and change destinations are the hedge provider of
+        # record's own key (rounds 54 and 56: the change is the
+        # remainder of that provider's own coin, the holders'
+        # reserve reserved inside it included, so it returns to
+        # the source coin's owner of record) and the fund
+        # destination is this vault's fund leg commitment (round
+        # 55).  A caller cannot name a stranger here any more, by
+        # construction; the load cross-checks below still refuse a
+        # stored verdict that pays anywhere else.
+        hp_key = _hp_key_of_record(vault["hp_of_record"])
+        destinations = {"hp": hp_key,
+                        "fund": fund_leg_commitment(vault_id),
+                        "change": hp_key}
         try:
             claim = av.frozen_claim(
                 record, vault_id, vault["hp_of_record"],

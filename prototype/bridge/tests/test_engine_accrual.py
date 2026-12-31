@@ -28,6 +28,10 @@ else refuses to load.  Round 56 binds the change destination the
 same way again: the change is the remainder of the debtor's own
 coin, so it must be the hedge provider of record's own key, and a
 store whose book pays the change anywhere else refuses to load.
+Round 57 removes the caller's destinations entirely: the release
+derives all three, supplying one is a call error that books
+nothing, and the load cross-checks above remain the guard on a
+stored book.
 """
 
 import copy
@@ -53,6 +57,10 @@ from test_engine_wiring import BASE, HP, vault_id  # noqa: E402
 # world), not a free commitment either.
 # Round 56: the change destination is that same key -- the change
 # is the remainder of the debtor's own coin.
+# Round 57: the release takes no destinations at all; DESTS is
+# now only the expected derived set, asserted against the booked
+# verdict, and the supplied-destination shape in the TypeError
+# tests, never a release input.
 DESTS = {"hp": HP, "fund": fund_leg_commitment(vault_id(1)),
          "change": HP}
 VERDICT_AT = 1_700_100_000
@@ -99,8 +107,7 @@ class WiredAccrualTests(unittest.TestCase):
             (recovery["accrued_fees_cents"],
              recovery["unresolved_accrued_claims_cents"]),
             (24, {"hp_claimable_cents": 20, "fund_claim_cents": 4}))
-        entry = w.system.release_frozen_accrual(vault, DESTS,
-                                                VERDICT_AT)
+        entry = w.system.release_frozen_accrual(vault, VERDICT_AT)
         verdict = entry["verdict"]
         self.assertEqual(verdict["payouts_sats"],
                          {"hp": 200, "fund": 40})
@@ -126,21 +133,21 @@ class WiredAccrualTests(unittest.TestCase):
     def test_release_closes_once_and_refusals_leave_no_trace(self):
         w = AccrualWorld()
         vault, _out, _r = w.minted_accrued_and_settled()
-        w.system.release_frozen_accrual(vault, DESTS, VERDICT_AT)
+        w.system.release_frozen_accrual(vault, VERDICT_AT)
         with self.assertRaises(WiringRefused):   # closes once
-            w.system.release_frozen_accrual(vault, DESTS, VERDICT_AT + 1)
+            w.system.release_frozen_accrual(vault, VERDICT_AT + 1)
         self.assertEqual(len(w.system.accrual_state()["entries"]), 1)
 
     def test_unsettled_and_unfrozen_vaults_refuse(self):
         w = AccrualWorld()
         w.mint()
         with self.assertRaises(WiringRefused):   # never settled
-            w.system.release_frozen_accrual(vault_id(1), DESTS,
+            w.system.release_frozen_accrual(vault_id(1),
                                             VERDICT_AT)
         w2 = AccrualWorld()
         w2.minted_accrued_and_settled(days=0)    # settled, none frozen
         with self.assertRaises(WiringRefused):
-            w2.system.release_frozen_accrual(vault_id(1), DESTS,
+            w2.system.release_frozen_accrual(vault_id(1),
                                              VERDICT_AT)
         self.assertEqual(w2.system.accrual_state()["entries"], [])
 
@@ -149,20 +156,19 @@ class WiredAccrualTests(unittest.TestCase):
             path = os.path.join(td, "store.json")
             w = AccrualWorld(path=path)
             vault, _out, _r = w.minted_accrued_and_settled()
-            w.system.release_frozen_accrual(vault, DESTS, VERDICT_AT)
+            w.system.release_frozen_accrual(vault, VERDICT_AT)
             again = AccrualWorld(path=path)
             self.assertEqual(len(again.system.accrual_state()
                                  ["entries"]), 1)
             with self.assertRaises(WiringRefused):
-                again.system.release_frozen_accrual(vault, DESTS,
-                                                    VERDICT_AT + 1)
+                again.system.release_frozen_accrual(vault, VERDICT_AT + 1)
 
     def test_a_book_the_engine_books_cannot_explain_refuses_load(self):
         with tempfile.TemporaryDirectory() as td:
             path = os.path.join(td, "store.json")
             w = AccrualWorld(path=path)
             vault, _out, _r = w.minted_accrued_and_settled()
-            w.system.release_frozen_accrual(vault, DESTS, VERDICT_AT)
+            w.system.release_frozen_accrual(vault, VERDICT_AT)
             # Hand-edit the stored claim's recovery outpoint, then
             # re-seal the envelope: the checksum passes, the book
             # re-verifies on its own terms (a claim is self-hashed),
@@ -212,25 +218,26 @@ class WiredAccrualTests(unittest.TestCase):
             self.assertEqual(again.system.accrual_state()["entries"],
                              [])
             entry = again.system.release_frozen_accrual(
-                vault_id(1), DESTS, VERDICT_AT)
+                vault_id(1), VERDICT_AT)
             self.assertEqual(entry["verdict"]["payouts_sats"],
                              {"hp": 200, "fund": 40})
 
     def test_store_version_is_5(self):
         self.assertEqual(VERSION, 5)
 
-    def test_release_to_another_key_than_the_hp_of_record_refuses(self):
+    def test_release_derives_the_hp_destination_and_takes_none(self):
         w = AccrualWorld()
         vault, _out, _r = w.minted_accrued_and_settled()
         record_hp = w.system.vault_record(vault)["hp_of_record"]
         self.assertEqual(record_hp, "xonly:" + DESTS["hp"])
-        for stranger in ("22" * 32, "00" * 32):
-            with self.assertRaises(WiringRefused):
-                w.system.release_frozen_accrual(
-                    vault, {**DESTS, "hp": stranger}, VERDICT_AT)
+        # Round 57: a caller cannot name a stranger at all -- the
+        # door takes no destinations, so supplying one is a plain
+        # call error and books nothing.
+        with self.assertRaises(TypeError):
+            w.system.release_frozen_accrual(
+                vault, {**DESTS, "hp": "22" * 32}, VERDICT_AT)
         self.assertEqual(w.system.accrual_state()["entries"], [])
-        entry = w.system.release_frozen_accrual(vault, DESTS,
-                                                VERDICT_AT)
+        entry = w.system.release_frozen_accrual(vault, VERDICT_AT)
         self.assertEqual(entry["verdict"]["destinations"]["hp"],
                          DESTS["hp"])
 
@@ -239,7 +246,7 @@ class WiredAccrualTests(unittest.TestCase):
             path = os.path.join(td, "store.json")
             w = AccrualWorld(path=path)
             vault, _out, _r = w.minted_accrued_and_settled()
-            w.system.release_frozen_accrual(vault, DESTS, VERDICT_AT)
+            w.system.release_frozen_accrual(vault, VERDICT_AT)
             # Redirect the verdict's hp destination and re-seal:
             # the checksum passes, the book re-verifies on its own
             # terms (destinations are well-formed hex), and only
@@ -264,7 +271,7 @@ class WiredAccrualTests(unittest.TestCase):
             path = os.path.join(td, "store.json")
             w = AccrualWorld(path=path)
             vault, _out, _r = w.minted_accrued_and_settled()
-            w.system.release_frozen_accrual(vault, DESTS, VERDICT_AT)
+            w.system.release_frozen_accrual(vault, VERDICT_AT)
             # Rename the claim's hedge provider (and pay that
             # provider's key, so the destination binding alone
             # would pass), re-hash the claim, re-point the verdict
@@ -291,36 +298,30 @@ class WiredAccrualTests(unittest.TestCase):
             with self.assertRaises(WiringRefused):
                 AccrualWorld(path=path)
 
-    def test_release_to_another_fund_destination_refuses(self):
+    def test_release_derives_the_fund_destination_and_takes_none(self):
         w = AccrualWorld()
         vault, _out, _r = w.minted_accrued_and_settled()
         self.assertEqual(DESTS["fund"], fund_leg_commitment(vault))
-        for stranger in ("33" * 32, "00" * 32):
-            with self.assertRaises(WiringRefused):
-                w.system.release_frozen_accrual(
-                    vault, {**DESTS, "fund": stranger}, VERDICT_AT)
-        self.assertEqual(w.system.accrual_state()["entries"], [])
-        entry = w.system.release_frozen_accrual(vault, DESTS,
-                                                VERDICT_AT)
-        self.assertEqual(entry["verdict"]["destinations"]["fund"],
-                         fund_leg_commitment(vault))
-
-    def test_release_to_another_vaults_fund_commitment_refuses(self):
-        w = AccrualWorld()
-        vault, _out, _r = w.minted_accrued_and_settled()
+        # Round 57: neither a stranger nor another vault's fund
+        # commitment can be supplied -- the door takes no
+        # destinations, and the derived one is this vault's own.
         other = fund_leg_commitment(vault_id(2))
         self.assertNotEqual(other, fund_leg_commitment(vault))
-        with self.assertRaises(WiringRefused):
-            w.system.release_frozen_accrual(
-                vault, {**DESTS, "fund": other}, VERDICT_AT)
+        for supplied in ("33" * 32, other):
+            with self.assertRaises(TypeError):
+                w.system.release_frozen_accrual(
+                    vault, {**DESTS, "fund": supplied}, VERDICT_AT)
         self.assertEqual(w.system.accrual_state()["entries"], [])
+        entry = w.system.release_frozen_accrual(vault, VERDICT_AT)
+        self.assertEqual(entry["verdict"]["destinations"]["fund"],
+                         fund_leg_commitment(vault))
 
     def test_a_book_paying_another_fund_destination_refuses_load(self):
         with tempfile.TemporaryDirectory() as td:
             path = os.path.join(td, "store.json")
             w = AccrualWorld(path=path)
             vault, _out, _r = w.minted_accrued_and_settled()
-            w.system.release_frozen_accrual(vault, DESTS, VERDICT_AT)
+            w.system.release_frozen_accrual(vault, VERDICT_AT)
             # Redirect the verdict's fund destination and re-seal:
             # the checksum passes, the book re-verifies on its own
             # terms (destinations are well-formed hex), and only
@@ -340,19 +341,20 @@ class WiredAccrualTests(unittest.TestCase):
             with self.assertRaises(WiringRefused):
                 AccrualWorld(path=path)
 
-    def test_release_to_another_change_destination_refuses(self):
+    def test_release_derives_the_change_destination_and_takes_none(self):
         w = AccrualWorld()
         vault, _out, _r = w.minted_accrued_and_settled()
-        # A stranger key, and the fund's own commitment: the change
-        # is the debtor's remainder, so neither may receive it.
-        for stranger in ("44" * 32, "00" * 32,
-                         fund_leg_commitment(vault)):
-            with self.assertRaises(WiringRefused):
+        # Round 57: a stranger key, and the fund's own commitment,
+        # both used to be refused as change destinations (the
+        # change is the debtor's remainder, so neither may receive
+        # it); now neither can be supplied at all, and the derived
+        # change destination is the hp of record's own key.
+        for supplied in ("44" * 32, fund_leg_commitment(vault)):
+            with self.assertRaises(TypeError):
                 w.system.release_frozen_accrual(
-                    vault, {**DESTS, "change": stranger}, VERDICT_AT)
+                    vault, {**DESTS, "change": supplied}, VERDICT_AT)
         self.assertEqual(w.system.accrual_state()["entries"], [])
-        entry = w.system.release_frozen_accrual(vault, DESTS,
-                                                VERDICT_AT)
+        entry = w.system.release_frozen_accrual(vault, VERDICT_AT)
         self.assertEqual(entry["verdict"]["destinations"]["change"],
                          DESTS["hp"])
 
@@ -361,7 +363,7 @@ class WiredAccrualTests(unittest.TestCase):
             path = os.path.join(td, "store.json")
             w = AccrualWorld(path=path)
             vault, _out, _r = w.minted_accrued_and_settled()
-            w.system.release_frozen_accrual(vault, DESTS, VERDICT_AT)
+            w.system.release_frozen_accrual(vault, VERDICT_AT)
             # Redirect the verdict's change destination and re-seal:
             # the checksum passes, the book re-verifies on its own
             # terms (destinations are well-formed hex), and only
@@ -394,7 +396,7 @@ class WiredCustodyTests(unittest.TestCase):
     def test_execution_is_the_verdicts_own_outputs(self):
         w = AccrualWorld()
         vault, _out, _r = w.minted_accrued_and_settled()
-        w.system.release_frozen_accrual(vault, DESTS, VERDICT_AT)
+        w.system.release_frozen_accrual(vault, VERDICT_AT)
         entry = w.system.execute_accrual_payout(vault, VERDICT_AT + 10)
         source = w.system.vault_record(
             vault)["stability_buffer_recovery"]["hp_output_sats"]
@@ -416,7 +418,7 @@ class WiredCustodyTests(unittest.TestCase):
         vault, _out, _r = w.minted_accrued_and_settled()
         with self.assertRaises(WiringRefused):   # no verdict yet
             w.system.execute_accrual_payout(vault, VERDICT_AT)
-        w.system.release_frozen_accrual(vault, DESTS, VERDICT_AT)
+        w.system.release_frozen_accrual(vault, VERDICT_AT)
         with self.assertRaises(WiringRefused):   # before the verdict
             w.system.execute_accrual_payout(vault, VERDICT_AT - 1)
         self.assertEqual(w.system.custody_state()["entries"], [])
@@ -430,7 +432,7 @@ class WiredCustodyTests(unittest.TestCase):
             path = os.path.join(td, "store.json")
             w = AccrualWorld(path=path)
             vault, _out, _r = w.minted_accrued_and_settled()
-            w.system.release_frozen_accrual(vault, DESTS, VERDICT_AT)
+            w.system.release_frozen_accrual(vault, VERDICT_AT)
             w.system.execute_accrual_payout(vault, VERDICT_AT + 5)
             again = AccrualWorld(path=path)
             self.assertEqual(
@@ -444,7 +446,7 @@ class WiredCustodyTests(unittest.TestCase):
             path = os.path.join(td, "store.json")
             w = AccrualWorld(path=path)
             vault, _out, _r = w.minted_accrued_and_settled()
-            w.system.release_frozen_accrual(vault, DESTS, VERDICT_AT)
+            w.system.release_frozen_accrual(vault, VERDICT_AT)
             w.system.execute_accrual_payout(vault, VERDICT_AT)
             # Move one satoshi from change to the fund output and
             # re-seal: the checksum passes, and only the re-derivation
@@ -470,7 +472,7 @@ class WiredCustodyTests(unittest.TestCase):
             path = os.path.join(td, "store.json")
             w = AccrualWorld(path=path)
             vault, _out, _r = w.minted_accrued_and_settled()
-            w.system.release_frozen_accrual(vault, DESTS, VERDICT_AT)
+            w.system.release_frozen_accrual(vault, VERDICT_AT)
             w.system.execute_accrual_payout(vault, VERDICT_AT)
             # Drop the verdict book and re-seal: the checksum passes,
             # and only the orphan check keeps the execution from
@@ -493,7 +495,7 @@ class WiredCustodyTests(unittest.TestCase):
             path = os.path.join(td, "store.json")
             w = AccrualWorld(path=path)
             vault, _out, _r = w.minted_accrued_and_settled()
-            w.system.release_frozen_accrual(vault, DESTS, VERDICT_AT)
+            w.system.release_frozen_accrual(vault, VERDICT_AT)
             import hashlib
             import json
             from chains import canonical
