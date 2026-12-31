@@ -202,6 +202,12 @@ class OrderAndReplay(unittest.TestCase):
             num = Path(d) / "num.json"; num.write_text('{"v": 7}')
             with self.assertRaises(fv.FundingError):
                 fv.ReplayRegistry(num)
+    def test_registry_deeply_nested_is_funding_error_not_recursion(self):
+        with tempfile.TemporaryDirectory() as d:
+            deep = Path(d) / "deep.json"
+            deep.write_bytes(b"[" * 50_000 + b"]" * 50_000)
+            with self.assertRaisesRegex(fv.FundingError, "nested too deeply"):
+                fv.ReplayRegistry(deep)
     def test_registry_valid_file_still_loads(self):
         with tempfile.TemporaryDirectory() as d:
             path = Path(d) / "registry.json"

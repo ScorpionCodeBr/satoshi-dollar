@@ -800,6 +800,11 @@ class ReplayRegistry:
                 "being read; refused")
         try:
             claims = json.loads(raw.decode("utf-8"))
+        except RecursionError as exc:
+            raise FundingError(
+                f"replay registry {path} is nested too deeply to "
+                "parse; refused by name instead of crashing"
+            ) from exc
         except (ValueError, UnicodeDecodeError) as exc:
             raise FundingError(
                 f"replay registry {path} is not valid JSON: {exc}"
