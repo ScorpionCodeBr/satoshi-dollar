@@ -268,6 +268,19 @@ class TestExchangeFeedStrictness(unittest.TestCase):
         finally:
             oracle._open_venue = original
 
+    def test_http_json_deep_nesting_refuses_by_name(self):
+        # Round 59: a venue payload nested 50k deep made
+        # json.loads raise RecursionError, which escaped
+        # _strict_json_loads and _http_get_json raw -- every
+        # caller of the venue path refuses by name with
+        # ValueError (attest.py's loaders already convert the
+        # same shape), so third-party bytes crashed the fetch
+        # instead of refusing as a missing/bad source.
+        for text in ("[" * 50000 + "]" * 50000,
+                     '{"a":' * 20000 + "1" + "}" * 20000):
+            with self.assertRaises(ValueError, msg=text[:20]):
+                oracle._strict_json_loads(text)
+
     def test_http_transport_refuses_redirects_and_slow_drip(self):
         # Premise check 2026-12-14: urlopen followed redirects, so
         # a 30x to another host serving a plausible shape attested

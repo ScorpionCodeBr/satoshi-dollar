@@ -173,11 +173,18 @@ def _finite_json_float(text):
 
 
 def _strict_json_loads(text):
-    return json.loads(
-        text,
-        object_pairs_hook=_strict_json_object,
-        parse_constant=_reject_json_constant,
-        parse_float=_finite_json_float)
+    try:
+        return json.loads(
+            text,
+            object_pairs_hook=_strict_json_object,
+            parse_constant=_reject_json_constant,
+            parse_float=_finite_json_float)
+    except RecursionError:
+        # A venue payload nested past the interpreter limit is
+        # third-party bytes, not a crash: refuse by name, the
+        # same conversion attest.py's loaders already make
+        # (round 59; bridge.decode_record made it in round 58).
+        raise ValueError("JSON nesting too deep") from None
 
 
 class _NoRedirectHandler(urllib.request.HTTPRedirectHandler):
