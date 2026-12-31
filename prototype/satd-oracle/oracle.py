@@ -187,6 +187,16 @@ def _strict_json_loads(text):
         raise ValueError("JSON nesting too deep") from None
 
 
+def _bounded(values, shown=8):
+    """Diagnostic rendering of a possibly hostile list: the first
+    ``shown`` values and the exact total, never the whole list
+    (round 75, 2026-12-31; same rule as price_consensus._bounded,
+    round 74)."""
+    if len(values) <= shown:
+        return repr(values)
+    return f"{values[:shown]} ... ({len(values)} total)"
+
+
 class _NoRedirectHandler(urllib.request.HTTPRedirectHandler):
     """Refuse every redirect: a venue that 30x-es elsewhere is a
     missing source, not a price from the redirect target."""
@@ -783,10 +793,10 @@ def build_attestation(*, oracle_secret, oracle_set_id_hex, vault_id_hex,
     if len(set(sources)) != len(sources) or len(set(sources)) < MIN_SOURCES:
         raise ValueError(
             f"sources must be at least {MIN_SOURCES} distinct, "
-            f"not {sorted(sources)}")
+            f"not {_bounded(sorted(sources))}")
     unknown = [s for s in sources if s not in SOURCES]
     if unknown:
-        raise ValueError(f"unknown sources: {unknown}")
+        raise ValueError(f"unknown sources: {_bounded(unknown)}")
     attestation = {
         "version": ATTESTATION_VERSION,
         "oracle_set_id": oracle_set_id_hex,
@@ -946,14 +956,14 @@ def verify_attestation(attestation, oracle_pubkey32, p0_cents, now=None):
             if isinstance(sources, list) else []
     distinct = set(sources)
     if len(distinct) != len(sources):
-        failures.append(f"duplicate sources: {sorted(sources)}")
+        failures.append(f"duplicate sources: {_bounded(sorted(sources))}")
     if len(distinct) < MIN_SOURCES:
         failures.append(
             f"only {len(distinct)} distinct sources present, "
             f"need at least {MIN_SOURCES} of {len(SOURCES)}")
     unknown = [s for s in sources if s not in SOURCES]
     if unknown:
-        failures.append(f"unknown sources: {unknown}")
+        failures.append(f"unknown sources: {_bounded(unknown)}")
     return failures
 
 

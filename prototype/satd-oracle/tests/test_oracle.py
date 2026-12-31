@@ -1019,6 +1019,37 @@ class TestAttestation(unittest.TestCase):
         self.assertTrue(any("duplicate sources" in f for f in failures))
         self.assertTrue(any("distinct sources" in f for f in failures))
 
+    def test_hostile_sources_list_failure_detail_is_bounded(self):
+        # Round 75 (2026-12-31): the duplicate/unknown-source
+        # diagnostics formatted the whole peer-supplied list -- a
+        # 1,000,000-entry sources list produced ~72 MB of failure
+        # text and ~0.7 s of string building on the refusal path.
+        # The failures themselves are unchanged; only the diagnostic
+        # rendering is bounded (first 8 + exact total), exactly as
+        # for small lists.
+        att, pub, p0, now = _demo_attestation()
+        att["sources"] = ["x" * 32] * 100_000
+        self._resign(att)
+        failures = oracle.verify_attestation(att, pub, p0, now=now)
+        dup = [f for f in failures if "duplicate sources" in f]
+        unk = [f for f in failures if "unknown sources" in f]
+        self.assertEqual(len(dup), 1)
+        self.assertEqual(len(unk), 1)
+        self.assertIn("(100000 total)", dup[0])
+        self.assertIn("(100000 total)", unk[0])
+        self.assertLess(sum(len(f) for f in failures), 10_000)
+
+    def test_small_sources_list_failure_detail_is_exact(self):
+        # Equivalence for the ordinary case: at most 8 entries render
+        # exactly as before the bound was introduced.
+        att, pub, p0, now = _demo_attestation()
+        att["sources"] = ["coinbase", "coinbase", "coinbase"]
+        self._resign(att)
+        failures = oracle.verify_attestation(att, pub, p0, now=now)
+        self.assertTrue(any(
+            f == "duplicate sources: ['coinbase', 'coinbase', 'coinbase']"
+            for f in failures), failures)
+
     def test_build_refuses_non_spec_window_and_sources(self):
         vid, p0 = _demo_vault()
         pub = bip340.pubkey_from_secret(SECRET_3)
