@@ -897,6 +897,20 @@ class TestTwap(unittest.TestCase):
         self.assertEqual((start, end), (far, far + 3600))
         self.assertEqual(len(window), 61)
 
+    def test_latest_full_window_gappy_history_is_not_quadratic(self):
+        # Regression 2026-12-31: building the grid per candidate
+        # start cost candidates x window steps -- a gappy 60k-minute
+        # history under a 10 h window took ~5.9 s to answer None.
+        # The run scan over the present timestamps is linear: same
+        # None, orders of magnitude faster.
+        samples = [(i * 60, 46000.0) for i in range(60_000)]
+        samples = [s for j, s in enumerate(samples)
+                   if j % 600 != 599]
+        started = time.perf_counter()
+        self.assertIsNone(
+            oracle.latest_full_window(samples, 36_000))
+        self.assertLess(time.perf_counter() - started, 2.0)
+
     def test_latest_full_window_skips_gappy_edges(self):
         # 90 minutes with a gap in the middle: the latest fully
         # covered hour is the 61 minutes after the gap.

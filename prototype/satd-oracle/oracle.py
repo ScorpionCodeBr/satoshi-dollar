@@ -1037,18 +1037,35 @@ def latest_full_window(samples, window_seconds=TWAP_WINDOW_SECONDS):
     # work is bounded by the samples actually present.
     first = samples[0][0]
     latest_start = end - window_seconds
-    starts = sorted(
-        (ts for ts in by_ts
-         if first <= ts <= latest_start
-         and (latest_start - ts) % step == 0),
-        reverse=True)
-    for start in starts:
-        window = [(ts, by_ts[ts])
-                  for ts in range(start, start + window_seconds + 1, step)
-                  if ts in by_ts]
-        if len(window) == needed:
-            return start, start + window_seconds, window
-    return None
+    # A window is full exactly when `needed` consecutive grid
+    # timestamps are present, so scan the present timestamps once
+    # instead of building the grid per candidate start: building it
+    # per candidate cost candidates x window steps -- a gappy
+    # 60k-minute history under a 10 h window took ~6 s to answer
+    # None (2026-12-31). The latest full window ends at the last
+    # timestamp of the latest run of at least `needed` consecutive
+    # grid points whose start is a candidate (phase-aligned with
+    # `latest_start`, at or after `first`); that is the same window
+    # the candidate scan returns, and the work is linear in the
+    # samples present.
+    best_start = None
+    run = 0
+    prev = None
+    for ts in sorted(by_ts):
+        if ts < first or ts > end or (latest_start - ts) % step:
+            continue
+        run = run + 1 if prev is not None and ts - prev == step else 1
+        prev = ts
+        if run >= needed:
+            start = ts - window_seconds
+            if start >= first:
+                best_start = start
+    if best_start is None:
+        return None
+    window = [(ts, by_ts[ts])
+              for ts in range(best_start,
+                              best_start + window_seconds + 1, step)]
+    return best_start, best_start + window_seconds, window
 
 
 def oracle_pubkey_hex(secret):
