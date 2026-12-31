@@ -230,6 +230,32 @@ class OversizeManifestRefusedBySize(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "refused by size"):
             lb.load_source_e(tmp)
 
+    def _e_manifest(self, tmp, **overrides):
+        path = tmp / lb.E_MANIFEST
+        man = json.loads(path.read_text())
+        man.update(overrides)
+        path.write_text(json.dumps(man))
+
+    def test_source_e_hostile_grid_refused_by_count(self):
+        # Regression 2026-12-31: the grid list was materialised from
+        # the manifest span/step before any length comparison, so a
+        # small file with a 16M-slot span took ~1.2 s building the
+        # list it then refused. The count refusal fires first.
+        tmp = self._copy()
+        man = json.loads((tmp / lb.E_MANIFEST).read_text())
+        self._e_manifest(
+            tmp, last_open_s=man["first_open_s"] + (16_000_000 - 1) * 60)
+        with self.assertRaisesRegex(ValueError, "refused by count"):
+            lb.load_source_e(tmp)
+
+    def test_source_e_zero_step_is_a_named_refusal(self):
+        # Regression 2026-12-31: step_s 0 escaped as range()'s own
+        # raw "arg 3 must not be zero", not this loader's refusal.
+        tmp = self._copy()
+        self._e_manifest(tmp, step_s=0)
+        with self.assertRaisesRegex(ValueError, "positive step"):
+            lb.load_source_e(tmp)
+
 
 if __name__ == "__main__":
     unittest.main()

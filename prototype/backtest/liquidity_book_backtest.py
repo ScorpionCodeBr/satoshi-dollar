@@ -332,8 +332,36 @@ def load_source_e(data_dir=DATA):
             raise ValueError(f"source E minute {open_s} is not a "
                              f"positive close with a real volume")
         bars[open_s] = (close, volume)
+    step = man["step_s"]
+    if isinstance(step, bool) or not isinstance(step, int) or step <= 0 \
+            or isinstance(man["first_open_s"], bool) \
+            or not isinstance(man["first_open_s"], int) \
+            or isinstance(man["last_open_s"], bool) \
+            or not isinstance(man["last_open_s"], int):
+        # Step/endpoint guard 2026-12-31: same class as the four
+        # loaders closed in round 76 -- step 0 made range() raise a
+        # raw ValueError of its own wording, and non-integer
+        # endpoints a raw TypeError.
+        raise ValueError(f"step_s {step!r} and grid endpoints "
+                         f"{man['first_open_s']!r}/"
+                         f"{man['last_open_s']!r} are not plain "
+                         "integers with a positive step")
+    # Grid-count guard 2026-12-31: the grid list was built from the
+    # manifest's endpoints and step before its length was compared
+    # to the rows, and the file's size does not bound that span --
+    # a ~70-byte file with a 16M-slot span took 1.2 s just building
+    # the list it then refused. Refuse by count first: when the
+    # count differs the exact check below would refuse anyway
+    # (different lengths cannot be equal lists), and when it
+    # matches the grid is bounded by the row count.
+    grid_count = (man["last_open_s"] - man["first_open_s"]) // step + 1
+    if grid_count != len(opens):
+        raise ValueError(
+            f"grid of {grid_count} slots for {len(opens)} rows: "
+            "source E rows are not the manifest grid, refused by "
+            "count before the grid is built")
     grid = list(range(man["first_open_s"],
-                      man["last_open_s"] + man["step_s"], man["step_s"]))
+                      man["last_open_s"] + step, step))
     if opens != grid or len(opens) != man["rows"]:
         raise ValueError("source E rows are not the manifest grid")
     if [t for t in grid if t not in bars] \
