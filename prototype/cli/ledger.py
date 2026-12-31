@@ -628,6 +628,7 @@ _VAULT_FIELDS = {
     "satd_minted_cents", "fees", "settlement", "refund",
     "redeemable_immediately",
 }
+_EMPTY_SET = frozenset()
 _EVENT_FIELDS = {"ts", "vault_id", "from", "to", "attestation",
                  "txids", "detail"}
 
@@ -1417,7 +1418,7 @@ class Ledger:
                 "refusing to fund, mint, settle, roll, or draw the "
                 "insurance fund against an edited record")
 
-    def _funding_mismatches(self, vault):
+    def _funding_mismatches(self, vault, index=None):
         """Every way the recorded funding disagrees with the state,
         the vault terms, and the transition log; [] when the record
         is exactly what fund() would have written.
@@ -1446,10 +1447,8 @@ class Ledger:
             return ["state"]
         funding = vault.get("funding")
         funded_events = [
-            e for e in self.data.get("events") or []
-            if isinstance(e, dict)
-            and e.get("vault_id") == vault.get("vault_id")
-            and e.get("from") == "PROPOSED" and e.get("to") == "FUNDED"]
+            e for e in self._vault_events(vault.get("vault_id"), index)
+            if e.get("from") == "PROPOSED" and e.get("to") == "FUNDED"]
         if state == "PROPOSED" or (
                 state == "CANCELLED" and funding is None
                 and not funded_events):
@@ -1586,7 +1585,7 @@ class Ledger:
                 "settle, roll, or draw the insurance fund against "
                 "an edited record")
 
-    def _activation_mismatches(self, vault):
+    def _activation_mismatches(self, vault, index=None):
         """Every way the recorded mint/fee accounting disagrees
         with the state, the mint, and the transition log; [] when
         the record is exactly what activate() (plus any later fee
@@ -1628,10 +1627,8 @@ class Ledger:
         mint_fee = 0 if vault.get("rolled_from") else \
             mint * MINT_FEE_BPS // 10_000
         events = [
-            e for e in self.data.get("events") or []
-            if isinstance(e, dict)
-            and e.get("vault_id") == vault.get("vault_id")
-            and e.get("from") == "FUNDED" and e.get("to") == "ACTIVE"]
+            e for e in self._vault_events(vault.get("vault_id"), index)
+            if e.get("from") == "FUNDED" and e.get("to") == "ACTIVE"]
         fees = vault.get("fees")
         # A CANCELLED vault that had activated (joint-refund exit
         # from ACTIVE) keeps its mint/fee accounting and re-derives
@@ -1682,10 +1679,10 @@ class Ledger:
             # maturity trigger, with no hedge period run.
             created = vault.get("created_at")
             funded_ts = [
-                e.get("ts") for e in self.data.get("events") or []
-                if isinstance(e, dict)
-                and e.get("vault_id") == vault.get("vault_id")
-                and e.get("from") == "PROPOSED"
+                e.get("ts")
+                for e in self._vault_events(vault.get("vault_id"),
+                                            index)
+                if e.get("from") == "PROPOSED"
                 and e.get("to") == "FUNDED"]
             if not is_int(created) \
                     or activation_ts >= created + MATURITY_SECONDS \
@@ -1948,7 +1945,8 @@ class Ledger:
             mismatches.append("cet_fee_sats")
         return mismatches
 
-    def _settlement_mismatches(self, vault, pending_funding=None):
+    def _settlement_mismatches(self, vault, pending_funding=None,
+                               index=None):
         """Every way the recorded settlement disagrees with the
         state, terms, funding, transition log, pinned oracle
         attestation, CET evidence, roll successor, and haircut
@@ -1986,20 +1984,14 @@ class Ledger:
             return ["terms"]
         total_sats = 2 * collateral_sats(mint, p0)
         settlement = vault.get("settlement")
-        events = [
-            e for e in self.data.get("events") or []
-            if isinstance(e, dict)
-            and e.get("vault_id") == vault.get("vault_id")]
+        events = self._vault_events(vault.get("vault_id"), index)
         terminal_events = [
             e for e in events
             if e.get("from") in ("ACTIVE", "SETTLING", "ROLLING",
                                  "SETTLED")
             and e.get("to") in ("SETTLING", "ROLLING", "SETTLED",
                                 "DEFAULTED")]
-        haircuts = [
-            h for h in self.data.get("haircuts") or []
-            if isinstance(h, dict)
-            and h.get("vault_id") == vault.get("vault_id")]
+        haircuts = self._vault_haircuts(vault.get("vault_id"), index)
         mismatches = []
 
         # A claimed roll successor must be the one its predecessor's
@@ -2028,15 +2020,10 @@ class Ledger:
             pred_settlement = predecessor.get("settlement") \
                 if isinstance(predecessor, dict) else None
             pred_events = [
-                e for e in self.data.get("events") or []
-                if isinstance(e, dict)
-                and e.get("vault_id") == rolled_from
-                and e.get("from") == "ROLLING"
+                e for e in self._vault_events(rolled_from, index)
+                if e.get("from") == "ROLLING"
                 and e.get("to") == "SETTLED"]
-            successors = [
-                v for v in self.data.get("vaults", {}).values()
-                if isinstance(v, dict)
-                and v.get("rolled_from") == rolled_from]
+            successors = self._successor_records(rolled_from, index)
             # fund() audits lineage before it records the funding
             # it is booking, so a late-booked successor's
             # in-window blocks arrive as pending_funding; once
@@ -2280,10 +2267,8 @@ class Ledger:
                     "roll_fee_note":
                         "open question 11.7, not decided; none charged",
                 }
-                successors = [
-                    v for v in self.data.get("vaults", {}).values()
-                    if isinstance(v, dict)
-                    and v.get("rolled_from") == vault.get("vault_id")]
+                successors = self._successor_records(
+                    vault.get("vault_id"), index)
                 fail_closed = new_lock < MIN_COLLATERAL_SATS or (
                     hp_diff > 0 and len(terminal_events) == 3)
                 if fail_closed:
@@ -2418,7 +2403,7 @@ class Ledger:
                 "accrue, settle, roll, or draw the insurance fund "
                 "against an edited record")
 
-    def _refund_mismatches(self, vault):
+    def _refund_mismatches(self, vault, index=None):
         """Every way the recorded cancellation/refund disagrees
         with the state, terms, funding, and transition log; []
         when it is exactly what cancel() would have written.
@@ -2451,10 +2436,8 @@ class Ledger:
             return ["state"]
         refund = vault.get("refund")
         cancel_events = [
-            e for e in self.data.get("events") or []
-            if isinstance(e, dict)
-            and e.get("vault_id") == vault.get("vault_id")
-            and e.get("to") == "CANCELLED"]
+            e for e in self._vault_events(vault.get("vault_id"), index)
+            if e.get("to") == "CANCELLED"]
         if state != "CANCELLED":
             return [] if refund is None and not cancel_events \
                 else ["refund"]
@@ -4228,21 +4211,158 @@ class Ledger:
         self.save()
         return vault
 
-    def _vault_audit(self, key, v, booked=None):
+    @staticmethod
+    def _index_put(by_key, side, key, item):
+        try:
+            by_key.setdefault(key, []).append(item)
+        except TypeError:
+            side.append((key, item))
+
+    @staticmethod
+    def _index_get(pair, key):
+        """Items indexed under key, in ledger order.
+
+        A hashable key's matches all sit in the dict; an
+        unhashable key's matches all sit in the side list (a
+        hashable id never equals an unhashable one), so the two
+        sources never interleave for one key and the concatenation
+        is the original scan order for that key.
+        """
+        by_key, side = pair
+        out = []
+        try:
+            out.extend(by_key.get(key, ()))
+        except TypeError:
+            pass
+        for k, item in side:
+            if k == key:
+                out.append(item)
+        return out
+
+    def _ledger_index(self, booked):
+        """Whole-ledger lookup tables for the audit checkers, built
+        in one pass over the vaults, the transition log and the
+        haircut table: unaudited keys, the duplicate-txid index,
+        events and haircuts by vault id, and successor records by
+        the vault id they rolled from.
+
+        The per-vault checkers otherwise re-scan the whole log,
+        the whole haircut table and the whole vault set once per
+        vault, so an aggregate status() over N vaults cost N full
+        scans (measured: 2,000 vaults took 8.1 s, growing ~4x per
+        doubling). With the index, status() is one pass plus
+        per-vault work. Ids that cannot be hashed (a hand-edited
+        vault_id or rolled_from that is a list or object) are kept
+        in side lists and matched by equality, exactly as the
+        scans matched them; every list the index returns is in
+        ledger order, so flags and re-derivations are unchanged.
+        """
+        events = ({}, [])
+        for e in self.data.get("events") or []:
+            if isinstance(e, dict):
+                self._index_put(events[0], events[1],
+                                e.get("vault_id"), e)
+        haircuts = ({}, [])
+        for h in self.data.get("haircuts") or []:
+            if isinstance(h, dict):
+                self._index_put(haircuts[0], haircuts[1],
+                                h.get("vault_id"), h)
+        successors = ({}, [])
+        for v in self.data.get("vaults", {}).values():
+            if isinstance(v, dict):
+                self._index_put(successors[0], successors[1],
+                                v.get("rolled_from"), v)
+        return {
+            "unaudited": set(self._unaudited_vaults()),
+            "dup": self._duplicate_txid_index(booked),
+            "events": events,
+            "haircuts": haircuts,
+            "successors": successors,
+        }
+
+    def _vault_events(self, vault_id, index):
+        """This vault's transition-log entries, in log order."""
+        if index is not None:
+            return self._index_get(index["events"], vault_id)
+        return [e for e in self.data.get("events") or []
+                if isinstance(e, dict)
+                and e.get("vault_id") == vault_id]
+
+    def _vault_haircuts(self, vault_id, index):
+        """This vault's haircut records, in table order."""
+        if index is not None:
+            return self._index_get(index["haircuts"], vault_id)
+        return [h for h in self.data.get("haircuts") or []
+                if isinstance(h, dict)
+                and h.get("vault_id") == vault_id]
+
+    def _successor_records(self, parent_id, index):
+        """Records claiming parent_id as their rolled_from, in
+        vault-table order."""
+        if index is not None:
+            return self._index_get(index["successors"], parent_id)
+        return [v for v in self.data.get("vaults", {}).values()
+                if isinstance(v, dict)
+                and v.get("rolled_from") == parent_id]
+
+    @staticmethod
+    def _duplicate_txid_index(booked):
+        """Index of multiply-booked txids by holder, built once.
+
+        Returns (by_holder, unhashable): by_holder maps a hashable
+        holder id to the set of txids it holds that are booked more
+        than once; unhashable keeps (holder, txid) pairs whose
+        holder id cannot be hashed (a hand-edited vault_id that is
+        a list or object), matched by equality at lookup time --
+        the same equality the per-vault scan used, so the flags
+        are unchanged, only the cost: one pass over the booked
+        table instead of one full scan per vault audited.
+        """
+        by_holder = {}
+        unhashable = []
+        for txid, holders in booked.items():
+            if len(holders) <= 1:
+                continue
+            for holder, _role in holders:
+                try:
+                    by_holder.setdefault(holder, set()).add(txid)
+                except TypeError:
+                    unhashable.append((holder, txid))
+        return by_holder, unhashable
+
+    def _vault_audit(self, key, v, booked=None, *, index=None):
         """Audit flags for one vault record, in the same categories
         the aggregate status() lists vaults under, plus the
         duplicate txids this vault is a holder of. Never raises on
         a hand-edited record: the checkers flag, they do not crash.
+
+        index is the whole-ledger lookup table (_ledger_index);
+        the aggregate status() builds it once and passes it in, so
+        auditing N vaults costs one pass over the ledger plus
+        per-vault work, not one full scan per vault.
         """
         if booked is None:
             booked = self._booked_txids()
-        duplicate_txids = sorted(
-            txid for txid, holders in booked.items()
-            if len(holders) > 1
-            and any(holder == key or holder == v.get("vault_id")
-                    for holder, _role in holders))
+        if index is None:
+            dup_index = self._duplicate_txid_index(booked)
+            unaudited = None
+        else:
+            dup_index = index["dup"]
+            unaudited = index["unaudited"]
+        dup_by_holder, dup_unhashable = dup_index
+        dup = set()
+        for ident in (key, v.get("vault_id")):
+            try:
+                dup |= dup_by_holder.get(ident, _EMPTY_SET)
+            except TypeError:
+                pass
+            for holder, txid in dup_unhashable:
+                if holder == ident:
+                    dup.add(txid)
+        duplicate_txids = sorted(dup)
         flags = []
-        if key in self._unaudited_vaults():
+        if key in (self._unaudited_vaults() if unaudited is None
+                   else unaudited):
             flags.append("unaudited_fields")
         if duplicate_txids:
             flags.append("duplicate_txids")
@@ -4261,13 +4381,13 @@ class Ledger:
                 and not (isinstance(v.get("settlement"), dict)
                          and v["settlement"].get("cet_evidence")):
             flags.append("settled_without_cet_evidence")
-        if self._funding_mismatches(v):
+        if self._funding_mismatches(v, index=index):
             flags.append("funding_mismatch")
-        if self._activation_mismatches(v):
+        if self._activation_mismatches(v, index=index):
             flags.append("activation_mismatch")
-        if self._settlement_mismatches(v):
+        if self._settlement_mismatches(v, index=index):
             flags.append("settlement_mismatch")
-        if self._refund_mismatches(v):
+        if self._refund_mismatches(v, index=index):
             flags.append("refund_mismatch")
         return flags, duplicate_txids
 
@@ -4309,7 +4429,9 @@ class Ledger:
         records = [(key, v if isinstance(v, dict) else {})
                    for key, v in self.data["vaults"].items()]
         booked = self._booked_txids()
-        audits = {key: self._vault_audit(key, v, booked)[0]
+        index = self._ledger_index(booked)
+        audits = {key: self._vault_audit(key, v, booked,
+                                         index=index)[0]
                   for key, v in records}
 
         def listed(flag):

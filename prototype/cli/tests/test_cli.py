@@ -5806,6 +5806,29 @@ class TestSingleVaultStatusGate(unittest.TestCase):
         self.assertFalse(audit["clean"])
         self.assertIn("unaudited_fields", audit["flags"])
 
+    def test_aggregate_status_scales_linearly_with_vault_count(self):
+        # Round 81 (response speed is quality): the per-vault
+        # audit checkers each re-scanned the whole ledger -- the
+        # unaudited-key scan, the booked-txid table, the full
+        # transition log, the haircut table and the vault set --
+        # once per vault, so aggregate status() over 2,000
+        # proposed vaults took 8.1 s and grew ~4x per doubling.
+        # status() now builds one whole-ledger index and each
+        # checker reads only its own vault's rows: measured
+        # 2,000 vaults in ~1.1 s, ~2x per doubling. The 2 s
+        # ceiling follows the perf_counter precedent in the
+        # oracle suite; the pre-fix code fails it by ~4x.
+        led = ledger_mod.Ledger()
+        for i in range(2_000):
+            led.propose(user_pubkey33=USER_PK, hp_pubkey33=HP_PK,
+                        oracle_pubkey32=ORACLE_PK,
+                        mint_cents=MINT_CENTS, p0_cents=P0_CENTS,
+                        created_at=CREATED + i)
+        started = time.perf_counter()
+        result = led.status()
+        self.assertLess(time.perf_counter() - started, 2.0)
+        self.assertEqual(len(result["vaults"]), 2_000)
+
 
 class TestRunbookWalkthrough(unittest.TestCase):
     """RUNBOOK section 4 is the repeatable acceptance walkthrough;
