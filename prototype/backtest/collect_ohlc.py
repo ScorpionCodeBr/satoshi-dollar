@@ -58,7 +58,14 @@ def fetch_bars(first_ms, last_ms, step_ms, fetch_instant_ms):
         url = (f"{hb.SOURCE_A_KLINES_ENDPOINT}&startTime={cursor}"
                f"&endTime={last_ms + step_ms - 1}&limit=1000")
         with urllib.request.urlopen(url, timeout=30) as resp:
-            page = json.loads(resp.read().decode())
+            try:
+                page = json.loads(resp.read().decode())
+            except (ValueError, RecursionError) as exc:
+                # RecursionError included, measured 2026-12-31: a
+                # source page nested 16,000 deep escaped as a raw
+                # RecursionError instead of a named refusal.
+                raise ValueError(
+                    f"source page is not bounded JSON: {exc}") from exc
         if not page:
             break
         for k in page:

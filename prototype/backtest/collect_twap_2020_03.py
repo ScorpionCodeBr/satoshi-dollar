@@ -86,7 +86,11 @@ def _get_json(url, attempts=4):
                 if resp.status != 200:
                     raise ValueError(f"status {resp.status} for {url}")
                 return json.loads(resp.read().decode(), parse_float=str)
-        except (urllib.error.URLError, TimeoutError, ValueError) as exc:
+        except (urllib.error.URLError, TimeoutError, ValueError,
+                RecursionError) as exc:
+            # RecursionError included, measured 2026-12-31: a source
+            # page nested 16,000 deep escaped as a raw RecursionError
+            # instead of this fetcher's named fetch-failed refusal.
             # A 429 is the source saying stop: a hard stop for that
             # source, never retried, in this or any later round.
             if getattr(exc, "code", None) == 429:
