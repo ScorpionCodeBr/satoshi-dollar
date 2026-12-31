@@ -439,6 +439,24 @@ class TestSupervisorFileCeiling(unittest.TestCase):
             p.write_text(json.dumps({"ok": True}))
             self.assertEqual(node._declared_result(p), {"ok": True})
 
+    def test_deeply_nested_files_refuse_by_name_not_recursion(self):
+        # Measured 2026-12-31 (round 62): a file nested 16,000 deep
+        # is inside the 1 MiB ceiling and every reader below escaped
+        # with a raw RecursionError instead of its named refusal.
+        import tempfile
+        deep = b"[" * 16000 + b"]" * 16000
+        with tempfile.TemporaryDirectory() as td:
+            p = Path(td) / "deep.json"
+            p.write_bytes(deep)
+            with self.assertRaises(node.NodeConfigError):
+                node._strict_json(p, "deep config")
+            self.assertIsNone(node._declared_result(p))
+            sup = object.__new__(node.NodeSupervisor)
+            sup._progress_path = p
+            sup._progress_token = "tok"
+            sup._process = type("P", (), {"pid": 1})()
+            self.assertIsNone(sup._progress_seen(0))
+
     def test_progress_oversize_is_no_progress(self):
         import tempfile
         with tempfile.TemporaryDirectory() as td:

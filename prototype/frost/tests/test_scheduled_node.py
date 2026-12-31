@@ -243,6 +243,18 @@ class TestWiring(BuilderCase):
         ).run_slot(self.slot)
         self.assertIn("before a byte is read", outcome.error)
 
+    def test_deeply_nested_existing_job_refuses_by_name(self):
+        # Measured 2026-12-31 (round 62): a job nested 16,000 deep
+        # is inside MAX_JOB_BYTES and escaped as a raw
+        # RecursionError instead of the named JobRefusal path.
+        path = self.dir / f"job-{self.end}.json"
+        path.write_bytes(b"[" * 16000 + b"]" * 16000)
+        outcome = self.scheduled(
+            FakeSupervisor(), fetch_of(series(self.end))
+        ).run_slot(self.slot)
+        self.assertEqual(outcome.status, "job_refused")
+        self.assertIn("malformed", outcome.error)
+
     def test_builder_refusal_is_declared_and_cadence_continues(self):
         time_box = [self.end + 60]
         supervisor = FakeSupervisor()

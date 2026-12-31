@@ -41,6 +41,29 @@ from test_round0_transport import (   # noqa: E402
 SUCCESSION = rt.CoordinatorSuccession((0, 100))
 
 
+class DeeplyNestedBurnStoreTests(unittest.TestCase):
+    """Round 62 (2026-12-31): deeply nested store/anchor refuse by name."""
+
+    def test_deeply_nested_store_refuses_by_name_not_recursion(self):
+        deep = b"[" * 16000 + b"]" * 16000
+        with tempfile.TemporaryDirectory() as td:
+            path = Path(td) / "burn.json"
+            path.write_bytes(deep)
+            with self.assertRaises(burns.BurnStoreError):
+                burns.EvidenceBurnStore(path, 1)
+
+    def test_deeply_nested_anchor_refuses_by_name_not_recursion(self):
+        deep = b"[" * 16000 + b"]" * 16000
+        with tempfile.TemporaryDirectory() as td:
+            store = burns.EvidenceBurnStore(Path(td) / "burn.json", 1,
+                                            anchor_path=Path(td) / "a.json")
+            del store
+            (Path(td) / "a.json").write_bytes(deep)
+            with self.assertRaises(burns.BurnStoreError):
+                burns.EvidenceBurnStore(Path(td) / "burn.json", 1,
+                                        anchor_path=Path(td) / "a.json")
+
+
 class RestartFixture(Fixture):
     @classmethod
     def setUpClass(cls):

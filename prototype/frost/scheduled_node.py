@@ -394,7 +394,10 @@ class ScheduledNode:
                         "bytes; refused by size before a byte is read")
                 try:
                     record = json.loads(path.read_bytes())
-                except ValueError as exc:
+                except (ValueError, RecursionError) as exc:
+                    # RecursionError included, measured 2026-12-31:
+                    # a job nested 16,000 deep is inside the 64 KiB
+                    # ceiling and escaped as a raw RecursionError.
                     raise JobRefusal(f"existing job is malformed: {exc}") \
                         from exc
                 _validate_existing(record, slot, self._clock())

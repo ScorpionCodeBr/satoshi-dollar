@@ -306,7 +306,9 @@ def _strict_json(path, what):
                            parse_float=refuse, parse_constant=refuse)
     except NodeConfigError:
         raise
-    except ValueError as exc:
+    except (ValueError, RecursionError) as exc:
+        # RecursionError included, measured 2026-12-31: a file nested
+        # 16,000 deep is inside the 1 MiB ceiling and escaped raw.
         raise NodeConfigError(f"malformed {what}: {exc}") from exc
     if not isinstance(value, dict):
         raise NodeConfigError(f"{what} must be a JSON object")
@@ -943,7 +945,9 @@ class NodeSupervisor:
             return None
         try:
             value = json.loads(blob)
-        except ValueError:
+        except (ValueError, RecursionError):
+            # RecursionError included, measured 2026-12-31: deeply
+            # nested progress is "no progress", not a crash.
             return None
         if not isinstance(value, dict) \
                 or value.get("token") != self._progress_token \
@@ -1096,7 +1100,7 @@ def _declared_result(path):
         return None
     try:
         value = json.loads(blob)
-    except ValueError:
+    except (ValueError, RecursionError):
         return None
     if isinstance(value, dict) and isinstance(value.get("ok"), bool):
         return value

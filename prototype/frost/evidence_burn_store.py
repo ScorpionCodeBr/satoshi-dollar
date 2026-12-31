@@ -197,7 +197,10 @@ class EvidenceBurnStore:
                                                   "burn store"))
         except BurnStoreError:
             raise
-        except ValueError as exc:
+        except (ValueError, RecursionError) as exc:
+            # RecursionError included, measured 2026-12-31: a store
+            # nested 16,000 deep is far inside the size ceiling and
+            # escaped as a raw RecursionError, not this refusal.
             raise BurnStoreError(f"unreadable burn store: {exc}") from exc
         if not isinstance(record, dict) or set(record) != {
                 "format", "version", "signer_id", "generation",
@@ -220,7 +223,7 @@ class EvidenceBurnStore:
                                                        "anchor"))
             except BurnStoreError:
                 raise
-            except ValueError as exc:
+            except (ValueError, RecursionError) as exc:
                 raise BurnStoreError(f"unreadable anchor: {exc}") from exc
             if anchor.get("signer_id") != self._signer_id:
                 raise BurnStoreError("anchor belongs to another signer")
