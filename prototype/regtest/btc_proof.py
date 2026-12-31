@@ -417,7 +417,7 @@ class RegtestCore:
         if out.returncode: raise RuntimeError(out.stderr.strip())
         s = out.stdout.strip()
         try: return json.loads(s)
-        except json.JSONDecodeError: return s
+        except (json.JSONDecodeError, RecursionError): return s  # RecursionError: measured 2026-12-31, a reply nested 16,000 deep escaped as a crash instead of this raw-string fallback
 
     def header_at(self, height):
         h = self.rpc("getblockhash", height)
