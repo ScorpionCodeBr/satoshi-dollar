@@ -298,7 +298,13 @@ def _load_state(path, vault_id):
     blob = path.read_bytes()
     try:
         value = json.loads(blob)
-    except ValueError as exc:
+    except (ValueError, RecursionError) as exc:
+        # RecursionError (2026-12-31, round 66): the 4,096-byte cap
+        # bounds nesting to 2,047 levels, below this platform's
+        # scanner limit (~9,998, measured), but that margin belongs
+        # to the scanner build, not to this contract -- a scanner
+        # whose limit sits inside the cap must still meet the named
+        # refusal every sibling loader gives, never a raw crash.
         raise ScheduleError(f"malformed scheduler state: {exc}") from exc
     if not isinstance(value, dict) or set(value) != {
             "format", "version", "vault_id", "last_resolved_end",

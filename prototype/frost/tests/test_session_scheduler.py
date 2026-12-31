@@ -12,6 +12,7 @@ import json
 import sys
 import tempfile
 import unittest
+import unittest.mock
 from pathlib import Path
 
 _HERE = Path(__file__).resolve().parent
@@ -290,6 +291,31 @@ class TestDriver(unittest.TestCase):
             with self.assertRaises(sch.ScheduleError):
                 self.run_it(FakeTime(slot.opens_at), lambda s: "ok", n=1,
                             state=state)
+
+    def test_deeply_nested_state_refuses_by_name_not_recursion(self):
+        # The 4,096-byte cap bounds nesting to 2,047 levels and this
+        # platform's json scanner only raises RecursionError near
+        # 9,998 (measured 2026-12-31, round 66), so the cap is the
+        # defence today -- but that margin is a property of one
+        # scanner build, not of this file's contract.  Simulate a
+        # scanner whose limit sits inside the cap: the load must
+        # still refuse by name (ScheduleError), never crash raw.
+        slot = slot_at()
+        with tempfile.TemporaryDirectory() as d:
+            state = Path(d) / "s.json"
+            self.run_it(FakeTime(slot.opens_at), lambda s: "ok", n=1,
+                        state=state)
+            real_loads = json.loads
+
+            def hostile_loads(blob, *a, **kw):
+                if isinstance(blob, (bytes, bytearray)) \
+                        and blob.lstrip()[:1] == b"{":
+                    raise RecursionError("maximum recursion depth")
+                return real_loads(blob, *a, **kw)
+
+            with unittest.mock.patch.object(json, "loads", hostile_loads):
+                with self.assertRaises(sch.ScheduleError):
+                    sch._load_state(state, VAULT)
 
     def test_zero_sessions_and_bad_counts(self):
         fake = FakeTime(NOW)
