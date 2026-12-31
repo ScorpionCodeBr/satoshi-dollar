@@ -313,6 +313,14 @@ def candle_open_times(start, end):
     return tuple(range(start, end, 60))
 
 
+def _bounded(values, shown=8):
+    """Diagnostic rendering of a possibly hostile list: the first
+    ``shown`` values and the exact total, never the whole list."""
+    if len(values) <= shown:
+        return repr(values)
+    return f"{values[:shown]} ... ({len(values)} total)"
+
+
 def _checked_closes(closes_cents, start, end):
     """Exact candle set or refusal: no gaps, no extras, no coercion."""
     expected = candle_open_times(start, end)
@@ -321,9 +329,17 @@ def _checked_closes(closes_cents, start, end):
     if set(closes_cents) != set(expected):
         missing = sorted(set(expected) - set(closes_cents))
         extra = sorted(set(closes_cents) - set(expected), key=repr)
+        # The detail names at most the first few offenders of each kind
+        # plus the exact counts (round 74, 2026-12-31): the extra set is
+        # peer-supplied, and formatting all of it made the refusal itself
+        # unbounded -- 1,000,000 extra keys produced a 10 MB message and
+        # ~0.76 s of string building on the refusal path.  The refusal
+        # code and the rejection are unchanged; only the diagnostic is
+        # bounded.
         raise ConsensusRefusal(
             "candle_grid_mismatch",
-            f"missing minutes {missing}, extra/misaligned {extra}; "
+            f"missing minutes {_bounded(missing)}, "
+            f"extra/misaligned {_bounded(extra)}; "
             "a gap is refused, never interpolated")
     for ts in expected:
         value = closes_cents[ts]

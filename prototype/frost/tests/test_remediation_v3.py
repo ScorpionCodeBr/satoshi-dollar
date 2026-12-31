@@ -81,6 +81,27 @@ class TestCandleGrid(unittest.TestCase):
             with self.assertRaises(pc.ConsensusRefusal):
                 pc.twap_cents_from_closes(bad, START, END)
 
+    def test_grid_refusal_detail_is_bounded(self):
+        # Round 74 (2026-12-31): a peer-supplied candle map with a flood
+        # of extra keys made the refusal format every offender -- a
+        # 1,000,000-key map produced a ~10 MB message.  The refusal code
+        # and the rejection are unchanged; the detail is bounded.
+        good = closes(9_000_000)
+        hostile = {**good, **{END + 60 * (i + 1): 1
+                               for i in range(100_000)}}
+        with self.assertRaises(pc.ConsensusRefusal) as ctx:
+            pc.twap_cents_from_closes(hostile, START, END)
+        self.assertEqual(ctx.exception.reason, "candle_grid_mismatch")
+        self.assertLess(len(str(ctx.exception)), 500)
+        self.assertIn("100000 total", str(ctx.exception))
+
+    def test_grid_refusal_detail_exact_for_small_sets(self):
+        good = closes(9_000_000)
+        bad = {k: v for k, v in good.items() if k != START}
+        with self.assertRaises(pc.ConsensusRefusal) as ctx:
+            pc.twap_cents_from_closes(bad, START, END)
+        self.assertIn(str(START), str(ctx.exception))
+
     def test_mean_rounds_half_up_in_cents(self):
         rows = closes(100)
         rows[START] = 100 + 7          # mean 100 + 7/15 -> 100
