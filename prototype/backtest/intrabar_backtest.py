@@ -130,6 +130,10 @@ def load_ohlc(data_dir=hb.DATA):
         bars.append((t, o, h, l, c))
         close_strings[t] = row["close_usdt"]
     step = man["step_ms"]
+    if isinstance(step, bool) or not isinstance(step, int) or step <= 0:
+        # Step guard 2026-12-31: same class as hb.load_series --
+        # step 0 escaped as a raw ZeroDivisionError.
+        raise ValueError(f"step_ms {step!r} is not a positive integer")
     times = [t for t, *_ in bars]
     if len(bars) != man["rows"]:
         raise ValueError(f"{len(bars)} rows != manifest {man['rows']}")
@@ -141,8 +145,19 @@ def load_ohlc(data_dir=hb.DATA):
         raise ValueError("open times out of order")
     if any(t % step for t in times):
         raise ValueError("open time off the declared grid")
+    # Grid-count guard 2026-12-31: same arithmetic refusal as
+    # hb.load_series, before the grid is materialised -- the OHLC
+    # file's size does not bound the span/step grid either.
+    declared = set(man["declared_missing_open_ms"])
+    grid_count = (times[-1] - times[0]) // step + 1
+    if grid_count != len(times) + len(declared):
+        raise ValueError(
+            f"grid of {grid_count} slots for {len(times)} rows and "
+            f"{len(declared)} declared missing bars: grid gaps != "
+            "declared missing, refused by count before the grid "
+            "is built")
     gaps = set(range(times[0], times[-1] + step, step)) - set(times)
-    if gaps != set(man["declared_missing_open_ms"]):
+    if gaps != declared:
         raise ValueError(f"grid gaps {sorted(gaps)} != declared missing "
                          f"{sorted(man['declared_missing_open_ms'])}")
     pinned_man, pinned = hb.load_series(data_dir)

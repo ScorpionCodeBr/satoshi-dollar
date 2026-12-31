@@ -139,6 +139,17 @@ def load_month(label, data_dir=DATA):
             present[source] = price
         rows.append((int(row["open_time_s"]), present))
     step = man["step_s"]
+    if isinstance(step, bool) or not isinstance(step, int) or step <= 0:
+        # Step guard 2026-12-31: same class as hb.load_series.
+        raise ValueError(f"step_s {step!r} is not a positive integer")
+    # Grid-count guard 2026-12-31: same arithmetic refusal as
+    # twap_backtest.load_minutes, before the grid is materialised.
+    grid_count = (man["last_open_s"] - man["first_open_s"]) // step + 1
+    if grid_count != len(rows):
+        raise ValueError(
+            f"grid of {grid_count} slots for {len(rows)} rows: rows "
+            "are not exactly the manifest's minute grid, refused by "
+            "count before the grid is built")
     grid = list(range(man["first_open_s"], man["last_open_s"] + step, step))
     if [t for t, _ in rows] != grid or len(rows) != man["rows"]:
         raise ValueError("rows are not exactly the manifest's minute grid")

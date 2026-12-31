@@ -148,6 +148,11 @@ def load_series(data_dir=DATA):
             raise ValueError(f"non-positive or non-finite price at {t}")
         rows.append((t, p))
     step = man["step_ms"]
+    if isinstance(step, bool) or not isinstance(step, int) or step <= 0:
+        # Step guard 2026-12-31: step 0 escaped as a raw
+        # ZeroDivisionError from the off-grid check below, and a
+        # negative or non-integer step made the grid meaningless.
+        raise ValueError(f"step_ms {step!r} is not a positive integer")
     if len(rows) != man["rows"]:
         raise ValueError(f"{len(rows)} rows != manifest {man['rows']}")
     if rows[0][0] != man["first_open_ms"] or rows[-1][0] != man["last_open_ms"]:
@@ -159,9 +164,25 @@ def load_series(data_dir=DATA):
         raise ValueError("open times out of order")
     if any(t % step for t in times):
         raise ValueError("open time off the declared grid")
+    declared = set(man["declared_missing_open_ms"])
+    # Grid-count guard 2026-12-31: the grid was materialised from
+    # the manifest's endpoints and step, which the series file's
+    # size does not bound -- two bars spanning 16,000,000 ms at
+    # step 1 built a 16,000,001-entry set and a refusal listing
+    # every gap (43 s measured, growing superlinearly). The gap
+    # count is arithmetic -- grid slots minus rows present -- so
+    # when it cannot equal the declared count the exact check
+    # below would refuse anyway; refuse by count first, and the
+    # grid that is built is then bounded by rows + declared.
+    grid_count = (times[-1] - times[0]) // step + 1
+    if grid_count != len(times) + len(declared):
+        raise ValueError(
+            f"grid of {grid_count} slots for {len(times)} rows and "
+            f"{len(declared)} declared missing bars: grid gaps != "
+            "declared missing, refused by count before the grid "
+            "is built")
     grid = set(range(times[0], times[-1] + step, step))
     gaps = grid - set(times)
-    declared = set(man["declared_missing_open_ms"])
     if gaps != declared:
         raise ValueError(f"grid gaps {sorted(gaps)} != declared missing "
                          f"{sorted(declared)}")

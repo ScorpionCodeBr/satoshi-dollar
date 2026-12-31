@@ -130,6 +130,33 @@ class HandComputedSynthetic(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "nesting too deep"):
                 tb.load_minutes(data)
 
+    def test_loader_refuses_a_hostile_grid_by_count(self):
+        # Regression 2026-12-31: the minute grid list was built
+        # from the manifest's endpoints and step before its length
+        # was compared to the rows -- step_s 1 over a stretched
+        # span materialised the whole grid first. Refused by count.
+        with tempfile.TemporaryDirectory() as tmp:
+            data = Path(tmp)
+            for name in (tb.MANIFEST, RUN["manifest"]["file"]):
+                shutil.copy(tb.DATA / name, data / name)
+            man = json.loads((data / tb.MANIFEST).read_text())
+            man["step_s"] = 1
+            man["last_open_s"] = man["first_open_s"] + 5_000_000
+            (data / tb.MANIFEST).write_text(json.dumps(man))
+            with self.assertRaisesRegex(ValueError, "refused by count"):
+                tb.load_minutes(data)
+
+    def test_loader_refuses_a_zero_step_by_name(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            data = Path(tmp)
+            for name in (tb.MANIFEST, RUN["manifest"]["file"]):
+                shutil.copy(tb.DATA / name, data / name)
+            man = json.loads((data / tb.MANIFEST).read_text())
+            man["step_s"] = 0
+            (data / tb.MANIFEST).write_text(json.dumps(man))
+            with self.assertRaisesRegex(ValueError, "positive integer"):
+                tb.load_minutes(data)
+
     def test_loader_refuses_a_stale_source_c_probe(self):
         with tempfile.TemporaryDirectory() as tmp:
             data = Path(tmp)

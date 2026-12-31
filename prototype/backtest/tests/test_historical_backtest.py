@@ -103,6 +103,31 @@ class ProvenanceGate(unittest.TestCase):
         _man, rows = hb.load_series(tmp)
         self.assertEqual(len(rows), 15255)
 
+    def test_hostile_grid_refused_by_count_not_materialised(self):
+        # Regression 2026-12-31: two bars spanning 4,000,000 ms at
+        # step_ms 1 made the loader build a 4,000,001-entry grid
+        # set and a refusal listing every gap (1.8 s measured;
+        # a 16,000,000 ms span took 43 s). The gap count is
+        # arithmetic, so the refusal is by count, before any grid
+        # exists -- and a span of 10**12 refuses the same way.
+        tmp = self._copy()
+        lines = self._lines(tmp)
+        span = 4_000_000
+        lines = [lines[0], "0,100.0", f"{span},100.0"]
+        self._rewrite(tmp, lines, rows=2, first_open_ms=0,
+                      last_open_ms=span, step_ms=1,
+                      declared_missing_open_ms=[])
+        with self.assertRaisesRegex(ValueError, "refused by count"):
+            hb.load_series(tmp)
+
+    def test_zero_step_refused_by_name_not_zero_division(self):
+        # Regression 2026-12-31: step_ms 0 escaped as a raw
+        # ZeroDivisionError from the off-grid check.
+        tmp = self._copy()
+        self._rewrite(tmp, step_ms=0)
+        with self.assertRaisesRegex(ValueError, "positive integer"):
+            hb.load_series(tmp)
+
     def test_missing_source_or_date_refused(self):
         for key in ("source_label", "collected_utc", "sha256", "copied_from"):
             tmp = self._copy()

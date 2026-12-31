@@ -645,6 +645,19 @@ class ProvenanceGate(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "stale"):
             cm.load_month("2022-11", tmp)
 
+    def test_hostile_grid_refused_by_count(self):
+        # Regression 2026-12-31: same grid materialisation as
+        # twap_backtest.load_minutes -- step_s 1 over the pinned
+        # month span built a ~2.7M-entry grid before the row
+        # comparison; refused by count first.
+        tmp = self._copy()
+        path = tmp / "PROVENANCE_TWAP_2022_11.json"
+        man = json.loads(path.read_text())
+        man["step_s"] = 1
+        path.write_text(json.dumps(man))
+        with self.assertRaisesRegex(ValueError, "refused by count"):
+            cm.load_month("2022-11", tmp)
+
     def test_missing_manifest_is_refused(self):
         with self.assertRaisesRegex(ValueError, "not evidence"):
             cm.load_month("2021-05", Path(tempfile.mkdtemp()))

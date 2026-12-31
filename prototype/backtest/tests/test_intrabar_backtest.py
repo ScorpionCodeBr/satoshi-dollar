@@ -197,6 +197,27 @@ class OhlcProvenanceGate(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "declared missing"):
             ib.load_ohlc(tmp)
 
+    def test_hostile_grid_refused_by_count_not_materialised(self):
+        # Regression 2026-12-31: same grid materialisation as
+        # hb.load_series -- two bars spanning 4,000,000 ms at
+        # step_ms 1; refused by count before the grid exists.
+        tmp = self._copy()
+        lines = self._lines(tmp)
+        span = 4_000_000
+        lines = [lines[0], "0,100.0,100.0,100.0,100.0",
+                 f"{span},100.0,100.0,100.0,100.0"]
+        self._rewrite(tmp, lines, rows=2, first_open_ms=0,
+                      last_open_ms=span, step_ms=1,
+                      declared_missing_open_ms=[])
+        with self.assertRaisesRegex(ValueError, "refused by count"):
+            ib.load_ohlc(tmp)
+
+    def test_zero_step_refused_by_name_not_zero_division(self):
+        tmp = self._copy()
+        self._rewrite(tmp, step_ms=0)
+        with self.assertRaisesRegex(ValueError, "positive integer"):
+            ib.load_ohlc(tmp)
+
 
 class MeasuredResults(unittest.TestCase):
     def test_the_close_replay_is_unchanged(self):
