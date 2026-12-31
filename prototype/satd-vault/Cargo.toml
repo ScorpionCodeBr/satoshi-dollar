@@ -6,8 +6,10 @@ description = "SATD Phase 1 vault terms and CET payout math (PHASE1_PLAN.md WP2)
 license = "MIT"
 
 [dependencies]
+# Keep aligned with musig2 0.4 (secp 0.7) for direct PublicKey/SecretKey/Signature
+# trait interop without linking a third copy of libsecp256k1.
 secp256k1 = { version = "0.31", features = ["rand"] }
-sha2 = "0.10"
+sha2 = "0.11"
 musig2 = "0.4"
 bitcoin = "0.32"
 
