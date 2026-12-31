@@ -12,6 +12,7 @@ import hashlib
 import json
 import os
 import sys
+import time
 import unittest
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
@@ -873,6 +874,28 @@ class TestTwap(unittest.TestCase):
                     for i in range(61)]
         with self.assertRaises(SystemExit):
             attest._window_sources(rotating, 0, 3600)
+
+    def test_latest_full_window_sparse_span_is_not_walked(self):
+        # Regression 2026-12-31: the scan stepped `end` back one
+        # minute at a time, so its cost was the timestamp span, not
+        # the sample count -- two samples ~11 years apart took 23 s
+        # to answer None. The answer must come from the samples
+        # present: None here, and the far hour found when it exists.
+        far = 6_000_000 * 60
+        started = time.perf_counter()
+        self.assertIsNone(
+            oracle.latest_full_window([(0, 46000.0), (far, 47000.0)]))
+        # The pre-fix scan needed ~23 s for this span; the bound is
+        # generous for a loaded machine and still orders of
+        # magnitude below the span-walking cost.
+        self.assertLess(time.perf_counter() - started, 2.0)
+        samples = [(0, 45000.0)] + [(far + i * 60, 47000.0)
+                                    for i in range(61)]
+        found = oracle.latest_full_window(samples)
+        self.assertIsNotNone(found)
+        start, end, window = found
+        self.assertEqual((start, end), (far, far + 3600))
+        self.assertEqual(len(window), 61)
 
     def test_latest_full_window_skips_gappy_edges(self):
         # 90 minutes with a gap in the middle: the latest fully

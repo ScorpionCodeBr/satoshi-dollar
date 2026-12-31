@@ -1013,13 +1013,41 @@ def latest_full_window(samples, window_seconds=TWAP_WINDOW_SECONDS):
     latest = samples[-1][0]
     # The window must end on a minute boundary present in the series.
     end = latest - (latest % step)
-    while end - window_seconds >= samples[0][0]:
+    if needed <= 0:
+        # Degenerate window (window_seconds < 0): the grid is empty,
+        # so with needed == 0 the scan's first candidate already
+        # matches, and with needed < 0 no length can ever match --
+        # exactly what the minute-by-minute scan below would find.
+        if needed < 0:
+            return None
         start = end - window_seconds
-        window = [(ts, by_ts[ts]) for ts in range(start, end + 1, step)
+        if start >= samples[0][0]:
+            return start, end, []
+        return None
+    # Scan candidate starts, not the timestamp span (2026-12-31):
+    # stepping `end` back one minute at a time made the work
+    # proportional to (latest - first) / 60, which the number of
+    # samples does not bound -- two venue samples ~11 years apart
+    # took 23 s of window building before answering None. A fully
+    # covered window's start is itself a sample on the scan's grid
+    # phase, so the candidates are exactly the present timestamps
+    # with (end - window_seconds - ts) % step == 0 inside the scan's
+    # bounds, tried latest first; the first full candidate is the
+    # same window the minute-by-minute scan would return, and the
+    # work is bounded by the samples actually present.
+    first = samples[0][0]
+    latest_start = end - window_seconds
+    starts = sorted(
+        (ts for ts in by_ts
+         if first <= ts <= latest_start
+         and (latest_start - ts) % step == 0),
+        reverse=True)
+    for start in starts:
+        window = [(ts, by_ts[ts])
+                  for ts in range(start, start + window_seconds + 1, step)
                   if ts in by_ts]
         if len(window) == needed:
-            return start, end, window
-        end -= step
+            return start, start + window_seconds, window
     return None
 
 
