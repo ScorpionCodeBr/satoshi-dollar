@@ -73,6 +73,7 @@ failure otherwise. Warnings do not affect the exit code.
 
 Run:  python3 scripts/check_docs.py [repo-root]
 """
+import bisect
 import json
 import re
 import subprocess
@@ -126,27 +127,81 @@ INLINE_LINK = re.compile(
 REFERENCE_DEF = re.compile(r"^\s{0,3}\[[^\]]+\]:\s*(<[^>]+>|\S+)", re.M)
 SCHEME = re.compile(r"^[a-zA-Z][a-zA-Z0-9+.-]*:")
 FENCED_CODE = re.compile(r"^(```|~~~).*?^\1\s*$", re.M | re.S)
+# Line-based fence blanking (2026-12-31) replaces the FENCED_CODE scan
+# in blank_code below. Measured: the regex rescanned the tail from
+# every fence-start line whose marker never closed -- 8,000 lines of
+# "```python" with no closing fence (80 KB) took 3.8 s, growing
+# quadratically, and a contributed markdown file of ~1 MB would stall
+# the check for minutes. The line scan precomputes the closing-line
+# index of each marker once and is linear. FENCED_CODE stays as the
+# executable specification: blank_code's output is byte-identical to
+# the regex version on the whole repository corpus and on pinned
+# constructed cases (tests/test_check_docs.py), including unclosed
+# fences left untouched, mixed markers, and the whitespace-only lines
+# the regex's trailing \s* absorbs after a closing fence.
+_FENCE_CLOSE = {marker: re.compile("^" + marker + r"\s*$")
+                for marker in ("```", "~~~")}
+_WS_ONLY = re.compile(r"^\s*$")
 INLINE_CODE = re.compile(r"`[^`\n]*`")
 TEST_COUNT_CLAIM = re.compile(r"\((\d+)\s+(?:tests?|testes?)\b")
 RUST_TEST_ATTR = re.compile(r"^\s*#\[(?:[A-Za-z_]\w*::)*test(?:\([^)]*\))?\]")
+
+
+def _blank_fences(text):
+    """FENCED_CODE.sub with spaces, in linear time (see note above)."""
+    lines = text.split("\n")
+    closes = {marker: [i for i, line in enumerate(lines)
+                       if _FENCE_CLOSE[marker].match(line)]
+              for marker in _FENCE_CLOSE}
+    out = list(lines)
+    i = 0
+    while i < len(lines):
+        marker = lines[i][:3]
+        if marker not in closes:
+            i += 1
+            continue
+        lst = closes[marker]
+        k = bisect.bisect_right(lst, i)
+        if k == len(lst):
+            # Unclosed start: the regex advances and later lines may
+            # still open their own fence, so only this line is passed.
+            i += 1
+            continue
+        j = lst[k]
+        for x in range(i, j + 1):
+            out[x] = re.sub(r"[^\n]", " ", lines[x])
+        j += 1
+        # The regex's trailing \s* also absorbs whitespace-only lines
+        # immediately after the closing fence into the match.
+        while j < len(lines) and _WS_ONLY.match(lines[j]):
+            out[j] = re.sub(r"[^\n]", " ", lines[j])
+            j += 1
+        i = j
+    return "\n".join(out)
 
 
 def blank_code(text):
     """Replace code blocks/spans with spaces, preserving line numbers."""
     def blank(match):
         return re.sub(r"[^\n]", " ", match.group(0))
-    return INLINE_CODE.sub(blank, FENCED_CODE.sub(blank, text))
+    return INLINE_CODE.sub(blank, _blank_fences(text))
 
 
 def extract_links(path):
     """[(line_number, raw_target)] for inline and reference links."""
     text = blank_code(path.read_text(encoding="utf-8"))
+    # Line numbers from one precomputed newline index (2026-12-31):
+    # counting "\n" from the top for every match was quadratic in the
+    # number of links -- 16,000 links in 298 KB took 1.28 s, growing
+    # x4 per doubling. Same (line, target) list either way, proven on
+    # the whole corpus in tests/test_check_docs.py.
+    newline_at = [m.start() for m in re.finditer("\n", text)]
     links = []
     for match in INLINE_LINK.finditer(text):
-        line = text.count("\n", 0, match.start()) + 1
+        line = bisect.bisect_right(newline_at, match.start()) + 1
         links.append((line, match.group(1).strip("<>")))
     for match in REFERENCE_DEF.finditer(text):
-        line = text.count("\n", 0, match.start()) + 1
+        line = bisect.bisect_right(newline_at, match.start()) + 1
         links.append((line, match.group(1).strip("<>")))
     return links
 

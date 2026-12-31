@@ -255,6 +255,56 @@ class CheckDocsInlineLinkTests(unittest.TestCase):
         text = "[abc" * 16_000 + "]"
         self.assertEqual(list(check_docs.INLINE_LINK.finditer(text)), [])
 
+    def test_fence_blanking_matches_the_regex_specification(self):
+        # blank_code is line-based for speed (see scripts/check_docs.py);
+        # these outputs are the old FENCED_CODE regex's, pinned --
+        # including the inline-code stage acting on stray backticks.
+        cases = {
+            "a\n```\nx\n```\nb\n": "a\n   \n \n   \nb\n",
+            # Unclosed ``` stays a fence start that never matches; the
+            # closed ~~~ pair inside still blanks (first two backticks
+            # of the ``` line go to the inline-code stage).
+            "```python\n~~~\ncode\n~~~\n": "  `python\n   \n    \n   \n",
+            "~~~\n```\n~~~\n": "   \n   \n   \n",
+            # Whitespace-only line after the close is absorbed (tab
+            # becomes a space), the next content line is untouched.
+            "```\nx\n```\n\t\nz\n": "   \n \n   \n \nz\n",
+            # Four backticks never open/close a fence; the lines are
+            # blanked by the inline-code stage instead, code stays.
+            "````\ncode\n````\n": "    \ncode\n    \n",
+            "```\nx\n```": "   \n \n   ",
+        }
+        for text, expected in cases.items():
+            self.assertEqual(check_docs.blank_code(text), expected)
+
+    def test_fence_flood_stays_linear(self):
+        # Regression 2026-12-31: the FENCED_CODE regex rescanned the
+        # tail from every unclosed fence start -- 8,000 "```python"
+        # lines (80 KB) took 3.8 s, quadratic. No timing assertion --
+        # completing inside the suite at this size is the bound.
+        text = "```python\n" * 8_000
+        # No fence ever closes, so the fence stage changes nothing;
+        # the inline stage still blanks the first backtick pair of
+        # each line, exactly as the regex version did.
+        self.assertEqual(check_docs.blank_code(text),
+                         "  `python\n" * 8_000)
+        closed = "```\ncode\n```\n" * 4_000
+        self.assertNotIn("code", check_docs.blank_code(closed))
+
+    def test_many_links_keep_exact_line_numbers(self):
+        # Regression 2026-12-31: extract_links counted newlines from
+        # the top for every match -- 16,000 links took 1.28 s,
+        # quadratic. Line numbers now come from one newline index.
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "many.md"
+            path.write_text(
+                "".join(f"[l{i}](f{i}.md)\n" for i in range(16_000)),
+                encoding="utf-8")
+            links = check_docs.extract_links(path)
+            self.assertEqual(len(links), 16_000)
+            self.assertEqual(links[0], (1, "f0.md"))
+            self.assertEqual(links[-1], (16_000, "f15999.md"))
+
     def test_bracket_inside_link_text_is_a_stated_limit(self):
         # Balanced-bracket link text is not extracted (see the
         # INLINE_LINK comment in scripts/check_docs.py); a bracketed
