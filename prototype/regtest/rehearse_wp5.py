@@ -195,7 +195,13 @@ class Node:
         return run(cmd)
 
     def rpc(self, *args, wallet=None):
-        return json.loads(self.cli(*args, wallet=wallet))
+        try:
+            return json.loads(self.cli(*args, wallet=wallet))
+        except RecursionError:
+            # Measured 2026-12-31: node output nested 16,000 deep
+            # escaped as a raw RecursionError.
+            raise RuntimeError(
+                "node reply JSON nesting too deep") from None
 
 
 def main():

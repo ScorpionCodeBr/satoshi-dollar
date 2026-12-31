@@ -153,7 +153,14 @@ class Contract:
     def __init__(self, evm, name, address=None):
         with open(os.path.join(CONTRACTS, "out", f"{name}.sol",
                                f"{name}.json")) as f:
-            self.artifact = json.load(f)
+            try:
+                self.artifact = json.load(f)
+            except RecursionError:
+                # Measured 2026-12-31: a compiler artifact nested
+                # 16,000 deep escaped as a raw RecursionError.
+                raise RuntimeError(
+                    f"{name}: compiler artifact JSON nesting too deep"
+                ) from None
         self.evm, self.name, self.address = evm, name, address
         self.methods = {}
         for sig, selector in self.artifact["methodIdentifiers"].items():
@@ -215,7 +222,14 @@ class LocalChain:
         req = urllib.request.Request(self.url, body,
                                      {"Content-Type": "application/json"})
         with urllib.request.urlopen(req, timeout=30) as r:
-            out = json.load(r)
+            try:
+                out = json.load(r)
+            except RecursionError:
+                # Measured 2026-12-31: a node reply nested 16,000
+                # deep escaped as a raw RecursionError.
+                raise RuntimeError(
+                    f"{method}: node reply JSON nesting too deep"
+                ) from None
         if "error" in out: raise RuntimeError(f"{method}: {out['error']}")
         return out["result"]
 
