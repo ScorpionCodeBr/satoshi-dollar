@@ -21,7 +21,7 @@ sys.path.insert(0, os.path.join(os.path.dirname(__file__), ".."))
 from bridge import (ESCROW_SCRIPT, FORCED_EXIT_WINDOW_BLOCKS,  # noqa: E402
                     ISSUANCE_FINALITY, L1_CONFIRMATIONS, VAULT_SCRIPT,
                     Bridge, BridgeError, allocate_pro_rata,
-                    anchor_commitment, escrow_commitment,
+                    anchor_commitment, decode_record, escrow_commitment,
                     exit_request_commitment, lock_commitment,
                     pubkey_from_secret, sign_record)
 from chains import (ChainError, IssuanceChain, L1Chain, encode_tx,  # noqa: E402
@@ -479,6 +479,17 @@ class PersistenceTests(unittest.TestCase):
                                       str(escrow + 1).encode(), 1))
             with self.assertRaises(BridgeError):
                 Bridge(path=path)
+
+
+class DecodeRecordHostileTests(unittest.TestCase):
+    def test_deeply_nested_record_is_a_named_refusal_not_recursion(self):
+        # Regression (round 58): a 50k-deep nested payload made
+        # json.loads raise RecursionError, which escaped decode_record
+        # raw -- callers catching BridgeError (the named refusal every
+        # other malformed record gets) crashed on third-party bytes.
+        payload = b"[" * 50_000 + b"]" * 50_000
+        with self.assertRaises(BridgeError):
+            decode_record(payload)
 
 
 if __name__ == "__main__":

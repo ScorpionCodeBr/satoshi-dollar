@@ -198,9 +198,18 @@ def _record_signature_ok(record) -> bool:
 def decode_record(raw: bytes) -> dict:
     try:
         rec = json.loads(raw)
-    except (ValueError, UnicodeDecodeError):
+    except (ValueError, UnicodeDecodeError, RecursionError):
+        # RecursionError: a deeply nested payload is third-party
+        # bytes, not a crash (round 58; chains.py and
+        # state_checkpoint.py refuse the same shape by name).
         raise BridgeError("record is not canonical JSON") from None
-    if not isinstance(rec, dict) or canonical(rec) != raw:
+    if not isinstance(rec, dict):
+        raise BridgeError("record encoding is not canonical")
+    try:
+        encoded = canonical(rec)
+    except RecursionError:
+        raise BridgeError("record encoding is not canonical") from None
+    if encoded != raw:
         raise BridgeError("record encoding is not canonical")
     kind = rec.get("kind")
     shapes = {
