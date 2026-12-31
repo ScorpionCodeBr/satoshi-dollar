@@ -282,7 +282,15 @@ def loader_count(root, test_dir, pattern):
         tail = (proc.stderr or proc.stdout).strip().splitlines()
         return 0, [f"loader crashed for {test_dir}: "
                    + (tail[-1] if tail else "no output")]
-    result = json.loads(proc.stdout.strip().splitlines()[-1])
+    # RecursionError included (2026-12-31): a loader line nested deeper
+    # than the JSON scanner's limit crashed this checker with a raw
+    # traceback instead of a named loader failure. The snippet's own
+    # output is flat, but its last line is whatever the loader printed
+    # last -- refuse by name, like the crash branch above.
+    try:
+        result = json.loads(proc.stdout.strip().splitlines()[-1])
+    except RecursionError:
+        return 0, [f"loader output nesting too deep for {test_dir}"]
     return result["count"], result["errors"]
 
 

@@ -342,6 +342,21 @@ class CheckDocsInlineLinkTests(unittest.TestCase):
         self.assertEqual(check_docs.github_slug("5.4 Stress [TWAP](x.md)"),
                          "54-stress-twap")
 
+    def test_loader_output_nesting_too_deep_is_a_named_error(self):
+        # The loader's last stdout line is parsed with json.loads; a
+        # line nested past the scanner's recursion limit used to crash
+        # check_docs with a raw RecursionError (2026-12-31). It must
+        # come back as a named loader failure, count 0.
+        fake = mock.Mock(returncode=0, stderr="",
+                         stdout="[" * 16000 + "]" * 16000)
+        with mock.patch.object(check_docs.subprocess, "run",
+                               return_value=fake):
+            count, errors = check_docs.loader_count(
+                ROOT, "tests", "test_check_docs.py")
+        self.assertEqual(count, 0)
+        self.assertEqual(errors,
+                         ["loader output nesting too deep for tests"])
+
     def test_bracket_inside_link_text_is_a_stated_limit(self):
         # Balanced-bracket link text is not extracted (see the
         # INLINE_LINK comment in scripts/check_docs.py); a bracketed
