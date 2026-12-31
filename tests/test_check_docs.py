@@ -49,7 +49,11 @@ class CheckDocsCountTests(unittest.TestCase):
     def test_stale_portuguese_count_is_a_failure(self):
         # Every target claims 1 in English; the Portuguese frost row
         # claims a stale 0. Loader counts are stubbed to 1 per suite
-        # (3 for the whole tests/ directory: its three per-file rows).
+        # (and the number of per-file tests/ rows for full tests/ discovery).
+        root_test_rows = sum(
+            1 for d, p in check_docs.COUNT_CHECKS.values()
+            if d == "tests" and p is not None
+        )
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
             for name, word in (("README.md", "tests"),
@@ -65,7 +69,7 @@ class CheckDocsCountTests(unittest.TestCase):
                                          encoding="utf-8")
 
             def fake_count(root_, test_dir, pattern):
-                return (3 if pattern is None and test_dir == "tests"
+                return (root_test_rows if pattern is None and test_dir == "tests"
                         else 1), []
 
             failures, warnings, notes = [], [], []
@@ -98,6 +102,10 @@ class CheckDocsCountTests(unittest.TestCase):
             self.assertEqual(len(errors), 1)
 
     def test_stale_rust_count_is_a_failure(self):
+        root_test_rows = sum(
+            1 for d, p in check_docs.COUNT_CHECKS.values()
+            if d == "tests" and p is not None
+        )
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
             for name, word in (("README.md", "tests"),
@@ -110,7 +118,7 @@ class CheckDocsCountTests(unittest.TestCase):
                                          encoding="utf-8")
 
             def fake_count(root_, test_dir, pattern):
-                return (3 if pattern is None and test_dir == "tests"
+                return (root_test_rows if pattern is None and test_dir == "tests"
                         else 1), []
 
             failures, warnings, notes = [], [], []
