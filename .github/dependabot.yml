@@ -26,6 +26,11 @@ updates:
     interval: weekly
     day: monday
   open-pull-requests-limit: 3
+  ignore:
+    # Keep secp256k1 aligned with musig2 0.4 (secp 0.7), which requires 0.31 for
+    # direct trait interop; revisit once musig2 upgrades to secp256k1 >= 0.32.
+    - dependency-name: "secp256k1"
+      versions: [">= 0.32.0"]
   groups:
     cargo-weekly:
       patterns:
